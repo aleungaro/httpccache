@@ -60,6 +60,18 @@ target_link_libraries(httpccache_config
     PRIVATE httpccache_warnings
 )
 
+# Layer 1: Pure-logic HTTP/1.1 RFC 9110/9111/9112/9211 parser, serializer & headers
+add_library(httpccache_http STATIC
+    src/http/parser.cpp
+    src/http/serializer.cpp
+    src/http/date.cpp
+    src/http/cache_control.cpp
+)
+target_link_libraries(httpccache_http
+    PUBLIC httpccache_util
+    PRIVATE httpccache_warnings
+)
+
 # Tests (zero external dependencies)
 if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     enable_testing()
@@ -107,5 +119,19 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
     target_compile_definitions(test_config PRIVATE
         HTTPCCACHE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    httpccache_add_test(
+        NAME test_http_parser
+        SOURCES tests/unit/test_http_parser.cpp
+        LIBS httpccache_http
+        LABELS unit
+    )
+
+    httpccache_add_test(
+        NAME test_http_smuggling
+        SOURCES tests/unit/test_http_smuggling.cpp
+        LIBS httpccache_http
+        LABELS unit
     )
 endif()
