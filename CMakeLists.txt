@@ -12,6 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(HTTPCCACHE_BUILD_TESTS "Build unit and integration tests" ON)
+option(HTTPCCACHE_BUILD_TOOLS "Build zero-dep benchmark origin and loadgen tools" ON)
 option(HTTPCCACHE_NATIVE_ARCH "Optimize for host CPU (-march=native)" OFF)
 
 # Strict warning flags shared across all targets
@@ -126,6 +127,15 @@ target_link_libraries(httpccache_proxy
 # Main executable
 add_executable(httpccache src/main.cpp)
 target_link_libraries(httpccache PRIVATE httpccache_proxy httpccache_warnings)
+
+# Zero-dependency benchmark tools
+if(HTTPCCACHE_BUILD_TOOLS)
+    add_executable(bench_origin tools/bench_origin.cpp)
+    target_link_libraries(bench_origin PRIVATE httpccache_net httpccache_warnings)
+
+    add_executable(loadgen tools/loadgen.cpp)
+    target_link_libraries(loadgen PRIVATE httpccache_net httpccache_warnings)
+endif()
 
 # Tests (zero external dependencies)
 if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
