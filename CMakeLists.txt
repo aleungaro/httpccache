@@ -72,6 +72,21 @@ target_link_libraries(httpccache_http
     PRIVATE httpccache_warnings
 )
 
+# Layer 2: Caching engine (no sockets; injectable IClock)
+add_library(httpccache_cache STATIC
+    src/cache/key.cpp
+    src/cache/policy.cpp
+    src/cache/l1_s3fifo.cpp
+    src/cache/l0_hot_cache.cpp
+    src/cache/coalesce.cpp
+    src/cache/l2_disk.cpp
+    src/cache/manager.cpp
+)
+target_link_libraries(httpccache_cache
+    PUBLIC httpccache_util httpccache_http httpccache_config
+    PRIVATE httpccache_warnings
+)
+
 # Tests (zero external dependencies)
 if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     enable_testing()
@@ -132,6 +147,27 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         NAME test_http_smuggling
         SOURCES tests/unit/test_http_smuggling.cpp
         LIBS httpccache_http
+        LABELS unit
+    )
+
+    httpccache_add_test(
+        NAME test_cache_policy
+        SOURCES tests/unit/test_cache_policy.cpp
+        LIBS httpccache_cache
+        LABELS unit
+    )
+
+    httpccache_add_test(
+        NAME test_cache_l1_l2
+        SOURCES tests/unit/test_cache_l1_l2.cpp
+        LIBS httpccache_cache
+        LABELS unit
+    )
+
+    httpccache_add_test(
+        NAME test_singleflight
+        SOURCES tests/unit/test_singleflight.cpp
+        LIBS httpccache_cache
         LABELS unit
     )
 endif()

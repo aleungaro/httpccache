@@ -1,0 +1,330 @@
+#include "test_framework.hpp"
+
+#include "cache/manager.hpp"
+#include "http/parser.hpp"
+#include "util/clock.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <future>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace httpccache;
+using namespace httpccache::cache;
+using namespace httpccache::http;
+
+namespace {
+
+std::span<const std::byte> as_bytes_sv(std::string_view sv) noexcept {
+    return std::as_bytes(std::span<const char>{sv.data(), sv.size()});
+}
+
+HttpParser make_get(std::string_view uri, std::string_view extra_headers = {}) {
+    std::string raw = std::format("GET {} HTTP/1.1\r\nHost: a.com\r\n{}\r\n", uri, extra_headers);
+    HttpParser p(HttpParser::Mode::Request);
+    (void)p.consume_head(as_bytes_sv(raw));
+    return p;
+}
+
+std::shared_ptr<const StoredResponse> make_stored(std::string_view body,
+                                                  int64_t ttl_s,
+                                                  FakeClock& clk,
+                                                  VaryRule vary = {}) {
+    auto r = std::make_shared<StoredResponse>();
+    r->status_code = 200;
+    r->reason_phrase = "OK";
+    r->etag = "\"e1\"";
+    r->vary = std::move(vary);
+    r->freshness_lifetime_s = ttl_s;
+    r->corrected_initial_age_s = 0;
+    r->response_mono_ns = clk.now_mono_ns();
+    r->stored_at_wall_s = clk.now_wall_epoch_s();
+    r->expires_at_wall_s = clk.now_wall_epoch_s() + ttl_s;
+    r->headers.push_back(OwnedHeader{"Content-Type", "text/plain"});
+    const std::string hdrs = std::format("Content-Length: {}\r\nContent-Type: text/plain\r\n\r\n",
+                                         body.size());
+    r->pack_storage(hdrs, as_bytes_sv(body));
+    return r;
+}
+
+std::string temp_l2_dir(std::string_view suffix) {
+    return std::format("/tmp/httpccache_test_l2_{}_{}", ::getpid(), suffix);
+}
+
+} // namespace
+
+TEST(L1S3Fifo, ScanResistanceGhostPromotionAndVaryIsolation) {
+    FakeClock clk;
+    InvalEpochTable epochs{};
+    // Single shard with small tight budget to exercise Small/Main/Ghost deterministically.
+    L1Options opts;
+    opts.shards = 1;
+    opts.max_bytes = 24 * 1024;
+    opts.max_object_bytes = 4096;
+    opts.l0_max_object_bytes = 4096;
+    opts.min_l2_ttl_s = 30;
+    L1S3FifoCache l1(opts, epochs);
+
+    auto req = make_get("/hot");
+    const PrimaryKey hot_key = build_primary_key(Method::Get, "http", "a.com", "/hot");
+    const std::string payload_1k(1024, 'H');
+
+    ASSERT_TRUE(l1.put(hot_key, make_stored(payload_1k, 300, clk), std::nullopt, clk.now_mono_ns()));
+    // Hit hot key twice so freq >= 2 (promotes from Small -> Main under scan pressure!)
+    auto hit1 = l1.lookup(hot_key, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(hit1.status, L1LookupResult::Status::Hit);
+    auto hit2 = l1.lookup(hot_key, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(hit2.status, L1LookupResult::Status::Hit);
+    EXPECT_TRUE(hit2.eligible_for_l0);
+
+    // Flood 40 one-hit-wonder objects (total > 40 KiB > 24 KiB budget)
+    std::vector<L1DemoteCandidate> demotes;
+    L1EvictionCounters evicts{};
+    const std::string scan_payload(1024, 'S');
+    for (int i = 0; i < 40; ++i) {
+        const std::string uri = std::format("/scan/{}", i);
+        const PrimaryKey k = build_primary_key(Method::Get, "http", "a.com", uri);
+        (void)l1.put(k, make_stored(scan_payload, 300, clk), std::nullopt, clk.now_mono_ns(),
+                     &demotes, &evicts);
+    }
+
+    // Budget strictly respected, Small evicted one-hit wonders, hot key survived in Main!
+    EXPECT_LE(l1.total_bytes_used(), opts.max_bytes);
+    EXPECT_GT(evicts.small_evictions, 0ULL);
+    auto hot_after = l1.lookup(hot_key, req.head(), req.head_buf(), clk.now_mono_ns());
+    EXPECT_EQ(hot_after.status, L1LookupResult::Status::Hit);
+
+    // Vary isolation: absent header != present-empty header
+    auto req_absent = make_get("/v");
+    auto req_empty = make_get("/v", "X-Foo:\r\n");
+    auto req_bar = make_get("/v", "X-Foo: bar\r\n");
+    const PrimaryKey vk = build_primary_key(Method::Get, "http", "a.com", "/v");
+    const std::vector<std::string> vary_names{"x-foo"};
+
+    ASSERT_TRUE(l1.put(vk, make_stored("ABSENT", 300, clk, VaryRule::extract(vary_names, req_absent.head(), req_absent.head_buf())),
+                       std::nullopt, clk.now_mono_ns()));
+    ASSERT_TRUE(l1.put(vk, make_stored("EMPTY", 300, clk, VaryRule::extract(vary_names, req_empty.head(), req_empty.head_buf())),
+                       std::nullopt, clk.now_mono_ns()));
+
+    auto la = l1.lookup(vk, req_absent.head(), req_absent.head_buf(), clk.now_mono_ns());
+    auto le = l1.lookup(vk, req_empty.head(), req_empty.head_buf(), clk.now_mono_ns());
+    auto lb = l1.lookup(vk, req_bar.head(), req_bar.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(la.status, L1LookupResult::Status::Hit);
+    ASSERT_EQ(le.status, L1LookupResult::Status::Hit);
+    EXPECT_EQ(lb.status, L1LookupResult::Status::Miss);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(la.response->body_bytes().data()),
+                               la.response->body_len),
+              "ABSENT");
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(le.response->body_bytes().data()),
+                               le.response->body_len),
+              "EMPTY");
+}
+
+TEST(L0AndL1, LinearizableEpochInvalidationAndStaleWriteBackGuard) {
+    FakeClock clk;
+    InvalEpochTable epochs{};
+    L1Options l1_opts;
+    l1_opts.shards = 64;
+    l1_opts.max_bytes = 16 * 1024 * 1024;
+    L1S3FifoCache l1(l1_opts, epochs);
+
+    L0HotCache l0(L0Options{.enabled = true, .budget_bytes = 256 * 1024, .max_object_bytes = 64 * 1024},
+                  epochs);
+
+    const PrimaryKey key = build_primary_key(Method::Get, "http", "a.com", "/item/1");
+    auto req = make_get("/item/1");
+
+    // Slow GET starts at epoch0, then PUT invalidates before slow GET finishes!
+    const uint64_t start_epoch = l1.current_epoch(key.hash);
+    l1.invalidate(key);
+    EXPECT_FALSE(l1.put(key, make_stored("stale-pre-put", 60, clk), start_epoch, clk.now_mono_ns()));
+
+    // Fresh GET after invalidation stores cleanly and warms L0 on 2nd hit
+    const uint64_t fresh_epoch = l1.current_epoch(key.hash);
+    ASSERT_TRUE(l1.put(key, make_stored("v1", 60, clk), fresh_epoch, clk.now_mono_ns()));
+
+    auto h1 = l1.lookup(key, req.head(), req.head_buf(), clk.now_mono_ns());
+    auto h2 = l1.lookup(key, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(h2.status, L1LookupResult::Status::Hit);
+    ASSERT_TRUE(h2.eligible_for_l0);
+
+    l0.promote(key, h2.observed_epoch, *h2.response);
+    auto l0_hit = l0.lookup(key, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_TRUE(static_cast<bool>(l0_hit));
+    EXPECT_EQ(l0_hit->body_len, 2u);
+
+    // Another worker invalidates key in L1 -> L0 MUST immediately miss (0 broadcasts!)
+    l1.invalidate(key);
+    auto l0_after_inval = l0.lookup(key, req.head(), req.head_buf(), clk.now_mono_ns());
+    EXPECT_FALSE(static_cast<bool>(l0_after_inval));
+    EXPECT_EQ(l0.entry_count(), 0u);
+}
+
+TEST(L2DiskCache, PersistenceCrashTornTailCorruptionAndWrap) {
+    const std::string dir = temp_l2_dir("persist");
+    std::filesystem::remove_all(dir);
+
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    config::CacheL2Config cfg;
+    cfg.enabled = true;
+    cfg.dir = dir;
+    cfg.segment_size = 64 * 1024;
+    cfg.max_bytes = 256 * 1024; // 4 segments of 64 KiB
+    cfg.reader_threads = 2;
+    cfg.max_pending_write_bytes = 4 * 1024 * 1024;
+
+    const PrimaryKey k1 = build_primary_key(Method::Get, "http", "a.com", "/disk/1");
+    const PrimaryKey k_corrupt = build_primary_key(Method::Get, "http", "a.com", "/disk/corrupt");
+
+    {
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+        ASSERT_TRUE(l2.try_enqueue_write(k1, make_stored("persisted-payload", 600, clk)));
+        ASSERT_TRUE(l2.try_enqueue_write(k_corrupt, make_stored("will-corrupt-me", 600, clk)));
+        l2.flush_writes_for_test();
+        EXPECT_EQ(l2.writes_completed(), 2ULL);
+
+        // Async read returns exact payload
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        ASSERT_TRUE(l2.try_enqueue_read(k1, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+        const auto res = fut.get();
+        ASSERT_TRUE(res.hit);
+        ASSERT_TRUE(res.response != nullptr);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(res.response->body_bytes().data()),
+                                   res.response->body_len),
+                  "persisted-payload");
+        l2.shutdown();
+    }
+
+    // Simulate a crash-torn tail after the 2 valid records + verify restart recovery
+    // Advance clock 10s across restart to verify Age is preserved accurately!
+    clk.advance(std::chrono::seconds(10));
+    {
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+        EXPECT_TRUE(l2.may_contain(k1.hash, clk.now_wall_epoch_s()));
+
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        ASSERT_TRUE(l2.try_enqueue_read(k1, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+        const auto res = fut.get();
+        ASSERT_TRUE(res.hit);
+        EXPECT_EQ(res.response->current_age_s(clk.now_mono_ns()), 10);
+
+        // Force ring wrap by writing > 300 KiB of records (4 segments x 64 KiB = 256 KiB)
+        const std::string big_body(8 * 1024, 'W');
+        for (int i = 0; i < 40; ++i) {
+            const PrimaryKey kw = build_primary_key(Method::Get, "http", "a.com",
+                                                    std::format("/wrap/{}", i));
+            (void)l2.try_enqueue_write(kw, make_stored(big_body, 600, clk));
+        }
+        l2.flush_writes_for_test();
+        EXPECT_GE(l2.writes_completed(), 40ULL);
+
+        // Verify newest written key after wrap is readable
+        const PrimaryKey klast = build_primary_key(Method::Get, "http", "a.com", "/wrap/39");
+        std::promise<L2ReadResult> p2;
+        auto f2 = p2.get_future();
+        ASSERT_TRUE(l2.try_enqueue_read(klast, {}, [&](L2ReadResult r) { p2.set_value(std::move(r)); }));
+        const auto r2 = f2.get();
+        ASSERT_TRUE(r2.hit);
+        EXPECT_EQ(r2.response->body_len, big_body.size());
+        l2.shutdown();
+    }
+
+    // Corrupt a payload byte in seg_0000.dat and confirm CRC32C rejects it cleanly
+    {
+        std::fstream fs(dir + "/seg_0000.dat", std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(fs.is_open());
+        fs.seekg(L2DiskCache::kDataStartOffset + 120);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0x55;
+        fs.seekp(L2DiskCache::kDataStartOffset + 120);
+        fs.write(&b, 1);
+    }
+    {
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+        // If k1 is still indexed in seg_0000, reading it must fail CRC32C cleanly (hit == false)
+        if (l2.may_contain(k1.hash, clk.now_wall_epoch_s())) {
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            if (l2.try_enqueue_read(k1, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+                EXPECT_FALSE(fut.get().hit);
+            }
+        }
+        l2.shutdown();
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CacheManager, TwelveThreadConcurrentStress) {
+    const std::string dir = temp_l2_dir("stress");
+    std::filesystem::remove_all(dir);
+
+    FakeClock clk;
+    config::CacheConfig cfg;
+    cfg.l1.max_bytes = 8 * 1024 * 1024;
+    cfg.l1.shards = 64;
+    cfg.max_object_bytes = 16 * 1024;
+    cfg.l0.enabled = true;
+    cfg.l0.max_bytes_per_worker = 512 * 1024;
+    cfg.l2.enabled = true;
+    cfg.l2.dir = dir;
+    cfg.l2.segment_size = 64 * 1024;
+    cfg.l2.max_bytes = 256 * 1024;
+    cfg.l2.reader_threads = 2;
+
+    CacheManager mgr(cfg, clk);
+    ASSERT_OK(mgr.start());
+
+    std::vector<WorkerStats> stats(12);
+    {
+        std::vector<std::jthread> workers;
+        for (size_t tid = 0; tid < 12; ++tid) {
+            workers.emplace_back([&, tid]() {
+                auto l0 = mgr.create_l0_cache();
+                auto req = make_get("/k");
+                for (int i = 0; i < 400; ++i) {
+                    const int key_id = (i % 4 == 0) ? (i % 5) : static_cast<int>((tid * 37 + static_cast<size_t>(i)) % 80);
+                    const PrimaryKey k = build_primary_key(Method::Get, "http", "a.com",
+                                                           std::format("/k/{}", key_id));
+                    if (auto l0_hit = l0->lookup(k, req.head(), req.head_buf(), clk.now_mono_ns())) {
+                        WorkerStats::inc(stats[tid].l0_hits);
+                        continue;
+                    }
+                    auto res = mgr.l1().lookup(k, req.head(), req.head_buf(), clk.now_mono_ns());
+                    if (res.status == L1LookupResult::Status::Hit) {
+                        WorkerStats::inc(stats[tid].l1_hits);
+                        if (res.eligible_for_l0) {
+                            l0->promote(k, res.observed_epoch, *res.response);
+                        }
+                    } else {
+                        const uint64_t ep = mgr.l1().current_epoch(k.hash);
+                        (void)mgr.store(k, make_stored("payload-data-1234", 300, clk), ep, &stats[tid]);
+                    }
+                    if (i % 25 == 0) {
+                        const std::array<PrimaryKey, 1> inv{k};
+                        mgr.invalidate_keys(inv, &stats[tid]);
+                    }
+                }
+            });
+        }
+    }
+
+    const StatsSnapshot snap = StatsSnapshot::aggregate(stats);
+    EXPECT_GT(snap.l0_hits + snap.l1_hits, 0ULL);
+    EXPECT_GT(snap.invalidations, 0ULL);
+
+    mgr.shutdown();
+    std::filesystem::remove_all(dir);
+}

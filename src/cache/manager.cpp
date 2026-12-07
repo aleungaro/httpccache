@@ -1,0 +1,128 @@
+#include "cache/manager.hpp"
+
+namespace httpccache::cache {
+
+namespace {
+
+L1Options make_l1_options(const config::CacheConfig& cfg) noexcept {
+    return L1Options{
+        .max_bytes = cfg.l1.max_bytes,
+        .shards = cfg.l1.shards,
+        .max_variants_per_key = cfg.max_variants_per_key,
+        .max_object_bytes = cfg.max_object_bytes,
+        .l0_max_object_bytes = cfg.l0.max_object_bytes,
+        .min_l2_ttl_s = cfg.l2.min_ttl.count() / 1000,
+    };
+}
+
+} // namespace
+
+CacheManager::CacheManager(const config::CacheConfig& cfg, IClock& clock)
+    : cfg_(cfg),
+      clock_(clock),
+      l1_(make_l1_options(cfg), inval_epochs_),
+      coalesce_(cfg.max_waiters_per_flight),
+      max_inflight_fetch_bytes_(cfg.max_inflight_fetch_bytes) {
+    if (cfg_.l2.enabled) {
+        l2_ = std::make_unique<L2DiskCache>(cfg_.l2, clock_);
+    }
+}
+
+CacheManager::~CacheManager() {
+    shutdown();
+}
+
+VoidResult CacheManager::start() {
+    if (l2_) {
+        return l2_->open();
+    }
+    return {};
+}
+
+void CacheManager::shutdown() {
+    if (l2_) {
+        l2_->shutdown();
+    }
+}
+
+std::unique_ptr<L0HotCache> CacheManager::create_l0_cache() const {
+    return std::make_unique<L0HotCache>(
+        L0Options{
+            .enabled = cfg_.l0.enabled,
+            .budget_bytes = cfg_.l0.max_bytes_per_worker,
+            .max_object_bytes = cfg_.l0.max_object_bytes,
+            .max_variants_per_key = cfg_.l0.max_variants_per_key,
+        },
+        inval_epochs_);
+}
+
+bool CacheManager::store(const PrimaryKey& key,
+                         std::shared_ptr<const StoredResponse> resp,
+                         std::optional<uint64_t> expected_epoch,
+                         WorkerStats* stats) {
+    std::vector<L1DemoteCandidate> demotes;
+    L1EvictionCounters evicts{};
+    const bool stored = l1_.put(key, std::move(resp), expected_epoch, clock_.now_mono_ns(),
+                                l2_ ? &demotes : nullptr, stats ? &evicts : nullptr);
+    if (stats) {
+        if (evicts.small_evictions > 0) WorkerStats::inc(stats->l1_evictions_small, evicts.small_evictions);
+        if (evicts.main_evictions > 0) WorkerStats::inc(stats->l1_evictions_main, evicts.main_evictions);
+    }
+
+    if (l2_) {
+        for (auto& cand : demotes) {
+            if (l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response))) {
+                if (stats) WorkerStats::inc(stats->l2_writes);
+            } else {
+                if (stats) WorkerStats::inc(stats->l2_write_drops);
+            }
+        }
+    }
+    return stored;
+}
+
+void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats) {
+    for (const auto& k : keys) {
+        l1_.invalidate(k);
+        if (l2_) {
+            l2_->invalidate(k.hash);
+        }
+        if (stats) {
+            WorkerStats::inc(stats->invalidations);
+        }
+    }
+}
+
+void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
+    std::vector<L1DemoteCandidate> demotes;
+    l1_.set_max_bytes(cfg.l1.max_bytes, clock_.now_mono_ns(), l2_ ? &demotes : nullptr);
+    if (l2_) {
+        for (auto& cand : demotes) {
+            (void)l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response));
+        }
+    }
+    coalesce_.set_max_waiters(cfg.max_waiters_per_flight);
+    max_inflight_fetch_bytes_.store(cfg.max_inflight_fetch_bytes, std::memory_order_relaxed);
+}
+
+bool CacheManager::try_reserve_inflight_bytes(size_t bytes) noexcept {
+    if (bytes == 0) return true;
+    const uint64_t limit = max_inflight_fetch_bytes_.load(std::memory_order_relaxed);
+    uint64_t cur = inflight_fetch_bytes_.load(std::memory_order_relaxed);
+    while (true) {
+        if (cur + bytes > limit) {
+            return false;
+        }
+        if (inflight_fetch_bytes_.compare_exchange_weak(
+                cur, cur + bytes, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+void CacheManager::release_inflight_bytes(size_t bytes) noexcept {
+    if (bytes == 0) return;
+    inflight_fetch_bytes_.fetch_sub(bytes, std::memory_order_release);
+}
+
+} // namespace httpccache::cache

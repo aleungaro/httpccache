@@ -1,0 +1,656 @@
+#include "cache/policy.hpp"
+
+#include "http/cache_control.hpp"
+#include "http/date.hpp"
+#include "http/serializer.hpp"
+#include "util/string_util.hpp"
+
+#include <algorithm>
+#include <array>
+#include <format>
+
+namespace httpccache::cache {
+
+namespace {
+
+bool is_heuristically_cacheable_status(uint16_t status) noexcept {
+    switch (status) {
+        case 200:
+        case 203:
+        case 204:
+        case 300:
+        case 301:
+        case 308:
+        case 404:
+        case 405:
+        case 410:
+        case 414:
+        case 501:
+            return true;
+        default:
+            return false;
+    }
+}
+
+int64_t compute_corrected_initial_age(const http::ParsedHead& resp,
+                                      std::string_view resp_base,
+                                      MonotonicNs req_mono_ns,
+                                      MonotonicNs resp_mono_ns,
+                                      int64_t resp_wall_s) noexcept {
+    int64_t apparent_age = 0;
+    if (const auto date_hdr = resp.find_header(resp_base, "Date")) {
+        if (const auto date_s = http::parse_http_date(*date_hdr)) {
+            if (resp_wall_s > *date_s) {
+                apparent_age = resp_wall_s - *date_s;
+            }
+        }
+    }
+
+    int64_t age_value = 0;
+    for (std::string_view raw_age : resp.all_headers(resp_base, "Age")) {
+        if (const auto parsed = parse_uint64_strict(trim_ows(raw_age))) {
+            const int64_t clamped = *parsed > static_cast<uint64_t>(http::kMaxDeltaSeconds)
+                                        ? http::kMaxDeltaSeconds
+                                        : static_cast<int64_t>(*parsed);
+            age_value = std::max(age_value, clamped);
+        }
+    }
+
+    const int64_t delay_ns = resp_mono_ns > req_mono_ns ? (resp_mono_ns - req_mono_ns) : 0;
+    const int64_t response_delay_s = delay_ns / 1'000'000'000LL;
+    const int64_t corrected_age =
+        std::min<int64_t>(http::kMaxDeltaSeconds, age_value + response_delay_s);
+    return std::min<int64_t>(http::kMaxDeltaSeconds, std::max(apparent_age, corrected_age));
+}
+
+bool is_304_preserved_header(std::string_view name) noexcept {
+    return ascii_iequals(name, "Date") || ascii_iequals(name, "ETag") ||
+           ascii_iequals(name, "Last-Modified") || ascii_iequals(name, "Cache-Control") ||
+           ascii_iequals(name, "Expires") || ascii_iequals(name, "Content-Location") ||
+           ascii_iequals(name, "Vary");
+}
+
+} // namespace
+
+RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
+                                             std::string_view req_base) noexcept {
+    if (!http::is_cacheable_method(req.method)) {
+        return RequestCacheMode::Bypass;
+    }
+    // GET/HEAD with a request body bypasses cache (anti-poisoning)
+    if (req.framing != http::BodyFraming::None &&
+        !(req.framing == http::BodyFraming::ContentLength && req.content_length == 0)) {
+        return RequestCacheMode::Bypass;
+    }
+    // v1 Range policy: bypass cache
+    if (req.has_header(req_base, "Range") || req.has_header(req_base, "If-Range")) {
+        return RequestCacheMode::Bypass;
+    }
+    const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
+    if (req_cc.no_store) {
+        return RequestCacheMode::Bypass;
+    }
+    // Never coalesce requests carrying Authorization
+    if (req.has_header(req_base, "Authorization")) {
+        return RequestCacheMode::NoCoalesce;
+    }
+    return RequestCacheMode::Cacheable;
+}
+
+StoreDecision evaluate_storability(const http::ParsedHead& req,
+                                   std::string_view req_base,
+                                   const http::ParsedHead& resp,
+                                   std::string_view resp_base,
+                                   size_t body_len,
+                                   bool response_complete,
+                                   MonotonicNs req_mono_ns,
+                                   MonotonicNs resp_mono_ns,
+                                   int64_t resp_wall_s,
+                                   const config::CacheConfig& cfg) {
+    StoreDecision out;
+
+    // 1. Method must be GET or HEAD
+    if (!cfg.enabled || !http::is_cacheable_method(req.method)) {
+        return out;
+    }
+    // 2. Bypass on Range / GET+body
+    if (classify_request_cache_mode(req, req_base) == RequestCacheMode::Bypass) {
+        return out;
+    }
+    // 3. Complete & bounded & not close-delimited
+    if (!response_complete || resp.framing == http::BodyFraming::CloseDelimited ||
+        body_len > cfg.max_object_bytes) {
+        out.should_mark_hit_for_miss = (body_len > cfg.max_object_bytes);
+        return out;
+    }
+    // 4. Excluded status codes (1xx, 206, 304, optional 5xx guard)
+    const uint16_t st = resp.status_code;
+    if (st < 200 || st == 206 || st == 304 || st > 599) {
+        return out;
+    }
+    if (!cfg.cache_5xx && st >= 500) {
+        return out;
+    }
+
+    const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
+    const auto resp_cc = http::parse_cache_control(resp.all_headers(resp_base, "Cache-Control"));
+
+    // 5 & 6. Request or Response no-store
+    if (req_cc.no_store || resp_cc.no_store) {
+        out.should_mark_hit_for_miss = resp_cc.no_store;
+        return out;
+    }
+    // 7. Response private (qualified or unqualified)
+    if (resp_cc.is_private) {
+        out.should_mark_hit_for_miss = true;
+        return out;
+    }
+
+    // 8. Vary: * or too many Vary fields
+    const auto parsed_vary = http::parse_vary_header(resp.all_headers(resp_base, "Vary"));
+    if (parsed_vary.is_star || parsed_vary.fields.size() > cfg.max_vary_fields) {
+        out.should_mark_hit_for_miss = true;
+        return out;
+    }
+
+    // 9. Set-Cookie safety policy
+    const bool has_set_cookie = resp.has_header(resp_base, "Set-Cookie");
+    if (has_set_cookie) {
+        if (cfg.set_cookie_policy == config::SetCookiePolicy::NoStore) {
+            out.should_mark_hit_for_miss = true;
+            return out;
+        }
+        if (cfg.set_cookie_policy == config::SetCookiePolicy::StripAndStore) {
+            out.strip_set_cookie = true;
+        }
+    }
+
+    // 10. Authorization gating (RFC 9111 §3.5): max-age alone is NOT sufficient!
+    if (req.has_header(req_base, "Authorization")) {
+        if (!resp_cc.s_maxage.has_value() && !resp_cc.is_public && !resp_cc.must_revalidate) {
+            return out;
+        }
+    }
+
+    // Freshness lifetime precedence (RFC 9111 §4.2.1)
+    const auto date_hdr = resp.find_header(resp_base, "Date");
+    const auto date_epoch = date_hdr ? http::parse_http_date(*date_hdr) : std::nullopt;
+    const int64_t date_ref = date_epoch.value_or(resp_wall_s);
+
+    const auto expires_hdr = resp.find_header(resp_base, "Expires");
+    const bool has_explicit_freshness =
+        resp_cc.s_maxage.has_value() || resp_cc.max_age.has_value() || expires_hdr.has_value();
+
+    int64_t freshness_s = 0;
+    bool used_heuristic = false;
+
+    if (resp_cc.s_maxage.has_value()) {
+        freshness_s = *resp_cc.s_maxage;
+    } else if (resp_cc.max_age.has_value()) {
+        freshness_s = *resp_cc.max_age;
+    } else if (expires_hdr.has_value()) {
+        if (const auto exp_s = http::parse_http_date(*expires_hdr)) {
+            freshness_s = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
+        } else {
+            freshness_s = 0; // Invalid Expires date (e.g. "0", "-1") -> already expired
+        }
+    } else if (cfg.heuristic_freshness_enabled && is_heuristically_cacheable_status(st) &&
+               !req.has_header(req_base, "Cookie")) {
+        if (const auto lm_hdr = resp.find_header(resp_base, "Last-Modified")) {
+            if (const auto lm_s = http::parse_http_date(*lm_hdr); lm_s && *lm_s <= date_ref) {
+                const int64_t heur = (date_ref - *lm_s) / 10;
+                const int64_t cap = cfg.heuristic_max_ttl.count() / 1000;
+                freshness_s = std::min(cap, heur);
+                used_heuristic = (freshness_s > 0);
+            }
+        }
+    }
+
+    const bool has_validators =
+        resp.has_header(resp_base, "ETag") || resp.has_header(resp_base, "Last-Modified");
+
+    // 11. Response Cache-Control: no-cache -> store only if validators exist
+    if (resp_cc.no_cache) {
+        if (!has_validators ||
+            !(has_explicit_freshness || resp_cc.is_public || is_heuristically_cacheable_status(st))) {
+            return out;
+        }
+        out.requires_revalidation = true;
+    } else if (has_explicit_freshness || resp_cc.is_public) {
+        // 12. Explicit freshness or public: skip storing if lifetime==0 and no validators
+        if (freshness_s <= 0 && !has_validators) {
+            return out;
+        }
+    } else if (used_heuristic) {
+        // 13. Heuristic freshness enabled and computed positive TTL
+    } else {
+        // 14. Not storable by default
+        return out;
+    }
+
+    out.should_store = true;
+    out.freshness_lifetime_s = std::clamp<int64_t>(freshness_s, 0, http::kMaxDeltaSeconds);
+    out.corrected_initial_age_s =
+        compute_corrected_initial_age(resp, resp_base, req_mono_ns, resp_mono_ns, resp_wall_s);
+    out.forbid_stale = resp_cc.must_revalidate || resp_cc.proxy_revalidate ||
+                       resp_cc.s_maxage.has_value() || resp_cc.no_cache;
+    out.vary = VaryRule::extract(parsed_vary.fields, req, req_base);
+    return out;
+}
+
+std::shared_ptr<const StoredResponse> build_stored_response(const http::ParsedHead& resp,
+                                                            std::string_view resp_base,
+                                                            std::span<const std::byte> body,
+                                                            const StoreDecision& decision,
+                                                            MonotonicNs resp_mono_ns,
+                                                            int64_t resp_wall_s) {
+    auto entry = std::make_shared<StoredResponse>();
+    entry->status_code = resp.status_code;
+    entry->reason_phrase =
+        resp.reason.empty()
+            ? std::string(http::default_reason_phrase(resp.status_code))
+            : std::string(resp.reason.view(resp_base));
+
+    const auto nominated = http::collect_connection_nominated(resp, resp_base);
+    auto is_nominated = [&](std::string_view name) {
+        for (const auto& n : nominated) {
+            if (ascii_iequals(n, name)) return true;
+        }
+        return false;
+    };
+
+    entry->headers.reserve(resp.headers.size());
+    for (const auto& h : resp.headers) {
+        const std::string_view name = h.name.view(resp_base);
+        const std::string_view val = h.value.view(resp_base);
+        if (http::is_fixed_hop_by_hop(name) || is_nominated(name) ||
+            ascii_iequals(name, "Age")) {
+            continue;
+        }
+        if (decision.strip_set_cookie && ascii_iequals(name, "Set-Cookie")) {
+            continue;
+        }
+        if (ascii_iequals(name, "Via")) {
+            if (!val.empty()) {
+                if (!entry->upstream_via.empty()) entry->upstream_via += ", ";
+                entry->upstream_via.append(val);
+            }
+            continue;
+        }
+        if (ascii_iequals(name, "ETag") && entry->etag.empty()) {
+            entry->etag = std::string(val);
+        } else if (ascii_iequals(name, "Last-Modified") && entry->last_modified.empty()) {
+            entry->last_modified = std::string(val);
+            entry->last_modified_epoch_s = http::parse_http_date(val);
+        }
+        entry->headers.push_back(http::OwnedHeader{.name = std::string(name), .value = std::string(val)});
+    }
+
+    entry->vary = decision.vary;
+    entry->freshness_lifetime_s = decision.freshness_lifetime_s;
+    entry->corrected_initial_age_s = decision.corrected_initial_age_s;
+    entry->response_mono_ns = resp_mono_ns;
+    entry->stored_at_wall_s = resp_wall_s;
+    const int64_t rem_ttl =
+        decision.freshness_lifetime_s > decision.corrected_initial_age_s
+            ? (decision.freshness_lifetime_s - decision.corrected_initial_age_s)
+            : 0;
+    entry->expires_at_wall_s = resp_wall_s + rem_ttl;
+    entry->requires_revalidation = decision.requires_revalidation;
+    entry->forbid_stale = decision.forbid_stale;
+
+    // For HEAD stored responses without body, keep origin Content-Length if present.
+    const uint64_t cl_for_wire =
+        (body.empty() && resp.has_content_length) ? resp.content_length : body.size();
+    const std::string static_hdrs = http::serialize_static_response_headers(
+        entry->headers, cl_for_wire, decision.strip_set_cookie);
+    entry->pack_storage(static_hdrs, body);
+    return entry;
+}
+
+ReuseAction evaluate_reuse(const http::ParsedHead& req,
+                           std::string_view req_base,
+                           int64_t freshness_lifetime_s,
+                           int64_t current_age_s,
+                           bool requires_revalidation,
+                           bool forbid_stale,
+                           const config::CacheConfig& cfg) noexcept {
+    const auto cc_hdrs = req.all_headers(req_base, "Cache-Control");
+    const auto req_cc = http::parse_cache_control(cc_hdrs);
+
+    if (req_cc.no_store) {
+        return ReuseAction::Bypass;
+    }
+
+    const bool only_if_cached = cfg.respect_client_cache_control && req_cc.only_if_cached;
+
+    if (cfg.respect_client_cache_control) {
+        // Client no-cache (or Pragma: no-cache ONLY when Cache-Control is absent)
+        if (req_cc.no_cache) {
+            return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
+        }
+        if (cc_hdrs.empty()) {
+            for (std::string_view p : req.all_headers(req_base, "Pragma")) {
+                if (ascii_iequals(trim_ows(p), "no-cache")) {
+                    return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
+                }
+            }
+        }
+    }
+
+    if (requires_revalidation) {
+        return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
+    }
+
+    // Strict inequality: lifetime == 0 at age == 0 is stale!
+    const bool fresh = freshness_lifetime_s > current_age_s;
+
+    if (!cfg.respect_client_cache_control) {
+        return fresh ? ReuseAction::ServeFresh : ReuseAction::Revalidate;
+    }
+
+    // Client max-age=N: require current_age < N (so max-age=0 ALWAYS revalidates!)
+    if (req_cc.max_age.has_value()) {
+        if (current_age_s >= *req_cc.max_age) {
+            // Unless max-stale permits staleness and response allows stale
+            if (!req_cc.has_max_stale || forbid_stale) {
+                return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
+            }
+        }
+    }
+
+    // Client min-fresh=N: require remaining freshness > N
+    if (req_cc.min_fresh.has_value()) {
+        const int64_t remaining = freshness_lifetime_s - current_age_s;
+        if (remaining <= *req_cc.min_fresh) {
+            return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
+        }
+    }
+
+    if (fresh) {
+        return ReuseAction::ServeFresh;
+    }
+
+    // Entry is stale: check client max-stale (ONLY if response doesn't forbid stale)
+    if (req_cc.has_max_stale && !forbid_stale) {
+        if (!req_cc.max_stale.has_value()) {
+            return ReuseAction::ServeFresh; // Unbounded max-stale accepted
+        }
+        const int64_t stale_by = current_age_s - freshness_lifetime_s;
+        if (stale_by <= *req_cc.max_stale) {
+            return ReuseAction::ServeFresh;
+        }
+    }
+
+    return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
+}
+
+ClientConditionalAction evaluate_client_conditionals(
+    const http::ParsedHead& req,
+    std::string_view req_base,
+    uint16_t stored_status,
+    std::string_view stored_etag,
+    std::optional<int64_t> stored_last_modified_s) noexcept {
+    // Only evaluate client preconditions against a stored 200 representation.
+    if (stored_status != 200) {
+        return ClientConditionalAction::ServeFull;
+    }
+
+    // Step 1: If-Match (strong comparison)
+    const auto if_match = req.all_headers(req_base, "If-Match");
+    if (!if_match.empty()) {
+        if (stored_etag.empty() || !http::if_match_matches(if_match, stored_etag)) {
+            return ClientConditionalAction::Return412;
+        }
+    } else {
+        // Step 2: If-Unmodified-Since (only when If-Match absent)
+        if (const auto ius = req.find_header(req_base, "If-Unmodified-Since")) {
+            if (const auto ius_s = http::parse_http_date(*ius);
+                ius_s && stored_last_modified_s && *stored_last_modified_s > *ius_s) {
+                return ClientConditionalAction::Return412;
+            }
+        }
+    }
+
+    // Step 3: If-None-Match (weak comparison; suppresses If-Modified-Since!)
+    const auto if_none_match = req.all_headers(req_base, "If-None-Match");
+    if (!if_none_match.empty()) {
+        if (!stored_etag.empty() && http::if_none_match_matches(if_none_match, stored_etag)) {
+            return http::is_cacheable_method(req.method) ? ClientConditionalAction::Return304
+                                                         : ClientConditionalAction::Return412;
+        }
+        return ClientConditionalAction::ServeFull;
+    }
+
+    // Step 4: If-Modified-Since (only when If-None-Match absent and method is GET/HEAD)
+    if (http::is_cacheable_method(req.method)) {
+        if (const auto ims = req.find_header(req_base, "If-Modified-Since")) {
+            if (const auto ims_s = http::parse_http_date(*ims);
+                ims_s && stored_last_modified_s && *stored_last_modified_s <= *ims_s) {
+                return ClientConditionalAction::Return304;
+            }
+        }
+    }
+
+    return ClientConditionalAction::ServeFull;
+}
+
+std::string format_cached_304_response(std::span<const http::OwnedHeader> stored_headers,
+                                       int64_t current_age_s,
+                                       std::string_view via_value,
+                                       std::string_view cache_status_value,
+                                       bool keep_alive) {
+    std::string out = "HTTP/1.1 304 Not Modified\r\n";
+    out += std::format("Age: {}\r\n", current_age_s);
+    if (!via_value.empty()) {
+        out += std::format("Via: {}\r\n", via_value);
+    }
+    if (!cache_status_value.empty()) {
+        out += std::format("Cache-Status: {}\r\n", cache_status_value);
+    }
+    for (const auto& h : stored_headers) {
+        if (is_304_preserved_header(h.name)) {
+            out += h.name;
+            out += ": ";
+            out += h.value;
+            out += "\r\n";
+        }
+    }
+    out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+    return out;
+}
+
+Merge304Result merge_304_response(const StoredResponse& existing,
+                                  const http::ParsedHead& req,
+                                  std::string_view req_base,
+                                  const http::ParsedHead& resp304,
+                                  std::string_view resp304_base,
+                                  MonotonicNs req_mono_ns,
+                                  MonotonicNs resp_mono_ns,
+                                  int64_t resp_wall_s,
+                                  const config::CacheConfig& cfg) {
+    Merge304Result res;
+
+    // 1. Validate ETag consistency if 304 includes an ETag
+    if (const auto new_etag = resp304.find_header(resp304_base, "ETag")) {
+        if (!existing.etag.empty() && !http::etag_weak_match(*new_etag, existing.etag)) {
+            res.etag_mismatch = true;
+            res.should_evict = true;
+            return res;
+        }
+    }
+
+    // Collect non-hop-by-hop headers present in 304 (CRITICAL: ignore Content-Length on 304!)
+    const auto nominated = http::collect_connection_nominated(resp304, resp304_base);
+    auto is_nominated = [&](std::string_view name) {
+        for (const auto& n : nominated) {
+            if (ascii_iequals(n, name)) return true;
+        }
+        return false;
+    };
+
+    std::vector<http::OwnedHeader> incoming;
+    std::string new_via;
+    for (const auto& h : resp304.headers) {
+        const std::string_view name = h.name.view(resp304_base);
+        const std::string_view val = h.value.view(resp304_base);
+        if (http::is_fixed_hop_by_hop(name) || is_nominated(name) ||
+            ascii_iequals(name, "Content-Length") || ascii_iequals(name, "Age")) {
+            continue;
+        }
+        if (ascii_iequals(name, "Via")) {
+            if (!val.empty()) {
+                if (!new_via.empty()) new_via += ", ";
+                new_via.append(val);
+            }
+            continue;
+        }
+        incoming.push_back(http::OwnedHeader{.name = std::string(name), .value = std::string(val)});
+    }
+
+    auto present_in_incoming = [&](std::string_view name) {
+        for (const auto& h : incoming) {
+            if (ascii_iequals(h.name, name)) return true;
+        }
+        return false;
+    };
+
+    // Merge: keep old headers not replaced by 304, then append all incoming 304 headers.
+    std::vector<http::OwnedHeader> merged;
+    merged.reserve(existing.headers.size() + incoming.size());
+    for (const auto& h : existing.headers) {
+        if (!present_in_incoming(h.name)) {
+            merged.push_back(h);
+        }
+    }
+    for (const auto& h : incoming) {
+        merged.push_back(h);
+    }
+
+    // Re-evaluate merged headers for storability / eviction & refreshed freshness lifetime
+    std::vector<std::string_view> cc_vals;
+    std::vector<std::string_view> vary_vals;
+    std::optional<std::string_view> date_val;
+    std::optional<std::string_view> expires_val;
+    std::optional<std::string_view> lm_val;
+    std::string etag_val;
+    bool has_set_cookie = false;
+
+    for (const auto& h : merged) {
+        if (ascii_iequals(h.name, "Cache-Control")) cc_vals.push_back(h.value);
+        else if (ascii_iequals(h.name, "Vary")) vary_vals.push_back(h.value);
+        else if (ascii_iequals(h.name, "Date")) date_val = h.value;
+        else if (ascii_iequals(h.name, "Expires")) expires_val = h.value;
+        else if (ascii_iequals(h.name, "Last-Modified")) lm_val = h.value;
+        else if (ascii_iequals(h.name, "ETag")) etag_val = h.value;
+        else if (ascii_iequals(h.name, "Set-Cookie")) has_set_cookie = true;
+    }
+
+    const auto merged_cc = http::parse_cache_control(cc_vals);
+    const auto merged_vary = http::parse_vary_header(vary_vals);
+    const bool strip_sc =
+        has_set_cookie && (cfg.set_cookie_policy == config::SetCookiePolicy::StripAndStore);
+
+    if (merged_cc.no_store || merged_cc.is_private || merged_vary.is_star ||
+        merged_vary.fields.size() > cfg.max_vary_fields ||
+        (has_set_cookie && cfg.set_cookie_policy == config::SetCookiePolicy::NoStore)) {
+        res.should_evict = true;
+    }
+
+    // Compute refreshed freshness lifetime
+    const auto date_s = date_val ? http::parse_http_date(*date_val) : std::nullopt;
+    const int64_t date_ref = date_s.value_or(resp_wall_s);
+    int64_t freshness_s = 0;
+    if (merged_cc.s_maxage.has_value()) {
+        freshness_s = *merged_cc.s_maxage;
+    } else if (merged_cc.max_age.has_value()) {
+        freshness_s = *merged_cc.max_age;
+    } else if (expires_val) {
+        if (const auto exp_s = http::parse_http_date(*expires_val)) {
+            freshness_s = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
+        }
+    }
+
+    auto updated = std::make_shared<StoredResponse>();
+    updated->status_code = existing.status_code;
+    updated->reason_phrase = existing.reason_phrase;
+    updated->headers = std::move(merged);
+    updated->etag = etag_val.empty() ? existing.etag : etag_val;
+    if (lm_val) {
+        updated->last_modified = std::string(*lm_val);
+        updated->last_modified_epoch_s = http::parse_http_date(*lm_val);
+    } else {
+        updated->last_modified = existing.last_modified;
+        updated->last_modified_epoch_s = existing.last_modified_epoch_s;
+    }
+    updated->upstream_via = new_via.empty() ? existing.upstream_via : std::move(new_via);
+    updated->vary = merged_vary.is_star
+                        ? existing.vary
+                        : VaryRule::extract(merged_vary.fields, req, req_base);
+
+    updated->freshness_lifetime_s = std::clamp<int64_t>(freshness_s, 0, http::kMaxDeltaSeconds);
+    updated->corrected_initial_age_s =
+        compute_corrected_initial_age(resp304, resp304_base, req_mono_ns, resp_mono_ns, resp_wall_s);
+    updated->response_mono_ns = resp_mono_ns;
+    updated->stored_at_wall_s = resp_wall_s;
+    const int64_t rem =
+        updated->freshness_lifetime_s > updated->corrected_initial_age_s
+            ? (updated->freshness_lifetime_s - updated->corrected_initial_age_s)
+            : 0;
+    updated->expires_at_wall_s = resp_wall_s + rem;
+    updated->requires_revalidation = merged_cc.no_cache;
+    updated->forbid_stale = merged_cc.must_revalidate || merged_cc.proxy_revalidate ||
+                            merged_cc.s_maxage.has_value() || merged_cc.no_cache;
+
+    // Preserve original stored body and original Content-Length (never truncated by 304!)
+    const std::string static_hdrs =
+        http::serialize_static_response_headers(updated->headers, existing.body_len, strip_sc);
+    updated->pack_storage(static_hdrs, existing.body_bytes());
+
+    res.updated = std::move(updated);
+    return res;
+}
+
+std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
+                                                  uint16_t resp_status,
+                                                  const NormalizedTarget& target,
+                                                  const http::ParsedHead& resp,
+                                                  std::string_view resp_base) {
+    std::vector<PrimaryKey> keys;
+    // RFC 9111 §4.4: only unsafe methods with non-error status (200..399) invalidate.
+    if (http::is_safe_method(req_method) || resp_status < 200 || resp_status > 399) {
+        return keys;
+    }
+
+    auto add_uri = [&](std::string_view uri) {
+        for (const auto m : {http::Method::Get, http::Method::Head}) {
+            PrimaryKey k = build_primary_key(m, target.scheme, target.normalized_authority, uri);
+            if (std::find(keys.begin(), keys.end(), k) == keys.end()) {
+                keys.push_back(std::move(k));
+            }
+        }
+    };
+
+    // Target 1: Effective Request URI
+    add_uri(target.target_uri);
+
+    // Target 2: Location (same-origin only)
+    if (const auto loc = resp.find_header(resp_base, "Location")) {
+        if (const auto resolved = resolve_same_origin_target(
+                target.scheme, target.normalized_authority, target.target_uri, *loc)) {
+            add_uri(*resolved);
+        }
+    }
+
+    // Target 3: Content-Location (same-origin only)
+    if (const auto cloc = resp.find_header(resp_base, "Content-Location")) {
+        if (const auto resolved = resolve_same_origin_target(
+                target.scheme, target.normalized_authority, target.target_uri, *cloc)) {
+            add_uri(*resolved);
+        }
+    }
+
+    return keys;
+}
+
+} // namespace httpccache::cache
