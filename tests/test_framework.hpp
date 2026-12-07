@@ -161,6 +161,18 @@ bool check_err(TestContext& ctx,
     return false;
 }
 
+template <typename Pred, typename L, typename R>
+bool check_cmp(TestContext& ctx,
+               Pred pred,
+               const L& lhs,
+               const R& rhs,
+               std::string_view op,
+               std::string_view lhs_expr,
+               std::string_view rhs_expr,
+               std::source_location loc = std::source_location::current()) {
+    return check_binary(ctx, static_cast<bool>(pred(lhs, rhs)), lhs, rhs, op, lhs_expr, rhs_expr, loc);
+}
+
 } // namespace httpccache::test
 
 #define HTTPCCACHE_CONCAT_IMPL(a, b) a##b
@@ -198,11 +210,10 @@ bool check_err(TestContext& ctx,
 
 #define HTTPCCACHE_CHECK_BIN(lhs, rhs, op, fatal)                                              \
     do {                                                                                       \
-        const auto& httpccache_lhs_ = (lhs);                                                   \
-        const auto& httpccache_rhs_ = (rhs);                                                   \
-        const bool httpccache_ok_ = ::httpccache::test::check_binary(                          \
-            httpccache_test_ctx_, (httpccache_lhs_ op httpccache_rhs_), httpccache_lhs_,       \
-            httpccache_rhs_, #op, #lhs, #rhs);                                                 \
+        const bool httpccache_ok_ = ::httpccache::test::check_cmp(                             \
+            httpccache_test_ctx_,                                                              \
+            [](const auto& a, const auto& b) { return a op b; },                               \
+            (lhs), (rhs), #op, #lhs, #rhs);                                                    \
         if constexpr (fatal) {                                                                 \
             if (!httpccache_ok_) {                                                             \
                 return;                                                                        \

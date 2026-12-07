@@ -1,0 +1,375 @@
+#include "test_framework.hpp"
+
+#include "config/config.hpp"
+#include "config/reloader.hpp"
+#include "config/toml_parser.hpp"
+#include "config/units.hpp"
+
+#include <algorithm>
+#include <limits>
+#include <string>
+
+using namespace httpccache;
+using namespace httpccache::config;
+
+namespace {
+
+constexpr std::string_view kMinimalValidConfig = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml";
+
+bool contains_str(const std::vector<std::string>& v, std::string_view needle) {
+    return std::find(v.begin(), v.end(), needle) != v.end();
+}
+
+} // namespace
+
+TEST(TomlParser, TablesArraysEscapesCommentsAndCrlf) {
+    constexpr std::string_view doc =
+        "# top comment\r\n"
+        "[server]\r\n"
+        "listen = \"127.0.0.1:8080\" # inline comment\r\n"
+        "workers = 1_2\r\n"
+        "reuseport = true\r\n"
+        "literal = 'raw\\path\\no\\escape'\r\n"
+        "escaped = \"line1\\n\\t\\\"ok\\\"\\\\\"\r\n"
+        "neg = -42\r\n"
+        "arr = [\r\n"
+        "  \"a\", # comment in array\r\n"
+        "  \"b\",\r\n"
+        "]\r\n"
+        "\r\n"
+        "[cache.l1]\r\n"
+        "shards = 64\r\n"
+        "\r\n"
+        "[[upstreams]]\r\n"
+        "name = \"u1\"\r\n"
+        "[[upstreams]]\r\n"
+        "name = \"u2\"\r\n";
+
+    auto parsed = parse_toml(doc);
+    ASSERT_OK(parsed);
+
+    const auto* srv = parsed->find_table("server");
+    ASSERT_TRUE(srv != nullptr);
+    const auto* v_listen = srv->find_value("listen");
+    const auto* v_workers = srv->find_value("workers");
+    const auto* v_reuse = srv->find_value("reuseport");
+    const auto* v_lit = srv->find_value("literal");
+    const auto* v_esc = srv->find_value("escaped");
+    const auto* v_neg = srv->find_value("neg");
+    const auto* v_arr = srv->find_value("arr");
+    ASSERT_TRUE(v_listen && v_workers && v_reuse && v_lit && v_esc && v_neg && v_arr);
+
+    EXPECT_EQ(v_listen->as_string(), "127.0.0.1:8080");
+    EXPECT_EQ(v_workers->as_int(), 12);
+    EXPECT_EQ(v_reuse->as_bool(), true);
+    EXPECT_EQ(v_lit->as_string(), "raw\\path\\no\\escape");
+    EXPECT_EQ(v_esc->as_string(), "line1\n\t\"ok\"\\");
+    EXPECT_EQ(v_neg->as_int(), -42);
+
+    const auto& arr = v_arr->as_array();
+    ASSERT_EQ(arr.size(), 2u);
+    EXPECT_EQ(arr[0].as_string(), "a");
+    EXPECT_EQ(arr[1].as_string(), "b");
+
+    const auto* cache = parsed->find_table("cache");
+    ASSERT_TRUE(cache != nullptr);
+    const auto* l1 = cache->find_table("l1");
+    ASSERT_TRUE(l1 != nullptr);
+    const auto* v_shards = l1->find_value("shards");
+    ASSERT_TRUE(v_shards != nullptr);
+    EXPECT_EQ(v_shards->as_int(), 64);
+
+    const auto* ups = parsed->find_array_of_tables("upstreams");
+    ASSERT_TRUE(ups != nullptr);
+    ASSERT_EQ(ups->size(), 2u);
+    const auto* u0 = (*ups)[0].find_value("name");
+    const auto* u1 = (*ups)[1].find_value("name");
+    ASSERT_TRUE(u0 != nullptr && u1 != nullptr);
+    EXPECT_EQ(u0->as_string(), "u1");
+    EXPECT_EQ(u1->as_string(), "u2");
+}
+
+TEST(TomlParser, ErrorsReportLineAndColumn) {
+    // Duplicate key
+    auto dup_key = parse_toml("[server]\na = 1\na = 2\n");
+    ASSERT_ERR(dup_key);
+    EXPECT_EQ(dup_key.error().line, 3u);
+
+    // Duplicate table
+    auto dup_tbl = parse_toml("[server]\na = 1\n[server]\nb = 2\n");
+    ASSERT_ERR(dup_tbl);
+    EXPECT_EQ(dup_tbl.error().line, 3u);
+
+    // Mixed array types
+    auto mixed = parse_toml("a = [1, \"two\"]\n");
+    ASSERT_ERR(mixed);
+    EXPECT_EQ(mixed.error().line, 1u);
+
+    // Unterminated string
+    auto unterm = parse_toml("a = \"hello\n");
+    ASSERT_ERR(unterm);
+    EXPECT_EQ(unterm.error().line, 1u);
+
+    // Integer overflow & invalid underscores & leading zeros
+    EXPECT_ERR(parse_toml("a = 999999999999999999999999\n"));
+    EXPECT_ERR(parse_toml("a = 1__0\n"));
+    EXPECT_ERR(parse_toml("a = 10_\n"));
+    EXPECT_ERR(parse_toml("a = 01\n"));
+    EXPECT_ERR(parse_toml("a = 1.5\n"));
+
+    // Table vs array-of-tables conflict
+    EXPECT_ERR(parse_toml("[upstreams]\nname = \"a\"\n[[upstreams]]\nname = \"b\"\n"));
+}
+
+TEST(Units, ByteSizeDurationCidrAndEndpoint) {
+    // Byte sizes
+    EXPECT_EQ(*parse_byte_size("0"), 0ULL);
+    EXPECT_EQ(*parse_byte_size("512B"), 512ULL);
+    EXPECT_EQ(*parse_byte_size("64KiB"), 64ULL * 1024);
+    EXPECT_EQ(*parse_byte_size("10KB"), 10'000ULL);
+    EXPECT_EQ(*parse_byte_size("4MiB"), 4ULL * 1024 * 1024);
+    EXPECT_EQ(*parse_byte_size("2GiB"), 2ULL * 1024 * 1024 * 1024);
+    EXPECT_ERR(parse_byte_size(""));
+    EXPECT_ERR(parse_byte_size("-5MiB"));
+    EXPECT_ERR(parse_byte_size("10XiB"));
+    EXPECT_ERR(parse_byte_size("99999999TiB")); // overflow
+
+    // Durations
+    EXPECT_EQ(parse_duration_ms("250ms")->count(), 250);
+    EXPECT_EQ(parse_duration_ms("15s")->count(), 15'000);
+    EXPECT_EQ(parse_duration_ms("5m")->count(), 300'000);
+    EXPECT_EQ(parse_duration_ms("2h")->count(), 7'200'000);
+    EXPECT_ERR(parse_duration_ms(""));
+    EXPECT_ERR(parse_duration_ms("10"));
+    EXPECT_ERR(parse_duration_ms("10d"));
+    EXPECT_ERR(parse_duration_ms("999999999999999h")); // overflow
+
+    // CIDR IPv4 & IPv6
+    auto v4 = parse_cidr("10.20.0.5/16");
+    ASSERT_OK(v4);
+    EXPECT_FALSE(v4->is_ipv6);
+    EXPECT_TRUE(v4->matches_ip("10.20.99.1"));
+    EXPECT_FALSE(v4->matches_ip("10.21.0.1"));
+    EXPECT_FALSE(v4->matches_ip("::1"));
+
+    auto v4_host = parse_cidr("127.0.0.1");
+    ASSERT_OK(v4_host);
+    EXPECT_EQ(v4_host->prefix_len, 32u);
+    EXPECT_TRUE(v4_host->matches_ip("127.0.0.1"));
+    EXPECT_FALSE(v4_host->matches_ip("127.0.0.2"));
+
+    auto v6 = parse_cidr("2001:db8::1/32");
+    ASSERT_OK(v6);
+    EXPECT_TRUE(v6->is_ipv6);
+    EXPECT_TRUE(v6->matches_ip("2001:db8:abcd::9"));
+    EXPECT_FALSE(v6->matches_ip("2001:db9::1"));
+
+    EXPECT_ERR(parse_cidr("10.0.0.1/33"));
+    EXPECT_ERR(parse_cidr("::1/129"));
+    EXPECT_ERR(parse_cidr("not-an-ip/24"));
+
+    // Endpoints
+    auto ep1 = parse_endpoint("Example.COM:8080");
+    ASSERT_OK(ep1);
+    EXPECT_EQ(ep1->host, "example.com");
+    EXPECT_EQ(ep1->port, 8080u);
+    EXPECT_EQ(ep1->to_string(), "example.com:8080");
+
+    auto ep6 = parse_endpoint("[::1]:8081");
+    ASSERT_OK(ep6);
+    EXPECT_EQ(ep6->host, "::1");
+    EXPECT_EQ(ep6->port, 8081u);
+    EXPECT_EQ(ep6->to_string(), "[::1]:8081");
+
+    EXPECT_ERR(parse_endpoint("127.0.0.1:0", /*allow_zero_port=*/false));
+    EXPECT_OK(parse_endpoint("127.0.0.1:0", /*allow_zero_port=*/true));
+    EXPECT_ERR(parse_endpoint("127.0.0.1:70000"));
+    EXPECT_ERR(parse_endpoint("127.0.0.1"));
+    EXPECT_ERR(parse_endpoint("bad host:80"));
+}
+
+TEST(Config, LoadExampleConfigFile) {
+    const std::string example_path =
+        std::string(HTTPCCACHE_SOURCE_DIR) + "/config/httpccache.example.toml";
+    auto cfg = load_config_file(example_path);
+    ASSERT_OK(cfg);
+
+    EXPECT_EQ(cfg->server.listen.host, "0.0.0.0");
+    EXPECT_EQ(cfg->server.listen.port, 8080u);
+    EXPECT_EQ(cfg->server.log_level, LogLevel::Info);
+    EXPECT_TRUE(cfg->cache.l0.enabled);
+    EXPECT_EQ(cfg->cache.l0.max_bytes_per_worker, 4ULL * 1024 * 1024);
+    EXPECT_EQ(cfg->cache.l0.max_object_bytes, 64ULL * 1024);
+    EXPECT_EQ(cfg->cache.l1.max_bytes, 512ULL * 1024 * 1024);
+    EXPECT_EQ(cfg->cache.l1.shards, 64u);
+    EXPECT_FALSE(cfg->cache.l2.enabled);
+    ASSERT_EQ(cfg->upstreams.size(), 2u);
+    EXPECT_EQ(cfg->upstreams[0].name, "api_origin");
+    EXPECT_EQ(cfg->upstreams[0].servers.size(), 2u);
+    EXPECT_EQ(cfg->upstreams[0].balancer, BalancerPolicy::P2cEwma);
+    EXPECT_EQ(cfg->upstreams[1].balancer, BalancerPolicy::RoundRobin);
+    ASSERT_EQ(cfg->routes.size(), 2u);
+    EXPECT_EQ(cfg->routes[0].prefix, "/static/");
+}
+
+TEST(Config, StrictUnknownKeyAndSemanticValidation) {
+    // Unknown key fails with line:col
+    auto unknown_key = parse_config_string(std::string(kMinimalValidConfig) + "\n[limits]\nbogus = 1\n");
+    ASSERT_ERR(unknown_key);
+    EXPECT_GT(unknown_key.error().line, 0u);
+
+    // Unknown top-level table
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) + "\n[metrics]\nenabled = true\n"));
+
+    // Route referencing missing upstream
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "a"
+servers = ["127.0.0.1:8001"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "missing"
+)toml"));
+
+    // Duplicate upstream name
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "dup"
+servers = ["127.0.0.1:8001"]
+[[upstreams]]
+name = "dup"
+servers = ["127.0.0.1:8002"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "dup"
+)toml"));
+
+    // Non-power-of-2 L1 shards
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) + "\n[cache.l1]\nshards = 12\n"));
+
+    // max_object_bytes exceeding shard_budget / 4
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache]\nmax_object_bytes = \"4MiB\"\n"
+                                   "[cache.l1]\nmax_bytes = \"512MiB\"\nshards = 64\n"));
+
+    // L2 ring log needs at least 2 segments
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\nenabled = true\nmax_bytes = \"64MiB\"\n"
+                                   "segment_size = \"64MiB\"\n"));
+
+    // Invalid default_scheme and via_pseudonym
+    EXPECT_ERR(parse_config_string(R"toml(
+[server]
+default_scheme = "ftp"
+[[upstreams]]
+name = "a"
+servers = ["127.0.0.1:8001"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "a"
+)toml"));
+    EXPECT_ERR(parse_config_string(R"toml(
+[server]
+via_pseudonym = "bad space"
+[[upstreams]]
+name = "a"
+servers = ["127.0.0.1:8001"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "a"
+)toml"));
+}
+
+TEST(Reloader, LiveVsRestartOnlyDiffAndMerge) {
+    auto active = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(active);
+
+    constexpr std::string_view kCandidateToml = R"toml(
+[server]
+listen = "0.0.0.0:9999"
+workers = 8
+log_level = "debug"
+
+[cache]
+cache_status_header = false
+max_object_bytes = "1MiB"
+
+[cache.l0]
+max_bytes_per_worker = "8MiB"
+
+[cache.l1]
+max_bytes = "256MiB"
+shards = 32
+
+[cache.l2]
+enabled = true
+max_bytes = "256MiB"
+segment_size = "64MiB"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000", "127.0.0.1:9001"]
+
+[[routes]]
+host = "example.com"
+prefix = "/api"
+upstream = "app"
+)toml";
+
+    auto candidate = parse_config_string(kCandidateToml);
+    ASSERT_OK(candidate);
+
+    auto plan_res = merge_for_hot_reload(*active, *candidate);
+    ASSERT_OK(plan_res);
+    const ReloadPlan& plan = *plan_res;
+
+    // Restart-required fields detected and preserved from active
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "server.listen"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "server.workers"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "cache.l0"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "cache.l1.shards"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "cache.l2"));
+
+    EXPECT_EQ(plan.effective->server.listen, active->server.listen);
+    EXPECT_EQ(plan.effective->server.workers, active->server.workers);
+    EXPECT_EQ(plan.effective->cache.l0, active->cache.l0);
+    EXPECT_EQ(plan.effective->cache.l1.shards, active->cache.l1.shards);
+    EXPECT_EQ(plan.effective->cache.l2, active->cache.l2);
+
+    // Live-reloadable fields detected and applied from candidate
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "server.log_level"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "cache.policy"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "cache.l1.max_bytes"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "upstreams"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "routes"));
+
+    EXPECT_EQ(plan.effective->server.log_level, LogLevel::Debug);
+    EXPECT_FALSE(plan.effective->cache.cache_status_header);
+    EXPECT_EQ(plan.effective->cache.l1.max_bytes, 256ULL * 1024 * 1024);
+    ASSERT_EQ(plan.effective->upstreams[0].servers.size(), 2u);
+    EXPECT_EQ(plan.effective->routes[0].host, "example.com");
+
+    // Merged cross-field invariant check: candidate lowers l1.max_bytes to 256MiB and
+    // l1.shards to 32 (keeping default max_object_bytes=2MiB), which would fail when
+    // merged with active's preserved shards=64 (shard_budget/4 == 1MiB < 2MiB).
+    auto unsafe_candidate = parse_config_string(std::string(kMinimalValidConfig) +
+                                                "\n[cache.l1]\nmax_bytes = \"256MiB\"\nshards = 32\n");
+    ASSERT_OK(unsafe_candidate);
+    EXPECT_ERR(merge_for_hot_reload(*active, *unsafe_candidate));
+}

@@ -48,6 +48,18 @@ add_library(httpccache_util STATIC
 target_include_directories(httpccache_util PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(httpccache_util PRIVATE httpccache_warnings)
 
+# Layer 1: Hand-rolled TOML parser, typed units, immutable Config & SIGHUP reloader
+add_library(httpccache_config STATIC
+    src/config/toml_parser.cpp
+    src/config/units.cpp
+    src/config/config.cpp
+    src/config/reloader.cpp
+)
+target_link_libraries(httpccache_config
+    PUBLIC httpccache_util
+    PRIVATE httpccache_warnings
+)
+
 # Tests (zero external dependencies)
 if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     enable_testing()
@@ -85,5 +97,15 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         SOURCES tests/unit/test_util.cpp
         LIBS httpccache_util
         LABELS unit
+    )
+
+    httpccache_add_test(
+        NAME test_config
+        SOURCES tests/unit/test_config.cpp
+        LIBS httpccache_config
+        LABELS unit
+    )
+    target_compile_definitions(test_config PRIVATE
+        HTTPCCACHE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
 endif()

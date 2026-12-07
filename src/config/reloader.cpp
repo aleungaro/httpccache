@@ -1,0 +1,109 @@
+#include "config/reloader.hpp"
+
+namespace httpccache::config {
+
+ConfigDiff diff_configs(const Config& active, const Config& candidate) {
+    ConfigDiff diff;
+
+    // Restart-required fields (bound at startup: sockets, thread counts, shard/disk layouts)
+    if (active.server.listen != candidate.server.listen) {
+        diff.restart_required.emplace_back("server.listen");
+    }
+    if (active.server.workers != candidate.server.workers) {
+        diff.restart_required.emplace_back("server.workers");
+    }
+    if (active.server.reuseport != candidate.server.reuseport) {
+        diff.restart_required.emplace_back("server.reuseport");
+    }
+    if (active.server.backlog != candidate.server.backlog) {
+        diff.restart_required.emplace_back("server.backlog");
+    }
+    if (active.cache.l0 != candidate.cache.l0) {
+        diff.restart_required.emplace_back("cache.l0");
+    }
+    if (active.cache.l1.shards != candidate.cache.l1.shards) {
+        diff.restart_required.emplace_back("cache.l1.shards");
+    }
+    if (active.cache.l2 != candidate.cache.l2) {
+        diff.restart_required.emplace_back("cache.l2");
+    }
+
+    // Live-reloadable fields
+    if (active.server.shutdown_grace != candidate.server.shutdown_grace) {
+        diff.live_changes.emplace_back("server.shutdown_grace");
+    }
+    if (active.server.via_pseudonym != candidate.server.via_pseudonym) {
+        diff.live_changes.emplace_back("server.via_pseudonym");
+    }
+    if (active.server.max_via_hops != candidate.server.max_via_hops) {
+        diff.live_changes.emplace_back("server.max_via_hops");
+    }
+    if (active.server.default_scheme != candidate.server.default_scheme) {
+        diff.live_changes.emplace_back("server.default_scheme");
+    }
+    if (active.server.trusted_proxies != candidate.server.trusted_proxies) {
+        diff.live_changes.emplace_back("server.trusted_proxies");
+    }
+    if (active.server.allowed_hosts != candidate.server.allowed_hosts) {
+        diff.live_changes.emplace_back("server.allowed_hosts");
+    }
+    if (active.server.log_level != candidate.server.log_level) {
+        diff.live_changes.emplace_back("server.log_level");
+    }
+    if (active.limits != candidate.limits) {
+        diff.live_changes.emplace_back("limits");
+    }
+    if (active.cache.enabled != candidate.cache.enabled ||
+        active.cache.max_object_bytes != candidate.cache.max_object_bytes ||
+        active.cache.heuristic_freshness_enabled != candidate.cache.heuristic_freshness_enabled ||
+        active.cache.heuristic_max_ttl != candidate.cache.heuristic_max_ttl ||
+        active.cache.set_cookie_policy != candidate.cache.set_cookie_policy ||
+        active.cache.respect_client_cache_control != candidate.cache.respect_client_cache_control ||
+        active.cache.cache_5xx != candidate.cache.cache_5xx ||
+        active.cache.reject_dot_segments != candidate.cache.reject_dot_segments ||
+        active.cache.cache_status_header != candidate.cache.cache_status_header ||
+        active.cache.max_vary_fields != candidate.cache.max_vary_fields ||
+        active.cache.max_variants_per_key != candidate.cache.max_variants_per_key ||
+        active.cache.singleflight_wait_timeout != candidate.cache.singleflight_wait_timeout ||
+        active.cache.orphan_fetch_timeout != candidate.cache.orphan_fetch_timeout ||
+        active.cache.max_waiters_per_flight != candidate.cache.max_waiters_per_flight ||
+        active.cache.max_inflight_fetch_bytes != candidate.cache.max_inflight_fetch_bytes) {
+        diff.live_changes.emplace_back("cache.policy");
+    }
+    if (active.cache.l1.max_bytes != candidate.cache.l1.max_bytes) {
+        diff.live_changes.emplace_back("cache.l1.max_bytes");
+    }
+    if (active.upstreams != candidate.upstreams) {
+        diff.live_changes.emplace_back("upstreams");
+    }
+    if (active.routes != candidate.routes) {
+        diff.live_changes.emplace_back("routes");
+    }
+
+    return diff;
+}
+
+Result<ReloadPlan> merge_for_hot_reload(const Config& active, const Config& candidate) {
+    ConfigDiff diff = diff_configs(active, candidate);
+
+    auto merged = std::make_shared<Config>(candidate);
+    // Preserve restart-only fields from the active configuration.
+    merged->server.listen = active.server.listen;
+    merged->server.workers = active.server.workers;
+    merged->server.reuseport = active.server.reuseport;
+    merged->server.backlog = active.server.backlog;
+    merged->cache.l0 = active.cache.l0;
+    merged->cache.l1.shards = active.cache.l1.shards;
+    merged->cache.l2 = active.cache.l2;
+
+    if (auto v = validate_config(*merged); !v) {
+        return std::unexpected(v.error());
+    }
+
+    return ReloadPlan{
+        .effective = std::move(merged),
+        .diff = std::move(diff),
+    };
+}
+
+} // namespace httpccache::config

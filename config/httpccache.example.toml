@@ -1,0 +1,112 @@
+# httpccache example configuration (v1)
+# Validate before deploying: httpccache --check-config config/httpccache.example.toml
+
+[server]
+listen = "0.0.0.0:8080"
+workers = 0                      # 0 = auto-detect hardware_concurrency()
+reuseport = true
+backlog = 4096
+shutdown_grace = "15s"
+via_pseudonym = "httpccache"
+max_via_hops = 16
+default_scheme = "http"
+trusted_proxies = []             # e.g. ["127.0.0.1/32", "10.0.0.0/8", "::1/128"]
+allowed_hosts = []               # Empty = allow any Host header; set allowlist in production
+log_level = "info"               # debug | info | warn | error
+
+[limits]
+max_request_line_bytes = "8KiB"
+max_header_bytes = "32KiB"
+max_headers_count = 100
+max_request_body_bytes = "10MiB"
+max_connections_per_worker = 4096
+max_requests_per_connection = 1000
+client_header_timeout = "10s"
+client_body_timeout = "30s"
+client_write_timeout = "30s"
+client_idle_timeout = "60s"
+
+[cache]
+enabled = true
+max_object_bytes = "2MiB"        # Must be <= (l1.max_bytes / l1.shards) / 4
+heuristic_freshness_enabled = false
+heuristic_max_ttl = "24h"
+set_cookie_policy = "no_store"   # no_store | strip_and_store | rfc_strict
+respect_client_cache_control = true
+cache_5xx = false
+reject_dot_segments = true
+cache_status_header = true
+max_vary_fields = 8
+max_variants_per_key = 8
+singleflight_wait_timeout = "15s"
+orphan_fetch_timeout = "5s"
+max_waiters_per_flight = 1024
+max_inflight_fetch_bytes = "128MiB"
+
+[cache.l0]
+enabled = true                   # Per-worker lock-free hot-key cache (zero cross-core atomics)
+max_bytes_per_worker = "4MiB"
+max_object_bytes = "64KiB"
+max_variants_per_key = 4
+
+[cache.l1]
+max_bytes = "512MiB"             # Shared 64-shard S3-FIFO RAM cache
+shards = 64                      # Power of 2 in [1, 256]
+
+[cache.l2]
+enabled = false                  # Optional NVMe/disk segmented append-only ring log
+dir = "/var/cache/httpccache"
+max_bytes = "4GiB"
+segment_size = "64MiB"
+min_ttl = "30s"
+reader_threads = 4
+max_pending_write_bytes = "64MiB"
+max_index_entries = 1_000_000
+
+[[upstreams]]
+name = "api_origin"
+servers = ["127.0.0.1:8081", "127.0.0.1:8082"]
+balancer = "p2c_ewma"            # p2c_ewma | round_robin
+connect_timeout = "3s"
+header_timeout = "15s"
+body_timeout = "30s"
+pool_max_idle_per_worker = 64
+pool_idle_timeout = "60s"
+health_check_path = "/healthz"
+health_check_interval = "5s"
+health_check_timeout = "2s"
+health_fall = 3
+health_rise = 2
+passive_fail_threshold = 5
+passive_eject_duration = "10s"
+
+[[upstreams]]
+name = "static_origin"
+servers = ["127.0.0.1:8083"]
+balancer = "round_robin"
+connect_timeout = "1s"
+header_timeout = "10s"
+body_timeout = "30s"
+pool_max_idle_per_worker = 32
+pool_idle_timeout = "60s"
+health_check_path = "/ping"
+health_check_interval = "10s"
+health_check_timeout = "2s"
+health_fall = 2
+health_rise = 1
+passive_fail_threshold = 3
+passive_eject_duration = "10s"
+
+[[routes]]
+host = "*"                       # Lowercase hostname or "*" wildcard
+prefix = "/static/"
+upstream = "static_origin"
+strip_prefix = false
+cache_enabled = true
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "api_origin"
+strip_prefix = false
+cache_enabled = true
