@@ -89,8 +89,9 @@ public:
     }
     [[nodiscard]] bool is_draining() const noexcept { return draining_; }
 
-    // Called by ClientConn to schedule deferred destruction & check drain exit condition.
+    // Called by ClientConn to schedule deferred destruction, pipelined resume & drain check.
     void close_connection(uint64_t conn_id);
+    void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
 
 private:
@@ -98,6 +99,8 @@ private:
     void drain_inbox();
     void handle_event(WorkerEvent& ev);
     void on_accept_ready();
+    void schedule_timeout_sweep();
+    void run_timeout_sweep();
     void check_drain_complete();
 
     uint16_t worker_id_{0};
@@ -122,6 +125,7 @@ private:
 
     bool draining_{false};
     net::TimerHandle drain_timer_;
+    net::TimerHandle sweep_timer_;
     std::jthread thread_;
 };
 

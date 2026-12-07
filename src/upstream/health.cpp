@@ -123,9 +123,13 @@ void HealthChecker::apply_pending_targets() {
     for (size_t i = 0; i < next->size(); ++i) {
         auto ap = std::make_unique<ActiveProbe>();
         ap->target = std::move((*next)[i]);
+        const bool is_ipv6 = ap->target.endpoint.host.find(':') != std::string::npos &&
+                             ap->target.endpoint.host.front() != '[';
+        const std::string host_hdr = is_ipv6 ? std::format("[{}]", ap->target.endpoint.host)
+                                             : ap->target.endpoint.host;
         ap->send_buf = std::format(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: httpccache-health\r\nConnection: close\r\n\r\n",
-            ap->target.health_check_path, ap->target.endpoint.host);
+            ap->target.health_check_path, host_hdr);
         probes_.push_back(std::move(ap));
         // Stagger initial probes slightly (50ms..250ms) so backends aren't hit simultaneously.
         const auto jitter = std::chrono::milliseconds(50 + static_cast<int64_t>((i * 37) % 200));
@@ -282,24 +286,41 @@ bool WorkerBalancer::is_healthy(const BackendInfo& b,
 
 size_t WorkerBalancer::pick(const ClusterInfo& cluster,
                             MonotonicNs now_ns,
-                            std::optional<size_t> exclude_idx) noexcept {
+                            std::optional<size_t> exclude_idx) {
     const size_t n = cluster.backends.size();
     if (n <= 1) return 0;
 
-    std::vector<size_t> healthy;
-    healthy.reserve(n);
+    // PERF-09: avoid heap-allocating std::vector<size_t> for up to 64 backends.
+    size_t stack_healthy[64];
+    std::vector<size_t> heap_healthy;
+    size_t healthy_count = 0;
+    auto push_healthy = [&](size_t idx) {
+        if (healthy_count < 64 && heap_healthy.empty()) {
+            stack_healthy[healthy_count++] = idx;
+        } else {
+            if (heap_healthy.empty()) {
+                heap_healthy.assign(stack_healthy, stack_healthy + healthy_count);
+            }
+            heap_healthy.push_back(idx);
+            ++healthy_count;
+        }
+    };
+    auto get_healthy = [&](size_t pos) noexcept -> size_t {
+        return heap_healthy.empty() ? stack_healthy[pos] : heap_healthy[pos];
+    };
+
     for (size_t i = 0; i < n; ++i) {
         if (exclude_idx && *exclude_idx == i) continue;
         auto& ps = states_[cluster.backends[i].endpoint_key];
         bool half_open = false;
         if (is_healthy(cluster.backends[i], ps, now_ns, half_open)) {
-            healthy.push_back(i);
+            push_healthy(i);
         }
     }
 
     // Panic fail-open fallback: if zero backends report healthy, choose least-inflight
     // (avoiding exclude_idx if possible).
-    if (healthy.empty()) {
+    if (healthy_count == 0) {
         size_t best = (exclude_idx && *exclude_idx == 0) ? 1 : 0;
         uint32_t best_inflight = states_[cluster.backends[best].endpoint_key].inflight;
         for (size_t i = 0; i < n; ++i) {
@@ -313,17 +334,17 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
         return best;
     }
 
-    size_t chosen = healthy[0];
-    if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin || healthy.size() == 1) {
-        chosen = healthy[static_cast<size_t>(rr_counter_++ % healthy.size())];
+    size_t chosen = get_healthy(0);
+    if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin || healthy_count == 1) {
+        chosen = get_healthy(static_cast<size_t>(rr_counter_++ % healthy_count));
     } else {
         // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
-        const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy.size());
-        size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy.size() - 1));
+        const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy_count);
+        size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy_count - 1));
         if (idx_b >= idx_a) ++idx_b;
 
-        const size_t a = healthy[idx_a];
-        const size_t b = healthy[idx_b];
+        const size_t a = get_healthy(idx_a);
+        const size_t b = get_healthy(idx_b);
         const auto& sa = states_[cluster.backends[a].endpoint_key];
         const auto& sb = states_[cluster.backends[b].endpoint_key];
         const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
@@ -338,7 +359,7 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     return chosen;
 }
 
-void WorkerBalancer::on_request_start(const std::string& endpoint_key) noexcept {
+void WorkerBalancer::on_request_start(const std::string& endpoint_key) {
     ++states_[endpoint_key].inflight;
 }
 
@@ -346,7 +367,7 @@ void WorkerBalancer::on_request_done(const std::string& endpoint_key,
                                      bool transport_or_5xx_failure,
                                      double rtt_us,
                                      const config::UpstreamConfig& cfg,
-                                     MonotonicNs now_ns) noexcept {
+                                     MonotonicNs now_ns) {
     auto& ps = states_[endpoint_key];
     if (ps.inflight > 0) --ps.inflight;
     ps.half_open_in_flight = false;
@@ -370,6 +391,16 @@ void WorkerBalancer::on_request_done(const std::string& endpoint_key,
         ps.consec_failures = 0;
         ps.eject_strikes = 0;
         ps.ejected_until_ns = 0;
+    }
+}
+
+void WorkerBalancer::prune_except(const std::unordered_set<std::string>& active_endpoints) {
+    for (auto it = states_.begin(); it != states_.end();) {
+        if (!active_endpoints.contains(it->first) && it->second.inflight == 0) {
+            it = states_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 

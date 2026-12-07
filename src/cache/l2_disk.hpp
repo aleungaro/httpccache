@@ -2,6 +2,7 @@
 
 #include "cache/entry.hpp"
 #include "cache/key.hpp"
+#include "cache/l1_s3fifo.hpp"
 #include "config/config.hpp"
 #include "util/clock.hpp"
 #include "util/error.hpp"
@@ -41,7 +42,9 @@ public:
     static constexpr uint32_t kFormatVersion = 1u;
     static constexpr uint32_t kDataStartOffset = 4096u;
 
-    explicit L2DiskCache(config::CacheL2Config cfg, IClock& clock);
+    explicit L2DiskCache(config::CacheL2Config cfg,
+                         IClock& clock,
+                         const InvalEpochTable* inval_epochs = nullptr);
     ~L2DiskCache();
 
     L2DiskCache(const L2DiskCache&) = delete;
@@ -57,7 +60,9 @@ public:
     [[nodiscard]] bool may_contain(uint64_t primary_hash, int64_t now_wall_s) const noexcept;
 
     // Non-blocking write enqueue (returns false & sheds if write queue or byte cap is full).
-    bool try_enqueue_write(PrimaryKey key, std::shared_ptr<const StoredResponse> resp);
+    bool try_enqueue_write(PrimaryKey key,
+                           std::shared_ptr<const StoredResponse> resp,
+                           std::optional<uint64_t> expected_epoch = std::nullopt);
 
     // Non-blocking read enqueue (returns false & sheds if read queue is full or key absent).
     bool try_enqueue_read(PrimaryKey key,
@@ -142,6 +147,7 @@ private:
         PrimaryKey key;
         std::shared_ptr<const StoredResponse> resp;
         size_t est_bytes{0};
+        std::optional<uint64_t> expected_epoch;
     };
 
     struct ReadJob {
@@ -157,10 +163,12 @@ private:
     L2ReadResult process_read(const ReadJob& job);
     bool advance_writer_segment();
     void upsert_index(uint64_t primary_hash, const L2Slot& slot);
+    void prune_index_on_wrap(uint32_t wrapped_seg_id, uint64_t new_gen, int64_t now_wall_s);
     void scan_segment(SegmentState& seg, int64_t now_wall_s);
 
     config::CacheL2Config cfg_;
     IClock& clock_;
+    const InvalEpochTable* inval_epochs_{nullptr};
     uint32_t num_segments_{0};
     std::vector<std::unique_ptr<SegmentState>> segments_;
 
@@ -168,6 +176,7 @@ private:
     uint32_t active_seg_idx_{0};
     uint64_t active_generation_{1};
     uint32_t write_offset_{kDataStartOffset};
+    std::vector<std::byte> writer_scratch_;
 
     // Compact sharded index
     std::array<IndexShard, kNumIndexShards> index_shards_;

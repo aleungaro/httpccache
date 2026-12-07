@@ -147,11 +147,11 @@ Result<std::chrono::milliseconds> parse_duration_ms(std::string_view sv) {
     auto total = checked_mul(*num, mult_ms, sv);
     if (!total) return std::unexpected(total.error());
 
-    constexpr uint64_t kMaxMs =
-        static_cast<uint64_t>(std::numeric_limits<std::chrono::milliseconds::rep>::max());
-    if (*total > kMaxMs) {
+    // Cap configured durations at 365 days so ms -> ns arithmetic cannot signed-overflow int64_t.
+    constexpr uint64_t kMaxDurationMs = 365ULL * 24ULL * 3600ULL * 1000ULL;
+    if (*total > kMaxDurationMs) {
         return std::unexpected(
-            Error::make(ErrorCode::Overflow, std::format("duration '{}' overflows ms", sv)));
+            Error::make(ErrorCode::Overflow, std::format("duration '{}' exceeds 365d limit", sv)));
     }
     return std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(*total)};
 }

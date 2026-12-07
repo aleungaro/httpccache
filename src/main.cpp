@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 0.5.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.2.0 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if ((arg == "-c" || arg == "--config") && i + 1 < argc) {

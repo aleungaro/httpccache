@@ -1,5 +1,6 @@
 #include "upstream/router.hpp"
 
+#include "http/parser.hpp"
 #include "util/string_util.hpp"
 
 #include <algorithm>
@@ -27,7 +28,13 @@ RouteTable RouteTable::build(const config::Config& cfg) {
             if (!rt.default_host_) rt.default_host_.emplace();
             rt.default_host_->rules.push_back(std::move(rule));
         } else {
-            rt.hosts_[ascii_to_lower(r.host)].rules.push_back(std::move(rule));
+            // SEC-16: normalize configured route host identically to request Host authority.
+            std::string norm_host;
+            if (!http::HttpParser::validate_and_normalize_host(
+                    r.host, cfg.server.default_scheme, norm_host)) {
+                norm_host = ascii_to_lower(r.host);
+            }
+            rt.hosts_[std::move(norm_host)].rules.push_back(std::move(rule));
         }
     }
 
@@ -67,19 +74,21 @@ std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
 
 std::optional<RouteMatch> RouteTable::match(std::string_view normalized_authority,
                                             std::string_view path) const noexcept {
-    // Try exact normalized_authority first, then host-without-port, then wildcard "*".
-    if (const auto it = hosts_.find(normalized_authority); it != hosts_.end()) {
-        if (auto m = match_entry(it->second, path)) return m;
-    }
-
-    const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
-                             ? normalized_authority.find("]:")
-                             : normalized_authority.find(':');
-    if (colon != std::string_view::npos) {
-        const std::string_view host_only = normalized_authority.substr(
-            0, normalized_authority.front() == '[' ? colon + 1 : colon);
-        if (const auto it = hosts_.find(host_only); it != hosts_.end()) {
+    // PERF-05: skip SipHash map probes entirely on wildcard-only route tables!
+    if (!hosts_.empty()) {
+        if (const auto it = hosts_.find(normalized_authority); it != hosts_.end()) {
             if (auto m = match_entry(it->second, path)) return m;
+        }
+
+        const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
+                                 ? normalized_authority.find("]:")
+                                 : normalized_authority.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view host_only = normalized_authority.substr(
+                0, normalized_authority.front() == '[' ? colon + 1 : colon);
+            if (const auto it = hosts_.find(host_only); it != hosts_.end()) {
+                if (auto m = match_entry(it->second, path)) return m;
+            }
         }
     }
 

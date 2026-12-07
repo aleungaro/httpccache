@@ -27,6 +27,7 @@ struct CoalesceNotification {
     uint64_t conn_id{0};
     uint64_t flight_id{0};
     CoalesceOutcome outcome{CoalesceOutcome::BypassToUpstream};
+    std::string flight_key; // Populated on PromotedToLeader so undeliverable promotions can re-abort
     std::shared_ptr<const StoredResponse> response;
 };
 
@@ -96,7 +97,8 @@ private:
     struct Flight {
         uint64_t flight_id{0};
         uint16_t leader_reactor_id{0};
-        uint64_t leader_conn_id{0}; // 0 when detached as orphan
+        uint64_t leader_conn_id{0};   // 0 when detached as orphan
+        uint64_t leader_waiter_id{0}; // Non-zero if current leader was promoted from a waiter
         std::vector<WaiterRef> waiters;
     };
 

@@ -114,10 +114,12 @@ struct StoredResponse {
     int64_t freshness_lifetime_s{0};
     int64_t corrected_initial_age_s{0};
     MonotonicNs response_mono_ns{0};
+    MonotonicNs fresh_until_mono_ns{0}; // Precomputed to avoid 64-bit div in is_fresh()
     int64_t stored_at_wall_s{0};
     int64_t expires_at_wall_s{0};
     bool requires_revalidation{false}; // Response had Cache-Control: no-cache
     bool forbid_stale{false};          // must-revalidate | proxy-revalidate | s-maxage | no-cache
+    uint64_t wire_content_length{0};   // Original Content-Length (preserved for HEAD 304)
 
     // Single exact-sized allocation for 2-iovec writev delivery:
     //   [0 .. static_hdr_len)                : pre-formatted static HTTP headers + "\r\n"
@@ -125,6 +127,17 @@ struct StoredResponse {
     std::unique_ptr<std::byte[]> storage;
     size_t static_hdr_len{0};
     size_t body_len{0};
+
+    void update_fresh_until() noexcept {
+        if (requires_revalidation || freshness_lifetime_s <= corrected_initial_age_s) {
+            fresh_until_mono_ns = response_mono_ns;
+            return;
+        }
+        const int64_t rem_s = freshness_lifetime_s - corrected_initial_age_s;
+        constexpr int64_t kMaxSafeSec = (INT64_MAX / 2) / 1'000'000'000LL;
+        const int64_t clamped_s = rem_s > kMaxSafeSec ? kMaxSafeSec : rem_s;
+        fresh_until_mono_ns = response_mono_ns + clamped_s * 1'000'000'000LL;
+    }
 
     [[nodiscard]] std::span<const std::byte> static_headers_and_body() const noexcept {
         return {storage.get(), static_hdr_len + body_len};
@@ -153,7 +166,11 @@ struct StoredResponse {
     }
 
     [[nodiscard]] bool is_fresh(MonotonicNs now_mono_ns) const noexcept {
-        return !requires_revalidation && (freshness_lifetime_s > current_age_s(now_mono_ns));
+        if (requires_revalidation) return false;
+        if (fresh_until_mono_ns > 0) {
+            return now_mono_ns < fresh_until_mono_ns;
+        }
+        return freshness_lifetime_s > current_age_s(now_mono_ns);
     }
 
     [[nodiscard]] size_t total_charge_bytes() const noexcept {
@@ -196,7 +213,15 @@ struct LocalResponse {
     int64_t freshness_lifetime_s{0};
     int64_t corrected_initial_age_s{0};
     MonotonicNs response_mono_ns{0};
+    MonotonicNs fresh_until_mono_ns{0};
     bool forbid_stale{false};
+
+    // Per-second cached HTTP/1.1 keep-alive prefix (strictly single-threaded per worker!).
+    // Eliminates dynamic header formatting on 99.999% of L0 hot hits.
+    mutable int64_t cached_prefix_age_s{-1};
+    mutable bool cached_prefix_has_cs{false};
+    mutable std::string cached_prefix_via_pseudo;
+    mutable std::string cached_prefix;
 
     std::unique_ptr<std::byte[]> storage;
     size_t static_hdr_len{0};
@@ -225,6 +250,9 @@ struct LocalResponse {
     }
 
     [[nodiscard]] bool is_fresh(MonotonicNs now_mono_ns) const noexcept {
+        if (fresh_until_mono_ns > 0) {
+            return now_mono_ns < fresh_until_mono_ns;
+        }
         return freshness_lifetime_s > current_age_s(now_mono_ns);
     }
 
@@ -251,6 +279,7 @@ struct LocalResponse {
         lr->freshness_lifetime_s = src.freshness_lifetime_s;
         lr->corrected_initial_age_s = src.corrected_initial_age_s;
         lr->response_mono_ns = src.response_mono_ns;
+        lr->fresh_until_mono_ns = src.fresh_until_mono_ns;
         lr->forbid_stale = src.forbid_stale;
         lr->static_hdr_len = src.static_hdr_len;
         lr->body_len = src.body_len;

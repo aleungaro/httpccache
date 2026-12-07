@@ -8,16 +8,17 @@ Built strictly on the C++23 standard library and Linux/POSIX syscalls (`epoll`, 
 
 ## Highlights
 
-- **Thread-per-Core Event Loop**: `SO_REUSEPORT` listeners pinned across `N` independent `epoll` workers with level-triggered I/O, optimistic write-first delivery, generation-tagged `FdToken` handles, and zero cross-worker locks on the hot path.
+- **Thread-per-Core Event Loop**: `SO_REUSEPORT` listeners pinned across `N` independent `epoll` workers with level-triggered I/O, optimistic write-first delivery, pointer-stable `FdSlot`s with generation-tagged `FdToken` handles, per-tick cached monotonic clock, O(1) periodic connection timeout sweeps, and zero cross-worker locks on the hot path.
 - **3-Tier Hierarchical Cache Engine (L0 + L1 + L2)**:
-  - **L0 Hot Cache (Per-Worker, Lock-Free)**: Bounded thread-local Clock cache (`<= 64 KiB` objects, `Main`/frequency admission filter, non-atomic `LocalResponsePtr`) synchronized across workers by a 256-bucket cache-line-aligned `InvalEpochTable` for zero-broadcast linearizable RFC 9111 §4.4 invalidation.
-  - **L1 RAM Cache (Shared 64-Shard S3-FIFO)**: Byte-budgeted `Small`/`Main`/`Ghost` queues with per-variant RFC 9111 `Vary` indexing, bounded `HitForMiss` markers, and 2-`iovec` `writev` immutable delivery.
-  - **L2 Optional Disk/NVMe Tier**: Pre-allocated segmented append-only ring log with `consteval` CRC32C checksums, startup torn-tail recovery, process-salted SipHash-2-4 `L2Index`, bounded 1-writer + `K`-reader `DiskIoPool` with overload shedding, `POSIX_FADV_DONTNEED`, and C++23 `std::atomic::wait` race-free segment wrap.
-- **Request Coalescing (Singleflight)**: 64-shard `CoalesceTable` with `Vary`-hint keying, early uncacheable fan-out, orphan leader detach, `PromotedToLeader` failover, and safe waiter cancellation — collapsing thundering herds to a single origin fetch.
+  - **L0 Hot Cache (Per-Worker, Lock-Free)**: Pre-hashed thread-local Clock cache (`<= 64 KiB` bodies, per-second cached HTTP/1.1 keep-alive prefix, zero per-request `malloc`/`std::format`, non-atomic `LocalResponsePtr`) synchronized across workers by a 4,096-bucket cache-line-aligned `InvalEpochTable` for zero-broadcast linearizable RFC 9111 §4.4 invalidation.
+  - **L1 RAM Cache (Shared 64-Shard S3-FIFO)**: Byte-budgeted `Small`/`Main`/`Ghost` queues with pre-hashed SipHash-2-4 indexing, per-variant RFC 9111 `Vary` indexing, bounded `HitForMiss` markers, and 2-`iovec` `writev` / coalesced `send` immutable delivery.
+  - **L2 Optional Disk/NVMe Tier**: Pre-allocated segmented append-only ring log (`0700`/`0600` + `O_NOFOLLOW` + `S_ISREG`) with hardware SSE4.2 / `consteval` CRC32C checksums, startup torn-tail recovery, process-salted SipHash-2-4 `L2Index` with wrap-time pruning, bounded 1-writer + `K`-reader `DiskIoPool` with overload shedding, `POSIX_FADV_DONTNEED`, and C++23 `std::atomic::wait` (`seq_cst`) race-free segment wrap.
+- **Request Coalescing (Singleflight)**: 64-shard `CoalesceTable` with `Vary`-hint keying, early uncacheable fan-out, orphan leader detach, race-free `PromotedToLeader` failover, and safe waiter cancellation — collapsing thundering herds to a single origin fetch.
 - **RFC 9111 / 9112 / 9211 Compliance & Security Hardening**:
   - Core RFC 9111 freshness (`s-maxage`, `max-age`, `Expires`, heuristic freshness, `Age`), `Vary` variant selection & `Vary: *` bypass, `ETag`/`Last-Modified` conditional `304` revalidation, client `If-None-Match`/`If-Modified-Since`/`If-Match` handling (`304`/`412`), `HEAD`-from-`GET`, `Authorization` & `Set-Cookie` safety (`no_store` default), and §4.4 unsafe-method invalidation (`POST`/`PUT`/`PATCH`/`DELETE`).
-  - Smuggling-resistant RFC 9112 parser: rejects `TE + CL`, duplicate conflicting `Content-Length`, obsolete line folding, bare `LF`, `NUL`/`CR`/`LF` header injection, `TRACE`, `CONNECT`, `Expect`, `Upgrade`, and dot-segment traversal (`/../`).
-  - RFC 9211 `Cache-Status` header (`httpccache; hit`, `httpccache; hit; detail=l2`, `httpccache; fwd=miss; collapsed; stored`, `httpccache; fwd=bypass`, etc.).
+  - Smuggling-resistant RFC 9112 parser: SIMD `memchr` line scanning, strict CRLF, rejects `TE + CL`, HTTP/1.0 `TE`, duplicate `Content-Length`, `204`/`1xx` with `CL`/`TE`, `101`, obs-fold, `NUL`/CTL injection, `TRACE`/`CONNECT`, `Connection`-nominated stripping of end-to-end/Vary headers, untrusted absolute-form scheme spoofing, unconsumed-body keep-alive reuse, and raw/percent-encoded dot-segment traversal (`/../`, `/%2e%2e/`, `/..;/`).
+  - Built with `HTTPCCACHE_HARDENING=ON`: Full RELRO (`-Wl,-z,relro,-z,now`), PIE, NX stack, `-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, and `-D_GLIBCXX_ASSERTIONS`.
+  - RFC 9211 `Cache-Status` header (`httpccache; hit`, `httpccache; hit; detail="l2-hit"`, `httpccache; fwd=miss; collapsed; stored`, `httpccache; fwd=bypass`, etc.).
 - **Multi-Upstream Routing & Resilience**: `Host` + longest segment-boundary prefix router, per-worker keep-alive `UpstreamPool`, dedicated active `HealthChecker` with idle-pool purging on failure, and per-worker lock-free passive circuit breaker with P2C EWMA or Round-Robin load balancing.
 - **Zero-Downtime Operations**: Strict hand-parsed TOML config with `--check-config`, `SIGHUP` live hot-reload (immutable `RuntimeSnapshot` swap), `SIGUSR1` logfmt stats dump, and `SIGTERM`/`SIGINT` graceful connection drain.
 
@@ -50,25 +51,43 @@ flowchart LR
 
 ---
 
-## Benchmark Results
+## Benchmark Results (`v1.2`)
 
-Measured locally with the zero-dependency C++23 `bench_origin` + `loadgen` harness (`bench/run_bench.py --build-dir build/release --duration-s 4`) on a single 12-core Linux host (`x86_64`, `g++ 16.2.1`, `-O3`, sharing all 12 cores across `loadgen`, `httpccache`, and `bench_origin`):
+Measured locally with the zero-dependency C++23 `bench_origin` + `loadgen` harness (`python3 bench/run_bench.py --build-dir build/release --duration-s 3 --detailed`) on a single 12-core Linux host (`x86_64`, `g++ 16.2.1`, `-O3 -flto=auto` + Full RELRO / `_FORTIFY_SOURCE=3` / stack-protector, sharing all 12 cores across `loadgen`, `httpccache`, and `bench_origin`):
 
-| Scenario | RPS | Throughput | p50 | p95 | p99 | Errors | Peak RSS | Origin Reqs | Cache Breakdown |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Direct Origin Baseline (1 KiB) | 710,136 | 789.0 MiB/s | 107 µs | 213 µs | 243 µs | 0 | — | 3,555,814 | — |
-| Direct Origin Baseline (64 KiB) | 185,018 | 11,588.7 MiB/s | 484 µs | 953 µs | 1,121 µs | 0 | — | 916,540 | — |
-| **httpccache L0/L1 Hot Hit (1 KiB)** | **290,937** | **342.4 MiB/s** | **222 µs** | 1,083 µs | 1,707 µs | **0** | **7.8 MiB** | **1** | L0=1,580,440 · L1=7 · coal=55 |
-| **httpccache L0/L1 Hot Hit (64 KiB)** | **120,120** | **7,531.7 MiB/s** | **527 µs** | 2,426 µs | 3,998 µs | **0** | **8.0 MiB** | **1** | L0=0 · L1=586,759 · coal=75 |
-| **httpccache L1+L2 Hybrid Disk (8 KiB × 800)** | **178,914** | **1,434.3 MiB/s** | **185 µs** | 791 µs | 1,552 µs | **0** | **12.0 MiB** | **2,180** | L1=1,046,201 · L2=276,137 · L2 writes=97,766 (0 drops) |
-| **Thundering Herd Collapse (200×5, 50ms origin)** | **3,403** | **4.0 MiB/s** | **52.1 ms** | 55.0 ms | 55.5 ms | **0** | **9.9 MiB** | **5** | 1,000 client reqs → **5** origin reqs (**200× collapse**) |
-| **Mixed 95/5 Zipf GET+POST Invalidation (2k keys)** | **214,983** | **242.2 MiB/s** | **281 µs** | 1,255 µs | 2,845 µs | **0** | **35.9 MiB** | **152,873** | L0=380,677 · L1=506,294 · coal=106,958 · inval=110,440 |
+### Core 5-Scenario Benchmarks (`v1.2` vs `v1.0`)
+
+| Scenario | v1.0 RPS | **v1.2 RPS** | Throughput | **p50** | **p95** | **p99** | Errors | Peak RSS | Origin Reqs | Cache Breakdown |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Direct Origin Baseline (1 KiB) | 710,136 | 694,182 | 771.3 MiB/s | 108 µs | 217 µs | 270 µs | 0 | — | 2,764,354 | — |
+| Direct Origin Baseline (64 KiB) | 185,018 | 170,510 | 10,679.9 MiB/s | 512 µs | 1,025 µs | 1,297 µs | 0 | — | 676,337 | — |
+| **httpccache L0 Hot Hit (1 KiB)** | 290,937 | **604,044 (+108%)** | **710.9 MiB/s** | **140 µs** | **277 µs** | **349 µs (-80%)** | **0** | **8.1 MiB** | **1** | L0=2,413,221 · L1=7 · coal=51 |
+| **httpccache L0 Hot Hit (64 KiB)** | 120,120 | **111,632** *(99.4% of baseline)* | **6,999.4 MiB/s** | **609 µs** | 2,115 µs | 4,004 µs | **0** | **8.7 MiB** | **1** | L0=607,800 · L1=7 · coal=81 |
+| **httpccache L1+L2 Hybrid Disk (8 KiB × 800)** | 178,914 | **241,200 (+35%)** | **1,933.6 MiB/s** | **155 µs** | **442 µs** | **985 µs (-37%)** | **0** | **12.2 MiB** | **2,623** | L1=1,065,679 · L2=289,311 (0 drops) |
+| **Thundering Herd Collapse (200×5, 50ms origin)** | 3,403 | **3,398** | **4.0 MiB/s** | **51.4 ms** | **53.0 ms** | **54.5 ms** | **0** | **10.3 MiB** | **5** | 1,000 reqs → **5** origin reqs (**200× collapse**) |
+| **Mixed 95/5 Zipf GET+POST Invalidation (2k keys)** | 214,983 | **299,693 (+39%)** | **337.6 MiB/s** | **215 µs** | **853 µs** | **1,900 µs (-33%)** | **0** | **39.1 MiB** | **162,087** | L0=656,435 · L1=330,058 · coal=111,771 |
+
+### Detailed Scaling Sweeps (`v1.2`)
+
+| Sweep Scenario | RPS | Throughput | p50 | p95 | p99 | Errors | Peak RSS |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Payload Sweep: **256 B** (L0 Hit, 6 workers / 96 conns) | **447,244** | 198.3 MiB/s | 153 µs | 621 µs | 1,114 µs | 0 | 8.2 MiB |
+| Payload Sweep: **4 KiB** (L0 Hit, 6 workers / 96 conns) | **422,221** | 1,733.9 MiB/s | 181 µs | 518 µs | 1,115 µs | 0 | 8.2 MiB |
+| Payload Sweep: **16 KiB** (L0 Hit, 6 workers / 96 conns) | **290,883** | 4,603.6 MiB/s | 201 µs | 877 µs | 1,652 µs | 0 | 8.3 MiB |
+| Payload Sweep: **256 KiB** (L1 Hit, 6 workers / 96 conns) | **25,087** | **6,276.9 MiB/s** | 2,903 µs | 7,103 µs | 12,335 µs | 0 | 8.5 MiB |
+| Concurrency Sweep: **24 conns** (1 KiB L0, 6 workers) | **401,702** | 472.7 MiB/s | **44 µs** | **138 µs** | **278 µs** | 0 | **6.9 MiB** |
+| Concurrency Sweep: **256 conns** (1 KiB L0, 6 workers) | **482,723** | 568.1 MiB/s | 403 µs | 1,325 µs | 2,472 µs | 0 | 11.1 MiB |
+| Concurrency Sweep: **512 conns** (1 KiB L0, 6 workers) | **473,089** | 556.8 MiB/s | 843 µs | 2,778 µs | 5,261 µs | 0 | 16.0 MiB |
+| Worker Scaling: **1 worker** (1 KiB L0, 96 conns) | **188,615** | 222.0 MiB/s | 488 µs | 657 µs | 968 µs | 0 | 8.1 MiB |
+| Worker Scaling: **2 workers** (1 KiB L0, 96 conns) | **286,266** | 336.9 MiB/s | 280 µs | 882 µs | 1,928 µs | 0 | 8.1 MiB |
+| Worker Scaling: **4 workers** (1 KiB L0, 96 conns) | **417,185** | 491.0 MiB/s | 188 µs | 550 µs | 1,160 µs | 0 | 8.2 MiB |
 
 Reproduce on your machine:
 
 ```bash
 cmake --preset release && cmake --build --preset release
 python3 bench/run_bench.py --build-dir build/release --duration-s 4
+python3 bench/run_bench.py --build-dir build/release --duration-s 3 --detailed
 ```
 
 ---
@@ -142,14 +161,14 @@ done
 
 Covers Layer 0 utilities, TOML config/hot-reload, RFC 9112 parser & smuggling rejection, RFC 9111 caching policy, 64-shard S3-FIFO + L0 epoch invalidation + L2 CRC32C disk recovery under 12-thread stress, Singleflight coalescing/failover, and live loopback proxy integration.
 
-### 2. 39-Case Black-Box RFC 9111 & Operations Conformance Suite
+### 2. 44-Case Black-Box RFC 9111 & Security Conformance Suite
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
 python3 tests/conformance/run_conformance.py --binary build/asan-ubsan/httpccache
 ```
 
-Exercises real sockets against a programmable mock origin across freshness (`s-maxage`, `max-age`, `Expires`, `Age`, `no-cache`, `no-store`, `private`, `max-age=0`), `Vary` matching & `Vary: *`, `ETag`/`Last-Modified` `304` revalidation, client conditional `304`/`412`, `HEAD`-from-`GET`, `Authorization`/`Set-Cookie` safety, §4.4 unsafe-method invalidation, smuggling rejection (`TE+CL`, duplicate `CL`, obs-fold, dot-segments, `TRACE`, `Expect`), thundering-herd collapse, L2 disk persistence across process restart, `SIGHUP` live reload & invalid-config rejection, `SIGUSR1` stats, and `SIGTERM` graceful drain.
+Exercises real sockets against a programmable mock origin across freshness (`s-maxage`, `max-age`, `Expires`, `Age`, `no-cache`, `no-store`, `private`, `max-age=0`), `Vary` matching & `Vary: *`, `ETag`/`Last-Modified` `304` revalidation, client conditional `304`/`412`, `HEAD`-from-`GET`, `Authorization`/`Set-Cookie` safety, §4.4 unsafe-method invalidation, smuggling & poisoning rejection (`TE+CL`, duplicate `CL`, obs-fold, raw & percent-encoded dot-segments, `TRACE`, `Expect`, unconsumed-body keep-alive close, `Connection`-nominated `Vary` protection, untrusted absolute-form scheme spoofing, oversized >128 KiB chunked passthrough), thundering-herd collapse, L2 disk persistence across process restart, `SIGHUP` live reload & invalid-config rejection, `SIGUSR1` stats, and `SIGTERM` graceful drain.
 
 ---
 

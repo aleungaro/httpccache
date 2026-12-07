@@ -187,8 +187,10 @@ bool vary_matches_owned(const VaryRule& vary,
 
 } // namespace
 
-L2DiskCache::L2DiskCache(config::CacheL2Config cfg, IClock& clock)
-    : cfg_(std::move(cfg)), clock_(clock) {}
+L2DiskCache::L2DiskCache(config::CacheL2Config cfg,
+                         IClock& clock,
+                         const InvalEpochTable* inval_epochs)
+    : cfg_(std::move(cfg)), clock_(clock), inval_epochs_(inval_epochs) {}
 
 L2DiskCache::~L2DiskCache() {
     shutdown();
@@ -203,6 +205,8 @@ VoidResult L2DiskCache::open() {
         return std::unexpected(Error::make(
             ErrorCode::IoError, std::format("create L2 dir '{}': {}", cfg_.dir, ec.message())));
     }
+    // SEC-25: restrict L2 cache directory permissions to owner (0700).
+    (void)::chmod(cfg_.dir.c_str(), 0700);
 
     num_segments_ = static_cast<uint32_t>(cfg_.max_bytes / cfg_.segment_size);
     if (num_segments_ < 2) {
@@ -219,7 +223,8 @@ VoidResult L2DiskCache::open() {
 
     for (uint32_t i = 0; i < num_segments_; ++i) {
         const std::string path = std::format("{}/seg_{:04d}.dat", cfg_.dir, i);
-        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+        // SEC-25: O_NOFOLLOW + 0600 prevents symlink clobbering & local cache leakage.
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) {
             return std::unexpected(Error::from_errno(errno, std::format("open L2 '{}'", path)));
         }
@@ -231,6 +236,10 @@ VoidResult L2DiskCache::open() {
         struct stat st{};
         if (::fstat(fd, &st) != 0) {
             return std::unexpected(Error::from_errno(errno, "fstat L2 segment"));
+        }
+        if (!S_ISREG(st.st_mode)) {
+            return std::unexpected(Error::make(
+                ErrorCode::IoError, std::format("L2 segment '{}' is not a regular file", path)));
         }
 
         const auto seg_bytes = static_cast<off_t>(cfg_.segment_size);
@@ -460,7 +469,9 @@ void L2DiskCache::invalidate(uint64_t primary_hash) {
     }
 }
 
-bool L2DiskCache::try_enqueue_write(PrimaryKey key, std::shared_ptr<const StoredResponse> resp) {
+bool L2DiskCache::try_enqueue_write(PrimaryKey key,
+                                    std::shared_ptr<const StoredResponse> resp,
+                                    std::optional<uint64_t> expected_epoch) {
     if (!opened_ || !resp) return false;
     const size_t est = key.raw.size() + resp->static_hdr_len + resp->body_len + 512;
     if (est + sizeof(RecordHeader) + kDataStartOffset > cfg_.segment_size) {
@@ -479,6 +490,7 @@ bool L2DiskCache::try_enqueue_write(PrimaryKey key, std::shared_ptr<const Stored
             .key = std::move(key),
             .resp = std::move(resp),
             .est_bytes = est,
+            .expected_epoch = expected_epoch,
         });
     }
     write_cv_.notify_one();
@@ -540,6 +552,38 @@ size_t L2DiskCache::indexed_entries() const noexcept {
     return static_cast<size_t>(total_index_entries_.load(std::memory_order_relaxed));
 }
 
+void L2DiskCache::prune_index_on_wrap(uint32_t wrapped_seg_id,
+                                      uint64_t new_gen,
+                                      int64_t now_wall_s) {
+    // SEC-22: reclaim wrapped & expired L2Index slots so max_index_entries never permanently fills.
+    for (auto& shard : index_shards_) {
+        std::scoped_lock lk(shard.mu);
+        for (auto it = shard.map.begin(); it != shard.map.end();) {
+            auto& bucket = it->second;
+            uint8_t removed = 0;
+            for (uint8_t i = 0; i < bucket.count;) {
+                const auto& sl = bucket.slots[i];
+                if ((sl.seg_id == wrapped_seg_id && sl.generation < new_gen) ||
+                    sl.expires_at_wall_s <= now_wall_s) {
+                    bucket.slots[i] = bucket.slots[bucket.count - 1];
+                    --bucket.count;
+                    ++removed;
+                } else {
+                    ++i;
+                }
+            }
+            if (removed > 0) {
+                total_index_entries_.fetch_sub(removed, std::memory_order_relaxed);
+            }
+            if (bucket.count == 0) {
+                it = shard.map.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 bool L2DiskCache::advance_writer_segment() {
     // Advise kernel not to keep sealed segment in page cache (avoids double-caching L1/L2).
     auto& prev_seg = *segments_[active_seg_idx_];
@@ -549,15 +593,17 @@ bool L2DiskCache::advance_writer_segment() {
     ++active_generation_;
 
     auto& seg = *segments_[active_seg_idx_];
-    // 1. Advance generation with release so NO new readers enter with old generation.
-    seg.generation.store(active_generation_, std::memory_order_release);
+    // SEC-10: seq_cst Dekker ordering guarantees readers & writer cannot miss each other's updates.
+    seg.generation.store(active_generation_, std::memory_order_seq_cst);
 
-    // 2. Race-free wait for any in-flight readers on this segment to finish via C++23 atomic::wait.
-    uint32_t r = seg.active_readers.load(std::memory_order_acquire);
+    uint32_t r = seg.active_readers.load(std::memory_order_seq_cst);
     while (r != 0u) {
-        seg.active_readers.wait(r, std::memory_order_acquire);
-        r = seg.active_readers.load(std::memory_order_acquire);
+        seg.active_readers.wait(r, std::memory_order_seq_cst);
+        r = seg.active_readers.load(std::memory_order_seq_cst);
     }
+
+    // Prune dead index entries pointing at the wrapped segment (and expired slots).
+    prune_index_on_wrap(active_seg_idx_, active_generation_, clock_.now_wall_epoch_s());
 
     // 3. Write new SegmentHeader at offset 0 and invalidate next record slot magic.
     SegmentHeader hdr{};
@@ -575,6 +621,16 @@ bool L2DiskCache::advance_writer_segment() {
 }
 
 void L2DiskCache::process_write(const WriteJob& job) {
+    // SEC-09: refuse to write an evicted entry if the key was invalidated while queued.
+    if (inval_epochs_ && job.expected_epoch.has_value()) {
+        const uint64_t cur_ep =
+            (*inval_epochs_)[job.key.hash & (kNumEpochSlots - 1)].epoch.load(
+                std::memory_order_acquire);
+        if (cur_ep != *job.expected_epoch) {
+            return;
+        }
+    }
+
     const auto& resp = *job.resp;
     const std::vector<std::byte> meta = serialize_meta(resp);
 
@@ -609,35 +665,49 @@ void L2DiskCache::process_write(const WriteJob& job) {
     rec.static_hdr_len = sh_len;
     rec.body_len = body_len;
 
-    // Assemble contiguous padded record buffer for a single sequential pwrite.
-    std::vector<std::byte> buf(total_len, std::byte{0});
+    // PERF-10: reuse writer_scratch_ instead of allocating & zero-filling a fresh vector every write.
+    writer_scratch_.resize(total_len);
     size_t pos = sizeof(RecordHeader);
-    std::memcpy(buf.data() + pos, job.key.raw.data(), key_len);
+    std::memcpy(writer_scratch_.data() + pos, job.key.raw.data(), key_len);
     pos += key_len;
     if (meta_len > 0) {
-        std::memcpy(buf.data() + pos, meta.data(), meta_len);
+        std::memcpy(writer_scratch_.data() + pos, meta.data(), meta_len);
         pos += meta_len;
     }
     if (sh_len + body_len > 0) {
-        std::memcpy(buf.data() + pos, resp.storage.get(), sh_len + body_len);
+        std::memcpy(writer_scratch_.data() + pos, resp.storage.get(), sh_len + body_len);
         pos += sh_len + body_len;
+    }
+    if (pos < total_len) {
+        std::memset(writer_scratch_.data() + pos, 0, total_len - pos);
     }
 
     rec.payload_crc32c =
-        crc32c(std::span<const std::byte>{buf.data() + sizeof(RecordHeader),
+        crc32c(std::span<const std::byte>{writer_scratch_.data() + sizeof(RecordHeader),
                                           pos - sizeof(RecordHeader)});
     rec.header_crc32c =
         crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&rec),
                                           sizeof(RecordHeader) - sizeof(uint32_t)});
-    std::memcpy(buf.data(), &rec, sizeof(RecordHeader));
+    std::memcpy(writer_scratch_.data(), &rec, sizeof(RecordHeader));
 
     auto& seg = *segments_[active_seg_idx_];
-    if (!pwrite_all(seg.fd.get(), buf.data(), buf.size(), static_cast<off_t>(write_offset_))) {
+    if (!pwrite_all(seg.fd.get(), writer_scratch_.data(), total_len,
+                    static_cast<off_t>(write_offset_))) {
         return;
     }
 
     const uint32_t written_off = write_offset_;
     write_offset_ += total_len;
+
+    // Re-check epoch right before indexing so concurrent invalidations never get resurrected.
+    if (inval_epochs_ && job.expected_epoch.has_value()) {
+        const uint64_t cur_ep =
+            (*inval_epochs_)[job.key.hash & (kNumEpochSlots - 1)].epoch.load(
+                std::memory_order_acquire);
+        if (cur_ep != *job.expected_epoch) {
+            return;
+        }
+    }
 
     upsert_index(job.key.hash, L2Slot{
                                    .vary_sig_hash = resp.vary.vary_sig_hash,
@@ -660,18 +730,18 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
         }
         auto& seg = *segments_[slot.seg_id];
 
-        // Enter race-free reader guard
-        seg.active_readers.fetch_add(1, std::memory_order_acq_rel);
+        // SEC-10: seq_cst Dekker ordering prevents concurrent segment wrap tearing.
+        seg.active_readers.fetch_add(1, std::memory_order_seq_cst);
         struct ReaderGuard {
             SegmentState& s;
             ~ReaderGuard() {
-                if (s.active_readers.fetch_sub(1, std::memory_order_release) == 1u) {
+                if (s.active_readers.fetch_sub(1, std::memory_order_seq_cst) == 1u) {
                     s.active_readers.notify_one();
                 }
             }
         } guard{seg};
 
-        if (seg.generation.load(std::memory_order_acquire) != slot.generation) {
+        if (seg.generation.load(std::memory_order_seq_cst) != slot.generation) {
             continue; // Segment wrapped since index lookup
         }
 
@@ -734,6 +804,7 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
         resp->corrected_initial_age_s = std::clamp<int64_t>(
             rec.corrected_initial_age_s + elapsed_s, 0, http::kMaxDeltaSeconds);
         resp->response_mono_ns = now_mono_ns;
+        resp->update_fresh_until();
 
         if (!resp->is_fresh(now_mono_ns)) {
             continue;

@@ -1,11 +1,15 @@
 #include "config/toml_parser.hpp"
 
 #include "util/string_util.hpp"
+#include "util/unique_fd.hpp"
 
 #include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
 #include <limits>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace httpccache::config {
 
@@ -218,9 +222,14 @@ private:
         return std::string(src_.substr(start, pos_ - start));
     }
 
+    static constexpr uint32_t kMaxNestingDepth = 32;
+
     Result<std::vector<std::string>> parse_dotted_key() {
         std::vector<std::string> parts;
         while (true) {
+            if (parts.size() >= kMaxNestingDepth) {
+                return fail("dotted key nesting exceeds maximum depth (32)");
+            }
             auto part = parse_key_part();
             if (!part) return std::unexpected(part.error());
             parts.push_back(std::move(*part));
@@ -474,6 +483,10 @@ private:
     }
 
     Result<TomlValue> parse_array() {
+        if (array_depth_ >= kMaxNestingDepth) {
+            return fail("array nesting exceeds maximum depth (32)");
+        }
+        ++array_depth_;
         const uint32_t vline = line_;
         const uint32_t vcol = col_;
         advance(); // consume '['
@@ -482,6 +495,7 @@ private:
         while (true) {
             skip_ws_and_comments();
             if (eof()) {
+                --array_depth_;
                 return fail_at(vline, vcol, "unterminated array");
             }
             if (peek() == ']') {
@@ -490,14 +504,19 @@ private:
             }
 
             auto elem = parse_value();
-            if (!elem) return std::unexpected(elem.error());
+            if (!elem) {
+                --array_depth_;
+                return std::unexpected(elem.error());
+            }
             if (!elems.empty() && elem->data.index() != elems.front().data.index()) {
+                --array_depth_;
                 return fail_at(elem->line, elem->col, "mixed element types in array");
             }
             elems.push_back(std::move(*elem));
 
             skip_ws_and_comments();
             if (eof()) {
+                --array_depth_;
                 return fail_at(vline, vcol, "unterminated array");
             }
             if (peek() == ',') {
@@ -508,9 +527,11 @@ private:
                 advance();
                 break;
             }
+            --array_depth_;
             return fail("expected ',' or ']' in array");
         }
 
+        --array_depth_;
         return TomlValue{.data = std::move(elems), .line = vline, .col = vcol};
     }
 
@@ -518,6 +539,7 @@ private:
     size_t pos_{0};
     uint32_t line_{1};
     uint32_t col_{1};
+    uint32_t array_depth_{0};
 };
 
 } // namespace
@@ -529,34 +551,48 @@ Result<TomlTable> parse_toml(std::string_view input) {
 
 Result<TomlTable> parse_toml_file(std::string_view path) {
     const std::string path_str(path);
-    std::FILE* fp = std::fopen(path_str.c_str(), "rb");
-    if (!fp) {
+    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
         return std::unexpected(Error::from_errno(errno, std::format("open config '{}'", path_str)));
     }
 
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        return std::unexpected(Error::from_errno(errno, std::format("fstat config '{}'", path_str)));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError, std::format("config '{}' must be a regular file", path_str)));
+    }
+
+    constexpr size_t kMaxConfigBytes = 4 * 1024 * 1024;
+    if (st.st_size > 0 && static_cast<uint64_t>(st.st_size) > kMaxConfigBytes) {
+        return std::unexpected(
+            Error::make(ErrorCode::LimitExceeded, "config file exceeds 4 MiB limit"));
+    }
+
     std::string contents;
+    if (st.st_size > 0) {
+        contents.reserve(static_cast<size_t>(st.st_size));
+    }
     char buf[4096];
     while (true) {
-        const size_t n = std::fread(buf, 1, sizeof(buf), fp);
+        const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
         if (n > 0) {
-            contents.append(buf, n);
-            if (contents.size() > 4 * 1024 * 1024) {
-                (void)std::fclose(fp);
+            contents.append(buf, static_cast<size_t>(n));
+            if (contents.size() > kMaxConfigBytes) {
                 return std::unexpected(
                     Error::make(ErrorCode::LimitExceeded, "config file exceeds 4 MiB limit"));
             }
-        }
-        if (n < sizeof(buf)) {
-            if (std::ferror(fp) != 0) {
-                const int err = errno;
-                (void)std::fclose(fp);
-                return std::unexpected(
-                    Error::from_errno(err, std::format("read config '{}'", path_str)));
-            }
+        } else if (n == 0) {
             break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return std::unexpected(
+                Error::from_errno(errno, std::format("read config '{}'", path_str)));
         }
     }
-    (void)std::fclose(fp);
     return parse_toml(contents);
 }
 

@@ -17,7 +17,11 @@ namespace httpccache::http {
 // Untrusted forwarding/poisoning headers stripped by default before sending upstream.
 [[nodiscard]] bool is_untrusted_proxy_header(std::string_view name) noexcept;
 
-// Extract all header field names nominated by Connection header(s) (ASCII lowercased).
+// Headers that Connection-nominated hop-by-hop stripping must NEVER remove (anti-poisoning).
+[[nodiscard]] bool is_protected_end_to_end_header(std::string_view name) noexcept;
+
+// Extract all header field names nominated by Connection header(s) (ASCII lowercased),
+// excluding protected end-to-end/security headers.
 [[nodiscard]] std::vector<std::string> collect_connection_nominated(const ParsedHead& head,
                                                                     std::string_view base);
 
@@ -53,10 +57,12 @@ struct UpstreamRequestOptions {
 [[nodiscard]] std::string serialize_static_response_headers(const ParsedHead& resp,
                                                             std::string_view resp_base,
                                                             uint64_t final_body_len,
-                                                            bool strip_set_cookie);
+                                                            bool strip_set_cookie,
+                                                            uint16_t status_code = 200);
 
 [[nodiscard]] std::string serialize_static_response_headers(
-    std::span<const OwnedHeader> headers, uint64_t final_body_len, bool strip_set_cookie);
+    std::span<const OwnedHeader> headers, uint64_t final_body_len, bool strip_set_cookie,
+    uint16_t status_code = 200);
 
 // Dynamic response prefix for iov[0] in our 2-iovec writev hit path:
 // "HTTP/1.1 <status> <reason>\r\n[Age: ...][Via: ...][Cache-Status: ...]Connection: ...\r\n"
@@ -70,6 +76,8 @@ struct DynamicPrefixOptions {
     uint8_t client_minor_version{1};
 };
 
+// Zero-allocation formatter appending into caller's reusable buffer (clears `out` first).
+void format_dynamic_response_prefix_into(std::string& out, const DynamicPrefixOptions& opts);
 [[nodiscard]] std::string format_dynamic_response_prefix(const DynamicPrefixOptions& opts);
 
 // Format a complete local HTTP/1.1 response (e.g., 400, 405, 412, 414, 431, 502, 504, 508).

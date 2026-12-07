@@ -92,7 +92,8 @@ enum class ClientConditionalAction : uint8_t {
     int64_t current_age_s,
     std::string_view via_value,
     std::string_view cache_status_value,
-    bool keep_alive);
+    bool keep_alive,
+    uint8_t client_minor_version = 1);
 
 struct Merge304Result {
     bool etag_mismatch{false};

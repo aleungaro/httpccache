@@ -139,15 +139,9 @@ inline constexpr auto kCrc32cTable = make_crc32c_table();
 } // namespace detail
 
 // Incremental CRC32C (Castagnoli, RFC 3720). Pass 0 as initial crc.
-[[nodiscard]] inline uint32_t crc32c_update(uint32_t crc,
-                                            std::span<const std::byte> data) noexcept {
-    uint32_t state = ~crc;
-    for (const std::byte b : data) {
-        const uint8_t idx = static_cast<uint8_t>((state ^ std::to_integer<uint8_t>(b)) & 0xFFu);
-        state = detail::kCrc32cTable[idx] ^ (state >> 8);
-    }
-    return ~state;
-}
+// Uses hardware SSE4.2 CRC32 instructions on x86_64 when available, else consteval LUT.
+[[nodiscard]] uint32_t crc32c_update(uint32_t crc,
+                                     std::span<const std::byte> data) noexcept;
 
 [[nodiscard]] inline uint32_t crc32c(std::span<const std::byte> data) noexcept {
     return crc32c_update(0u, data);

@@ -113,3 +113,34 @@ TEST(Singleflight, TwelveThreadStressNoDeadlocksOrRaces) {
     EXPECT_GT(leaders.load(), 0ULL);
     EXPECT_GT(waiters.load() + wakes.load(), 0ULL);
 }
+
+TEST(Singleflight, PromotedWaiterConcurrentCancelReAbortsCleanly) {
+    std::vector<CoalesceNotification> notifs;
+    CoalesceTable tbl(16, [&](uint16_t, CoalesceNotification n) {
+        notifs.push_back(std::move(n));
+    });
+
+    const auto leader = tbl.join_or_lead("k-promo", 0, 1);
+    const auto w1 = tbl.join_or_lead("k-promo", 1, 2);
+    const auto w2 = tbl.join_or_lead("k-promo", 2, 3);
+    EXPECT_EQ(leader.role, JoinResult::Role::Leader);
+    EXPECT_EQ(w1.role, JoinResult::Role::Waiter);
+    EXPECT_EQ(w2.role, JoinResult::Role::Waiter);
+
+    // Leader aborts -> w1 promoted (notification carries flight_key)
+    tbl.leader_abort("k-promo", leader.flight_id);
+    EXPECT_EQ(notifs.size(), 1u);
+    EXPECT_EQ(notifs[0].conn_id, 2u);
+    EXPECT_EQ(notifs[0].outcome, CoalesceOutcome::PromotedToLeader);
+    EXPECT_EQ(notifs[0].flight_key, "k-promo");
+
+    // SEC-04: w1 cancels concurrently before receiving PromotedToLeader -> must promote w2!
+    tbl.cancel_waiter("k-promo", w1.flight_id, w1.waiter_id);
+    EXPECT_EQ(notifs.size(), 2u);
+    EXPECT_EQ(notifs[1].conn_id, 3u);
+    EXPECT_EQ(notifs[1].outcome, CoalesceOutcome::PromotedToLeader);
+
+    // w2 also cancels -> flight must be erased cleanly (no permanent 504 blackhole!)
+    tbl.cancel_waiter("k-promo", w2.flight_id, w2.waiter_id);
+    EXPECT_EQ(tbl.active_flight_count(), 0u);
+}

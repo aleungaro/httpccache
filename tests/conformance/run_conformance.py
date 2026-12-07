@@ -554,6 +554,67 @@ def run_suite(binary_path):
         _, _, b2, _ = raw_request(proxy_port, b"GET /reloaded HTTP/1.1\r\nHost: a.com\r\n\r\n")
         assert b2 == b"orig2", f"got {b2}"
 
+    def t40_sec01_no_smuggle_unconsumed_body():
+        # SEC-01: Request with unconsumed body that fails local 413 MUST close connection
+        # (never parse leftover body bytes as request #2!).
+        smuggled = b"GET /t40-smuggled HTTP/1.1\r\nHost: a.com\r\n\r\n"
+        req = (b"POST /t40 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 99999999\r\n"
+               b"Connection: keep-alive\r\n\r\n") + smuggled
+        st, hdrs, _, closed = raw_request(proxy_port, req)
+        assert st == 413, f"expected 413 got {st}"
+        assert "close" in hdr(hdrs, "connection").lower() and closed, f"must close: {hdrs}"
+        assert len(state.get_log("/t40-smuggled")) == 0, "smuggled request reached origin!"
+
+    def t41_sec06_connection_vary_poison():
+        # SEC-06: Client sending Connection: Accept-Encoding MUST NOT strip Accept-Encoding
+        # and poison the Vary: Accept-Encoding cache entry.
+        state.set_route("/t41", {
+            "headers": [("Cache-Control", "max-age=60")],
+            "vary_ae": True,
+        })
+        st1, _, b1, _ = raw_request(
+            proxy_port,
+            b"GET /t41 HTTP/1.1\r\nHost: a.com\r\nAccept-Encoding: br\r\nConnection: Accept-Encoding\r\n\r\n")
+        assert st1 == 200 and b1 == b"br-encoded", f"Accept-Encoding was stripped! got {b1}"
+        st2, _, b2, _ = raw_request(
+            proxy_port,
+            b"GET /t41 HTTP/1.1\r\nHost: a.com\r\nAccept-Encoding: br\r\n\r\n")
+        assert st2 == 200 and b2 == b"br-encoded", f"poisoned variant: {b2}"
+
+    def t42_sec07_absolute_scheme_spoof():
+        # SEC-07: Untrusted client sending https:// absolute-form on plaintext HTTP listener -> 400
+        st, _, _, _ = raw_request(
+            proxy_port,
+            b"GET https://a.com/t42 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st == 400, f"expected 400 for scheme spoof, got {st}"
+
+    def t43_sec08_encoded_traversal_and_slash_canon():
+        # SEC-08: Encoded dot-segments rejected; consecutive slashes canonicalized identically
+        for bad in [b"/%2e%2e/secret", b"/static/..;/secret", b"/a%2fb", b"/a%5cb"]:
+            st, _, _, _ = raw_request(proxy_port, b"GET " + bad + b" HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st == 400, f"expected 400 for {bad}, got {st}"
+        state.set_route("/t43/item", {"headers": [("Cache-Control", "max-age=60")], "body": "canon"})
+        st1, _, b1, _ = raw_request(proxy_port, b"GET //t43//item HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200 and b1 == b"canon"
+        st2, h2, b2, _ = raw_request(proxy_port, b"GET /t43/item HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 200 and b2 == b"canon"
+        assert "hit" in hdr(h2, "cache-status"), f"canonical path did not share cache key: {h2}"
+
+    def t44_sec02_oversized_chunked_passthrough():
+        # SEC-02 & SEC-20: Chunked cacheable response > max_object_bytes (256 KiB > 128 KiB client_write_buf_)
+        # switches cleanly to passthrough with ZERO truncated bytes and intact Via header!
+        big = b"B" * (400 * 1024)
+        state.set_route("/t44-big", {
+            "headers": [("Cache-Control", "max-age=60")],
+            "chunked": True,
+            "chunk_size": 32768,
+            "body": big,
+        })
+        st, hdrs, body, _ = raw_request(proxy_port, b"GET /t44-big HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st == 200, f"got {st}"
+        assert len(body) == len(big), f"truncated! got {len(body)} != {len(big)}"
+        assert "httpccache" in hdr(hdrs, "via"), f"missing Via: {hdrs}"
+
     cases = [
         ("T01", "Host normalization & default :80 strip", t01),
         ("T02", "Absolute-form authority mismatch -> 400", t02),
@@ -592,6 +653,11 @@ def run_suite(binary_path):
         ("T35", "Via self-loop -> 508 Loop Detected", t35),
         ("T36", "Smuggling matrix (CL+TE, Host :, bare LF, /../)", t36),
         ("T38", "SIGHUP live reload & invalid config resilience", t38_sighup),
+        ("T40", "SEC-01: Early upstream response closes unconsumed-body conn", t40_sec01_no_smuggle_unconsumed_body),
+        ("T41", "SEC-06: Connection header cannot strip Vary: Accept-Encoding", t41_sec06_connection_vary_poison),
+        ("T42", "SEC-07: Untrusted absolute-form https:// spoof -> 400", t42_sec07_absolute_scheme_spoof),
+        ("T43", "SEC-08: Encoded dot-segments -> 400 & // canonicalization", t43_sec08_encoded_traversal_and_slash_canon),
+        ("T44", "SEC-02: Oversized 1.2MiB chunked passthrough zero truncation", t44_sec02_oversized_chunked_passthrough),
     ]
 
     for cid, name, fn in cases:

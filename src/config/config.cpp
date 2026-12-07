@@ -514,11 +514,15 @@ VoidResult validate_config(const Config& cfg) {
         if (cfg.cache.l2.dir.empty()) {
             return err("cache.l2.dir cannot be empty when L2 is enabled");
         }
-        if (cfg.cache.l2.segment_size < 64 * 1024ULL) {
-            return err("cache.l2.segment_size must be >= 64KiB");
+        if (cfg.cache.l2.segment_size < 64 * 1024ULL ||
+            cfg.cache.l2.segment_size > 1024ULL * 1024ULL * 1024ULL) {
+            return err("cache.l2.segment_size must be in [64KiB, 1GiB]");
         }
-        if (cfg.cache.l2.max_bytes < cfg.cache.l2.segment_size * 2ULL) {
+        if (cfg.cache.l2.max_bytes / 2ULL < cfg.cache.l2.segment_size) {
             return err("cache.l2.max_bytes must be at least 2 * cache.l2.segment_size");
+        }
+        if (cfg.cache.l2.max_bytes / cfg.cache.l2.segment_size > 4096ULL) {
+            return err("cache.l2 segment count (max_bytes / segment_size) must be <= 4096");
         }
         if (cfg.cache.l2.reader_threads == 0) {
             return err("cache.l2.reader_threads must be >= 1");
@@ -555,6 +559,14 @@ VoidResult validate_config(const Config& cfg) {
         }
         if (u.health_check_path.empty() || u.health_check_path.front() != '/') {
             return err(std::format("upstream '{}' health_check_path must start with '/'", u.name));
+        }
+        for (char c : u.health_check_path) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (uc <= 0x20 || uc == 0x7F) {
+                return err(std::format(
+                    "upstream '{}' health_check_path contains forbidden control/whitespace byte",
+                    u.name));
+            }
         }
         if (u.health_check_interval.count() < 100 || u.health_check_timeout.count() < 10) {
             return err(std::format("upstream '{}' health check interval/timeout too small", u.name));

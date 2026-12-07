@@ -75,6 +75,8 @@ L1S3FifoCache::L1S3FifoCache(L1Options opts, InvalEpochTable& inval_epochs)
     opts_.shards = n;
     opts_.max_variants_per_key =
         std::clamp<uint32_t>(opts_.max_variants_per_key, 1, kHardMaxVariantsPerKey);
+    live_max_variants_.store(opts_.max_variants_per_key, std::memory_order_relaxed);
+    live_max_object_bytes_.store(opts_.max_object_bytes, std::memory_order_relaxed);
     shard_mask_ = static_cast<uint64_t>(n - 1);
 
     const size_t per_shard_budget = static_cast<size_t>(opts_.max_bytes / n);
@@ -101,7 +103,8 @@ L1S3FifoCache::~L1S3FifoCache() {
 }
 
 void L1S3FifoCache::unlink_from_bucket(Shard& shard, CacheEntry* entry) noexcept {
-    const auto it = shard.primary_index.find(entry->primary_key);
+    const auto it =
+        shard.primary_index.find(PrehashedKeyView{entry->primary_key, entry->primary_hash});
     if (it == shard.primary_index.end()) {
         return;
     }
@@ -129,13 +132,12 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
 
     {
         std::scoped_lock lk(shard.mu_);
-        const auto it = shard.primary_index.find(std::string_view(key.raw));
+        const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
         if (it == shard.primary_index.end()) {
             return out;
         }
 
         auto& bucket = it->second;
-        out.known_vary_names = bucket.known_vary_names;
         out.observed_epoch =
             inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.load(std::memory_order_acquire);
 
@@ -168,10 +170,12 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
                 }
                 out.status = L1LookupResult::Status::Hit;
                 out.response = e->response;
-                const size_t wire_len = e->response->static_hdr_len + e->response->body_len;
+                // PERF-01: compare body_len against l0_max_object_bytes (with 8 KiB static header headroom)
+                // so 64 KiB payloads promote cleanly into lock-free L0!
                 out.eligible_for_l0 = !e->response->requires_revalidation &&
                                       e->response->is_fresh(now_mono_ns) &&
-                                      wire_len <= opts_.l0_max_object_bytes &&
+                                      e->response->body_len <= opts_.l0_max_object_bytes &&
+                                      e->response->static_hdr_len <= 8192 &&
                                       (e->freq >= 2 || e->queue == QueueTag::Main);
                 break;
             }
@@ -179,6 +183,9 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
 
         if (bucket.count == 0) {
             shard.primary_index.erase(it);
+        } else if (out.status == L1LookupResult::Status::Miss && !bucket.known_vary_names.empty()) {
+            // PERF-08: only clone known_vary_names on Miss (unused on Hits).
+            out.known_vary_names = bucket.known_vary_names;
         }
     }
 
@@ -194,11 +201,12 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
                         L1EvictionCounters* evict_out) {
     if (!resp) return false;
 
-    const size_t charge = sizeof(CacheEntry) + key.raw.capacity() + resp->total_charge_bytes();
-    auto& shard = *shards_[shard_index(key.hash)];
-    if (charge > shard.budget_bytes) {
+    if (resp->body_len > live_max_object_bytes_.load(std::memory_order_relaxed)) {
         return false;
     }
+
+    const size_t charge = sizeof(CacheEntry) + key.raw.capacity() + resp->total_charge_bytes();
+    auto& shard = *shards_[shard_index(key.hash)];
 
     auto node = std::make_unique<CacheEntry>();
     node->primary_key = key.raw;
@@ -214,6 +222,10 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
 
     {
         std::scoped_lock lk(shard.mu_);
+        // SEC-21: check shard.budget_bytes strictly under shard.mu_ (raced with SIGHUP set_max_bytes).
+        if (charge > shard.budget_bytes) {
+            return false;
+        }
         auto& epoch_slot = inval_epochs_[key.hash & (kNumEpochSlots - 1)];
 
         // Epoch guard: refuse stale write-back if an invalidation happened after fetch started.
@@ -222,7 +234,14 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
             return false;
         }
 
-        auto& bucket = shard.primary_index[node->primary_key];
+        auto it = shard.primary_index.find(PrehashedKeyView{node->primary_key, node->primary_hash});
+        if (it == shard.primary_index.end()) {
+            it = shard.primary_index
+                     .emplace(PrehashedKey{.raw = node->primary_key, .hash = node->primary_hash},
+                              PrimaryBucket{})
+                     .first;
+        }
+        auto& bucket = it->second;
         bucket.known_vary_names = node->vary.header_names;
 
         bool replaced_existing = false;
@@ -246,7 +265,8 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
         }
 
         // Enforce per-key variant cap (evict lowest-freq / Small-first variant within bucket).
-        while (bucket.count >= opts_.max_variants_per_key) {
+        const uint32_t max_vars = live_max_variants_.load(std::memory_order_relaxed);
+        while (bucket.count >= max_vars) {
             uint8_t victim_idx = 0;
             for (uint8_t i = 1; i < bucket.count; ++i) {
                 const CacheEntry* cur = bucket.variants[i];
@@ -305,7 +325,6 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
 
     auto& shard = *shards_[shard_index(key.hash)];
     const size_t charge = sizeof(CacheEntry) + key.raw.capacity();
-    if (charge > shard.budget_bytes) return;
 
     auto node = std::make_unique<CacheEntry>();
     node->primary_key = key.raw;
@@ -319,7 +338,15 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
 
     {
         std::scoped_lock lk(shard.mu_);
-        auto& bucket = shard.primary_index[node->primary_key];
+        if (charge > shard.budget_bytes) return;
+        auto it = shard.primary_index.find(PrehashedKeyView{node->primary_key, node->primary_hash});
+        if (it == shard.primary_index.end()) {
+            it = shard.primary_index
+                     .emplace(PrehashedKey{.raw = node->primary_key, .hash = node->primary_hash},
+                              PrimaryBucket{})
+                     .first;
+        }
+        auto& bucket = it->second;
         // Do not overwrite live cached Response variants with a HitForMiss marker.
         for (uint8_t i = 0; i < bucket.count; ++i) {
             if (bucket.variants[i]->kind == EntryKind::Response) {
@@ -330,7 +357,7 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
                 return;
             }
         }
-        if (bucket.count >= opts_.max_variants_per_key) {
+        if (bucket.count >= live_max_variants_.load(std::memory_order_relaxed)) {
             return;
         }
         CacheEntry* raw = node.release();
@@ -349,7 +376,7 @@ void L1S3FifoCache::invalidate(const PrimaryKey& key) {
 
     {
         std::scoped_lock lk(shard.mu_);
-        if (const auto it = shard.primary_index.find(std::string_view(key.raw));
+        if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
             for (uint8_t i = 0; i < bucket.count; ++i) {
@@ -378,7 +405,7 @@ void L1S3FifoCache::invalidate_variant(const PrimaryKey& key, const VaryRule& va
 
     {
         std::scoped_lock lk(shard.mu_);
-        if (const auto it = shard.primary_index.find(std::string_view(key.raw));
+        if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
             for (uint8_t i = 0; i < bucket.count; ++i) {
@@ -422,6 +449,14 @@ void L1S3FifoCache::set_max_bytes(uint64_t new_max_bytes,
             evict_until_within_budget(*shard, now_mono_ns, deferred_drops, demote_out, nullptr);
         }
     }
+}
+
+void L1S3FifoCache::update_live_limits(uint32_t max_variants_per_key,
+                                       uint64_t max_object_bytes) noexcept {
+    live_max_variants_.store(
+        std::clamp<uint32_t>(max_variants_per_key, 1, kHardMaxVariantsPerKey),
+        std::memory_order_relaxed);
+    live_max_object_bytes_.store(max_object_bytes, std::memory_order_relaxed);
 }
 
 void L1S3FifoCache::evict_until_within_budget(
@@ -485,6 +520,8 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
             demote_out->push_back(L1DemoteCandidate{
                 .key = PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash},
                 .response = e->response,
+                .observed_epoch = inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch.load(
+                    std::memory_order_acquire),
             });
         }
         deferred_drops.emplace_back(e);

@@ -3,16 +3,28 @@
 #include "util/string_util.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <array>
+#include <charconv>
+#include <cstring>
 
 namespace httpccache::http {
 
 namespace {
 
-bool is_valid_field_value_byte(char c) noexcept {
-    const auto u = static_cast<unsigned char>(c);
+consteval std::array<uint8_t, 256> make_field_value_table() noexcept {
+    std::array<uint8_t, 256> t{};
     // Allow HTAB (0x09), SP (0x20), VCHAR (0x21..0x7E), obs-text (0x80..0xFF).
-    // Reject NUL, CR, LF, and all other CTLs (0x00..0x08, 0x0A..0x1F, 0x7F).
-    return c == '\t' || (u >= 0x20 && u <= 0x7E) || u >= 0x80;
+    t[0x09] = 1;
+    for (size_t i = 0x20; i <= 0x7E; ++i) t[i] = 1;
+    for (size_t i = 0x80; i <= 0xFF; ++i) t[i] = 1;
+    return t;
+}
+
+inline constexpr auto kFieldValueTable = make_field_value_table();
+
+inline bool is_valid_field_value_byte(char c) noexcept {
+    return kFieldValueTable[static_cast<unsigned char>(c)] != 0;
 }
 
 bool is_valid_uri_char(char c) noexcept {
@@ -22,6 +34,8 @@ bool is_valid_uri_char(char c) noexcept {
 }
 
 bool has_dot_segment(std::string_view path) noexcept {
+    // Detect both raw and percent-encoded dot-segments, encoded slashes/backslashes/NUL,
+    // and matrix-parameter traversal segments (e.g. /%2e%2e/, /..;/, /%2f, /%5c, /%00).
     size_t pos = 0;
     while (pos < path.size()) {
         if (path[pos] == '/') {
@@ -31,9 +45,40 @@ bool has_dot_segment(std::string_view path) noexcept {
         const size_t next = path.find('/', pos);
         const std::string_view seg =
             (next == std::string_view::npos) ? path.substr(pos) : path.substr(pos, next - pos);
-        if (seg == "." || seg == "..") {
+
+        // Decode segment up to first ';' (matrix parameter) checking for '.', '/', '\', NUL.
+        size_t dot_count = 0;
+        bool all_dots = true;
+        bool in_matrix = false;
+        for (size_t i = 0; i < seg.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(seg[i]);
+            if (ch == '%' && i + 2 < seg.size()) {
+                const auto hi = hex_value(seg[i + 1]);
+                const auto lo = hex_value(seg[i + 2]);
+                if (hi && lo) {
+                    ch = static_cast<unsigned char>((*hi << 4) | *lo);
+                    i += 2;
+                    if (ch == 0x00 || ch == '/' || ch == '\\') {
+                        return true; // Encoded NUL/slash/backslash traversal hazard
+                    }
+                }
+            }
+            if (!in_matrix) {
+                if (ch == ';') {
+                    in_matrix = true;
+                    continue;
+                }
+                if (ch == '.') {
+                    ++dot_count;
+                } else {
+                    all_dots = false;
+                }
+            }
+        }
+        if (all_dots && (dot_count == 1 || dot_count == 2)) {
             return true;
         }
+
         if (next == std::string_view::npos) {
             break;
         }
@@ -79,8 +124,7 @@ void HttpParser::reset(Mode mode, bool request_was_head) {
     head_buf_.clear();
     scan_pos_ = 0;
     header_block_start_ = 0;
-    head_ = ParsedHead{};
-    head_.headers.reserve(16);
+    head_.reset_for_reuse();
     body_remaining_ = 0;
     chunk_line_buf_.clear();
     crlf_seen_ = 0;
@@ -104,17 +148,37 @@ bool HttpParser::validate_and_normalize_host(std::string_view raw,
     std::string_view port_part;
     bool has_port = false;
 
+    std::string canon_ipv6;
     if (raw.front() == '[') {
         const size_t close = raw.find(']');
         if (close == std::string_view::npos || close <= 1) {
             return false;
         }
-        host_part = raw.substr(0, close + 1);
-        for (size_t i = 1; i < close; ++i) {
-            if (!is_valid_ipv6_char(raw[i])) {
+        const std::string_view inner = raw.substr(1, close - 1);
+        if (inner.size() >= INET6_ADDRSTRLEN) {
+            return false;
+        }
+        for (char c : inner) {
+            if (!is_valid_ipv6_char(c)) {
                 return false;
             }
         }
+        char in_buf[INET6_ADDRSTRLEN]{};
+        std::memcpy(in_buf, inner.data(), inner.size());
+        in6_addr addr6{};
+        if (::inet_pton(AF_INET6, in_buf, &addr6) != 1) {
+            return false;
+        }
+        char out_buf[INET6_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET6, &addr6, out_buf, sizeof(out_buf)) == nullptr) {
+            return false;
+        }
+        canon_ipv6.reserve(std::strlen(out_buf) + 2);
+        canon_ipv6.push_back('[');
+        canon_ipv6.append(out_buf);
+        canon_ipv6.push_back(']');
+        host_part = canon_ipv6;
+
         if (close + 1 < raw.size()) {
             if (raw[close + 1] != ':') {
                 return false;
@@ -146,6 +210,10 @@ bool HttpParser::validate_and_normalize_host(std::string_view raw,
 
     uint16_t port = 0;
     if (has_port) {
+        // Reject leading-zero ports (e.g. :08080) to prevent route/cache authority splitting.
+        if (port_part.empty() || (port_part.size() > 1 && port_part[0] == '0')) {
+            return false;
+        }
         const auto parsed_port = parse_uint64_strict(port_part);
         if (!parsed_port || *parsed_port == 0 || *parsed_port > 65535ULL) {
             return false;
@@ -153,12 +221,20 @@ bool HttpParser::validate_and_normalize_host(std::string_view raw,
         port = static_cast<uint16_t>(*parsed_port);
     }
 
-    normalized_out = ascii_to_lower(host_part);
+    normalized_out.clear();
+    normalized_out.reserve(host_part.size() + (has_port ? 6 : 0));
+    for (char c : host_part) {
+        normalized_out.push_back(ascii_lower(c));
+    }
     const bool is_default_port =
         (has_port && ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)));
     if (has_port && !is_default_port) {
         normalized_out.push_back(':');
-        normalized_out.append(port_part);
+        char pbuf[8];
+        auto [ptr, ec] = std::to_chars(pbuf, pbuf + sizeof(pbuf), port);
+        if (ec == std::errc{}) {
+            normalized_out.append(pbuf, ptr);
+        }
     }
     return true;
 }
@@ -173,57 +249,92 @@ HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
 
     const size_t max_total = limits_.max_request_line_bytes + limits_.max_header_bytes;
     size_t consumed = 0;
+    const char* base_ptr = reinterpret_cast<const char*>(in.data());
 
     while (consumed < in.size()) {
-        const char ch = static_cast<char>(in[consumed]);
-        if (head_buf_.size() >= max_total) {
+        const size_t avail = in.size() - consumed;
+        const size_t budget = (head_buf_.size() < max_total) ? (max_total - head_buf_.size()) : 0;
+        if (budget == 0) {
             return fail(mode_error(state_ == State::StartLine
                                        ? ParseError::UriTooLong
                                        : ParseError::HeaderFieldsTooLarge),
                         "header section exceeds limit");
         }
-        head_buf_.push_back(ch);
-        ++consumed;
 
-        // Enforce strict CRLF: reject bare LF immediately.
-        if (ch == '\n') {
-            if (head_buf_.size() < 2 || head_buf_[head_buf_.size() - 2] != '\r') {
+        const size_t scan_len = std::min(avail, budget);
+        const char* cur = base_ptr + consumed;
+        const void* lf_ptr = std::memchr(cur, '\n', scan_len);
+
+        if (!lf_ptr) {
+            // No LF in this chunk. Verify no bare CR (except possibly trailing CR awaiting LF).
+            if (!head_buf_.empty() && head_buf_.back() == '\r') {
+                return fail(mode_error(), "bare CR without LF");
+            }
+            const void* cr_ptr = std::memchr(cur, '\r', scan_len);
+            if (cr_ptr != nullptr &&
+                static_cast<size_t>(static_cast<const char*>(cr_ptr) - cur) + 1 < scan_len) {
+                return fail(mode_error(), "bare CR without LF");
+            }
+            head_buf_.append(cur, scan_len);
+            consumed += scan_len;
+            continue;
+        }
+
+        const size_t seg_len = static_cast<size_t>(static_cast<const char*>(lf_ptr) - cur) + 1;
+        // Check boundary CR from previous partial chunk.
+        if (!head_buf_.empty() && head_buf_.back() == '\r') {
+            if (seg_len != 1) {
+                return fail(mode_error(), "bare CR without LF");
+            }
+        }
+        // Validate strict CRLF and no embedded bare CR before the terminating '\r\n'.
+        const size_t pre_lf = seg_len - 1;
+        if (pre_lf == 0) {
+            if (head_buf_.empty() || head_buf_.back() != '\r') {
                 return fail(mode_error(), "bare LF without CR");
             }
-            const size_t line_end = head_buf_.size() - 2;
-            const size_t line_start = scan_pos_;
-            scan_pos_ = head_buf_.size();
-
-            if (state_ == State::StartLine) {
-                if (line_end - line_start > limits_.max_request_line_bytes) {
-                    return fail(mode_error(ParseError::UriTooLong), "start line exceeds limit");
-                }
-                auto r = parse_start_line(line_start, line_end);
-                if (r.status == StepStatus::Error) {
-                    r.consumed = consumed;
-                    return r;
-                }
-                header_block_start_ = scan_pos_;
-                state_ = State::Headers;
-            } else {
-                if (scan_pos_ - header_block_start_ > limits_.max_header_bytes) {
-                    return fail(mode_error(ParseError::HeaderFieldsTooLarge),
-                                "total headers exceed limit");
-                }
-                if (line_end == line_start) {
-                    auto r = finalize_headers();
-                    r.consumed = consumed;
-                    return r;
-                }
-                auto r = parse_header_line(line_start, line_end);
-                if (r.status == StepStatus::Error) {
-                    r.consumed = consumed;
-                    return r;
-                }
+        } else {
+            if (cur[pre_lf - 1] != '\r') {
+                return fail(mode_error(), "bare LF without CR");
             }
-        } else if (head_buf_.size() >= 2 && head_buf_[head_buf_.size() - 2] == '\r') {
-            // Bare CR followed by non-LF is a smuggling hazard.
-            return fail(mode_error(), "bare CR without LF");
+            if (pre_lf > 1 && std::memchr(cur, '\r', pre_lf - 1) != nullptr) {
+                return fail(mode_error(), "bare CR without LF");
+            }
+        }
+
+        head_buf_.append(cur, seg_len);
+        consumed += seg_len;
+
+        const size_t line_end = head_buf_.size() - 2;
+        const size_t line_start = scan_pos_;
+        scan_pos_ = head_buf_.size();
+
+        if (state_ == State::StartLine) {
+            if (line_end - line_start > limits_.max_request_line_bytes) {
+                return fail(mode_error(ParseError::UriTooLong), "start line exceeds limit");
+            }
+            auto r = parse_start_line(line_start, line_end);
+            if (r.status == StepStatus::Error) {
+                r.consumed = consumed;
+                return r;
+            }
+            header_block_start_ = scan_pos_;
+            state_ = State::Headers;
+        } else {
+            if (scan_pos_ - header_block_start_ > limits_.max_header_bytes) {
+                return fail(mode_error(ParseError::HeaderFieldsTooLarge),
+                            "total headers exceed limit");
+            }
+            if (line_end == line_start) {
+                auto r = finalize_headers();
+                r.consumed = consumed;
+                return r;
+            }
+            auto r = parse_header_line(line_start, line_end);
+            if (r.status == StepStatus::Error) {
+                r.consumed = consumed;
+                return r;
+            }
         }
     }
 
@@ -492,7 +603,7 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
 
     const std::string_view val_sv = val_sl.view(head_buf_);
 
-    // Incremental semantic extraction for critical framing/routing headers.
+    // Incremental semantic extraction and header-presence bitmasking (eliminates hot-path scans).
     if (ascii_iequals(name_sv, "Content-Length")) {
         if (head_.has_content_length) {
             return fail(mode_error(), "duplicate Content-Length header");
@@ -504,6 +615,9 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
         head_.has_content_length = true;
         head_.content_length = *parsed_cl;
     } else if (ascii_iequals(name_sv, "Transfer-Encoding")) {
+        if (head_.minor_version == 0) {
+            return fail(mode_error(), "Transfer-Encoding forbidden in HTTP/1.0");
+        }
         if (head_.has_transfer_encoding) {
             return fail(mode_error(), "duplicate Transfer-Encoding header");
         }
@@ -520,6 +634,7 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
         }
         head_.host = val_sl;
     } else if (ascii_iequals(name_sv, "Connection")) {
+        head_.header_flags |= kHdrConnection;
         size_t pos = 0;
         while (pos < val_sv.size()) {
             const size_t comma = val_sv.find(',', pos);
@@ -539,20 +654,60 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
             pos = comma + 1;
         }
     } else if (mode_ == Mode::Request && ascii_iequals(name_sv, "Expect")) {
+        head_.header_flags |= kHdrExpect;
         if (ascii_iequals(val_sv, "100-continue")) {
             head_.expect_100_continue = true;
         } else {
             return fail(ParseError::ExpectationFailed, "unsupported Expect header");
         }
+    } else if (ascii_iequals(name_sv, "Via")) {
+        head_.header_flags |= kHdrVia;
+    } else if (ascii_iequals(name_sv, "Range")) {
+        head_.header_flags |= kHdrRange;
+    } else if (ascii_iequals(name_sv, "If-Range")) {
+        head_.header_flags |= kHdrIfRange;
+    } else if (ascii_iequals(name_sv, "Cache-Control")) {
+        head_.header_flags |= kHdrCacheControl;
+    } else if (ascii_iequals(name_sv, "Pragma")) {
+        head_.header_flags |= kHdrPragma;
+    } else if (ascii_iequals(name_sv, "Authorization")) {
+        head_.header_flags |= kHdrAuthorization;
+    } else if (ascii_iequals(name_sv, "Cookie")) {
+        head_.header_flags |= kHdrCookie;
+    } else if (ascii_iequals(name_sv, "If-Match")) {
+        head_.header_flags |= kHdrIfMatch;
+    } else if (ascii_iequals(name_sv, "If-None-Match")) {
+        head_.header_flags |= kHdrIfNoneMatch;
+    } else if (ascii_iequals(name_sv, "If-Modified-Since")) {
+        head_.header_flags |= kHdrIfModifiedSince;
+    } else if (ascii_iequals(name_sv, "If-Unmodified-Since")) {
+        head_.header_flags |= kHdrIfUnmodifiedSince;
     }
 
     return {};
 }
 
 HttpParser::StepResult HttpParser::finalize_headers() {
+    head_.flags_populated = true;
     // Reject simultaneous Transfer-Encoding + Content-Length (RFC 9112 §6.3 smuggling defense).
     if (head_.has_transfer_encoding && head_.has_content_length) {
         return fail(mode_error(), "both Transfer-Encoding and Content-Length present");
+    }
+
+    // RFC 9112 §6.3 / §9.1 response framing validation.
+    if (mode_ == Mode::Response) {
+        if (head_.status_code == 101) {
+            return fail(ParseError::BadGateway, "101 Switching Protocols not supported");
+        }
+        if ((head_.status_code >= 100 && head_.status_code <= 199) || head_.status_code == 204) {
+            if (head_.has_content_length || head_.has_transfer_encoding) {
+                return fail(ParseError::BadGateway,
+                            "1xx/204 response must not include Content-Length or Transfer-Encoding");
+            }
+        }
+        if (head_.status_code == 304 && head_.has_transfer_encoding) {
+            return fail(ParseError::BadGateway, "304 response must not include Transfer-Encoding");
+        }
     }
 
     // Request Host validation (RFC 9112 §3.2).
@@ -565,11 +720,12 @@ HttpParser::StepResult HttpParser::finalize_headers() {
                 ? (ascii_iequals(head_.absolute_scheme.view(head_buf_), "https") ? "https" : "http")
                 : "http";
 
-        std::string norm_host;
         if (!head_.host.empty()) {
-            if (!validate_and_normalize_host(head_.host.view(head_buf_), scheme, norm_host)) {
+            if (!validate_and_normalize_host(head_.host.view(head_buf_), scheme,
+                                             head_.normalized_host)) {
                 return fail(ParseError::BadRequest, "invalid Host header");
             }
+            head_.normalized_host_scheme = scheme;
         }
         if (head_.target_form == TargetForm::Absolute) {
             std::string norm_abs;
@@ -577,7 +733,7 @@ HttpParser::StepResult HttpParser::finalize_headers() {
                     head_.absolute_authority.view(head_buf_), scheme, norm_abs)) {
                 return fail(ParseError::BadRequest, "invalid authority in absolute-form URI");
             }
-            if (!norm_host.empty() && norm_host != norm_abs) {
+            if (!head_.normalized_host.empty() && head_.normalized_host != norm_abs) {
                 return fail(ParseError::BadRequest, "Host header mismatches absolute-form URI");
             }
         }

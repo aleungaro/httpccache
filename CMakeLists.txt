@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 0.1.0
+    VERSION 1.2.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
     LANGUAGES CXX
 )
@@ -10,10 +10,12 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(HTTPCCACHE_BUILD_TESTS "Build unit and integration tests" ON)
 option(HTTPCCACHE_BUILD_TOOLS "Build zero-dep benchmark origin and loadgen tools" ON)
 option(HTTPCCACHE_NATIVE_ARCH "Optimize for host CPU (-march=native)" OFF)
+option(HTTPCCACHE_HARDENING "Enable compiler and linker security hardening flags" ON)
 
 # Strict warning flags shared across all targets
 add_library(httpccache_warnings INTERFACE)
@@ -39,6 +41,24 @@ target_compile_options(httpccache_warnings INTERFACE
 
 if(HTTPCCACHE_NATIVE_ARCH)
     target_compile_options(httpccache_warnings INTERFACE -march=native)
+endif()
+
+if(HTTPCCACHE_HARDENING)
+    target_compile_options(httpccache_warnings INTERFACE
+        -fstack-protector-strong
+        -fstack-clash-protection
+    )
+    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+        target_compile_options(httpccache_warnings INTERFACE
+            -D_GLIBCXX_ASSERTIONS
+            $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
+            $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>
+        )
+    endif()
+    target_link_options(httpccache_warnings INTERFACE
+        -Wl,-z,relro,-z,now
+        -Wl,-z,noexecstack
+    )
 endif()
 
 # Layer 0: Core zero-dependency utilities

@@ -24,7 +24,7 @@ CacheManager::CacheManager(const config::CacheConfig& cfg, IClock& clock)
       coalesce_(cfg.max_waiters_per_flight),
       max_inflight_fetch_bytes_(cfg.max_inflight_fetch_bytes) {
     if (cfg_.l2.enabled) {
-        l2_ = std::make_unique<L2DiskCache>(cfg_.l2, clock_);
+        l2_ = std::make_unique<L2DiskCache>(cfg_.l2, clock_, &inval_epochs_);
     }
 }
 
@@ -71,7 +71,8 @@ bool CacheManager::store(const PrimaryKey& key,
 
     if (l2_) {
         for (auto& cand : demotes) {
-            if (l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response))) {
+            if (l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response),
+                                       cand.observed_epoch)) {
                 if (stats) WorkerStats::inc(stats->l2_writes);
             } else {
                 if (stats) WorkerStats::inc(stats->l2_write_drops);
@@ -95,10 +96,12 @@ void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats
 
 void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
     std::vector<L1DemoteCandidate> demotes;
+    l1_.update_live_limits(cfg.max_variants_per_key, cfg.max_object_bytes);
     l1_.set_max_bytes(cfg.l1.max_bytes, clock_.now_mono_ns(), l2_ ? &demotes : nullptr);
     if (l2_) {
         for (auto& cand : demotes) {
-            (void)l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response));
+            (void)l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response),
+                                         cand.observed_epoch);
         }
     }
     coalesce_.set_max_waiters(cfg.max_waiters_per_flight);

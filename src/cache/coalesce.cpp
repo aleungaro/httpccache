@@ -110,6 +110,7 @@ size_t CoalesceTable::finish_with_outcome(std::string_view flight_key,
                                  .conn_id = w.conn_id,
                                  .flight_id = flight_id,
                                  .outcome = outcome,
+                                 .flight_key = {},
                                  .response = resp,
                              });
         }
@@ -164,6 +165,7 @@ void CoalesceTable::leader_abort(std::string_view flight_key, uint64_t flight_id
         f.waiters.erase(f.waiters.begin());
         f.leader_reactor_id = promoted->reactor_id;
         f.leader_conn_id = promoted->conn_id;
+        f.leader_waiter_id = promoted->waiter_id;
     }
 
     if (promoted) {
@@ -177,6 +179,7 @@ void CoalesceTable::leader_abort(std::string_view flight_key, uint64_t flight_id
                                          .conn_id = promoted->conn_id,
                                          .flight_id = flight_id,
                                          .outcome = CoalesceOutcome::PromotedToLeader,
+                                         .flight_key = std::string(flight_key),
                                          .response = nullptr,
                                      });
         }
@@ -186,19 +189,32 @@ void CoalesceTable::leader_abort(std::string_view flight_key, uint64_t flight_id
 void CoalesceTable::cancel_waiter(std::string_view flight_key,
                                   uint64_t flight_id,
                                   uint64_t waiter_id) {
-    auto& shard = shard_for(flight_key);
-    std::scoped_lock lk(shard.mu);
-    const auto it = shard.flights.find(flight_key);
-    if (it == shard.flights.end() || it->second->flight_id != flight_id) {
-        return;
-    }
-    auto& waiters = it->second->waiters;
-    for (size_t i = 0; i < waiters.size(); ++i) {
-        if (waiters[i].waiter_id == waiter_id) {
-            waiters[i] = waiters.back();
-            waiters.pop_back();
+    bool was_promoted_leader = false;
+    {
+        auto& shard = shard_for(flight_key);
+        std::scoped_lock lk(shard.mu);
+        const auto it = shard.flights.find(flight_key);
+        if (it == shard.flights.end() || it->second->flight_id != flight_id) {
             return;
         }
+        auto& f = *it->second;
+        // SEC-04: if this waiter was already promoted to leader concurrently before
+        // cancelling/disconnecting, trigger leader_abort so the flight never blackholes!
+        if (waiter_id != 0 && f.leader_waiter_id == waiter_id) {
+            was_promoted_leader = true;
+        } else {
+            auto& waiters = f.waiters;
+            for (size_t i = 0; i < waiters.size(); ++i) {
+                if (waiters[i].waiter_id == waiter_id) {
+                    waiters[i] = waiters.back();
+                    waiters.pop_back();
+                    return;
+                }
+            }
+        }
+    }
+    if (was_promoted_leader) {
+        leader_abort(flight_key, flight_id);
     }
 }
 

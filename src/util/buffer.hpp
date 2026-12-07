@@ -52,9 +52,9 @@ public:
         }
         if (buf_.size() - write_pos_ < target) {
             const size_t needed = write_pos_ + target;
-            size_t new_cap = buf_.empty() ? kDefaultInitialCapacity : buf_.size() * 2;
-            while (new_cap < needed) {
-                new_cap *= 2;
+            size_t new_cap = buf_.empty() ? kDefaultInitialCapacity : buf_.size();
+            while (new_cap < needed && new_cap < max_capacity_) {
+                new_cap = (new_cap > max_capacity_ / 2) ? max_capacity_ : (new_cap * 2);
             }
             buf_.resize(std::min(new_cap, max_capacity_));
         }
@@ -112,6 +112,12 @@ public:
         }
         read_pos_ = 0;
         write_pos_ = unread;
+    }
+
+    void shrink_if_over(size_t threshold) {
+        if (empty() && buf_.capacity() > threshold) {
+            release_memory();
+        }
     }
 
     void release_memory() {

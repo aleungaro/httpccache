@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace httpccache::upstream {
@@ -106,14 +107,15 @@ public:
     // Select a backend index within `cluster` (returns backend index in [0, backends.size())).
     [[nodiscard]] size_t pick(const ClusterInfo& cluster,
                               MonotonicNs now_ns,
-                              std::optional<size_t> exclude_idx = std::nullopt) noexcept;
+                              std::optional<size_t> exclude_idx = std::nullopt);
 
-    void on_request_start(const std::string& endpoint_key) noexcept;
+    void on_request_start(const std::string& endpoint_key);
     void on_request_done(const std::string& endpoint_key,
                          bool transport_or_5xx_failure,
                          double rtt_us,
                          const config::UpstreamConfig& cfg,
-                         MonotonicNs now_ns) noexcept;
+                         MonotonicNs now_ns);
+    void prune_except(const std::unordered_set<std::string>& active_endpoints);
 
 private:
     struct PassiveState {

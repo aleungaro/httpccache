@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <sys/epoll.h>
@@ -46,13 +47,15 @@ public:
 
     [[nodiscard]] Result<FdToken> add_fd(int fd, uint32_t events, FdCallback cb);
     void mod_fd(FdToken tok, uint32_t events) noexcept;
+    void rebind_cb(FdToken tok, uint32_t events, FdCallback cb);
     void remove_fd(FdToken& tok) noexcept;
 
     [[nodiscard]] TimerHandle schedule_timer(MonotonicNs deadline_ns, TimerCallback cb) {
         return timers_.schedule(deadline_ns, std::move(cb));
     }
     [[nodiscard]] TimerHandle schedule_after(std::chrono::milliseconds delay, TimerCallback cb) {
-        return timers_.schedule(clock_.now_mono_ns() + delay.count() * 1'000'000LL, std::move(cb));
+        const MonotonicNs base = cached_mono_ns_ > 0 ? cached_mono_ns_ : clock_.now_mono_ns();
+        return timers_.schedule(base + delay.count() * 1'000'000LL, std::move(cb));
     }
     void cancel_timer(TimerHandle& handle) noexcept { timers_.cancel(handle); }
 
@@ -64,6 +67,9 @@ public:
     void notify_wakeup() noexcept;
 
     [[nodiscard]] MonotonicNs now_mono_ns() const noexcept { return clock_.now_mono_ns(); }
+    [[nodiscard]] MonotonicNs cached_mono_ns() const noexcept {
+        return cached_mono_ns_ > 0 ? cached_mono_ns_ : clock_.now_mono_ns();
+    }
     [[nodiscard]] int64_t now_wall_epoch_s() const noexcept { return clock_.now_wall_epoch_s(); }
     [[nodiscard]] IClock& clock() noexcept { return clock_; }
 
@@ -89,12 +95,14 @@ private:
     FdToken timer_tok_;
     FdToken event_tok_;
 
-    std::vector<FdSlot> slots_;
+    // Pointer-stable deque prevents reallocation UAF if callbacks call add_fd() (SEC-05).
+    std::deque<FdSlot> slots_;
     std::vector<uint32_t> free_slots_;
     std::vector<DeferredCallback> deferred_;
 
     std::atomic<bool> wakeup_pending_{false};
     std::move_only_function<void()> wakeup_fn_;
+    MonotonicNs cached_mono_ns_{0};
     bool running_{false};
 };
 

@@ -76,6 +76,7 @@ void Worker::run_thread() {
     // Clean teardown on worker thread before exit.
     reactor_.cancel_timer(accept_backoff_timer_);
     reactor_.cancel_timer(drain_timer_);
+    reactor_.cancel_timer(sweep_timer_);
     reactor_.remove_fd(listen_tok_);
     listen_fd_.reset();
     pool_.close_all();
@@ -101,6 +102,7 @@ void Worker::handle_event(WorkerEvent& ev) {
             if constexpr (std::is_same_v<T, EvReloadSnapshot>) {
                 snapshot_ = std::move(e.snapshot);
                 pool_.prune_except(snapshot_->active_endpoints);
+                balancer_.prune_except(snapshot_->active_endpoints);
             } else if constexpr (std::is_same_v<T, EvStartDrain>) {
                 if (draining_) return;
                 draining_ = true;
@@ -140,6 +142,10 @@ void Worker::handle_event(WorkerEvent& ev) {
             } else if constexpr (std::is_same_v<T, EvCoalesceDone>) {
                 if (auto it = conns_.find(e.notif.conn_id); it != conns_.end()) {
                     it->second->on_coalesce_done(std::move(e.notif));
+                } else if (e.notif.outcome == cache::CoalesceOutcome::PromotedToLeader &&
+                           !e.notif.flight_key.empty()) {
+                    // SEC-04: promoted waiter disconnected before receiving event -> re-abort!
+                    cache_mgr_.coalesce().leader_abort(e.notif.flight_key, e.notif.flight_id);
                 }
             } else if constexpr (std::is_same_v<T, EvDiskReadDone>) {
                 if (auto it = conns_.find(e.conn_id); it != conns_.end()) {
@@ -186,13 +192,57 @@ void Worker::on_accept_ready() {
         auto conn = std::make_unique<ClientConn>(*this, cid, std::move(*res), std::move(peer_ip));
         if (auto started = conn->start(); started) {
             conns_.emplace(cid, std::move(conn));
+            if (!sweep_timer_.valid()) {
+                schedule_timeout_sweep();
+            }
         }
+    }
+}
+
+void Worker::schedule_timeout_sweep() {
+    if (conns_.empty()) {
+        reactor_.cancel_timer(sweep_timer_);
+        return;
+    }
+    sweep_timer_ = reactor_.schedule_after(std::chrono::milliseconds(100), [this]() {
+        run_timeout_sweep();
+    });
+}
+
+void Worker::run_timeout_sweep() {
+    const MonotonicNs now_ns = reactor_.cached_mono_ns();
+    std::vector<uint64_t> expired;
+    for (const auto& [cid, conn] : conns_) {
+        const MonotonicNs dl = conn->deadline_ns();
+        if (dl > 0 && now_ns >= dl) {
+            expired.push_back(cid);
+        }
+    }
+    for (uint64_t cid : expired) {
+        if (auto it = conns_.find(cid); it != conns_.end()) {
+            const MonotonicNs dl = it->second->deadline_ns();
+            if (dl > 0 && now_ns >= dl) {
+                it->second->on_timeout();
+            }
+        }
+    }
+    if (!conns_.empty()) {
+        schedule_timeout_sweep();
+    }
+}
+
+void Worker::resume_pipelined(uint64_t conn_id) {
+    if (auto it = conns_.find(conn_id); it != conns_.end()) {
+        it->second->on_pipelined_resume();
     }
 }
 
 void Worker::close_connection(uint64_t conn_id) {
     reactor_.defer([this, conn_id]() {
         conns_.erase(conn_id);
+        if (conns_.empty()) {
+            reactor_.cancel_timer(sweep_timer_);
+        }
         check_drain_complete();
     });
 }

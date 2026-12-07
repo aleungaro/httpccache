@@ -58,7 +58,7 @@ private:
         std::string primary_key;
         uint64_t primary_hash{0};
         uint64_t observed_epoch{0};
-        uint8_t epoch_idx{0};
+        uint16_t epoch_idx{0};
         uint8_t referenced{1}; // Clock hand bit (non-atomic)
         size_t charge_bytes{0};
         LocalResponsePtr resp;
@@ -79,7 +79,7 @@ private:
     size_t used_bytes_{0};
     size_t entry_count_{0};
     L0Entry* clock_hand_{nullptr};
-    std::unordered_map<std::string, L0Bucket, TransparentStringHash, TransparentStringEqual> index_;
+    std::unordered_map<PrehashedKey, L0Bucket, PrehashedKeyHash, PrehashedKeyEqual> index_;
 };
 
 } // namespace httpccache::cache

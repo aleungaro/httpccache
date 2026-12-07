@@ -20,11 +20,52 @@
 
 namespace httpccache::cache {
 
-inline constexpr size_t kNumEpochSlots = 256;
+inline constexpr size_t kNumEpochSlots = 4096;
 inline constexpr size_t kHardMaxVariantsPerKey = 16;
 
+// Pre-hashed map key reusing the already-computed SipHash-2-4 PrimaryKey::hash
+// (zero redundant SipHash calls inside L0/L1 lookup paths while keeping full SipHash DoS protection).
+struct PrehashedKey {
+    std::string raw;
+    uint64_t hash{0};
+
+    [[nodiscard]] bool operator==(const PrehashedKey& o) const noexcept {
+        return hash == o.hash && raw == o.raw;
+    }
+};
+
+struct PrehashedKeyView {
+    std::string_view raw;
+    uint64_t hash{0};
+};
+
+struct PrehashedKeyHash {
+    using is_transparent = void;
+
+    [[nodiscard]] size_t operator()(const PrehashedKey& k) const noexcept {
+        return static_cast<size_t>(k.hash);
+    }
+    [[nodiscard]] size_t operator()(const PrehashedKeyView& k) const noexcept {
+        return static_cast<size_t>(k.hash);
+    }
+};
+
+struct PrehashedKeyEqual {
+    using is_transparent = void;
+
+    [[nodiscard]] bool operator()(const PrehashedKey& a, const PrehashedKey& b) const noexcept {
+        return a.hash == b.hash && a.raw == b.raw;
+    }
+    [[nodiscard]] bool operator()(const PrehashedKey& a, const PrehashedKeyView& b) const noexcept {
+        return a.hash == b.hash && a.raw == b.raw;
+    }
+    [[nodiscard]] bool operator()(const PrehashedKeyView& a, const PrehashedKey& b) const noexcept {
+        return a.hash == b.hash && a.raw == b.raw;
+    }
+};
+
 // Cache-line-aligned invalidation epoch bucket.
-// Mutated ONLY while holding the owning L1 CacheShard::mu_ (4 buckets per 64-shard L1).
+// Mutated ONLY while holding the owning L1 CacheShard::mu_ (64 buckets per 64-shard L1).
 // Read lock-free (MESI S-state) on every L0 hot-cache hit for linearizable §4.4 invalidation.
 struct alignas(64) InvalEpochSlot {
     std::atomic<uint64_t> epoch{1};
@@ -35,6 +76,7 @@ using InvalEpochTable = std::array<InvalEpochSlot, kNumEpochSlots>;
 struct L1DemoteCandidate {
     PrimaryKey key;
     std::shared_ptr<const StoredResponse> response;
+    uint64_t observed_epoch{0};
 };
 
 struct L1LookupResult {
@@ -101,10 +143,11 @@ public:
     // Evict a single matching variant (e.g., 304 added no-store) and bump invalidation epoch.
     void invalidate_variant(const PrimaryKey& key, const VaryRule& vary);
 
-    // Live SIGHUP budget adjustment (triggers soft eviction across shards).
+    // Live SIGHUP budget & limit adjustments (triggers soft eviction across shards).
     void set_max_bytes(uint64_t new_max_bytes,
                        MonotonicNs now_mono_ns,
                        std::vector<L1DemoteCandidate>* demote_out = nullptr);
+    void update_live_limits(uint32_t max_variants_per_key, uint64_t max_object_bytes) noexcept;
 
     [[nodiscard]] size_t total_bytes_used() const noexcept;
     [[nodiscard]] size_t total_entries() const noexcept;
@@ -172,7 +215,7 @@ private:
         IntrusiveList small;
         IntrusiveList main;
         GhostQueue ghost{1024};
-        std::unordered_map<std::string, PrimaryBucket, TransparentStringHash, TransparentStringEqual>
+        std::unordered_map<PrehashedKey, PrimaryBucket, PrehashedKeyHash, PrehashedKeyEqual>
             primary_index;
     };
 
@@ -196,6 +239,8 @@ private:
                          L1EvictionCounters* evict_out);
 
     L1Options opts_;
+    std::atomic<uint32_t> live_max_variants_{8};
+    std::atomic<uint64_t> live_max_object_bytes_{2ULL * 1024 * 1024};
     InvalEpochTable& inval_epochs_;
     uint64_t shard_mask_{0};
     std::vector<std::unique_ptr<Shard>> shards_;

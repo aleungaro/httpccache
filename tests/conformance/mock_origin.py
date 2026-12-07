@@ -242,8 +242,10 @@ class RawOriginServer:
 
                 if method != "HEAD" and status not in (204, 304):
                     if chunked:
-                        if body:
-                            out.append(f"{len(body):x}\r\n".encode("latin1") + body + b"\r\n")
+                        csz = spec.get("chunk_size", len(body) or 1)
+                        for off in range(0, len(body), csz):
+                            part = body[off:off + csz]
+                            out.append(f"{len(part):x}\r\n".encode("latin1") + part + b"\r\n")
                         out.append(b"0\r\n\r\n")
                     else:
                         out.append(body)

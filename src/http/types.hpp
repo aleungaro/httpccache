@@ -114,6 +114,23 @@ enum class ParseError : uint16_t {
     VersionNotSupported = 505,
 };
 
+enum HeaderFlag : uint16_t {
+    kHdrNone              = 0,
+    kHdrVia               = 1u << 0,
+    kHdrRange             = 1u << 1,
+    kHdrIfRange           = 1u << 2,
+    kHdrCacheControl      = 1u << 3,
+    kHdrPragma            = 1u << 4,
+    kHdrAuthorization     = 1u << 5,
+    kHdrCookie            = 1u << 6,
+    kHdrIfMatch           = 1u << 7,
+    kHdrIfNoneMatch       = 1u << 8,
+    kHdrIfModifiedSince   = 1u << 9,
+    kHdrIfUnmodifiedSince = 1u << 10,
+    kHdrConnection        = 1u << 11,
+    kHdrExpect            = 1u << 12,
+};
+
 struct ParsedHead {
     // Request start-line fields
     Method method{Method::Other};
@@ -132,6 +149,8 @@ struct ParsedHead {
     // Shared metadata
     uint8_t minor_version{1}; // 0 or 1
     std::vector<HeaderField> headers;
+    uint16_t header_flags{0};
+    bool flags_populated{false};
 
     BodyFraming framing{BodyFraming::None};
     uint64_t content_length{0};
@@ -142,6 +161,40 @@ struct ParsedHead {
     bool connection_keep_alive{false};
     bool expect_100_continue{false};
     Slice host; // Validated single Host header value (requests)
+    std::string normalized_host; // Cached normalized host from finalize_headers()
+    std::string_view normalized_host_scheme; // Scheme used when normalizing host
+
+    void reset_for_reuse() noexcept {
+        method = Method::Other;
+        method_raw = {};
+        target_form = TargetForm::Origin;
+        raw_target = {};
+        path = {};
+        query = {};
+        absolute_scheme = {};
+        absolute_authority = {};
+        status_code = 0;
+        reason = {};
+        minor_version = 1;
+        headers.clear(); // Retain vector capacity!
+        header_flags = 0;
+        flags_populated = false;
+        framing = BodyFraming::None;
+        content_length = 0;
+        has_content_length = false;
+        has_transfer_encoding = false;
+        keep_alive = true;
+        connection_close = false;
+        connection_keep_alive = false;
+        expect_100_continue = false;
+        host = {};
+        normalized_host.clear(); // Retain string capacity!
+        normalized_host_scheme = {};
+    }
+
+    [[nodiscard]] bool has_flag(uint16_t mask) const noexcept {
+        return !flags_populated || (header_flags & mask) != 0;
+    }
 
     [[nodiscard]] std::optional<std::string_view> find_header(
         std::string_view base, std::string_view name) const noexcept {

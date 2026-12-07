@@ -5,6 +5,8 @@
 #include "util/clock.hpp"
 #include "util/logger.hpp"
 
+#include <algorithm>
+#include <climits>
 #include <csignal>
 #include <thread>
 
@@ -12,9 +14,9 @@ namespace httpccache::proxy {
 
 Server::Server(std::shared_ptr<const config::Config> initial_cfg, std::string config_path)
     : config_path_(std::move(config_path)) {
-    active_snapshot_ = std::make_shared<RuntimeSnapshot>();
-    auto* mut = const_cast<RuntimeSnapshot*>(active_snapshot_.get());
-    mut->cfg = std::move(initial_cfg);
+    auto snap = std::make_shared<RuntimeSnapshot>();
+    snap->cfg = std::move(initial_cfg);
+    active_snapshot_ = std::move(snap);
 }
 
 Server::~Server() {
@@ -53,20 +55,43 @@ VoidResult Server::start() {
     workers_.reserve(num_workers);
 
     config::EndpointAddr bind_addr = initial_cfg->server.listen;
-    const bool use_reuseport = initial_cfg->server.reuseport && (num_workers > 1);
-    const int backlog = static_cast<int>(initial_cfg->server.backlog);
+    if (!initial_cfg->server.reuseport && num_workers > 1) {
+        cache_mgr_->shutdown();
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError, "server.reuseport=false requires server.workers=1"));
+    }
+    const bool use_reuseport = initial_cfg->server.reuseport;
+    const int backlog = static_cast<int>(
+        std::min<uint32_t>(initial_cfg->server.backlog, static_cast<uint32_t>(INT_MAX)));
+
+    auto rollback_startup = [&]() {
+        if (health_checker_) {
+            health_checker_->stop();
+            health_checker_.reset();
+        }
+        const MonotonicNs now_ns =
+            SystemClock::instance().now_mono().time_since_epoch().count();
+        for (auto& w : workers_) {
+            w->post(EvStartDrain{.deadline_ns = now_ns});
+        }
+        for (auto& w : workers_) {
+            w->join();
+        }
+        workers_.clear();
+        if (cache_mgr_) {
+            cache_mgr_->shutdown();
+        }
+    };
 
     for (uint32_t i = 0; i < num_workers; ++i) {
         auto w = std::make_unique<Worker>(
             static_cast<uint16_t>(i), *cache_mgr_, worker_stats_[i], active_snapshot_);
-        if (auto r = w->bind_listener(bind_addr, use_reuseport || initial_cfg->server.reuseport,
-                                      backlog);
-            !r) {
+        if (auto r = w->bind_listener(bind_addr, use_reuseport, backlog); !r) {
+            rollback_startup();
             return r;
         }
         if (i == 0) {
             bound_port_ = w->bound_port();
-            // If ephemeral port 0 was requested, pin workers 1..N-1 to that exact bound port.
             if (bind_addr.port == 0) {
                 bind_addr.port = bound_port_;
             }
@@ -74,7 +99,15 @@ VoidResult Server::start() {
         workers_.push_back(std::move(w));
     }
 
-    // Start dedicated single-thread active HealthChecker (broadcasts idle-pool purge on unhealthy).
+    // SEC-23: start all Worker reactors BEFORE starting HealthChecker so on_unhealthy_
+    // can never race against Reactor::init() on efd_.
+    for (auto& w : workers_) {
+        if (auto r = w->start(); !r) {
+            rollback_startup();
+            return r;
+        }
+    }
+
     health_checker_ = std::make_unique<upstream::HealthChecker>(
         [this](const std::string& endpoint_key) {
             for (auto& w : workers_) {
@@ -82,13 +115,8 @@ VoidResult Server::start() {
             }
         });
     if (auto r = health_checker_->start(build_probe_targets(*active_snapshot_)); !r) {
+        rollback_startup();
         return r;
-    }
-
-    for (auto& w : workers_) {
-        if (auto r = w->start(); !r) {
-            return r;
-        }
     }
 
     started_ = true;
@@ -175,22 +203,26 @@ void Server::shutdown_gracefully() {
     }
 
     // 2. Broadcast graceful drain with configured deadline to all workers.
-    const MonotonicNs deadline = SystemClock::instance().now_mono_ns() +
-                                 active_snapshot_->cfg->server.shutdown_grace.count() * 1'000'000LL;
+    const MonotonicNs deadline =
+        SystemClock::instance().now_mono().time_since_epoch().count() +
+        active_snapshot_->cfg->server.shutdown_grace.count() * 1'000'000LL;
     for (auto& w : workers_) {
         w->post(EvStartDrain{.deadline_ns = deadline});
     }
 
-    // 3. Join all Worker threads before shutting down CacheManager/L2DiskCache.
+    // 3. Join all Worker threads so no new L2 jobs are submitted.
     for (auto& w : workers_) {
         w->join();
     }
-    workers_.clear();
 
-    // 4. Shut down L2 disk I/O pool cleanly after workers stopped submitting.
+    // 4. SEC-03: shut down CacheManager/L2DiskCache BEFORE destroying Worker objects so
+    //    any in-flight L2 reader callback posting EvDiskReadDone never hits freed Worker memory!
     if (cache_mgr_) {
         cache_mgr_->shutdown();
     }
+
+    // 5. Destroy Worker instances now that all background threads have joined.
+    workers_.clear();
 
     log_stats_summary();
 }

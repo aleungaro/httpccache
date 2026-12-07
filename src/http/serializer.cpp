@@ -3,11 +3,21 @@
 #include "util/string_util.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <format>
 
 namespace httpccache::http {
 
 namespace {
+
+template <typename Int>
+void append_int(std::string& out, Int v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out.append(buf, ptr);
+    }
+}
 
 bool is_in_list_lower(const std::vector<std::string>& list, std::string_view name) noexcept {
     for (const auto& item : list) {
@@ -43,9 +53,28 @@ bool is_untrusted_proxy_header(std::string_view name) noexcept {
            ascii_iequals(name, "X-Method-Override") || ascii_iequals(name, "X-HTTP-Method");
 }
 
+bool is_protected_end_to_end_header(std::string_view name) noexcept {
+    // Prevent Connection-nominated stripping from erasing security, forwarding, or Vary headers.
+    return ascii_iequals(name, "Host") || ascii_iequals(name, "Content-Length") ||
+           ascii_iequals(name, "Via") || ascii_iequals(name, "X-Forwarded-For") ||
+           ascii_iequals(name, "X-Forwarded-Proto") || ascii_iequals(name, "Authorization") ||
+           ascii_iequals(name, "Cookie") || ascii_iequals(name, "Set-Cookie") ||
+           ascii_iequals(name, "Cache-Control") || ascii_iequals(name, "Pragma") ||
+           ascii_iequals(name, "Vary") || ascii_iequals(name, "ETag") ||
+           ascii_iequals(name, "Last-Modified") || ascii_iequals(name, "Expires") ||
+           ascii_iequals(name, "Accept") || ascii_iequals(name, "Accept-Encoding") ||
+           ascii_iequals(name, "Accept-Language") || ascii_iequals(name, "Origin") ||
+           ascii_iequals(name, "Range") || ascii_iequals(name, "If-Range") ||
+           ascii_iequals(name, "If-Match") || ascii_iequals(name, "If-None-Match") ||
+           ascii_iequals(name, "If-Modified-Since") || ascii_iequals(name, "If-Unmodified-Since");
+}
+
 std::vector<std::string> collect_connection_nominated(const ParsedHead& head,
                                                       std::string_view base) {
     std::vector<std::string> nominated;
+    if (!head.has_flag(kHdrConnection)) {
+        return nominated;
+    }
     for (const auto& h : head.headers) {
         if (!ascii_iequals(h.name.view(base), "Connection")) {
             continue;
@@ -57,7 +86,7 @@ std::vector<std::string> collect_connection_nominated(const ParsedHead& head,
             const std::string_view tok = trim_ows(
                 comma == std::string_view::npos ? val.substr(pos) : val.substr(pos, comma - pos));
             if (!tok.empty() && !ascii_iequals(tok, "close") &&
-                !ascii_iequals(tok, "keep-alive")) {
+                !ascii_iequals(tok, "keep-alive") && !is_protected_end_to_end_header(tok)) {
                 nominated.push_back(ascii_to_lower(tok));
             }
             if (comma == std::string_view::npos) break;
@@ -71,6 +100,9 @@ bool check_via_loop(const ParsedHead& head,
                     std::string_view base,
                     std::string_view own_pseudonym,
                     uint32_t max_hops) noexcept {
+    if (!head.has_flag(kHdrVia)) {
+        return false;
+    }
     uint32_t hops = 0;
     for (const auto& h : head.headers) {
         if (!ascii_iequals(h.name.view(base), "Via")) {
@@ -206,12 +238,19 @@ std::string serialize_upstream_request_head(const ParsedHead& req,
 std::string serialize_static_response_headers(const ParsedHead& resp,
                                               std::string_view resp_base,
                                               uint64_t final_body_len,
-                                              bool strip_set_cookie) {
+                                              bool strip_set_cookie,
+                                              uint16_t status_code) {
     const auto nominated = collect_connection_nominated(resp, resp_base);
 
     std::string out;
     out.reserve(512);
-    out += std::format("Content-Length: {}\r\n", final_body_len);
+    const bool suppress_cl =
+        (status_code == 204 || (status_code >= 100 && status_code <= 199));
+    if (!suppress_cl) {
+        out.append("Content-Length: ");
+        append_int(out, final_body_len);
+        out.append("\r\n");
+    }
 
     for (const auto& h : resp.headers) {
         const std::string_view name = h.name.view(resp_base);
@@ -236,10 +275,17 @@ std::string serialize_static_response_headers(const ParsedHead& resp,
 
 std::string serialize_static_response_headers(std::span<const OwnedHeader> headers,
                                               uint64_t final_body_len,
-                                              bool strip_set_cookie) {
+                                              bool strip_set_cookie,
+                                              uint16_t status_code) {
     std::string out;
     out.reserve(512);
-    out += std::format("Content-Length: {}\r\n", final_body_len);
+    const bool suppress_cl =
+        (status_code == 204 || (status_code >= 100 && status_code <= 199));
+    if (!suppress_cl) {
+        out.append("Content-Length: ");
+        append_int(out, final_body_len);
+        out.append("\r\n");
+    }
 
     for (const auto& h : headers) {
         if (is_fixed_hop_by_hop(h.name) || ascii_iequals(h.name, "Content-Length") ||
@@ -258,23 +304,39 @@ std::string serialize_static_response_headers(std::span<const OwnedHeader> heade
     return out;
 }
 
-std::string format_dynamic_response_prefix(const DynamicPrefixOptions& opts) {
+void format_dynamic_response_prefix_into(std::string& out, const DynamicPrefixOptions& opts) {
     const std::string_view reason =
         opts.reason.empty() ? default_reason_phrase(opts.status_code) : opts.reason;
-    std::string out;
-    out.reserve(256);
-    out += std::format("HTTP/1.{} {} {}\r\n",
-                       opts.client_minor_version == 0 ? 0 : 1, opts.status_code, reason);
+    out.clear();
+    if (out.capacity() < 256) {
+        out.reserve(256);
+    }
+    out.append(opts.client_minor_version == 0 ? "HTTP/1.0 " : "HTTP/1.1 ");
+    append_int(out, opts.status_code);
+    out.push_back(' ');
+    out.append(reason);
+    out.append("\r\n");
     if (opts.age_s) {
-        out += std::format("Age: {}\r\n", *opts.age_s);
+        out.append("Age: ");
+        append_int(out, *opts.age_s);
+        out.append("\r\n");
     }
     if (!opts.via_value.empty()) {
-        out += std::format("Via: {}\r\n", opts.via_value);
+        out.append("Via: ");
+        out.append(opts.via_value);
+        out.append("\r\n");
     }
     if (!opts.cache_status_value.empty()) {
-        out += std::format("Cache-Status: {}\r\n", opts.cache_status_value);
+        out.append("Cache-Status: ");
+        out.append(opts.cache_status_value);
+        out.append("\r\n");
     }
-    out += opts.keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    out.append(opts.keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+}
+
+std::string format_dynamic_response_prefix(const DynamicPrefixOptions& opts) {
+    std::string out;
+    format_dynamic_response_prefix_into(out, opts);
     return out;
 }
 

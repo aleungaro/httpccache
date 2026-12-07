@@ -1,6 +1,8 @@
 build/
 compile_commands.json
 bench/results.json
+__pycache__/
+*.pyc
 .cache/
 .vscode/
 .idea/

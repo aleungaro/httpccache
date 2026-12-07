@@ -42,13 +42,23 @@ std::string format_logfmt_value(std::string_view val) {
     out.reserve(val.size() + 2);
     out.push_back('"');
     for (char c : val) {
+        const auto u = static_cast<unsigned char>(c);
         switch (c) {
             case '"':  out += "\\\""; break;
             case '\\': out += "\\\\"; break;
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default:   out.push_back(c); break;
+            default:
+                if (u < 0x20 || u == 0x7F) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    out += "\\x";
+                    out.push_back(kHex[(u >> 4) & 0x0Fu]);
+                    out.push_back(kHex[u & 0x0Fu]);
+                } else {
+                    out.push_back(c);
+                }
+                break;
         }
     }
     out.push_back('"');
@@ -77,7 +87,7 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         utc.tm_sec,
         ms,
         to_string(lvl),
-        component,
+        format_logfmt_value(component),
         format_logfmt_value(message));
 
     std::scoped_lock lk(mu_);

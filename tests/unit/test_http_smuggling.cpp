@@ -184,3 +184,36 @@ TEST(Smuggling, ResourceLimitsAndMalformedChunks) {
                   "5\r\nhelloXX0\r\n\r\n"),
               ParseError::BadRequest);
 }
+
+TEST(Smuggling, AuditHardeningEncodedTraversalPortsAndFraming) {
+    // SEC-08: percent-encoded dot segments, encoded slash/backslash/NUL, and matrix params
+    EXPECT_EQ(parse_request_error("GET /%2e%2e/admin HTTP/1.1\r\nHost: a.com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /static/..;/admin HTTP/1.1\r\nHost: a.com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /a%2fb HTTP/1.1\r\nHost: a.com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /a%5cb HTTP/1.1\r\nHost: a.com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /a%00b HTTP/1.1\r\nHost: a.com\r\n\r\n"),
+              ParseError::BadRequest);
+
+    // SEC-16: leading-zero port and malformed IPv6 authority rejected
+    EXPECT_EQ(parse_request_error("GET / HTTP/1.1\r\nHost: a.com:08080\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8:9]\r\n\r\n"),
+              ParseError::BadRequest);
+
+    // SEC-17: HTTP/1.0 Transfer-Encoding, 101 Switching Protocols, 204+CL, 304+TE
+    EXPECT_EQ(parse_request_error(
+                  "POST / HTTP/1.0\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_response_error("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"),
+              ParseError::BadGateway);
+    EXPECT_EQ(parse_response_error("HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+              ParseError::BadGateway);
+    EXPECT_EQ(parse_response_error("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n"),
+              ParseError::BadGateway);
+    EXPECT_EQ(parse_response_error("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"),
+              ParseError::BadGateway);
+}

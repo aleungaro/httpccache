@@ -10,33 +10,37 @@ void UpstreamPool::teardown_entry(IdleEntry& e) {
     e.fd.reset();
 }
 
-UniqueFd UpstreamPool::acquire(std::string_view endpoint_key) {
+UpstreamPool::PooledConn UpstreamPool::acquire_with_token(std::string_view endpoint_key) {
     const auto it = pools_.find(endpoint_key);
     if (it == pools_.end() || it->second.empty()) {
-        return UniqueFd{};
+        return PooledConn{};
     }
 
     auto entry = std::move(it->second.back());
     it->second.pop_back();
-    if (it->second.empty()) {
-        pools_.erase(it);
-    }
-
     reactor_.cancel_timer(entry->timer);
-    reactor_.remove_fd(entry->tok);
-    return std::move(entry->fd);
+    return PooledConn{.fd = std::move(entry->fd), .tok = entry->tok};
 }
 
-void UpstreamPool::release(const std::string& endpoint_key,
-                           UniqueFd fd,
-                           uint32_t max_idle,
-                           std::chrono::milliseconds idle_timeout) {
+UniqueFd UpstreamPool::acquire(std::string_view endpoint_key) {
+    auto conn = acquire_with_token(endpoint_key);
+    if (conn.tok.valid()) {
+        reactor_.remove_fd(conn.tok);
+    }
+    return std::move(conn.fd);
+}
+
+void UpstreamPool::release_with_token(const std::string& endpoint_key,
+                                      UniqueFd fd,
+                                      net::FdToken tok,
+                                      uint32_t max_idle,
+                                      std::chrono::milliseconds idle_timeout) {
     if (!fd.valid() || max_idle == 0) {
+        if (tok.valid()) reactor_.remove_fd(tok);
         return;
     }
 
     auto& vec = pools_[endpoint_key];
-    // Evict oldest idle socket if at cap (LIFO keeps newest sockets warm).
     while (vec.size() >= max_idle) {
         teardown_entry(*vec.front());
         vec.erase(vec.begin());
@@ -48,20 +52,33 @@ void UpstreamPool::release(const std::string& endpoint_key,
     entry->fd = std::move(fd);
 
     const uint64_t eid = entry->id;
-    auto tok = reactor_.add_fd(entry->fd.get(), EPOLLIN | EPOLLRDHUP,
-                               [this, endpoint_key, eid](uint32_t) {
-        // Any readable byte or FIN/RST on an idle backend socket invalidates it immediately.
+    auto idle_cb = [this, endpoint_key, eid](uint32_t) {
         evict_entry(endpoint_key, eid);
-    });
-    if (!tok) {
-        return; // UniqueFd closes cleanly on return
+    };
+
+    if (tok.valid()) {
+        // PERF-09: rebind existing epoll registration instead of DEL + ADD (0-1 epoll_ctl).
+        reactor_.rebind_cb(tok, EPOLLIN | EPOLLRDHUP, std::move(idle_cb));
+        entry->tok = tok;
+    } else {
+        auto added = reactor_.add_fd(entry->fd.get(), EPOLLIN | EPOLLRDHUP, std::move(idle_cb));
+        if (!added) {
+            return;
+        }
+        entry->tok = *added;
     }
-    entry->tok = *tok;
+
     entry->timer = reactor_.schedule_after(idle_timeout, [this, endpoint_key, eid]() {
         evict_entry(endpoint_key, eid);
     });
-
     vec.push_back(std::move(entry));
+}
+
+void UpstreamPool::release(const std::string& endpoint_key,
+                           UniqueFd fd,
+                           uint32_t max_idle,
+                           std::chrono::milliseconds idle_timeout) {
+    release_with_token(endpoint_key, std::move(fd), net::FdToken{}, max_idle, idle_timeout);
 }
 
 void UpstreamPool::evict_entry(const std::string& endpoint_key, uint64_t entry_id) {
@@ -74,9 +91,6 @@ void UpstreamPool::evict_entry(const std::string& endpoint_key, uint64_t entry_i
             vec.erase(vec.begin() + static_cast<ptrdiff_t>(i));
             break;
         }
-    }
-    if (vec.empty()) {
-        pools_.erase(it);
     }
 }
 

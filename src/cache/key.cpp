@@ -21,6 +21,51 @@ bool peer_matches_trusted(std::string_view peer_ip,
     return false;
 }
 
+bool is_rfc3986_unreserved(unsigned char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+           ch == '-' || ch == '.' || ch == '_' || ch == '~';
+}
+
+bool is_rfc3986_scheme_char(char c, bool first) noexcept {
+    const bool alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    if (first) return alpha;
+    return alpha || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+}
+
+void canonicalize_path_into(std::string& out, std::string_view path) {
+    out.clear();
+    if (path.empty()) {
+        out.push_back('/');
+        return;
+    }
+    if (path.find("//") == std::string_view::npos && path.find('%') == std::string_view::npos) {
+        out.assign(path);
+        return;
+    }
+    out.reserve(path.size());
+    for (size_t i = 0; i < path.size(); ++i) {
+        char c = path[i];
+        if (c == '%' && i + 2 < path.size()) {
+            const auto hi = hex_value(path[i + 1]);
+            const auto lo = hex_value(path[i + 2]);
+            if (hi && lo) {
+                const auto decoded = static_cast<unsigned char>((*hi << 4) | *lo);
+                if (is_rfc3986_unreserved(decoded)) {
+                    c = static_cast<char>(decoded);
+                    i += 2;
+                }
+            }
+        }
+        if (c == '/' && !out.empty() && out.back() == '/') {
+            continue;
+        }
+        out.push_back(c);
+    }
+    if (out.empty()) {
+        out.push_back('/');
+    }
+}
+
 std::string remove_dot_segments(std::string_view input) {
     std::vector<std::string_view> stack;
     const bool leading_slash = !input.empty() && input.front() == '/';
@@ -65,32 +110,45 @@ std::string remove_dot_segments(std::string_view input) {
 
 } // namespace
 
+void build_primary_key_into(PrimaryKey& dst,
+                            http::Method method,
+                            std::string_view scheme,
+                            std::string_view normalized_authority,
+                            std::string_view target_uri) {
+    const std::string_view m_sv = http::to_string(method);
+    const size_t total =
+        m_sv.size() + scheme.size() + normalized_authority.size() + target_uri.size() + 3;
+    dst.raw.clear();
+    if (dst.raw.capacity() < total) {
+        dst.raw.reserve(total);
+    }
+    dst.raw.append(m_sv);
+    dst.raw.push_back('\0');
+    dst.raw.append(scheme);
+    dst.raw.push_back('\0');
+    dst.raw.append(normalized_authority);
+    dst.raw.push_back('\0');
+    dst.raw.append(target_uri);
+    dst.hash = hash64(dst.raw);
+}
+
 PrimaryKey build_primary_key(http::Method method,
                              std::string_view scheme,
                              std::string_view normalized_authority,
                              std::string_view target_uri) {
-    const std::string_view m_sv = http::to_string(method);
-    std::string raw;
-    raw.reserve(m_sv.size() + scheme.size() + normalized_authority.size() + target_uri.size() + 3);
-    raw.append(m_sv);
-    raw.push_back('\0');
-    raw.append(scheme);
-    raw.push_back('\0');
-    raw.append(normalized_authority);
-    raw.push_back('\0');
-    raw.append(target_uri);
-
-    const uint64_t h = hash64(raw);
-    return PrimaryKey{.raw = std::move(raw), .hash = h};
+    PrimaryKey key;
+    build_primary_key_into(key, method, scheme, normalized_authority, target_uri);
+    return key;
 }
 
-Result<NormalizedTarget> normalize_request_target(const http::ParsedHead& req,
-                                                  std::string_view req_base,
-                                                  std::string_view peer_ip,
-                                                  const config::ServerConfig& server_cfg) {
+VoidResult normalize_request_target_into(NormalizedTarget& dst,
+                                         const http::ParsedHead& req,
+                                         std::string_view req_base,
+                                         std::string_view peer_ip,
+                                         const config::ServerConfig& server_cfg) {
     const bool trusted = peer_matches_trusted(peer_ip, server_cfg.trusted_proxies);
 
-    std::string scheme = server_cfg.default_scheme;
+    dst.scheme.assign(server_cfg.default_scheme);
     if (trusted) {
         const auto xfp_vals = req.all_headers(req_base, "X-Forwarded-Proto");
         if (!xfp_vals.empty()) {
@@ -119,35 +177,43 @@ Result<NormalizedTarget> normalize_request_target(const http::ParsedHead& req,
                 }
             }
             if (!chosen.empty()) {
-                scheme = std::move(chosen);
+                dst.scheme.assign(chosen);
             }
         }
     }
 
+    // Security (SEC-07): never allow untrusted absolute-form URI to override transport scheme.
     if (req.target_form == http::TargetForm::Absolute) {
         const std::string_view abs_scheme = req.absolute_scheme.view(req_base);
-        scheme = ascii_to_lower(abs_scheme);
+        if (!ascii_iequals(abs_scheme, dst.scheme)) {
+            return std::unexpected(Error::make(
+                ErrorCode::ProtocolError, "absolute-form URI scheme mismatches transport scheme"));
+        }
     }
 
-    std::string norm_authority;
-    const std::string_view raw_host =
-        !req.host.empty() ? req.host.view(req_base) : req.absolute_authority.view(req_base);
-    if (!http::HttpParser::validate_and_normalize_host(raw_host, scheme, norm_authority)) {
-        return std::unexpected(Error::make(ErrorCode::ProtocolError, "invalid Host authority"));
+    // Fast path: reuse Host already validated & normalized by HttpParser::finalize_headers().
+    if (!req.normalized_host.empty() && req.normalized_host_scheme == dst.scheme) {
+        dst.normalized_authority.assign(req.normalized_host);
+    } else {
+        const std::string_view raw_host =
+            !req.host.empty() ? req.host.view(req_base) : req.absolute_authority.view(req_base);
+        if (!http::HttpParser::validate_and_normalize_host(raw_host, dst.scheme,
+                                                           dst.normalized_authority)) {
+            return std::unexpected(Error::make(ErrorCode::ProtocolError, "invalid Host authority"));
+        }
     }
 
+    // Security (SEC-16): exact normalized authority match prevents arbitrary port injection.
     if (!server_cfg.allowed_hosts.empty()) {
-        // Compare hostname (with or without explicit port) against allowlist
-        const size_t colon =
-            norm_authority.front() == '[' ? norm_authority.find("]:") : norm_authority.find(':');
-        const std::string_view host_only =
-            (colon == std::string::npos)
-                ? std::string_view(norm_authority)
-                : std::string_view(norm_authority).substr(
-                      0, norm_authority.front() == '[' ? colon + 1 : colon);
         bool allowed = false;
+        std::string norm_ah;
         for (const auto& ah : server_cfg.allowed_hosts) {
-            if (ah == norm_authority || ah == host_only) {
+            if (ah == dst.normalized_authority) {
+                allowed = true;
+                break;
+            }
+            if (http::HttpParser::validate_and_normalize_host(ah, dst.scheme, norm_ah) &&
+                norm_ah == dst.normalized_authority) {
                 allowed = true;
                 break;
             }
@@ -158,28 +224,41 @@ Result<NormalizedTarget> normalize_request_target(const http::ParsedHead& req,
         }
     }
 
-    std::string target_uri;
+    dst.target_uri.clear();
     if (req.target_form == http::TargetForm::Asterisk) {
-        target_uri = "*";
+        dst.target_uri.assign("*");
     } else if (req.target_form == http::TargetForm::Origin) {
-        target_uri = std::string(req.raw_target.view(req_base));
+        const std::string_view raw_t = req.raw_target.view(req_base);
+        const size_t qpos = raw_t.find('?');
+        const std::string_view raw_path =
+            (qpos == std::string_view::npos) ? raw_t : raw_t.substr(0, qpos);
+        canonicalize_path_into(dst.target_uri, raw_path);
+        if (qpos != std::string_view::npos) {
+            dst.target_uri.append(raw_t.substr(qpos));
+        }
     } else {
-        // Convert absolute-form into canonical origin-form
         const std::string_view path = req.path.empty() ? "/" : req.path.view(req_base);
-        target_uri = std::string(path);
+        canonicalize_path_into(dst.target_uri, path);
         if (!req.query.empty() ||
             req.raw_target.view(req_base).find('?') != std::string_view::npos) {
-            target_uri.push_back('?');
-            target_uri.append(req.query.view(req_base));
+            dst.target_uri.push_back('?');
+            dst.target_uri.append(req.query.view(req_base));
         }
     }
 
-    return NormalizedTarget{
-        .scheme = std::move(scheme),
-        .normalized_authority = std::move(norm_authority),
-        .target_uri = std::move(target_uri),
-        .peer_is_trusted = trusted,
-    };
+    dst.peer_is_trusted = trusted;
+    return {};
+}
+
+Result<NormalizedTarget> normalize_request_target(const http::ParsedHead& req,
+                                                  std::string_view req_base,
+                                                  std::string_view peer_ip,
+                                                  const config::ServerConfig& server_cfg) {
+    NormalizedTarget out;
+    if (auto r = normalize_request_target_into(out, req, req_base, peer_ip, server_cfg); !r) {
+        return std::unexpected(r.error());
+    }
+    return out;
 }
 
 std::optional<std::string> resolve_same_origin_target(std::string_view req_scheme,
@@ -191,7 +270,6 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
         return std::nullopt;
     }
 
-    // Strip fragment '#...'
     if (const size_t hash_pos = header_uri.find('#'); hash_pos != std::string_view::npos) {
         header_uri = header_uri.substr(0, hash_pos);
     }
@@ -199,47 +277,63 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
         return std::string(req_target_uri);
     }
 
-    // 1. Absolute URI: "http://..." or "https://..."
-    if (const size_t scheme_sep = header_uri.find("://"); scheme_sep != std::string_view::npos) {
-        const std::string_view sc = header_uri.substr(0, scheme_sep);
-        if (!ascii_iequals(sc, req_scheme)) {
-            return std::nullopt; // Cross-scheme
+    // 1. Absolute URI: scheme ':' MUST precede '/', '?', '#' per RFC 3986 §3.1 (SEC-19).
+    const size_t first_delim = header_uri.find_first_of(":/?#");
+    if (first_delim != std::string_view::npos && first_delim > 0 && header_uri[first_delim] == ':') {
+        bool valid_scheme = true;
+        for (size_t i = 0; i < first_delim; ++i) {
+            if (!is_rfc3986_scheme_char(header_uri[i], i == 0)) {
+                valid_scheme = false;
+                break;
+            }
         }
-        const size_t auth_start = scheme_sep + 3;
-        const size_t path_pos = header_uri.find('/', auth_start);
-        const size_t query_pos = header_uri.find('?', auth_start);
-        size_t auth_end = header_uri.size();
-        if (path_pos != std::string_view::npos) auth_end = std::min(auth_end, path_pos);
-        if (query_pos != std::string_view::npos) auth_end = std::min(auth_end, query_pos);
+        if (valid_scheme) {
+            if (first_delim + 3 > header_uri.size() ||
+                header_uri.substr(first_delim, 3) != "://") {
+                return std::nullopt;
+            }
+            const std::string_view sc = header_uri.substr(0, first_delim);
+            if (!ascii_iequals(sc, req_scheme)) {
+                return std::nullopt;
+            }
+            const size_t auth_start = first_delim + 3;
+            const size_t path_pos = header_uri.find('/', auth_start);
+            const size_t query_pos = header_uri.find('?', auth_start);
+            size_t auth_end = header_uri.size();
+            if (path_pos != std::string_view::npos) auth_end = std::min(auth_end, path_pos);
+            if (query_pos != std::string_view::npos) auth_end = std::min(auth_end, query_pos);
 
-        std::string norm_auth;
-        if (!http::HttpParser::validate_and_normalize_host(
-                header_uri.substr(auth_start, auth_end - auth_start), req_scheme, norm_auth)) {
-            return std::nullopt;
-        }
-        if (norm_auth != req_authority) {
-            return std::nullopt; // Cross-origin
-        }
+            std::string norm_auth;
+            if (!http::HttpParser::validate_and_normalize_host(
+                    header_uri.substr(auth_start, auth_end - auth_start), req_scheme, norm_auth)) {
+                return std::nullopt;
+            }
+            if (norm_auth != req_authority) {
+                return std::nullopt;
+            }
 
-        std::string_view raw_path = "/";
-        std::string_view raw_query;
-        bool has_query = false;
-        if (path_pos != std::string_view::npos &&
-            (query_pos == std::string_view::npos || path_pos < query_pos)) {
-            const size_t path_end = (query_pos == std::string_view::npos) ? header_uri.size() : query_pos;
-            raw_path = header_uri.substr(path_pos, path_end - path_pos);
-        }
-        if (query_pos != std::string_view::npos) {
-            has_query = true;
-            raw_query = header_uri.substr(query_pos + 1);
-        }
+            std::string_view raw_path = "/";
+            std::string_view raw_query;
+            bool has_query = false;
+            if (path_pos != std::string_view::npos &&
+                (query_pos == std::string_view::npos || path_pos < query_pos)) {
+                const size_t path_end =
+                    (query_pos == std::string_view::npos) ? header_uri.size() : query_pos;
+                raw_path = header_uri.substr(path_pos, path_end - path_pos);
+            }
+            if (query_pos != std::string_view::npos) {
+                has_query = true;
+                raw_query = header_uri.substr(query_pos + 1);
+            }
 
-        std::string resolved = remove_dot_segments(raw_path);
-        if (has_query) {
-            resolved.push_back('?');
-            resolved.append(raw_query);
+            std::string resolved;
+            canonicalize_path_into(resolved, remove_dot_segments(raw_path));
+            if (has_query) {
+                resolved.push_back('?');
+                resolved.append(raw_query);
+            }
+            return resolved;
         }
-        return resolved;
     }
 
     // 2. Network-path reference: "//authority/path"
@@ -264,7 +358,9 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
             return std::string("/") + std::string(rest);
         }
         const size_t q = rest.find('?');
-        std::string out = remove_dot_segments(q == std::string_view::npos ? rest : rest.substr(0, q));
+        std::string out;
+        canonicalize_path_into(
+            out, remove_dot_segments(q == std::string_view::npos ? rest : rest.substr(0, q)));
         if (q != std::string_view::npos) {
             out.append(rest.substr(q));
         }
@@ -274,8 +370,10 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
     // 3. Origin-relative path: "/path[?query]"
     if (header_uri.front() == '/') {
         const size_t q = header_uri.find('?');
-        std::string out =
-            remove_dot_segments(q == std::string_view::npos ? header_uri : header_uri.substr(0, q));
+        std::string out;
+        canonicalize_path_into(
+            out, remove_dot_segments(
+                     q == std::string_view::npos ? header_uri : header_uri.substr(0, q)));
         if (q != std::string_view::npos) {
             out.append(header_uri.substr(q));
         }
@@ -302,7 +400,8 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
 
     const size_t q = header_uri.find('?');
     merged.append(q == std::string_view::npos ? header_uri : header_uri.substr(0, q));
-    std::string out = remove_dot_segments(merged);
+    std::string out;
+    canonicalize_path_into(out, remove_dot_segments(merged));
     if (q != std::string_view::npos) {
         out.append(header_uri.substr(q));
     }

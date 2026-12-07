@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <array>
-#include <format>
+#include <charconv>
 
 namespace httpccache::http {
 
@@ -56,14 +56,23 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
 
             if (pos < n && sv[pos] == '"') {
                 ++pos;
-                while (pos < n && sv[pos] != '"') {
+                bool closed = false;
+                while (pos < n) {
+                    if (sv[pos] == '"') {
+                        closed = true;
+                        ++pos;
+                        break;
+                    }
                     if (sv[pos] == '\\' && pos + 1 < n) {
                         ++pos;
                     }
                     val_storage.push_back(sv[pos++]);
                 }
-                if (pos < n && sv[pos] == '"') {
-                    ++pos;
+                if (!closed) {
+                    // Fail closed on unterminated quote so subsequent directives aren't swallowed.
+                    out.no_store = true;
+                    out.no_cache = true;
+                    return;
                 }
                 val = val_storage;
             } else {
@@ -75,18 +84,11 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
             }
         }
 
-        // Advance to next comma if trailing garbage remains in this directive.
-        while (pos < n && sv[pos] != ',') {
-            if (sv[pos] == '"') {
-                ++pos;
-                while (pos < n && sv[pos] != '"') {
-                    if (sv[pos] == '\\' && pos + 1 < n) ++pos;
-                    ++pos;
-                }
-                if (pos < n) ++pos;
-            } else {
-                ++pos;
-            }
+        while (pos < n && is_ows(sv[pos])) ++pos;
+        // If another token immediately follows without a comma (e.g. "max-age=60 private"),
+        // do NOT swallow it — let the next loop iteration parse it rather than dropping private/no-store.
+        if (pos < n && sv[pos] == ',') {
+            ++pos;
         }
 
         if (name.empty()) continue;
@@ -406,28 +408,47 @@ std::string canonicalize_vary_value(std::string_view header_name_lower,
     return joined;
 }
 
-std::string format_cache_status(const CacheStatusInfo& info) {
-    std::string out(info.proxy_name);
+void format_cache_status_into(std::string& out, const CacheStatusInfo& info) {
+    out.clear();
+    if (out.capacity() < 96) {
+        out.reserve(96);
+    }
+    auto append_i = [&](auto v) {
+        char buf[32];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+        if (ec == std::errc{}) out.append(buf, ptr);
+    };
+    out.append(info.proxy_name);
     if (info.hit) {
-        out += "; hit";
+        out.append("; hit");
         if (info.ttl_s) {
-            out += std::format("; ttl={}", *info.ttl_s);
+            out.append("; ttl=");
+            append_i(*info.ttl_s);
         }
     } else if (!info.fwd.empty()) {
-        out += std::format("; fwd={}", info.fwd);
+        out.append("; fwd=");
+        out.append(info.fwd);
         if (info.fwd_status) {
-            out += std::format("; fwd-status={}", *info.fwd_status);
+            out.append("; fwd-status=");
+            append_i(*info.fwd_status);
         }
     }
     if (info.collapsed) {
-        out += "; collapsed";
+        out.append("; collapsed");
     }
     if (info.stored) {
-        out += "; stored";
+        out.append("; stored");
     }
     if (!info.detail.empty()) {
-        out += std::format("; detail=\"{}\"", info.detail);
+        out.append("; detail=\"");
+        out.append(info.detail);
+        out.push_back('"');
     }
+}
+
+std::string format_cache_status(const CacheStatusInfo& info) {
+    std::string out;
+    format_cache_status_into(out, info);
     return out;
 }
 

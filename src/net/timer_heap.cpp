@@ -63,6 +63,8 @@ TimerHandle TimerHeap::schedule(MonotonicNs deadline_ns, TimerCallback cb) {
     } else {
         slot_idx = static_cast<uint32_t>(slots_.size());
         slots_.emplace_back();
+        // SEC-28: pre-reserve so noexcept cancel() never allocates on push_back.
+        free_slots_.reserve(slots_.size());
     }
 
     auto& s = slots_[slot_idx];
@@ -154,11 +156,11 @@ void TimerHeap::sync_timerfd(MonotonicNs now_ns) noexcept {
         return;
     }
 
-    // Apply 1ms minimum floor to batch sub-ms expirations and avoid tight syscall loops.
+    // PERF-04: only re-arm timerfd if unarmed or a NEW earlier deadline arrived!
+    // Never eagerly push a future deadline forward by 1ms on every keep-alive request.
     const MonotonicNs earliest = slots_[heap_.front()].deadline_ns;
     const MonotonicNs target = std::max<MonotonicNs>(earliest, now_ns + 1'000'000LL);
-    if (armed_deadline_ns_ != 0 && armed_deadline_ns_ <= target &&
-        target - armed_deadline_ns_ <= 1'000'000LL) {
+    if (armed_deadline_ns_ != 0 && armed_deadline_ns_ <= target) {
         return;
     }
 

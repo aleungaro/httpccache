@@ -26,8 +26,23 @@ public:
     UpstreamPool(const UpstreamPool&) = delete;
     UpstreamPool& operator=(const UpstreamPool&) = delete;
 
-    // Pop the freshest (LIFO) warm idle socket for `endpoint_key`, or invalid UniqueFd if empty.
+    struct PooledConn {
+        UniqueFd fd;
+        net::FdToken tok;
+    };
+
+    // Pop the freshest (LIFO) warm idle socket WITH its live Reactor FdToken (zero epoll_ctl).
+    [[nodiscard]] PooledConn acquire_with_token(std::string_view endpoint_key);
+
+    // Pop the freshest (LIFO) warm idle socket (detaches FdToken).
     [[nodiscard]] UniqueFd acquire(std::string_view endpoint_key);
+
+    // Return a provably clean HTTP/1.1 keep-alive socket keeping its Reactor FdToken registered.
+    void release_with_token(const std::string& endpoint_key,
+                            UniqueFd fd,
+                            net::FdToken tok,
+                            uint32_t max_idle,
+                            std::chrono::milliseconds idle_timeout);
 
     // Return a provably clean, framing-complete HTTP/1.1 keep-alive socket to the pool.
     void release(const std::string& endpoint_key,

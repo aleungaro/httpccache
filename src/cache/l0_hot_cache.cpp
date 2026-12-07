@@ -56,7 +56,7 @@ void L0HotCache::unlink_from_ring(L0Entry* e) noexcept {
 }
 
 void L0HotCache::evict_entry(L0Entry* e) noexcept {
-    const auto it = index_.find(std::string_view(e->primary_key));
+    const auto it = index_.find(PrehashedKeyView{e->primary_key, e->primary_hash});
     if (it != index_.end()) {
         auto& bucket = it->second;
         for (uint8_t i = 0; i < bucket.count; ++i) {
@@ -95,12 +95,12 @@ LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
         return {};
     }
 
-    const auto it = index_.find(std::string_view(key.raw));
+    const auto it = index_.find(PrehashedKeyView{key.raw, key.hash});
     if (it == index_.end()) {
         return {};
     }
 
-    const uint8_t e_idx = static_cast<uint8_t>(key.hash & (kNumEpochSlots - 1));
+    const uint16_t e_idx = static_cast<uint16_t>(key.hash & (kNumEpochSlots - 1));
     // Single read-only MESI S-state atomic load (0 interconnect writes).
     const uint64_t cur_epoch = inval_epochs_[e_idx].epoch.load(std::memory_order_acquire);
 
@@ -130,9 +130,11 @@ LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
 void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const StoredResponse& src) {
     if (!opts_.enabled) return;
     if (src.requires_revalidation) return;
-    if (src.static_hdr_len + src.body_len > opts_.max_object_bytes) return;
+    // PERF-01: compare body_len against max_object_bytes (with 8 KiB static header headroom)
+    // so 64 KiB payloads promote cleanly into L0!
+    if (src.body_len > opts_.max_object_bytes || src.static_hdr_len > 8192) return;
 
-    const uint8_t e_idx = static_cast<uint8_t>(key.hash & (kNumEpochSlots - 1));
+    const uint16_t e_idx = static_cast<uint16_t>(key.hash & (kNumEpochSlots - 1));
     if (inval_epochs_[e_idx].epoch.load(std::memory_order_acquire) != snap_epoch) {
         return; // Invalidated while outside L1 lock -> do not promote stale copy
     }
@@ -148,7 +150,11 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
         return;
     }
 
-    auto& bucket = index_[key.raw];
+    auto it = index_.find(PrehashedKeyView{key.raw, key.hash});
+    if (it == index_.end()) {
+        it = index_.emplace(PrehashedKey{.raw = key.raw, .hash = key.hash}, L0Bucket{}).first;
+    }
+    auto& bucket = it->second;
     // Replace existing identical variant if present.
     for (uint8_t i = 0; i < bucket.count; ++i) {
         if (bucket.variants[i]->resp->vary == src.vary) {

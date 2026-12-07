@@ -29,7 +29,8 @@ struct alignas(64) WorkerStats {
     std::atomic<uint64_t> l2_read_sheds{0};
 
     static void inc(std::atomic<uint64_t>& counter, uint64_t delta = 1) noexcept {
-        counter.fetch_add(delta, std::memory_order_relaxed);
+        // Single-writer per-worker counter: plain load+store avoids x86 `lock addq`.
+        counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
     }
 };
 

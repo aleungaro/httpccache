@@ -21,6 +21,12 @@ struct PrimaryKey {
     }
 };
 
+void build_primary_key_into(PrimaryKey& dst,
+                            http::Method method,
+                            std::string_view scheme,
+                            std::string_view normalized_authority,
+                            std::string_view target_uri);
+
 [[nodiscard]] PrimaryKey build_primary_key(http::Method method,
                                            std::string_view scheme,
                                            std::string_view normalized_authority,
@@ -38,6 +44,14 @@ struct NormalizedTarget {
 // Extract scheme (respecting trusted_proxies X-Forwarded-Proto), normalized Host, and
 // origin-form target_uri. Returns BadRequest / 421 error on invalid proxy headers or
 // disallowed Host.
+// Zero-allocation reuse variant populating `dst` in place (retains string capacities).
+[[nodiscard]] VoidResult normalize_request_target_into(
+    NormalizedTarget& dst,
+    const http::ParsedHead& req,
+    std::string_view req_base,
+    std::string_view peer_ip,
+    const config::ServerConfig& server_cfg);
+
 [[nodiscard]] Result<NormalizedTarget> normalize_request_target(
     const http::ParsedHead& req,
     std::string_view req_base,

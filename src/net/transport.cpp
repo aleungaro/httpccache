@@ -1,6 +1,7 @@
 #include "net/transport.hpp"
 
 #include <cerrno>
+#include <cstring>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -34,6 +35,43 @@ IoResult PlainTcpTransport::writev(std::span<const struct iovec> iovs) noexcept 
     }
     if (iovs.empty()) {
         return IoResult{.status = IoStatus::Ok, .bytes = 0, .err = 0};
+    }
+
+    // PERF-03: fast path for 1-iovec writes or small 2-iovec writes (<= 4 KiB):
+    // coalesce into a single contiguous ::send(..., MSG_NOSIGNAL), avoiding msghdr/iovec overhead.
+    if (iovs.size() == 1) {
+        while (true) {
+            const ssize_t n = ::send(fd_.get(), iovs[0].iov_base, iovs[0].iov_len, MSG_NOSIGNAL);
+            if (n >= 0) {
+                return IoResult{.status = IoStatus::Ok, .bytes = static_cast<size_t>(n), .err = 0};
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return IoResult{.status = IoStatus::WouldBlock, .bytes = 0, .err = 0};
+            }
+            return IoResult{.status = IoStatus::Error, .bytes = 0, .err = errno};
+        }
+    }
+    if (iovs.size() == 2 && iovs[0].iov_len + iovs[1].iov_len <= 4096) {
+        std::byte stack_buf[4096];
+        const size_t total = iovs[0].iov_len + iovs[1].iov_len;
+        if (iovs[0].iov_len > 0) {
+            std::memcpy(stack_buf, iovs[0].iov_base, iovs[0].iov_len);
+        }
+        if (iovs[1].iov_len > 0) {
+            std::memcpy(stack_buf + iovs[0].iov_len, iovs[1].iov_base, iovs[1].iov_len);
+        }
+        while (true) {
+            const ssize_t n = ::send(fd_.get(), stack_buf, total, MSG_NOSIGNAL);
+            if (n >= 0) {
+                return IoResult{.status = IoStatus::Ok, .bytes = static_cast<size_t>(n), .err = 0};
+            }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return IoResult{.status = IoStatus::WouldBlock, .bytes = 0, .err = 0};
+            }
+            return IoResult{.status = IoStatus::Error, .bytes = 0, .err = errno};
+        }
     }
 
     struct msghdr msg{};

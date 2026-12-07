@@ -67,6 +67,7 @@ struct CacheStatusInfo {
     std::string_view detail{}; // e.g. "l2-hit", "only-if-cached"
 };
 
+void format_cache_status_into(std::string& out, const CacheStatusInfo& info);
 [[nodiscard]] std::string format_cache_status(const CacheStatusInfo& info);
 
 } // namespace httpccache::http

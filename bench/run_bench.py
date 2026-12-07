@@ -141,6 +141,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", default="build/release")
     parser.add_argument("--duration-s", type=int, default=4)
+    parser.add_argument("--detailed", action="store_true",
+                        help="Also run payload-size, concurrency, and worker scaling sweeps")
     parser.add_argument("--out", default="bench/results.json")
     args = parser.parse_args()
 
@@ -275,6 +277,83 @@ def main():
             "name": "Mixed 95/5 Zipf GET+POST Invalidation (2k keys)", **res,
             "peak_rss_mib": rss, "origin_requests": orig_reqs, "proxy_stats": stats,
         })
+
+        if args.detailed:
+            # Sweep A: Payload size scaling (256 B, 4 KiB, 16 KiB L0; 256 KiB L1)
+            for label, payload in [
+                ("Payload Sweep: 256 B (L0 Hit)", 256),
+                ("Payload Sweep: 4 KiB (L0 Hit)", 4096),
+                ("Payload Sweep: 16 KiB (L0 Hit)", 16384),
+                ("Payload Sweep: 256 KiB (L1 Hit)", 262144),
+            ]:
+                oport = pick_free_port()
+                pport = pick_free_port()
+                cfg = os.path.join(tmpdir, f"sweep_p_{payload}.toml")
+                write_proxy_cfg(cfg, pport, oport, workers=6)
+                orig = subprocess.Popen(
+                    [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", str(payload)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                proxy = subprocess.Popen([proxy_bin, "--config", cfg],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                assert_ready(orig, oport, f"{label} origin")
+                assert_ready(proxy, pport, f"{label} proxy")
+                res = run_loadgen(loadgen_bin, pport, threads=6, conns=96,
+                                  duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                rss, stats = stop_proxy(proxy)
+                orig_reqs = stop_origin(orig)
+                scenarios.append({
+                    "name": label, **res, "peak_rss_mib": rss,
+                    "origin_requests": orig_reqs, "proxy_stats": stats,
+                })
+
+            # Sweep B: Concurrency scaling (24, 256, 512 concurrent keep-alive conns on 1 KiB L0)
+            for conns in [24, 256, 512]:
+                label = f"Concurrency Sweep: {conns} conns (1 KiB L0)"
+                oport = pick_free_port()
+                pport = pick_free_port()
+                cfg = os.path.join(tmpdir, f"sweep_c_{conns}.toml")
+                write_proxy_cfg(cfg, pport, oport, workers=6)
+                orig = subprocess.Popen(
+                    [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", "1024"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                proxy = subprocess.Popen([proxy_bin, "--config", cfg],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                assert_ready(orig, oport, f"{label} origin")
+                assert_ready(proxy, pport, f"{label} proxy")
+                res = run_loadgen(loadgen_bin, pport, threads=6, conns=conns,
+                                  duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                rss, stats = stop_proxy(proxy)
+                orig_reqs = stop_origin(orig)
+                scenarios.append({
+                    "name": label, **res, "peak_rss_mib": rss,
+                    "origin_requests": orig_reqs, "proxy_stats": stats,
+                })
+
+            # Sweep C: Worker scaling (1, 2, 4 workers on 1 KiB L0)
+            for workers in [1, 2, 4]:
+                label = f"Worker Scaling: {workers} worker(s) (1 KiB L0)"
+                oport = pick_free_port()
+                pport = pick_free_port()
+                cfg = os.path.join(tmpdir, f"sweep_w_{workers}.toml")
+                write_proxy_cfg(cfg, pport, oport, workers=workers)
+                orig = subprocess.Popen(
+                    [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", "1024"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                proxy = subprocess.Popen([proxy_bin, "--config", cfg],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                assert_ready(orig, oport, f"{label} origin")
+                assert_ready(proxy, pport, f"{label} proxy")
+                res = run_loadgen(loadgen_bin, pport, threads=6, conns=96,
+                                  duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                rss, stats = stop_proxy(proxy)
+                orig_reqs = stop_origin(orig)
+                scenarios.append({
+                    "name": label, **res, "peak_rss_mib": rss,
+                    "origin_requests": orig_reqs, "proxy_stats": stats,
+                })
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

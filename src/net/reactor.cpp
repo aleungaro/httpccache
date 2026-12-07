@@ -51,6 +51,8 @@ Result<FdToken> Reactor::add_fd(int fd, uint32_t events, FdCallback cb) {
     } else {
         slot_idx = static_cast<uint32_t>(slots_.size());
         slots_.emplace_back();
+        // SEC-28: pre-reserve so noexcept remove_fd() never allocates on push_back.
+        free_slots_.reserve(slots_.size());
     }
 
     auto& s = slots_[slot_idx];
@@ -85,6 +87,14 @@ void Reactor::mod_fd(FdToken tok, uint32_t events) noexcept {
     }
 }
 
+void Reactor::rebind_cb(FdToken tok, uint32_t events, FdCallback cb) {
+    if (!tok.valid() || tok.slot >= slots_.size()) return;
+    auto& s = slots_[tok.slot];
+    if (!s.alive || s.gen != tok.gen) return;
+    s.cb = std::move(cb);
+    mod_fd(tok, events);
+}
+
 void Reactor::remove_fd(FdToken& tok) noexcept {
     if (!tok.valid() || tok.slot >= slots_.size()) {
         tok = FdToken{};
@@ -101,11 +111,9 @@ void Reactor::remove_fd(FdToken& tok) noexcept {
     s.fd = -1;
     s.events = 0;
     if (++s.gen == 0u) s.gen = 1u;
-    // Defer destroying the callback closure in case remove_fd was called from inside it.
-    if (s.cb) {
-        auto old_cb = std::move(s.cb);
-        defer([cb = std::move(old_cb)]() mutable { cb = nullptr; });
-    }
+    // Note: if called from inside the active callback, Reactor::run() moved s.cb onto the stack,
+    // so s.cb is empty here (zero allocation!). Only if removing another FD's callback do we drop it.
+    s.cb = nullptr;
     free_slots_.push_back(tok.slot);
     tok = FdToken{};
 }
@@ -114,7 +122,8 @@ void Reactor::notify_wakeup() noexcept {
     if (!efd_.valid()) return;
     if (!wakeup_pending_.exchange(true, std::memory_order_seq_cst)) {
         const uint64_t one = 1;
-        (void)::write(efd_.get(), &one, sizeof(one));
+        const ssize_t n = ::write(efd_.get(), &one, sizeof(one));
+        (void)n;
     }
 }
 
@@ -134,18 +143,27 @@ void Reactor::run() {
     struct epoll_event events[kMaxEvents];
 
     while (running_) {
-        timers_.sync_timerfd(clock_.now_mono_ns());
+        cached_mono_ns_ = clock_.now_mono_ns();
+        timers_.sync_timerfd(cached_mono_ns_);
         const int n = ::epoll_wait(epfd_.get(), events, kMaxEvents, 100);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
         }
+        // PERF-04: refresh cached monotonic clock once per epoll_wait batch.
+        cached_mono_ns_ = clock_.now_mono_ns();
         for (int i = 0; i < n && running_; ++i) {
             const FdToken tok = FdToken::unpack(events[i].data.u64);
             if (tok.slot >= slots_.size()) continue;
             auto& s = slots_[tok.slot];
             if (!s.alive || s.gen != tok.gen || !s.cb) continue;
-            s.cb(events[i].events);
+            // SEC-05: move callback onto stack during invocation so re-entrant add_fd/remove_fd/rebind_cb
+            // can never invalidate or overwrite the active closure.
+            FdCallback cb = std::move(s.cb);
+            cb(events[i].events);
+            if (s.alive && s.gen == tok.gen && !s.cb) {
+                s.cb = std::move(cb);
+            }
         }
         reap_deferred();
     }
