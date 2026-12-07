@@ -1,0 +1,8 @@
+build/
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

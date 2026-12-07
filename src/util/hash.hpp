@@ -1,0 +1,160 @@
+#pragma once
+
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace httpccache {
+
+struct SipHashKey {
+    uint64_t k0{0};
+    uint64_t k1{0};
+};
+
+// SipHash-2-4 (Aumasson & Bernstein) for DoS-resistant hash tables.
+[[nodiscard]] inline uint64_t siphash24(std::span<const std::byte> data,
+                                        SipHashKey key) noexcept {
+    auto sipround = [](uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+        v0 += v1;
+        v1 = std::rotl(v1, 13);
+        v1 ^= v0;
+        v0 = std::rotl(v0, 32);
+        v2 += v3;
+        v3 = std::rotl(v3, 16);
+        v3 ^= v2;
+        v0 += v3;
+        v3 = std::rotl(v3, 21);
+        v3 ^= v0;
+        v2 += v1;
+        v1 = std::rotl(v1, 17);
+        v1 ^= v2;
+        v2 = std::rotl(v2, 32);
+    };
+
+    auto load_le64 = [](const std::byte* p) noexcept -> uint64_t {
+        uint64_t v = 0;
+        for (size_t i = 0; i < 8; ++i) {
+            v |= static_cast<uint64_t>(std::to_integer<uint8_t>(p[i])) << (i * 8);
+        }
+        return v;
+    };
+
+    uint64_t v0 = 0x736f6d6570736575ULL ^ key.k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ key.k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ key.k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ key.k1;
+
+    const size_t len = data.size();
+    const size_t full_blocks = len / 8;
+    const std::byte* ptr = data.data();
+
+    for (size_t i = 0; i < full_blocks; ++i) {
+        const uint64_t m = load_le64(ptr + i * 8);
+        v3 ^= m;
+        sipround(v0, v1, v2, v3);
+        sipround(v0, v1, v2, v3);
+        v0 ^= m;
+    }
+
+    uint64_t b = static_cast<uint64_t>(len & 0xFFu) << 56;
+    const std::byte* tail = ptr + full_blocks * 8;
+    const size_t rem = len & 7u;
+    for (size_t i = 0; i < rem; ++i) {
+        b |= static_cast<uint64_t>(std::to_integer<uint8_t>(tail[i])) << (i * 8);
+    }
+
+    v3 ^= b;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xFFULL;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+[[nodiscard]] inline uint64_t siphash24(std::string_view sv, SipHashKey key) noexcept {
+    return siphash24(std::as_bytes(std::span<const char>{sv.data(), sv.size()}), key);
+}
+
+// Per-process CSPRNG-seeded SipHash key (initialized via Linux getrandom(2)).
+[[nodiscard]] SipHashKey process_hash_key() noexcept;
+void set_process_hash_key_for_test(SipHashKey key) noexcept;
+
+[[nodiscard]] inline uint64_t hash64(std::span<const std::byte> data) noexcept {
+    return siphash24(data, process_hash_key());
+}
+
+[[nodiscard]] inline uint64_t hash64(std::string_view sv) noexcept {
+    return siphash24(sv, process_hash_key());
+}
+
+// 64-bit mixing helper (SplitMix64 finalizer) for combining independent hashes.
+[[nodiscard]] constexpr uint64_t mix64(uint64_t a, uint64_t b) noexcept {
+    uint64_t x = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+        return static_cast<size_t>(hash64(sv));
+    }
+};
+
+struct TransparentStringEqual {
+    using is_transparent = void;
+
+    [[nodiscard]] bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
+
+namespace detail {
+
+consteval std::array<uint32_t, 256> make_crc32c_table() noexcept {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1u) != 0u ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+        }
+        table[i] = c;
+    }
+    return table;
+}
+
+inline constexpr auto kCrc32cTable = make_crc32c_table();
+
+} // namespace detail
+
+// Incremental CRC32C (Castagnoli, RFC 3720). Pass 0 as initial crc.
+[[nodiscard]] inline uint32_t crc32c_update(uint32_t crc,
+                                            std::span<const std::byte> data) noexcept {
+    uint32_t state = ~crc;
+    for (const std::byte b : data) {
+        const uint8_t idx = static_cast<uint8_t>((state ^ std::to_integer<uint8_t>(b)) & 0xFFu);
+        state = detail::kCrc32cTable[idx] ^ (state >> 8);
+    }
+    return ~state;
+}
+
+[[nodiscard]] inline uint32_t crc32c(std::span<const std::byte> data) noexcept {
+    return crc32c_update(0u, data);
+}
+
+[[nodiscard]] inline uint32_t crc32c(std::string_view sv) noexcept {
+    return crc32c_update(0u, std::as_bytes(std::span<const char>{sv.data(), sv.size()}));
+}
+
+} // namespace httpccache

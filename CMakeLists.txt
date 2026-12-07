@@ -1,0 +1,89 @@
+cmake_minimum_required(VERSION 3.30)
+
+project(httpccache
+    VERSION 0.1.0
+    DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
+    LANGUAGES CXX
+)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(HTTPCCACHE_BUILD_TESTS "Build unit and integration tests" ON)
+option(HTTPCCACHE_NATIVE_ARCH "Optimize for host CPU (-march=native)" OFF)
+
+# Strict warning flags shared across all targets
+add_library(httpccache_warnings INTERFACE)
+target_compile_options(httpccache_warnings INTERFACE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Werror
+    -Wconversion
+    -Wsign-conversion
+    -Wshadow
+    -Wnon-virtual-dtor
+    -Wold-style-cast
+    -Woverloaded-virtual
+    -Wnull-dereference
+    -Wdouble-promotion
+    -Wformat=2
+    -Wimplicit-fallthrough
+    -Wswitch-enum
+    -Wundef
+    -Wno-error=maybe-uninitialized
+)
+
+if(HTTPCCACHE_NATIVE_ARCH)
+    target_compile_options(httpccache_warnings INTERFACE -march=native)
+endif()
+
+# Layer 0: Core zero-dependency utilities
+add_library(httpccache_util STATIC
+    src/util/hash.cpp
+    src/util/logger.cpp
+)
+target_include_directories(httpccache_util PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(httpccache_util PRIVATE httpccache_warnings)
+
+# Tests (zero external dependencies)
+if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
+    enable_testing()
+
+    add_library(httpccache_test_main STATIC
+        tests/test_main.cpp
+    )
+    target_include_directories(httpccache_test_main PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(httpccache_test_main PRIVATE httpccache_warnings)
+
+    function(httpccache_add_test)
+        cmake_parse_arguments(ARG "" "NAME;TIMEOUT" "SOURCES;LIBS;LABELS" ${ARGN})
+        if(NOT ARG_TIMEOUT)
+            set(ARG_TIMEOUT 30)
+        endif()
+
+        add_executable(${ARG_NAME} ${ARG_SOURCES})
+        target_link_libraries(${ARG_NAME} PRIVATE
+            httpccache_test_main
+            httpccache_warnings
+            ${ARG_LIBS}
+        )
+        add_test(NAME ${ARG_NAME} COMMAND ${ARG_NAME})
+        set_tests_properties(${ARG_NAME} PROPERTIES
+            TIMEOUT ${ARG_TIMEOUT}
+            LABELS "${ARG_LABELS}"
+        )
+    endfunction()
+
+    httpccache_add_test(
+        NAME test_util
+        SOURCES tests/unit/test_util.cpp
+        LIBS httpccache_util
+        LABELS unit
+    )
+endif()

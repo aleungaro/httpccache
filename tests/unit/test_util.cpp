@@ -1,0 +1,248 @@
+#include "test_framework.hpp"
+
+#include "util/buffer.hpp"
+#include "util/clock.hpp"
+#include "util/error.hpp"
+#include "util/hash.hpp"
+#include "util/logger.hpp"
+#include "util/stats.hpp"
+#include "util/string_util.hpp"
+#include "util/unique_fd.hpp"
+
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <fcntl.h>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+using namespace httpccache;
+
+TEST(Error, FormatAndExpected) {
+    const Error e1 = Error::make(ErrorCode::ParseError, "bad header");
+    EXPECT_EQ(e1.code, ErrorCode::ParseError);
+    EXPECT_EQ(e1.format(), "[ParseError] bad header");
+
+    const Error e2 = Error::make_at(ErrorCode::ConfigError, 12, 5, "unknown key");
+    EXPECT_EQ(e2.format(), "[ConfigError] line 12:5: unknown key");
+
+    const Error e3 = Error::from_errno(ENOENT, "open");
+    EXPECT_EQ(e3.code, ErrorCode::IoError);
+    EXPECT_EQ(e3.sys_errno, ENOENT);
+    EXPECT_TRUE(e3.message.find("open:") != std::string::npos);
+
+    Result<int> ok = 42;
+    ASSERT_OK(ok);
+    EXPECT_EQ(*ok, 42);
+
+    Result<int> bad = std::unexpected(e1);
+    EXPECT_ERR(bad);
+}
+
+TEST(UniqueFd, OwnershipAndMove) {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe2(fds, O_CLOEXEC), 0);
+
+    UniqueFd rfd(fds[0]);
+    UniqueFd wfd(fds[1]);
+    ASSERT_TRUE(rfd.valid());
+    ASSERT_TRUE(static_cast<bool>(wfd));
+
+    const int raw_r = rfd.get();
+    UniqueFd moved_r = std::move(rfd);
+    EXPECT_FALSE(rfd.valid());
+    EXPECT_EQ(rfd.get(), -1);
+    EXPECT_EQ(moved_r.get(), raw_r);
+
+    const char byte = 'X';
+    EXPECT_EQ(::write(wfd.get(), &byte, 1), 1);
+    char out = 0;
+    EXPECT_EQ(::read(moved_r.get(), &out, 1), 1);
+    EXPECT_EQ(out, 'X');
+
+    const int released = wfd.release();
+    EXPECT_FALSE(wfd.valid());
+    EXPECT_GE(released, 0);
+    EXPECT_EQ(::close(released), 0);
+
+    moved_r.reset();
+    EXPECT_FALSE(moved_r.valid());
+    // Descriptor should now be closed.
+    EXPECT_EQ(::fcntl(raw_r, F_GETFD), -1);
+    EXPECT_EQ(errno, EBADF);
+}
+
+TEST(Clock, FakeClockDeterministic) {
+    FakeClock clk(1'700'000'000, 500'000'000);
+    EXPECT_EQ(clk.now_wall_epoch_s(), 1'700'000'000);
+    EXPECT_EQ(clk.now_mono_ns(), 500'000'000);
+
+    clk.advance(std::chrono::seconds(10));
+    EXPECT_EQ(clk.now_wall_epoch_s(), 1'700'000'010);
+    EXPECT_EQ(clk.now_mono_ns(), 10'500'000'000LL);
+
+    clk.advance_mono_only(std::chrono::milliseconds(250));
+    EXPECT_EQ(clk.now_wall_epoch_s(), 1'700'000'010);
+    EXPECT_EQ(clk.now_mono_ns(), 10'750'000'000LL);
+
+    // SystemClock sanity check
+    EXPECT_GT(SystemClock::instance().now_wall_epoch_s(), 1'700'000'000);
+}
+
+TEST(StringUtil, AsciiAndParsers) {
+    EXPECT_EQ(ascii_lower('Z'), 'z');
+    EXPECT_EQ(ascii_lower('a'), 'a');
+    EXPECT_EQ(ascii_to_lower("Content-Type"), "content-type");
+    EXPECT_TRUE(ascii_iequals("Cache-Control", "cache-control"));
+    EXPECT_FALSE(ascii_iequals("Cache-Control", "cache-contro"));
+    EXPECT_TRUE(ascii_istarts_with("Max-Age=60", "max-age="));
+    EXPECT_FALSE(ascii_istarts_with("max", "max-age"));
+
+    EXPECT_EQ(trim_ows(" \t hello world \t "), "hello world");
+    EXPECT_EQ(trim_ows("   \t"), "");
+
+    EXPECT_TRUE(is_tchar('a'));
+    EXPECT_TRUE(is_tchar('-'));
+    EXPECT_FALSE(is_tchar(' '));
+    EXPECT_FALSE(is_tchar(':'));
+    EXPECT_FALSE(is_tchar('\r'));
+
+    EXPECT_EQ(parse_uint64_strict("0"), 0ULL);
+    EXPECT_EQ(parse_uint64_strict("18446744073709551615"), 18446744073709551615ULL);
+    EXPECT_FALSE(parse_uint64_strict("18446744073709551616").has_value());
+    EXPECT_FALSE(parse_uint64_strict("").has_value());
+    EXPECT_FALSE(parse_uint64_strict("+5").has_value());
+    EXPECT_FALSE(parse_uint64_strict(" 5").has_value());
+    EXPECT_FALSE(parse_uint64_strict("5, 5").has_value());
+
+    EXPECT_EQ(parse_hex_uint64_strict("0"), 0ULL);
+    EXPECT_EQ(parse_hex_uint64_strict("deadBEEF"), 0xDEADBEEFULL);
+    EXPECT_EQ(parse_hex_uint64_strict("ffffffffffffffff"), 0xFFFFFFFFFFFFFFFFULL);
+    EXPECT_FALSE(parse_hex_uint64_strict("10000000000000000").has_value());
+    EXPECT_FALSE(parse_hex_uint64_strict("0x10").has_value());
+}
+
+TEST(Hash, SipHash24ReferenceVectors) {
+    // Official SipHash-2-4 reference key: 00 01 02 ... 0f (little-endian)
+    constexpr SipHashKey key{0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
+
+    std::array<std::byte, 16> msg{};
+    for (size_t i = 0; i < msg.size(); ++i) {
+        msg[i] = static_cast<std::byte>(i);
+    }
+
+    EXPECT_EQ(siphash24(std::span<const std::byte>{msg.data(), 0}, key), 0x726fdb47dd0e0e31ULL);
+    EXPECT_EQ(siphash24(std::span<const std::byte>{msg.data(), 1}, key), 0x74f839c593dc67fdULL);
+    EXPECT_EQ(siphash24(std::span<const std::byte>{msg.data(), 2}, key), 0x0d6c8009d9a94f5aULL);
+    EXPECT_EQ(siphash24(std::span<const std::byte>{msg.data(), 15}, key), 0xa129ca6149be45e5ULL);
+
+    // Transparent lookup map works with string_view without allocating std::string
+    std::unordered_map<std::string, int, TransparentStringHash, TransparentStringEqual> m;
+    m.emplace("example.com", 7);
+    const std::string_view probe = "example.com";
+    const auto it = m.find(probe);
+    ASSERT_TRUE(it != m.end());
+    EXPECT_EQ(it->second, 7);
+}
+
+TEST(Hash, Crc32cReferenceVectors) {
+    EXPECT_EQ(crc32c(""), 0x00000000u);
+    EXPECT_EQ(crc32c("123456789"), 0xE3069283u);
+
+    std::array<std::byte, 32> zeros{};
+    EXPECT_EQ(crc32c(zeros), 0x8A9136AAu);
+
+    std::array<std::byte, 32> ones{};
+    ones.fill(std::byte{0xFF});
+    EXPECT_EQ(crc32c(ones), 0x62A8AB43u);
+
+    // Incremental update matches single-shot
+    constexpr std::string_view part1 = "1234";
+    constexpr std::string_view part2 = "56789";
+    uint32_t c = crc32c_update(0u, std::as_bytes(std::span<const char>{part1.data(), part1.size()}));
+    c = crc32c_update(c, std::as_bytes(std::span<const char>{part2.data(), part2.size()}));
+    EXPECT_EQ(c, 0xE3069283u);
+}
+
+TEST(IoBuffer, AppendConsumeCompactAndCap) {
+    IoBuffer buf(16, 4);
+    EXPECT_TRUE(buf.empty());
+    EXPECT_EQ(buf.max_capacity(), 16u);
+
+    ASSERT_TRUE(buf.append("hello"));
+    EXPECT_EQ(buf.size(), 5u);
+    EXPECT_EQ(buf.readable_str(), "hello");
+
+    buf.consume(3);
+    EXPECT_EQ(buf.readable_str(), "lo");
+
+    // Appending 14 bytes fits within max_capacity (2 + 14 == 16) after compaction
+    ASSERT_TRUE(buf.append("0123456789abcd"));
+    EXPECT_EQ(buf.size(), 16u);
+    EXPECT_EQ(buf.remaining_capacity(), 0u);
+    EXPECT_EQ(buf.readable_str(), "lo0123456789abcd");
+
+    // Exceeding hard cap is rejected without corrupting existing bytes
+    EXPECT_FALSE(buf.append("!"));
+    EXPECT_EQ(buf.readable_str(), "lo0123456789abcd");
+
+    buf.consume(16);
+    EXPECT_TRUE(buf.empty());
+    EXPECT_EQ(buf.remaining_capacity(), 16u);
+}
+
+TEST(Logger, LogfmtQuotingAndLevelFilter) {
+    EXPECT_EQ(format_logfmt_value("simple"), "simple");
+    EXPECT_EQ(format_logfmt_value("hello world"), "\"hello world\"");
+    EXPECT_EQ(format_logfmt_value("a=\"b\"\n"), "\"a=\\\"b\\\"\\n\"");
+    EXPECT_EQ(format_logfmt_value(""), "\"\"");
+
+    EXPECT_EQ(parse_log_level("DEBUG"), LogLevel::Debug);
+    EXPECT_EQ(parse_log_level("warn"), LogLevel::Warn);
+    EXPECT_FALSE(parse_log_level("verbose").has_value());
+
+    // Capture output to an in-memory FILE* via fmemopen (POSIX)
+    char sink_buf[512]{};
+    std::FILE* mem = ::fmemopen(sink_buf, sizeof(sink_buf) - 1, "w");
+    ASSERT_TRUE(mem != nullptr);
+
+    auto& logger = Logger::instance();
+    const LogLevel prev = logger.level();
+    logger.set_sink_for_test(mem);
+    logger.set_level(LogLevel::Warn);
+
+    log_info("test", "filtered out");
+    log_warn("test", "kept message id={}", 7);
+
+    logger.set_sink_for_test(nullptr);
+    logger.set_level(prev);
+    (void)std::fclose(mem);
+
+    const std::string output(sink_buf);
+    EXPECT_TRUE(output.find("filtered out") == std::string::npos);
+    EXPECT_TRUE(output.find("level=warn comp=test msg=\"kept message id=7\"") != std::string::npos);
+}
+
+TEST(Stats, MultithreadedAggregation) {
+    std::vector<WorkerStats> workers(4);
+    {
+        std::vector<std::jthread> threads;
+        for (size_t i = 0; i < workers.size(); ++i) {
+            threads.emplace_back([&workers, i]() {
+                for (int k = 0; k < 1000; ++k) {
+                    WorkerStats::inc(workers[i].requests_total);
+                    WorkerStats::inc(workers[i].l0_hits);
+                }
+            });
+        }
+    }
+
+    const StatsSnapshot snap = StatsSnapshot::aggregate(workers);
+    EXPECT_EQ(snap.requests_total, 4000ULL);
+    EXPECT_EQ(snap.l0_hits, 4000ULL);
+    EXPECT_TRUE(snap.format_logfmt().find("requests=4000 l0_hits=4000") != std::string::npos);
+}
