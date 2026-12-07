@@ -1,0 +1,53 @@
+#pragma once
+
+#include "config/config.hpp"
+#include "util/hash.hpp"
+
+#include <cstddef>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace httpccache::upstream {
+
+struct RouteRule {
+    std::string path_prefix;
+    size_t cluster_idx{0};
+    bool strip_prefix{false};
+    bool cache_enabled{true};
+};
+
+struct RouteMatch {
+    size_t cluster_idx{0};
+    bool strip_prefix{false};
+    bool cache_enabled{true};
+    std::string_view matched_prefix;
+};
+
+// Immutable Host + longest-prefix (segment-boundary) route table. Zero locks on hot path.
+class RouteTable {
+public:
+    static RouteTable build(const config::Config& cfg);
+
+    [[nodiscard]] std::optional<RouteMatch> match(std::string_view normalized_authority,
+                                                  std::string_view path) const noexcept;
+
+    // Rewrite origin-form target URI if strip_prefix is enabled on the matched route.
+    [[nodiscard]] static std::string apply_strip_prefix(std::string_view target_uri,
+                                                        std::string_view matched_prefix);
+
+private:
+    struct HostEntry {
+        std::vector<RouteRule> rules; // Sorted by path_prefix.size() DESC
+    };
+
+    static std::optional<RouteMatch> match_entry(const HostEntry& entry,
+                                                 std::string_view path) noexcept;
+
+    std::unordered_map<std::string, HostEntry, TransparentStringHash, TransparentStringEqual> hosts_;
+    std::optional<HostEntry> default_host_;
+};
+
+} // namespace httpccache::upstream

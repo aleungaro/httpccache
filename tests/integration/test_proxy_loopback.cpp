@@ -1,0 +1,573 @@
+#include "test_framework.hpp"
+
+#include "config/config.hpp"
+#include "http/parser.hpp"
+#include "net/socket.hpp"
+#include "proxy/server.hpp"
+#include "util/logger.hpp"
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <barrier>
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
+#include <format>
+#include <functional>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+using namespace httpccache;
+using namespace httpccache::http;
+using namespace httpccache::proxy;
+
+namespace {
+
+struct SimpleResponse {
+    uint16_t status{0};
+    std::string raw_head;
+    std::string body;
+
+    [[nodiscard]] std::string header(std::string_view name) const {
+        HttpParser p(HttpParser::Mode::Response);
+        (void)p.consume_head(std::as_bytes(std::span<const char>{raw_head.data(), raw_head.size()}));
+        if (auto v = p.head().find_header(p.head_buf(), name)) {
+            return std::string(*v);
+        }
+        return {};
+    }
+};
+
+// Blocking HTTP/1.1 loopback test client (supports keep-alive over one socket).
+class TestClient {
+public:
+    bool connect_to(uint16_t port) {
+        fd_.reset(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        if (!fd_.valid()) return false;
+        struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+        (void)::setsockopt(fd_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)::setsockopt(fd_.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons(port);
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return ::connect(fd_.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0;
+    }
+
+    SimpleResponse request(std::string_view raw_req, bool is_head = false) {
+        SimpleResponse out;
+        if (!fd_.valid()) return out;
+
+        size_t sent = 0;
+        while (sent < raw_req.size()) {
+            const ssize_t n = ::send(fd_.get(), raw_req.data() + sent, raw_req.size() - sent,
+                                     MSG_NOSIGNAL);
+            if (n <= 0) return out;
+            sent += static_cast<size_t>(n);
+        }
+
+        HttpParser p(HttpParser::Mode::Response, {}, is_head);
+        bool head_done = false;
+        char buf[4096];
+
+        while (true) {
+            if (!head_done && !rx_buf_.empty()) {
+                const auto r = p.consume_head(
+                    std::as_bytes(std::span<const char>{rx_buf_.data(), rx_buf_.size()}));
+                rx_buf_.erase(0, r.consumed);
+                if (r.status == HttpParser::StepStatus::Error) return out;
+                if (r.status == HttpParser::StepStatus::HeadComplete) {
+                    head_done = true;
+                    out.status = p.head().status_code;
+                    out.raw_head = std::string(p.head_buf());
+                    if (p.state() == HttpParser::State::Complete) {
+                        return out;
+                    }
+                }
+            }
+            if (head_done && !rx_buf_.empty()) {
+                const auto r = p.consume_body(
+                    std::as_bytes(std::span<const char>{rx_buf_.data(), rx_buf_.size()}),
+                    [&](std::span<const std::byte> c) {
+                        out.body.append(reinterpret_cast<const char*>(c.data()), c.size());
+                        return true;
+                    });
+                rx_buf_.erase(0, r.consumed);
+                if (r.status == HttpParser::StepStatus::BodyComplete) return out;
+                if (r.status == HttpParser::StepStatus::Error) return out;
+            }
+
+            const ssize_t n = ::recv(fd_.get(), buf, sizeof(buf), 0);
+            if (n == 0) {
+                if (head_done && p.head().framing == BodyFraming::CloseDelimited) {
+                    return out;
+                }
+                return out;
+            }
+            if (n < 0) return out;
+            rx_buf_.append(buf, static_cast<size_t>(n));
+        }
+    }
+
+    bool expect_closed() {
+        char b = 0;
+        const ssize_t n = ::recv(fd_.get(), &b, 1, 0);
+        return n <= 0;
+    }
+
+private:
+    UniqueFd fd_;
+    std::string rx_buf_;
+};
+
+// Lightweight multi-connection mock HTTP/1.1 origin server for loopback tests.
+class MockOrigin {
+public:
+    using Handler = std::function<std::string(const ParsedHead&, std::string_view)>;
+
+    explicit MockOrigin(Handler handler) : handler_(std::move(handler)) {}
+    ~MockOrigin() { stop(); }
+
+    uint16_t start() {
+        auto fd = net::create_listen_socket(
+            config::EndpointAddr{.host = "127.0.0.1", .port = 0}, /*reuseport=*/false, 128);
+        if (!fd) return 0;
+        listen_fd_ = std::move(*fd);
+        port_ = net::get_bound_port(listen_fd_.get());
+        stop_flag_.store(false, std::memory_order_release);
+        accept_thread_ = std::jthread([this]() { accept_loop(); });
+        return port_;
+    }
+
+    void stop() {
+        if (stop_flag_.exchange(true, std::memory_order_acq_rel)) return;
+        if (accept_thread_.joinable()) accept_thread_.join();
+        listen_fd_.reset();
+        std::vector<std::jthread> to_join;
+        {
+            std::scoped_lock lk(mu_);
+            to_join.swap(conn_threads_);
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    uint64_t hits_for(const std::string& path) const {
+        std::scoped_lock lk(counts_mu_);
+        const auto it = hits_.find(path);
+        return it == hits_.end() ? 0ULL : it->second;
+    }
+
+private:
+    void accept_loop() {
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = listen_fd_.get(), .events = POLLIN, .revents = 0};
+            if (pfd.fd < 0) break;
+            const int rc = ::poll(&pfd, 1, 20);
+            if (rc <= 0) continue;
+
+            std::string peer;
+            auto cfd = net::accept_nonblocking(listen_fd_.get(), peer);
+            if (!cfd || !cfd->valid()) continue;
+
+            // Switch accepted test socket to blocking with short timeout for clean thread handler
+            int flags = ::fcntl(cfd->get(), F_GETFL, 0);
+            (void)::fcntl(cfd->get(), F_SETFL, flags & ~O_NONBLOCK);
+            struct timeval tv{.tv_sec = 2, .tv_usec = 0};
+            (void)::setsockopt(cfd->get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            (void)::setsockopt(cfd->get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+            std::scoped_lock lk(mu_);
+            conn_threads_.emplace_back([this, fd = std::move(*cfd)]() mutable {
+                handle_conn(std::move(fd));
+            });
+        }
+    }
+
+    void handle_conn(UniqueFd fd) {
+        std::string buf;
+        char tmp[4096];
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            HttpParser p(HttpParser::Mode::Request);
+            bool head_done = false;
+            while (!head_done) {
+                if (!buf.empty()) {
+                    const auto r = p.consume_head(
+                        std::as_bytes(std::span<const char>{buf.data(), buf.size()}));
+                    buf.erase(0, r.consumed);
+                    if (r.status == HttpParser::StepStatus::Error) return;
+                    if (r.status == HttpParser::StepStatus::HeadComplete) {
+                        head_done = true;
+                        break;
+                    }
+                }
+                const ssize_t n = ::recv(fd.get(), tmp, sizeof(tmp), 0);
+                if (n <= 0) return;
+                buf.append(tmp, static_cast<size_t>(n));
+            }
+
+            // Drain any request body
+            while (p.state() != HttpParser::State::Complete) {
+                if (!buf.empty()) {
+                    const auto r = p.consume_body(
+                        std::as_bytes(std::span<const char>{buf.data(), buf.size()}),
+                        [](std::span<const std::byte>) { return true; });
+                    buf.erase(0, r.consumed);
+                    if (r.status == HttpParser::StepStatus::BodyComplete) break;
+                    if (r.status == HttpParser::StepStatus::Error) return;
+                }
+                const ssize_t n = ::recv(fd.get(), tmp, sizeof(tmp), 0);
+                if (n <= 0) return;
+                buf.append(tmp, static_cast<size_t>(n));
+            }
+
+            const std::string path(p.head().path.view(p.head_buf()));
+            if (path != "/healthz") {
+                std::scoped_lock lk(counts_mu_);
+                ++hits_[path];
+            }
+
+            const std::string resp = handler_(p.head(), p.head_buf());
+            size_t sent = 0;
+            while (sent < resp.size()) {
+                const ssize_t n = ::send(fd.get(), resp.data() + sent, resp.size() - sent,
+                                         MSG_NOSIGNAL);
+                if (n <= 0) return;
+                sent += static_cast<size_t>(n);
+            }
+            if (!p.head().keep_alive) return;
+        }
+    }
+
+    Handler handler_;
+    UniqueFd listen_fd_;
+    uint16_t port_{0};
+    std::atomic<bool> stop_flag_{false};
+    std::jthread accept_thread_;
+    std::mutex mu_;
+    std::vector<std::jthread> conn_threads_;
+    mutable std::mutex counts_mu_;
+    std::unordered_map<std::string, uint64_t> hits_;
+};
+
+std::shared_ptr<const config::Config> make_test_config(uint16_t origin_a_port,
+                                                       uint16_t origin_b_port,
+                                                       uint16_t dead_port = 0,
+                                                       bool route_dyn_to_b = false) {
+    std::string servers_a = std::format("\"127.0.0.1:{}\"", origin_a_port);
+    if (dead_port > 0) {
+        servers_a = std::format("\"127.0.0.1:{}\", \"127.0.0.1:{}\"", dead_port, origin_a_port);
+    }
+
+    const std::string toml = std::format(R"toml(
+[server]
+listen = "127.0.0.1:0"
+workers = 4
+reuseport = true
+shutdown_grace = "3s"
+log_level = "error"
+
+[cache]
+enabled = true
+max_object_bytes = "512KiB"
+cache_status_header = true
+
+[cache.l0]
+enabled = true
+max_bytes_per_worker = "1MiB"
+max_object_bytes = "64KiB"
+
+[cache.l1]
+max_bytes = "16MiB"
+shards = 8
+
+[[upstreams]]
+name = "origin_a"
+servers = [{}]
+balancer = "round_robin"
+connect_timeout = "1s"
+header_timeout = "5s"
+body_timeout = "5s"
+health_check_path = "/healthz"
+health_check_interval = "5s"
+
+[[upstreams]]
+name = "origin_b"
+servers = ["127.0.0.1:{}"]
+balancer = "round_robin"
+connect_timeout = "1s"
+header_timeout = "5s"
+body_timeout = "5s"
+health_check_path = "/healthz"
+health_check_interval = "5s"
+
+[[routes]]
+host = "*"
+prefix = "/static/"
+upstream = "origin_b"
+
+[[routes]]
+host = "*"
+prefix = "/dynamic"
+upstream = "{}"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "origin_a"
+)toml",
+                                         servers_a, origin_b_port,
+                                         route_dyn_to_b ? "origin_b" : "origin_a");
+
+    auto parsed = config::parse_config_string(toml);
+    return std::make_shared<const config::Config>(std::move(*parsed));
+}
+
+} // namespace
+
+TEST(ProxyLoopback, EndToEndCachingVaryRevalSingleflightInvalidationAndReload) {
+    Logger::instance().set_level(LogLevel::Error);
+
+    std::atomic<int> item_version{1};
+
+    MockOrigin origin_a([&](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view path = req.path.view(base);
+        if (path == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (path == "/hello") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=120\r\n"
+                   "ETag: \"hello-1\"\r\nContent-Length: 11\r\n\r\nhello world";
+        }
+        if (path == "/vary") {
+            const auto ae = req.find_header(base, "Accept-Encoding").value_or("");
+            if (ae.find("br") != std::string_view::npos &&
+                ae.find("br;q=0") == std::string_view::npos) {
+                return "HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\nVary: Accept-Encoding\r\n"
+                       "ETag: \"v-br\"\r\nContent-Length: 7\r\n\r\nbr-body";
+            }
+            return "HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\nVary: Accept-Encoding\r\n"
+                   "ETag: \"v-gzip\"\r\nContent-Length: 9\r\n\r\ngzip-body";
+        }
+        if (path == "/reval") {
+            if (req.find_header(base, "If-None-Match") == "\"r1\"") {
+                // Intentionally send Content-Length: 0 on 304 to verify 304 CL ignore!
+                return "HTTP/1.1 304 Not Modified\r\nETag: \"r1\"\r\n"
+                       "Cache-Control: max-age=120\r\nContent-Length: 0\r\n\r\n";
+            }
+            return "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"r1\"\r\n"
+                   "Content-Length: 13\r\n\r\nreval-payload";
+        }
+        if (path == "/slow") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            return "HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\n"
+                   "Content-Length: 7\r\n\r\nslow-ok";
+        }
+        if (path == "/items/1" || path == "/items/2") {
+            if (req.method == Method::Post) {
+                item_version.store(2, std::memory_order_release);
+                return "HTTP/1.1 201 Created\r\nLocation: /items/2\r\nContent-Length: 7\r\n\r\nupdated";
+            }
+            const std::string body = std::format("v{}", item_version.load(std::memory_order_acquire));
+            return std::format("HTTP/1.1 200 OK\r\nCache-Control: max-age=120\r\n"
+                               "Content-Length: {}\r\n\r\n{}",
+                               body.size(), body);
+        }
+        if (path == "/dynamic") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 6\r\n\r\nfrom-A";
+        }
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found";
+    });
+
+    MockOrigin origin_b([](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view path = req.path.view(base);
+        if (path == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (path == "/dynamic") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 6\r\n\r\nfrom-B";
+        }
+        return "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 8\r\n\r\nstatic-B";
+    });
+
+    const uint16_t port_a = origin_a.start();
+    const uint16_t port_b = origin_b.start();
+    ASSERT_GT(port_a, 0u);
+    ASSERT_GT(port_b, 0u);
+
+    auto cfg = make_test_config(port_a, port_b);
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    ASSERT_GT(proxy_port, 0u);
+
+    // 1. Keep-alive MISS -> L1 HIT -> L0 HIT + HEAD-from-GET
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        const auto r1 = c.request("GET /hello HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r1.status, 200u);
+        EXPECT_EQ(r1.body, "hello world");
+        EXPECT_TRUE(r1.header("Cache-Status").find("fwd=miss") != std::string::npos);
+        EXPECT_TRUE(r1.header("Cache-Status").find("stored") != std::string::npos);
+
+        const auto r2 = c.request("GET /hello HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r2.status, 200u);
+        EXPECT_EQ(r2.body, "hello world");
+        EXPECT_TRUE(r2.header("Cache-Status").find("hit") != std::string::npos);
+
+        const auto r3 = c.request("GET /hello HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r3.status, 200u);
+        EXPECT_EQ(r3.body, "hello world");
+
+        const auto rh = c.request("HEAD /hello HTTP/1.1\r\nHost: app.local\r\n\r\n", /*is_head=*/true);
+        ASSERT_EQ(rh.status, 200u);
+        EXPECT_EQ(rh.body.size(), 0u);
+        EXPECT_EQ(rh.header("Content-Length"), "11");
+        EXPECT_TRUE(rh.header("Cache-Status").find("hit") != std::string::npos);
+
+        EXPECT_EQ(origin_a.hits_for("/hello"), 1ULL);
+    }
+
+    // 2. Vary: Accept-Encoding + q=0 safety + client 304 / 412 directly from cache
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        const auto v1 = c.request("GET /vary HTTP/1.1\r\nHost: app.local\r\nAccept-Encoding: br, gzip\r\n\r\n");
+        ASSERT_EQ(v1.status, 200u);
+        EXPECT_EQ(v1.body, "br-body");
+
+        const auto v2 = c.request("GET /vary HTTP/1.1\r\nHost: app.local\r\nAccept-Encoding: gzip, br;q=0\r\n\r\n");
+        ASSERT_EQ(v2.status, 200u);
+        EXPECT_EQ(v2.body, "gzip-body");
+
+        const auto v3 = c.request("GET /vary HTTP/1.1\r\nHost: app.local\r\nAccept-Encoding: gzip\r\n\r\n");
+        ASSERT_EQ(v3.status, 200u);
+        EXPECT_EQ(v3.body, "gzip-body");
+        EXPECT_TRUE(v3.header("Cache-Status").find("hit") != std::string::npos);
+
+        const auto v304 = c.request(
+            "GET /vary HTTP/1.1\r\nHost: app.local\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"v-gzip\"\r\n\r\n");
+        ASSERT_EQ(v304.status, 304u);
+        EXPECT_TRUE(v304.body.empty());
+
+        const auto v412 = c.request(
+            "GET /vary HTTP/1.1\r\nHost: app.local\r\nAccept-Encoding: gzip\r\nIf-Match: \"wrong\"\r\n\r\n");
+        ASSERT_EQ(v412.status, 412u);
+
+        EXPECT_EQ(origin_a.hits_for("/vary"), 2ULL);
+    }
+
+    // 3. Upstream 304 Not Modified revalidation (ignoring buggy Content-Length: 0 on 304)
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        const auto r1 = c.request("GET /reval HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r1.status, 200u);
+        EXPECT_EQ(r1.body, "reval-payload");
+
+        const auto r2 = c.request("GET /reval HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r2.status, 200u);
+        EXPECT_EQ(r2.body, "reval-payload");
+        EXPECT_TRUE(r2.header("Cache-Status").find("fwd-status=304") != std::string::npos);
+
+        // Now cached with max-age=120 from the 304 -> 3rd request hits without contacting origin!
+        const auto r3 = c.request("GET /reval HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r3.status, 200u);
+        EXPECT_EQ(r3.body, "reval-payload");
+        EXPECT_TRUE(r3.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_EQ(origin_a.hits_for("/reval"), 2ULL);
+    }
+
+    // 4. Singleflight thundering-herd collapse: 16 concurrent clients -> 1 origin request!
+    {
+        constexpr int kConcurrency = 16;
+        std::barrier sync_start(kConcurrency);
+        std::atomic<int> ok_count{0};
+        {
+            std::vector<std::jthread> clients;
+            clients.reserve(kConcurrency);
+            for (int i = 0; i < kConcurrency; ++i) {
+                clients.emplace_back([&]() {
+                    TestClient c;
+                    if (!c.connect_to(proxy_port)) return;
+                    sync_start.arrive_and_wait();
+                    const auto r = c.request("GET /slow HTTP/1.1\r\nHost: app.local\r\n\r\n");
+                    if (r.status == 200 && r.body == "slow-ok") {
+                        ok_count.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+        }
+        EXPECT_EQ(ok_count.load(), kConcurrency);
+        EXPECT_EQ(origin_a.hits_for("/slow"), 1ULL);
+    }
+
+    // 5. Unsafe POST invalidation of target URI + same-origin Location across L0 & L1
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_EQ(c.request("GET /items/1 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "v1");
+            EXPECT_EQ(c.request("GET /items/2 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "v1");
+        }
+        const auto post_r = c.request(
+            "POST /items/1 HTTP/1.1\r\nHost: app.local\r\nContent-Length: 2\r\n\r\nhi");
+        ASSERT_EQ(post_r.status, 201u);
+
+        EXPECT_EQ(c.request("GET /items/1 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "v2");
+        EXPECT_EQ(c.request("GET /items/2 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "v2");
+    }
+
+    // 6. Smuggling rejection (400 + close), Via loop (508), Multi-upstream routing & Live Reload
+    {
+        TestClient bad;
+        ASSERT_TRUE(bad.connect_to(proxy_port));
+        const auto r400 = bad.request(
+            "POST / HTTP/1.1\r\nHost: app.local\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n");
+        EXPECT_EQ(r400.status, 400u);
+        EXPECT_TRUE(bad.expect_closed());
+
+        TestClient loop;
+        ASSERT_TRUE(loop.connect_to(proxy_port));
+        const auto r508 = loop.request(
+            "GET /hello HTTP/1.1\r\nHost: app.local\r\nVia: 1.1 httpccache\r\n\r\n");
+        EXPECT_EQ(r508.status, 508u);
+
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        EXPECT_EQ(c.request("GET /static/app.js HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "static-B");
+        EXPECT_EQ(c.request("GET /dynamic HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "from-A");
+
+        // Live hot-reload re-routing /dynamic from origin_a to origin_b on same keep-alive socket!
+        auto cfg2 = make_test_config(port_a, port_b, /*dead_port=*/0, /*route_dyn_to_b=*/true);
+        ASSERT_OK(server.reload_from_config(*cfg2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        EXPECT_EQ(c.request("GET /dynamic HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "from-B");
+    }
+
+    const StatsSnapshot stats = server.stats_snapshot();
+    EXPECT_GT(stats.requests_total, 20ULL);
+    EXPECT_GT(stats.l0_hits + stats.l1_hits, 0ULL);
+    EXPECT_GT(stats.coalesced_waiters, 0ULL);
+    EXPECT_GT(stats.invalidations, 0ULL);
+
+    server.shutdown_gracefully();
+    origin_a.stop();
+    origin_b.stop();
+}

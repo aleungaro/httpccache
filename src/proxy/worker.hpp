@@ -1,0 +1,128 @@
+#pragma once
+
+#include "cache/coalesce.hpp"
+#include "cache/l0_hot_cache.hpp"
+#include "cache/l2_disk.hpp"
+#include "cache/manager.hpp"
+#include "net/reactor.hpp"
+#include "proxy/runtime_snapshot.hpp"
+#include "upstream/health.hpp"
+#include "upstream/pool.hpp"
+#include "util/stats.hpp"
+#include "util/unique_fd.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+namespace httpccache::proxy {
+
+class ClientConn;
+
+struct EvReloadSnapshot {
+    std::shared_ptr<const RuntimeSnapshot> snapshot;
+};
+
+struct EvStartDrain {
+    MonotonicNs deadline_ns{0};
+};
+
+struct EvPurgeBackendIdle {
+    std::string endpoint_key;
+};
+
+struct EvCoalesceDone {
+    cache::CoalesceNotification notif;
+};
+
+struct EvDiskReadDone {
+    uint64_t conn_id{0};
+    uint64_t flight_id{0};
+    cache::L2ReadResult result;
+};
+
+using WorkerEvent = std::variant<EvReloadSnapshot,
+                                 EvStartDrain,
+                                 EvPurgeBackendIdle,
+                                 EvCoalesceDone,
+                                 EvDiskReadDone>;
+
+// Shared-nothing thread-per-core epoll Worker.
+class Worker {
+public:
+    Worker(uint16_t worker_id,
+           cache::CacheManager& cache_mgr,
+           WorkerStats& stats,
+           std::shared_ptr<const RuntimeSnapshot> initial_snapshot);
+    ~Worker();
+
+    Worker(const Worker&) = delete;
+    Worker& operator=(const Worker&) = delete;
+
+    // Bind listening socket (must be called before start(); allows ephemeral port discovery).
+    [[nodiscard]] VoidResult bind_listener(const config::EndpointAddr& listen_addr,
+                                           bool reuseport,
+                                           int backlog);
+    [[nodiscard]] uint16_t bound_port() const noexcept;
+
+    [[nodiscard]] VoidResult start();
+    void join();
+
+    // Thread-safe cross-thread event posting (coalesced via eventfd).
+    void post(WorkerEvent ev);
+
+    // Accessors used by ClientConn on this worker's own thread only.
+    [[nodiscard]] uint16_t id() const noexcept { return worker_id_; }
+    [[nodiscard]] net::Reactor& reactor() noexcept { return reactor_; }
+    [[nodiscard]] cache::CacheManager& cache_mgr() noexcept { return cache_mgr_; }
+    [[nodiscard]] cache::L0HotCache& l0() noexcept { return *l0_; }
+    [[nodiscard]] upstream::UpstreamPool& pool() noexcept { return pool_; }
+    [[nodiscard]] upstream::WorkerBalancer& balancer() noexcept { return balancer_; }
+    [[nodiscard]] WorkerStats& stats() noexcept { return stats_; }
+    [[nodiscard]] const std::shared_ptr<const RuntimeSnapshot>& snapshot() const noexcept {
+        return snapshot_;
+    }
+    [[nodiscard]] bool is_draining() const noexcept { return draining_; }
+
+    // Called by ClientConn to schedule deferred destruction & check drain exit condition.
+    void close_connection(uint64_t conn_id);
+    void on_connection_idle_change();
+
+private:
+    void run_thread();
+    void drain_inbox();
+    void handle_event(WorkerEvent& ev);
+    void on_accept_ready();
+    void check_drain_complete();
+
+    uint16_t worker_id_{0};
+    cache::CacheManager& cache_mgr_;
+    WorkerStats& stats_;
+    std::shared_ptr<const RuntimeSnapshot> snapshot_;
+
+    net::Reactor reactor_;
+    UniqueFd listen_fd_;
+    net::FdToken listen_tok_;
+    net::TimerHandle accept_backoff_timer_;
+
+    std::unique_ptr<cache::L0HotCache> l0_;
+    upstream::UpstreamPool pool_;
+    upstream::WorkerBalancer balancer_;
+
+    std::mutex inbox_mu_;
+    std::vector<WorkerEvent> inbox_;
+
+    uint64_t next_conn_id_{1};
+    std::unordered_map<uint64_t, std::unique_ptr<ClientConn>> conns_;
+
+    bool draining_{false};
+    net::TimerHandle drain_timer_;
+    std::jthread thread_;
+};
+
+} // namespace httpccache::proxy

@@ -1,0 +1,61 @@
+#pragma once
+
+#include "cache/manager.hpp"
+#include "config/config.hpp"
+#include "net/signal_watcher.hpp"
+#include "proxy/runtime_snapshot.hpp"
+#include "proxy/worker.hpp"
+#include "upstream/health.hpp"
+#include "util/error.hpp"
+#include "util/stats.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace httpccache::proxy {
+
+// Top-level daemon orchestrator owning CacheManager, HealthChecker, Worker threads,
+// SignalWatcher, SIGHUP hot-reload, SIGUSR1 stats dump, and SIGTERM graceful drain.
+class Server {
+public:
+    Server(std::shared_ptr<const config::Config> initial_cfg, std::string config_path = {});
+    ~Server();
+
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+
+    // Bind listeners, open L2 disk cache (if enabled), start HealthChecker & Worker threads.
+    [[nodiscard]] VoidResult start();
+
+    // Run foreground signal-handling loop (SIGHUP / SIGUSR1 / SIGTERM / SIGINT) until shutdown.
+    [[nodiscard]] VoidResult run_signal_loop();
+
+    // Programmatic hot-reload (called by SIGHUP or integration tests).
+    [[nodiscard]] VoidResult reload_from_file(std::string_view path);
+    [[nodiscard]] VoidResult reload_from_config(const config::Config& candidate);
+
+    // Graceful drain & clean shutdown (idempotent).
+    void shutdown_gracefully();
+
+    [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
+    [[nodiscard]] StatsSnapshot stats_snapshot() const noexcept;
+    void log_stats_summary() const;
+
+private:
+    std::string config_path_;
+    std::shared_ptr<const RuntimeSnapshot> active_snapshot_;
+
+    std::unique_ptr<cache::CacheManager> cache_mgr_;
+    std::unique_ptr<upstream::HealthChecker> health_checker_;
+    std::vector<WorkerStats> worker_stats_;
+    std::vector<std::unique_ptr<Worker>> workers_;
+
+    uint16_t bound_port_{0};
+    bool started_{false};
+    bool stopped_{false};
+};
+
+} // namespace httpccache::proxy

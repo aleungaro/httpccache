@@ -1,0 +1,122 @@
+#include "upstream/router.hpp"
+
+#include "util/string_util.hpp"
+
+#include <algorithm>
+
+namespace httpccache::upstream {
+
+RouteTable RouteTable::build(const config::Config& cfg) {
+    RouteTable rt;
+    std::unordered_map<std::string_view, size_t> name_to_idx;
+    for (size_t i = 0; i < cfg.upstreams.size(); ++i) {
+        name_to_idx.emplace(cfg.upstreams[i].name, i);
+    }
+
+    for (const auto& r : cfg.routes) {
+        const auto it = name_to_idx.find(r.upstream);
+        if (it == name_to_idx.end()) continue;
+
+        RouteRule rule{
+            .path_prefix = r.prefix,
+            .cluster_idx = it->second,
+            .strip_prefix = r.strip_prefix,
+            .cache_enabled = r.cache_enabled,
+        };
+        if (r.host == "*") {
+            if (!rt.default_host_) rt.default_host_.emplace();
+            rt.default_host_->rules.push_back(std::move(rule));
+        } else {
+            rt.hosts_[ascii_to_lower(r.host)].rules.push_back(std::move(rule));
+        }
+    }
+
+    auto sort_rules = [](HostEntry& he) {
+        std::stable_sort(he.rules.begin(), he.rules.end(),
+                         [](const RouteRule& a, const RouteRule& b) {
+                             return a.path_prefix.size() > b.path_prefix.size();
+                         });
+    };
+    for (auto& [_, he] : rt.hosts_) sort_rules(he);
+    if (rt.default_host_) sort_rules(*rt.default_host_);
+
+    return rt;
+}
+
+std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
+                                                  std::string_view path) noexcept {
+    for (const auto& r : entry.rules) {
+        if (!path.starts_with(r.path_prefix)) {
+            continue;
+        }
+        // Segment-boundary check: "/api" matches "/api" and "/api/...", NOT "/apiv2".
+        const bool boundary_ok = (r.path_prefix == "/") || (r.path_prefix.back() == '/') ||
+                                 (path.size() == r.path_prefix.size()) ||
+                                 (path[r.path_prefix.size()] == '/');
+        if (boundary_ok) {
+            return RouteMatch{
+                .cluster_idx = r.cluster_idx,
+                .strip_prefix = r.strip_prefix,
+                .cache_enabled = r.cache_enabled,
+                .matched_prefix = r.path_prefix,
+            };
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<RouteMatch> RouteTable::match(std::string_view normalized_authority,
+                                            std::string_view path) const noexcept {
+    // Try exact normalized_authority first, then host-without-port, then wildcard "*".
+    if (const auto it = hosts_.find(normalized_authority); it != hosts_.end()) {
+        if (auto m = match_entry(it->second, path)) return m;
+    }
+
+    const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
+                             ? normalized_authority.find("]:")
+                             : normalized_authority.find(':');
+    if (colon != std::string_view::npos) {
+        const std::string_view host_only = normalized_authority.substr(
+            0, normalized_authority.front() == '[' ? colon + 1 : colon);
+        if (const auto it = hosts_.find(host_only); it != hosts_.end()) {
+            if (auto m = match_entry(it->second, path)) return m;
+        }
+    }
+
+    if (default_host_) {
+        return match_entry(*default_host_, path);
+    }
+    return std::nullopt;
+}
+
+std::string RouteTable::apply_strip_prefix(std::string_view target_uri,
+                                           std::string_view matched_prefix) {
+    if (matched_prefix.empty() || matched_prefix == "/") {
+        return std::string(target_uri);
+    }
+    const size_t q = target_uri.find('?');
+    const std::string_view path = (q == std::string_view::npos) ? target_uri : target_uri.substr(0, q);
+    const std::string_view query = (q == std::string_view::npos) ? std::string_view{} : target_uri.substr(q);
+
+    std::string_view prefix = matched_prefix;
+    if (prefix.size() > 1 && prefix.back() == '/') {
+        prefix.remove_suffix(1);
+    }
+    if (!path.starts_with(prefix)) {
+        return std::string(target_uri);
+    }
+    std::string_view rest = path.substr(prefix.size());
+    std::string out;
+    if (rest.empty()) {
+        out = "/";
+    } else if (rest.front() != '/') {
+        out.push_back('/');
+        out.append(rest);
+    } else {
+        out.assign(rest);
+    }
+    out.append(query);
+    return out;
+}
+
+} // namespace httpccache::upstream

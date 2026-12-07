@@ -87,6 +87,46 @@ target_link_libraries(httpccache_cache
     PRIVATE httpccache_warnings
 )
 
+# Layer 2: Linux epoll network runtime & signal watcher
+add_library(httpccache_net STATIC
+    src/net/transport.cpp
+    src/net/socket.cpp
+    src/net/timer_heap.cpp
+    src/net/reactor.cpp
+    src/net/signal_watcher.cpp
+)
+target_link_libraries(httpccache_net
+    PUBLIC httpccache_util httpccache_config
+    PRIVATE httpccache_warnings
+)
+
+# Layer 3: Multi-upstream routing, keep-alive pools, active/passive health & P2C balancer
+add_library(httpccache_upstream STATIC
+    src/upstream/router.cpp
+    src/upstream/health.cpp
+    src/upstream/pool.cpp
+)
+target_link_libraries(httpccache_upstream
+    PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net
+    PRIVATE httpccache_warnings
+)
+
+# Layer 4: Reverse proxy worker engine, transaction FSM & daemon server
+add_library(httpccache_proxy STATIC
+    src/proxy/runtime_snapshot.cpp
+    src/proxy/worker.cpp
+    src/proxy/client_conn.cpp
+    src/proxy/server.cpp
+)
+target_link_libraries(httpccache_proxy
+    PUBLIC httpccache_cache httpccache_upstream
+    PRIVATE httpccache_warnings
+)
+
+# Main executable
+add_executable(httpccache src/main.cpp)
+target_link_libraries(httpccache PRIVATE httpccache_proxy httpccache_warnings)
+
 # Tests (zero external dependencies)
 if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     enable_testing()
@@ -169,5 +209,13 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         SOURCES tests/unit/test_singleflight.cpp
         LIBS httpccache_cache
         LABELS unit
+    )
+
+    httpccache_add_test(
+        NAME test_proxy_loopback
+        SOURCES tests/integration/test_proxy_loopback.cpp
+        LIBS httpccache_proxy
+        LABELS integration
+        TIMEOUT 60
     )
 endif()

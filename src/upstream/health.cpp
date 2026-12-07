@@ -1,0 +1,376 @@
+#include "upstream/health.hpp"
+
+#include "util/logger.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <format>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace httpccache::upstream {
+
+namespace {
+
+uint64_t xorshift64(uint64_t& s) noexcept {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return s;
+}
+
+bool parse_probe_2xx(std::string_view buf) noexcept {
+    // Expect "HTTP/1.x 2XX"
+    if (buf.size() < 12) return false;
+    if (!buf.starts_with("HTTP/1.")) return false;
+    return buf[8] == ' ' && buf[9] == '2';
+}
+
+} // namespace
+
+HealthChecker::HealthChecker(UnhealthyTransitionCallback on_unhealthy)
+    : on_unhealthy_(std::move(on_unhealthy)) {}
+
+HealthChecker::~HealthChecker() {
+    stop();
+}
+
+VoidResult HealthChecker::start(std::vector<ProbeTarget> initial_targets) {
+    if (started_) return {};
+    if (auto r = reactor_.init(); !r) return r;
+
+    {
+        std::scoped_lock lk(mu_);
+        pending_targets_ = std::move(initial_targets);
+        stop_requested_ = false;
+    }
+
+    reactor_.set_wakeup_handler([this]() {
+        bool do_stop = false;
+        {
+            std::scoped_lock lk(mu_);
+            do_stop = stop_requested_;
+        }
+        if (do_stop) {
+            for (auto& p : probes_) {
+                reactor_.cancel_timer(p->next_timer);
+                cancel_probe_io(*p);
+            }
+            probes_.clear();
+            reactor_.stop();
+            return;
+        }
+        apply_pending_targets();
+    });
+
+    started_ = true;
+    thread_ = std::jthread([this]() { run_loop(); });
+    reactor_.notify_wakeup();
+    return {};
+}
+
+void HealthChecker::update_targets(std::vector<ProbeTarget> new_targets) {
+    if (!started_) return;
+    {
+        std::scoped_lock lk(mu_);
+        pending_targets_ = std::move(new_targets);
+    }
+    reactor_.notify_wakeup();
+}
+
+void HealthChecker::stop() {
+    if (!started_) return;
+    {
+        std::scoped_lock lk(mu_);
+        stop_requested_ = true;
+    }
+    reactor_.notify_wakeup();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    started_ = false;
+}
+
+void HealthChecker::run_loop() {
+    apply_pending_targets();
+    reactor_.run();
+}
+
+void HealthChecker::cancel_probe_io(ActiveProbe& p) {
+    reactor_.cancel_timer(p.timeout_timer);
+    reactor_.remove_fd(p.tok);
+    p.fd.reset();
+    p.in_flight = false;
+    p.send_off = 0;
+    p.recv_buf.clear();
+}
+
+void HealthChecker::apply_pending_targets() {
+    std::optional<std::vector<ProbeTarget>> next;
+    {
+        std::scoped_lock lk(mu_);
+        next.swap(pending_targets_);
+    }
+    if (!next) return;
+
+    for (auto& p : probes_) {
+        reactor_.cancel_timer(p->next_timer);
+        cancel_probe_io(*p);
+    }
+    probes_.clear();
+
+    probes_.reserve(next->size());
+    for (size_t i = 0; i < next->size(); ++i) {
+        auto ap = std::make_unique<ActiveProbe>();
+        ap->target = std::move((*next)[i]);
+        ap->send_buf = std::format(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: httpccache-health\r\nConnection: close\r\n\r\n",
+            ap->target.health_check_path, ap->target.endpoint.host);
+        probes_.push_back(std::move(ap));
+        // Stagger initial probes slightly (50ms..250ms) so backends aren't hit simultaneously.
+        const auto jitter = std::chrono::milliseconds(50 + static_cast<int64_t>((i * 37) % 200));
+        schedule_probe(i, jitter);
+    }
+}
+
+void HealthChecker::schedule_probe(size_t idx, std::chrono::milliseconds delay) {
+    if (idx >= probes_.size()) return;
+    auto& p = *probes_[idx];
+    reactor_.cancel_timer(p.next_timer);
+    p.next_timer = reactor_.schedule_after(delay, [this, idx]() { start_probe(idx); });
+}
+
+void HealthChecker::start_probe(size_t idx) {
+    if (idx >= probes_.size()) return;
+    auto& p = *probes_[idx];
+    if (p.in_flight) return;
+
+    bool connected = false;
+    auto fd = net::connect_nonblocking(p.target.resolved, connected);
+    if (!fd) {
+        finish_probe(idx, false);
+        return;
+    }
+
+    p.fd = std::move(*fd);
+    p.in_flight = true;
+    p.send_off = 0;
+    p.recv_buf.clear();
+
+    p.timeout_timer = reactor_.schedule_after(p.target.timeout, [this, idx]() {
+        finish_probe(idx, false);
+    });
+
+    auto tok = reactor_.add_fd(p.fd.get(), EPOLLOUT | EPOLLIN | EPOLLRDHUP,
+                               [this, idx](uint32_t ev) {
+        if (idx >= probes_.size()) return;
+        auto& pr = *probes_[idx];
+        if (!pr.in_flight) return;
+
+        if ((ev & EPOLLERR) != 0u) {
+            finish_probe(idx, false);
+            return;
+        }
+
+        if (pr.send_off < pr.send_buf.size() && (ev & EPOLLOUT) != 0u) {
+            if (net::check_connect_error(pr.fd.get()) != 0) {
+                finish_probe(idx, false);
+                return;
+            }
+            while (pr.send_off < pr.send_buf.size()) {
+                const ssize_t n = ::send(pr.fd.get(), pr.send_buf.data() + pr.send_off,
+                                         pr.send_buf.size() - pr.send_off, MSG_NOSIGNAL);
+                if (n > 0) {
+                    pr.send_off += static_cast<size_t>(n);
+                } else if (n < 0 && errno == EINTR) {
+                    continue;
+                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    break;
+                } else {
+                    finish_probe(idx, false);
+                    return;
+                }
+            }
+            if (pr.send_off == pr.send_buf.size()) {
+                reactor_.mod_fd(pr.tok, EPOLLIN | EPOLLRDHUP);
+            }
+        }
+
+        if ((ev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
+            char buf[256];
+            while (pr.recv_buf.size() < 64) {
+                const ssize_t n = ::read(pr.fd.get(), buf, sizeof(buf));
+                if (n > 0) {
+                    pr.recv_buf.append(buf, static_cast<size_t>(n));
+                    if (pr.recv_buf.find("\r\n") != std::string::npos) {
+                        finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                        return;
+                    }
+                } else if (n == 0) {
+                    finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                    return;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    finish_probe(idx, false);
+                    return;
+                }
+            }
+            if (pr.recv_buf.size() >= 12) {
+                finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+            }
+        }
+    });
+
+    if (!tok) {
+        finish_probe(idx, false);
+        return;
+    }
+    p.tok = *tok;
+}
+
+void HealthChecker::finish_probe(size_t idx, bool ok) {
+    if (idx >= probes_.size()) return;
+    auto& p = *probes_[idx];
+    cancel_probe_io(p);
+
+    const bool was_healthy = p.target.health->active_healthy.load(std::memory_order_relaxed);
+    if (ok) {
+        p.consec_fail = 0;
+        ++p.consec_ok;
+        if (!was_healthy && p.consec_ok >= p.target.rise) {
+            p.target.health->active_healthy.store(true, std::memory_order_release);
+            log_info("health", "backend={} status=healthy", p.target.endpoint_key);
+        }
+    } else {
+        p.consec_ok = 0;
+        ++p.consec_fail;
+        if (was_healthy && p.consec_fail >= p.target.fall) {
+            p.target.health->active_healthy.store(false, std::memory_order_release);
+            log_warn("health", "backend={} status=unhealthy", p.target.endpoint_key);
+            if (on_unhealthy_) {
+                on_unhealthy_(p.target.endpoint_key);
+            }
+        }
+    }
+
+    schedule_probe(idx, p.target.interval);
+}
+
+bool WorkerBalancer::is_healthy(const BackendInfo& b,
+                                PassiveState& ps,
+                                MonotonicNs now_ns,
+                                bool& claim_half_open) const noexcept {
+    claim_half_open = false;
+    if (!b.health->active_healthy.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (ps.ejected_until_ns == 0) {
+        return true;
+    }
+    if (now_ns < ps.ejected_until_ns) {
+        return false;
+    }
+    if (ps.half_open_in_flight) {
+        return false;
+    }
+    claim_half_open = true;
+    return true;
+}
+
+size_t WorkerBalancer::pick(const ClusterInfo& cluster,
+                            MonotonicNs now_ns,
+                            std::optional<size_t> exclude_idx) noexcept {
+    const size_t n = cluster.backends.size();
+    if (n <= 1) return 0;
+
+    std::vector<size_t> healthy;
+    healthy.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (exclude_idx && *exclude_idx == i) continue;
+        auto& ps = states_[cluster.backends[i].endpoint_key];
+        bool half_open = false;
+        if (is_healthy(cluster.backends[i], ps, now_ns, half_open)) {
+            healthy.push_back(i);
+        }
+    }
+
+    // Panic fail-open fallback: if zero backends report healthy, choose least-inflight
+    // (avoiding exclude_idx if possible).
+    if (healthy.empty()) {
+        size_t best = (exclude_idx && *exclude_idx == 0) ? 1 : 0;
+        uint32_t best_inflight = states_[cluster.backends[best].endpoint_key].inflight;
+        for (size_t i = 0; i < n; ++i) {
+            if (exclude_idx && *exclude_idx == i) continue;
+            const uint32_t inf = states_[cluster.backends[i].endpoint_key].inflight;
+            if (inf < best_inflight) {
+                best = i;
+                best_inflight = inf;
+            }
+        }
+        return best;
+    }
+
+    size_t chosen = healthy[0];
+    if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin || healthy.size() == 1) {
+        chosen = healthy[static_cast<size_t>(rr_counter_++ % healthy.size())];
+    } else {
+        // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
+        const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy.size());
+        size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy.size() - 1));
+        if (idx_b >= idx_a) ++idx_b;
+
+        const size_t a = healthy[idx_a];
+        const size_t b = healthy[idx_b];
+        const auto& sa = states_[cluster.backends[a].endpoint_key];
+        const auto& sb = states_[cluster.backends[b].endpoint_key];
+        const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
+        const double score_b = static_cast<double>(sb.inflight + 1u) * sb.ewma_rtt_us;
+        chosen = (score_a <= score_b) ? a : b;
+    }
+
+    auto& ps = states_[cluster.backends[chosen].endpoint_key];
+    if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns) {
+        ps.half_open_in_flight = true;
+    }
+    return chosen;
+}
+
+void WorkerBalancer::on_request_start(const std::string& endpoint_key) noexcept {
+    ++states_[endpoint_key].inflight;
+}
+
+void WorkerBalancer::on_request_done(const std::string& endpoint_key,
+                                     bool transport_or_5xx_failure,
+                                     double rtt_us,
+                                     const config::UpstreamConfig& cfg,
+                                     MonotonicNs now_ns) noexcept {
+    auto& ps = states_[endpoint_key];
+    if (ps.inflight > 0) --ps.inflight;
+    ps.half_open_in_flight = false;
+
+    if (rtt_us > 1.0) {
+        constexpr double kAlpha = 0.2;
+        ps.ewma_rtt_us = kAlpha * rtt_us + (1.0 - kAlpha) * ps.ewma_rtt_us;
+    }
+
+    if (transport_or_5xx_failure) {
+        ++ps.consec_failures;
+        if (ps.consec_failures >= cfg.passive_fail_threshold) {
+            const uint32_t mult = 1u << std::min<uint32_t>(ps.eject_strikes, 3u);
+            const int64_t eject_ns =
+                std::min<int64_t>(60'000'000'000LL,
+                                  cfg.passive_eject_duration.count() * 1'000'000LL * mult);
+            ps.ejected_until_ns = now_ns + eject_ns;
+            if (ps.eject_strikes < 3u) ++ps.eject_strikes;
+        }
+    } else {
+        ps.consec_failures = 0;
+        ps.eject_strikes = 0;
+        ps.ejected_until_ns = 0;
+    }
+}
+
+} // namespace httpccache::upstream

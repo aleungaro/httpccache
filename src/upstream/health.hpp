@@ -1,0 +1,139 @@
+#pragma once
+
+#include "config/config.hpp"
+#include "net/reactor.hpp"
+#include "net/socket.hpp"
+#include "util/clock.hpp"
+#include "util/hash.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace httpccache::upstream {
+
+struct alignas(64) SharedBackendHealth {
+    std::atomic<bool> active_healthy{true};
+};
+
+struct BackendInfo {
+    config::EndpointAddr endpoint;
+    net::ResolvedAddr resolved;
+    std::string endpoint_key; // Canonical "host:port"
+    std::shared_ptr<SharedBackendHealth> health;
+};
+
+struct ClusterInfo {
+    std::string name;
+    config::UpstreamConfig cfg;
+    std::vector<BackendInfo> backends;
+};
+
+struct ProbeTarget {
+    std::string endpoint_key;
+    config::EndpointAddr endpoint;
+    net::ResolvedAddr resolved;
+    std::string health_check_path;
+    std::chrono::milliseconds interval{5'000};
+    std::chrono::milliseconds timeout{2'000};
+    uint32_t fall{3};
+    uint32_t rise{2};
+    std::shared_ptr<SharedBackendHealth> health;
+};
+
+using UnhealthyTransitionCallback = std::function<void(const std::string& endpoint_key)>;
+
+// Dedicated single-thread active HTTP health checker (avoids N-worker probe amplification).
+class HealthChecker {
+public:
+    explicit HealthChecker(UnhealthyTransitionCallback on_unhealthy = nullptr);
+    ~HealthChecker();
+
+    HealthChecker(const HealthChecker&) = delete;
+    HealthChecker& operator=(const HealthChecker&) = delete;
+
+    [[nodiscard]] VoidResult start(std::vector<ProbeTarget> initial_targets);
+    void update_targets(std::vector<ProbeTarget> new_targets);
+    void stop();
+
+private:
+    struct ActiveProbe {
+        ProbeTarget target;
+        uint32_t consec_fail{0};
+        uint32_t consec_ok{0};
+        net::TimerHandle next_timer;
+        net::TimerHandle timeout_timer;
+        UniqueFd fd;
+        net::FdToken tok;
+        std::string send_buf;
+        size_t send_off{0};
+        std::string recv_buf;
+        bool in_flight{false};
+    };
+
+    void run_loop();
+    void apply_pending_targets();
+    void schedule_probe(size_t idx, std::chrono::milliseconds delay);
+    void start_probe(size_t idx);
+    void finish_probe(size_t idx, bool ok);
+    void cancel_probe_io(ActiveProbe& p);
+
+    UnhealthyTransitionCallback on_unhealthy_;
+    net::Reactor reactor_;
+    std::jthread thread_;
+    bool started_{false};
+
+    std::mutex mu_;
+    std::optional<std::vector<ProbeTarget>> pending_targets_;
+    bool stop_requested_{false};
+
+    std::vector<std::unique_ptr<ActiveProbe>> probes_;
+};
+
+// Strictly per-worker lock-free load balancer (P2C Least-Inflight*EWMA & Round-Robin)
+// with per-worker passive circuit breaker ejection and panic fail-open fallback.
+class WorkerBalancer {
+public:
+    WorkerBalancer() = default;
+
+    // Select a backend index within `cluster` (returns backend index in [0, backends.size())).
+    [[nodiscard]] size_t pick(const ClusterInfo& cluster,
+                              MonotonicNs now_ns,
+                              std::optional<size_t> exclude_idx = std::nullopt) noexcept;
+
+    void on_request_start(const std::string& endpoint_key) noexcept;
+    void on_request_done(const std::string& endpoint_key,
+                         bool transport_or_5xx_failure,
+                         double rtt_us,
+                         const config::UpstreamConfig& cfg,
+                         MonotonicNs now_ns) noexcept;
+
+private:
+    struct PassiveState {
+        uint32_t inflight{0};
+        double ewma_rtt_us{1000.0}; // 1ms initial prior
+        uint32_t consec_failures{0};
+        uint32_t eject_strikes{0};
+        MonotonicNs ejected_until_ns{0};
+        bool half_open_in_flight{false};
+    };
+
+    [[nodiscard]] bool is_healthy(const BackendInfo& b,
+                                  PassiveState& ps,
+                                  MonotonicNs now_ns,
+                                  bool& claim_half_open) const noexcept;
+
+    std::unordered_map<std::string, PassiveState, TransparentStringHash, TransparentStringEqual>
+        states_;
+    uint64_t rr_counter_{0};
+    uint64_t rng_state_{0x9e3779b97f4a7c15ULL};
+};
+
+} // namespace httpccache::upstream

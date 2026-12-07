@@ -1,0 +1,161 @@
+#include "net/socket.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <format>
+#include <netdb.h>
+#include <netinet/tcp.h>
+
+namespace httpccache::net {
+
+Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_ADDRCONFIG;
+
+    const std::string port_str = std::to_string(ep.port);
+    struct addrinfo* res = nullptr;
+    const int gai = ::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+        return std::unexpected(Error::make(
+            ErrorCode::IoError,
+            std::format("resolve '{}': {}", ep.to_string(), ::gai_strerror(gai))));
+    }
+
+    ResolvedAddr out{};
+    if (res->ai_addrlen > sizeof(out.addr)) {
+        ::freeaddrinfo(res);
+        return std::unexpected(Error::make(ErrorCode::InternalError, "sockaddr too large"));
+    }
+    std::memcpy(&out.addr, res->ai_addr, res->ai_addrlen);
+    out.len = res->ai_addrlen;
+    ::freeaddrinfo(res);
+    return out;
+}
+
+Result<UniqueFd> create_listen_socket(const config::EndpointAddr& ep,
+                                      bool reuseport,
+                                      int backlog) {
+    auto resolved = resolve_endpoint(ep);
+    if (!resolved) return std::unexpected(resolved.error());
+
+    const int family = resolved->addr.ss_family;
+    UniqueFd fd(::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) {
+        return std::unexpected(Error::from_errno(errno, "socket()"));
+    }
+
+    const int one = 1;
+    if (::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) {
+        return std::unexpected(Error::from_errno(errno, "setsockopt(SO_REUSEADDR)"));
+    }
+    if (reuseport) {
+        if (::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) {
+            return std::unexpected(Error::from_errno(errno, "setsockopt(SO_REUSEPORT)"));
+        }
+    }
+    if (family == AF_INET6) {
+        const int zero = 0;
+        (void)::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+    }
+
+    if (::bind(fd.get(), reinterpret_cast<const struct sockaddr*>(&resolved->addr),
+               resolved->len) != 0) {
+        return std::unexpected(
+            Error::from_errno(errno, std::format("bind({})", ep.to_string())));
+    }
+    if (::listen(fd.get(), backlog) != 0) {
+        return std::unexpected(
+            Error::from_errno(errno, std::format("listen({})", ep.to_string())));
+    }
+    return fd;
+}
+
+uint16_t get_bound_port(int listen_fd) noexcept {
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getsockname(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len) != 0) {
+        return 0;
+    }
+    if (ss.ss_family == AF_INET) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
+    }
+    return 0;
+}
+
+Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    while (true) {
+        const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len,
+                                  SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd >= 0) {
+            const int one = 1;
+            (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+            char ip_buf[INET6_ADDRSTRLEN]{};
+            if (ss.ss_family == AF_INET) {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+                if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))) {
+                    peer_ip_out = ip_buf;
+                }
+            } else if (ss.ss_family == AF_INET6) {
+                const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+                if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+                    peer_ip_out = ip_buf;
+                }
+            }
+            return UniqueFd(cfd);
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return UniqueFd{}; // No more pending connections
+        }
+        return std::unexpected(Error::from_errno(errno, "accept4()"));
+    }
+}
+
+Result<UniqueFd> connect_nonblocking(const ResolvedAddr& addr, bool& connected_immediately) {
+    connected_immediately = false;
+    UniqueFd fd(::socket(addr.addr.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) {
+        return std::unexpected(Error::from_errno(errno, "socket()"));
+    }
+    const int one = 1;
+    (void)::setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    while (true) {
+        const int rc = ::connect(
+            fd.get(), reinterpret_cast<const struct sockaddr*>(&addr.addr), addr.len);
+        if (rc == 0) {
+            connected_immediately = true;
+            return fd;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EINPROGRESS) {
+            connected_immediately = false;
+            return fd;
+        }
+        return std::unexpected(Error::from_errno(errno, "connect()"));
+    }
+}
+
+int check_connect_error(int fd) noexcept {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        return errno;
+    }
+    return err;
+}
+
+} // namespace httpccache::net

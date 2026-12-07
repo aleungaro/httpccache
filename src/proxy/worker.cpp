@@ -1,0 +1,213 @@
+#include "proxy/worker.hpp"
+
+#include "net/socket.hpp"
+#include "proxy/client_conn.hpp"
+#include "util/logger.hpp"
+
+#include <cerrno>
+#include <sys/epoll.h>
+
+namespace httpccache::proxy {
+
+Worker::Worker(uint16_t worker_id,
+               cache::CacheManager& cache_mgr,
+               WorkerStats& stats,
+               std::shared_ptr<const RuntimeSnapshot> initial_snapshot)
+    : worker_id_(worker_id),
+      cache_mgr_(cache_mgr),
+      stats_(stats),
+      snapshot_(std::move(initial_snapshot)),
+      l0_(cache_mgr_.create_l0_cache()),
+      pool_(reactor_) {}
+
+Worker::~Worker() {
+    join();
+}
+
+VoidResult Worker::bind_listener(const config::EndpointAddr& listen_addr,
+                                 bool reuseport,
+                                 int backlog) {
+    auto fd = net::create_listen_socket(listen_addr, reuseport, backlog);
+    if (!fd) return std::unexpected(fd.error());
+    listen_fd_ = std::move(*fd);
+    return {};
+}
+
+uint16_t Worker::bound_port() const noexcept {
+    return listen_fd_.valid() ? net::get_bound_port(listen_fd_.get()) : 0;
+}
+
+VoidResult Worker::start() {
+    if (auto r = reactor_.init(); !r) return r;
+
+    reactor_.set_wakeup_handler([this]() { drain_inbox(); });
+
+    if (listen_fd_.valid()) {
+        auto tok = reactor_.add_fd(listen_fd_.get(), EPOLLIN, [this](uint32_t) {
+            on_accept_ready();
+        });
+        if (!tok) return std::unexpected(tok.error());
+        listen_tok_ = *tok;
+    }
+
+    thread_ = std::jthread([this]() { run_thread(); });
+    return {};
+}
+
+void Worker::join() {
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void Worker::post(WorkerEvent ev) {
+    {
+        std::scoped_lock lk(inbox_mu_);
+        inbox_.push_back(std::move(ev));
+    }
+    reactor_.notify_wakeup();
+}
+
+void Worker::run_thread() {
+    // Drain any events posted right before the thread entered reactor_.run().
+    drain_inbox();
+    reactor_.run();
+
+    // Clean teardown on worker thread before exit.
+    reactor_.cancel_timer(accept_backoff_timer_);
+    reactor_.cancel_timer(drain_timer_);
+    reactor_.remove_fd(listen_tok_);
+    listen_fd_.reset();
+    pool_.close_all();
+    conns_.clear();
+    l0_->clear();
+}
+
+void Worker::drain_inbox() {
+    std::vector<WorkerEvent> batch;
+    {
+        std::scoped_lock lk(inbox_mu_);
+        batch.swap(inbox_);
+    }
+    for (auto& ev : batch) {
+        handle_event(ev);
+    }
+}
+
+void Worker::handle_event(WorkerEvent& ev) {
+    std::visit(
+        [this](auto& e) {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, EvReloadSnapshot>) {
+                snapshot_ = std::move(e.snapshot);
+                pool_.prune_except(snapshot_->active_endpoints);
+            } else if constexpr (std::is_same_v<T, EvStartDrain>) {
+                if (draining_) return;
+                draining_ = true;
+                reactor_.cancel_timer(accept_backoff_timer_);
+                reactor_.remove_fd(listen_tok_);
+                listen_fd_.reset();
+                pool_.close_all();
+
+                std::vector<uint64_t> idle_ids;
+                for (auto& [cid, conn] : conns_) {
+                    conn->mark_force_close();
+                    if (conn->is_idle()) {
+                        idle_ids.push_back(cid);
+                    }
+                }
+                for (uint64_t cid : idle_ids) {
+                    conns_.erase(cid);
+                }
+
+                drain_timer_ = reactor_.schedule_timer(e.deadline_ns, [this]() {
+                    // Drain deadline reached: force-abort stuck connections cleanly.
+                    std::vector<uint64_t> remaining;
+                    remaining.reserve(conns_.size());
+                    for (const auto& [cid, _] : conns_) remaining.push_back(cid);
+                    for (uint64_t cid : remaining) {
+                        if (auto it = conns_.find(cid); it != conns_.end()) {
+                            it->second->force_abort_now();
+                        }
+                    }
+                    conns_.clear();
+                    reactor_.stop();
+                });
+
+                check_drain_complete();
+            } else if constexpr (std::is_same_v<T, EvPurgeBackendIdle>) {
+                pool_.purge_endpoint(e.endpoint_key);
+            } else if constexpr (std::is_same_v<T, EvCoalesceDone>) {
+                if (auto it = conns_.find(e.notif.conn_id); it != conns_.end()) {
+                    it->second->on_coalesce_done(std::move(e.notif));
+                }
+            } else if constexpr (std::is_same_v<T, EvDiskReadDone>) {
+                if (auto it = conns_.find(e.conn_id); it != conns_.end()) {
+                    it->second->on_disk_read_done(e.flight_id, std::move(e.result));
+                }
+            }
+        },
+        ev);
+}
+
+void Worker::on_accept_ready() {
+    if (draining_ || !listen_fd_.valid()) return;
+
+    const uint32_t max_conns = snapshot_->cfg->limits.max_connections_per_worker;
+    constexpr int kAcceptBatch = 64;
+
+    for (int i = 0; i < kAcceptBatch; ++i) {
+        std::string peer_ip;
+        auto res = net::accept_nonblocking(listen_fd_.get(), peer_ip);
+        if (!res) {
+            if (res.error().sys_errno == EMFILE || res.error().sys_errno == ENFILE) {
+                log_warn("worker", "worker={} fd_exhausted pausing accept 100ms", worker_id_);
+                reactor_.mod_fd(listen_tok_, 0);
+                accept_backoff_timer_ = reactor_.schedule_after(
+                    std::chrono::milliseconds(100), [this]() {
+                        if (!draining_ && listen_tok_.valid()) {
+                            reactor_.mod_fd(listen_tok_, EPOLLIN);
+                        }
+                    });
+            }
+            break;
+        }
+        if (!res->valid()) {
+            break; // EAGAIN: no more pending connections
+        }
+
+        if (conns_.size() >= max_conns) {
+            // Hard connection ceiling: reject cleanly without exceeding worker memory cap.
+            WorkerStats::inc(stats_.client_errors);
+            continue;
+        }
+
+        const uint64_t cid = next_conn_id_++;
+        auto conn = std::make_unique<ClientConn>(*this, cid, std::move(*res), std::move(peer_ip));
+        if (auto started = conn->start(); started) {
+            conns_.emplace(cid, std::move(conn));
+        }
+    }
+}
+
+void Worker::close_connection(uint64_t conn_id) {
+    reactor_.defer([this, conn_id]() {
+        conns_.erase(conn_id);
+        check_drain_complete();
+    });
+}
+
+void Worker::on_connection_idle_change() {
+    if (draining_) {
+        check_drain_complete();
+    }
+}
+
+void Worker::check_drain_complete() {
+    if (draining_ && conns_.empty()) {
+        reactor_.cancel_timer(drain_timer_);
+        reactor_.stop();
+    }
+}
+
+} // namespace httpccache::proxy
