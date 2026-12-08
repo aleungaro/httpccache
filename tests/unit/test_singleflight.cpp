@@ -144,3 +144,45 @@ TEST(Singleflight, PromotedWaiterConcurrentCancelReAbortsCleanly) {
     tbl.cancel_waiter("k-promo", w2.flight_id, w2.waiter_id);
     EXPECT_EQ(tbl.active_flight_count(), 0u);
 }
+
+TEST(Singleflight, StalePromotedLeaderAbortDoesNotKillNewHealthyLeader) {
+    // SEC2-CRIT-03: leader_gen prevents stale PromotedToLeader re-abort from killing W2!
+    std::vector<CoalesceNotification> notifs;
+    CoalesceTable tbl(16, [&](uint16_t, CoalesceNotification n) { notifs.push_back(std::move(n)); });
+
+    const auto lead = tbl.join_or_lead("k-gen", 0, 1);
+    const auto w1 = tbl.join_or_lead("k-gen", 1, 2);
+    const auto w2 = tbl.join_or_lead("k-gen", 2, 3);
+    const auto w3 = tbl.join_or_lead("k-gen", 3, 4);
+    EXPECT_EQ(lead.leader_gen, 1u);
+
+    // Lead aborts -> promotes W1 (leader_gen becomes 2)
+    tbl.leader_abort("k-gen", lead.flight_id, lead.leader_gen);
+    ASSERT_EQ(notifs.size(), 1u);
+    EXPECT_EQ(notifs[0].conn_id, 2u);
+    EXPECT_EQ(notifs[0].leader_gen, 2u);
+    const uint64_t w1_gen = notifs[0].leader_gen;
+
+    // W1 concurrently cancels before draining its inbox -> promotes W2 (leader_gen becomes 3)
+    tbl.cancel_waiter("k-gen", w1.flight_id, w1.waiter_id);
+    ASSERT_EQ(notifs.size(), 2u);
+    EXPECT_EQ(notifs[1].conn_id, 3u);
+    EXPECT_EQ(notifs[1].leader_gen, 3u);
+    const uint64_t w2_gen = notifs[1].leader_gen;
+
+    // Now W1's stale PromotedToLeader event arrives and tries to re-abort with w1_gen (=2):
+    // MUST BE IGNORED so healthy leader W2 (gen=3) and waiter W3 survive intact!
+    tbl.leader_abort("k-gen", w1.flight_id, w1_gen);
+    EXPECT_EQ(notifs.size(), 2u);
+    EXPECT_EQ(tbl.active_flight_count(), 1u);
+
+    // W2 finishes with cached response -> wakes W3 cleanly
+    auto resp = std::make_shared<StoredResponse>();
+    const size_t woken = tbl.finish_cached("k-gen", w2.flight_id, resp, w2_gen);
+    EXPECT_EQ(woken, 1u);
+    ASSERT_EQ(notifs.size(), 3u);
+    EXPECT_EQ(notifs[2].conn_id, 4u);
+    EXPECT_EQ(notifs[2].outcome, CoalesceOutcome::CachedHit);
+    EXPECT_EQ(tbl.active_flight_count(), 0u);
+    (void)w3;
+}

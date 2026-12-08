@@ -102,12 +102,14 @@ void TimerHeap::cancel(TimerHandle& handle) noexcept {
         heap_.pop_back();
     }
 
+    TimerCallback old_cb = std::move(s.cb);
     s.alive = false;
     s.heap_idx = std::numeric_limits<uint32_t>::max();
-    s.cb = nullptr;
     if (++s.gen == 0u) s.gen = 1u;
     free_slots_.push_back(handle.slot);
     handle = TimerHandle{};
+    // Destroy callback AFTER updating slots_/free_slots_ in case dtor re-entrantly schedules.
+    old_cb = nullptr;
 }
 
 void TimerHeap::fire_expired(MonotonicNs now_ns) {

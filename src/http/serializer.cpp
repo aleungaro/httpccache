@@ -45,12 +45,30 @@ bool is_fixed_hop_by_hop(std::string_view name) noexcept {
 }
 
 bool is_untrusted_proxy_header(std::string_view name) noexcept {
+    // SEC2-MED-01: Strip all unkeyed forwarding / scheme / rewrite headers to prevent poisoning.
     return ascii_iequals(name, "X-Forwarded-Host") || ascii_iequals(name, "X-Host") ||
            ascii_iequals(name, "X-Forwarded-Server") || ascii_iequals(name, "Forwarded") ||
            ascii_iequals(name, "X-Original-URL") || ascii_iequals(name, "X-Rewrite-URL") ||
            ascii_iequals(name, "X-Forwarded-Scheme") ||
+           ascii_iequals(name, "X-Forwarded-Prefix") || ascii_iequals(name, "X-Forwarded-Ssl") ||
+           ascii_iequals(name, "Front-End-Https") || ascii_iequals(name, "X-Url-Scheme") ||
+           ascii_iequals(name, "X-Original-Host") ||
+           ascii_iequals(name, "X-HTTP-Host-Override") ||
+           ascii_iequals(name, "X-Forwarded-Uri") || ascii_iequals(name, "X-Original-Uri") ||
            ascii_iequals(name, "X-HTTP-Method-Override") ||
            ascii_iequals(name, "X-Method-Override") || ascii_iequals(name, "X-HTTP-Method");
+}
+
+bool is_proxy_rewritten_header(std::string_view name, bool peer_is_trusted) noexcept {
+    if (is_untrusted_proxy_header(name) || ascii_iequals(name, "X-Real-IP") ||
+        ascii_iequals(name, "X-Forwarded-Port") || ascii_iequals(name, "Via")) {
+        return true;
+    }
+    if (!peer_is_trusted &&
+        (ascii_iequals(name, "X-Forwarded-For") || ascii_iequals(name, "X-Forwarded-Proto"))) {
+        return true;
+    }
+    return false;
 }
 
 bool is_protected_end_to_end_header(std::string_view name) noexcept {
@@ -72,7 +90,8 @@ bool is_protected_end_to_end_header(std::string_view name) noexcept {
 std::vector<std::string> collect_connection_nominated(const ParsedHead& head,
                                                       std::string_view base) {
     std::vector<std::string> nominated;
-    if (!head.has_flag(kHdrConnection)) {
+    if (!head.has_flag(kHdrConnection) ||
+        (head.flags_populated && !head.has_connection_nominated)) {
         return nominated;
     }
     for (const auto& h : head.headers) {
@@ -141,17 +160,23 @@ bool check_via_loop(const ParsedHead& head,
     return false;
 }
 
-std::string serialize_upstream_request_head(const ParsedHead& req,
-                                            std::string_view req_base,
-                                            const UpstreamRequestOptions& opts) {
+void serialize_upstream_request_head_into(std::string& out,
+                                          const ParsedHead& req,
+                                          std::string_view req_base,
+                                          const UpstreamRequestOptions& opts) {
     // Collect client Connection-nominated headers FIRST so stripping happens strictly
     // before we emit proxy-owned Host, Via, X-Forwarded-For, and X-Forwarded-Proto.
     const auto nominated = collect_connection_nominated(req, req_base);
 
-    std::string out;
-    out.reserve(512);
-    out += std::format("{} {} HTTP/1.1\r\n", opts.method, opts.target_uri);
-    out += std::format("Host: {}\r\n", opts.normalized_host);
+    out.clear();
+    if (out.capacity() < 512) out.reserve(512);
+    // PERF2-08: Zero std::format temporary allocations.
+    out.append(opts.method);
+    out.push_back(' ');
+    out.append(opts.target_uri);
+    out.append(" HTTP/1.1\r\nHost: ");
+    out.append(opts.normalized_host);
+    out.append("\r\n");
 
     std::string existing_xff;
     std::string existing_via;
@@ -161,7 +186,8 @@ std::string serialize_upstream_request_head(const ParsedHead& req,
         const std::string_view value = h.value.view(req_base);
 
         if (ascii_iequals(name, "Host") || ascii_iequals(name, "Content-Length") ||
-            is_fixed_hop_by_hop(name) || is_in_list_lower(nominated, name) ||
+            is_fixed_hop_by_hop(name) ||
+            (!nominated.empty() && is_in_list_lower(nominated, name)) ||
             is_untrusted_proxy_header(name)) {
             continue;
         }
@@ -174,8 +200,8 @@ std::string serialize_upstream_request_head(const ParsedHead& req,
 
         if (ascii_iequals(name, "X-Forwarded-For")) {
             if (opts.peer_is_trusted && !value.empty()) {
-                if (!existing_xff.empty()) existing_xff += ", ";
-                existing_xff += value;
+                if (!existing_xff.empty()) existing_xff.append(", ");
+                existing_xff.append(value);
             }
             continue;
         }
@@ -185,53 +211,78 @@ std::string serialize_upstream_request_head(const ParsedHead& req,
         }
         if (ascii_iequals(name, "Via")) {
             if (!value.empty()) {
-                if (!existing_via.empty()) existing_via += ", ";
-                existing_via += value;
+                if (!existing_via.empty()) existing_via.append(", ");
+                existing_via.append(value);
             }
             continue;
         }
 
-        out += name;
-        out += ": ";
-        out += value;
-        out += "\r\n";
+        out.append(name);
+        out.append(": ");
+        out.append(value);
+        out.append("\r\n");
     }
 
     // Revalidation conditionals (when revalidating a cached entry)
     if (opts.if_none_match && !opts.if_none_match->empty()) {
-        out += std::format("If-None-Match: {}\r\n", *opts.if_none_match);
+        out.append("If-None-Match: ");
+        out.append(*opts.if_none_match);
+        out.append("\r\n");
     }
     if (opts.if_modified_since && !opts.if_modified_since->empty()) {
-        out += std::format("If-Modified-Since: {}\r\n", *opts.if_modified_since);
+        out.append("If-Modified-Since: ");
+        out.append(*opts.if_modified_since);
+        out.append("\r\n");
     }
 
     // Proxy-injected forwarding headers (safe from Connection-nominated stripping)
     if (!opts.peer_ip.empty()) {
+        out.append("X-Forwarded-For: ");
         if (!existing_xff.empty()) {
-            out += std::format("X-Forwarded-For: {}, {}\r\n", existing_xff, opts.peer_ip);
-        } else {
-            out += std::format("X-Forwarded-For: {}\r\n", opts.peer_ip);
+            out.append(existing_xff);
+            out.append(", ");
         }
+        out.append(opts.peer_ip);
+        out.append("\r\n");
     }
     if (!opts.scheme.empty()) {
-        out += std::format("X-Forwarded-Proto: {}\r\n", opts.scheme);
+        out.append("X-Forwarded-Proto: ");
+        out.append(opts.scheme);
+        out.append("\r\n");
     }
 
     const std::string_view req_ver = (req.minor_version == 0) ? "1.0" : "1.1";
+    out.append("Via: ");
     if (!existing_via.empty()) {
-        out += std::format("Via: {}, {} {}\r\n", existing_via, req_ver, opts.via_pseudonym);
-    } else {
-        out += std::format("Via: {} {}\r\n", req_ver, opts.via_pseudonym);
+        out.append(existing_via);
+        out.append(", ");
     }
+    out.append(req_ver);
+    out.push_back(' ');
+    out.append(opts.via_pseudonym);
+    out.append("\r\n");
 
     // Canonical framing (never both CL and TE)
     if (req.framing == BodyFraming::Chunked) {
-        out += "Transfer-Encoding: chunked\r\n";
+        out.append("Transfer-Encoding: chunked\r\n");
     } else if (req.framing == BodyFraming::ContentLength) {
-        out += std::format("Content-Length: {}\r\n", req.content_length);
+        out.append("Content-Length: ");
+        char cl_buf[24];
+        const auto [ptr, ec] = std::to_chars(cl_buf, cl_buf + sizeof(cl_buf), req.content_length);
+        if (ec == std::errc{}) {
+            out.append(cl_buf, static_cast<size_t>(ptr - cl_buf));
+        }
+        out.append("\r\n");
     }
 
-    out += opts.keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+    out.append(opts.keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+}
+
+std::string serialize_upstream_request_head(const ParsedHead& req,
+                                            std::string_view req_base,
+                                            const UpstreamRequestOptions& opts) {
+    std::string out;
+    serialize_upstream_request_head_into(out, req, req_base, opts);
     return out;
 }
 
@@ -394,13 +445,25 @@ std::string_view default_reason_phrase(uint16_t status_code) noexcept {
     }
 }
 
+size_t format_chunk_header_into(char (&buf)[24], size_t chunk_len) noexcept {
+    const auto [ptr, ec] = std::to_chars(buf, buf + 20, chunk_len, 16);
+    if (ec != std::errc{}) return 0;
+    ptr[0] = '\r';
+    ptr[1] = '\n';
+    return static_cast<size_t>((ptr + 2) - buf);
+}
+
 std::string format_chunk(std::span<const std::byte> data) {
     if (data.empty()) {
         return {};
     }
-    std::string out = std::format("{:x}\r\n", data.size());
+    char hdr[24];
+    const size_t hlen = format_chunk_header_into(hdr, data.size());
+    std::string out;
+    out.reserve(hlen + data.size() + 2);
+    out.append(hdr, hlen);
     out.append(reinterpret_cast<const char*>(data.data()), data.size());
-    out += "\r\n";
+    out.append("\r\n");
     return out;
 }
 

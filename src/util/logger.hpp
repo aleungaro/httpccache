@@ -1,13 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <format>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace httpccache {
 
@@ -30,24 +33,49 @@ enum class LogLevel : uint8_t {
 
 [[nodiscard]] std::optional<LogLevel> parse_log_level(std::string_view sv) noexcept;
 
+namespace detail {
+// PERF2-09: Cache-line-isolated inline atomic log level -> 2-instruction check on hot path
+// (zero function call, zero Meyers static-local guard, zero false sharing with Logger::mu_).
+struct alignas(64) AtomicLogLevel {
+    std::atomic<LogLevel> level{LogLevel::Info};
+};
+inline AtomicLogLevel g_log_level{};
+} // namespace detail
+
+[[nodiscard]] inline bool log_enabled(LogLevel lvl) noexcept {
+    return static_cast<uint8_t>(lvl) >=
+           static_cast<uint8_t>(detail::g_log_level.level.load(std::memory_order_relaxed));
+}
+
+[[nodiscard]] inline bool debug_log_enabled() noexcept {
+    return detail::g_log_level.level.load(std::memory_order_relaxed) == LogLevel::Debug;
+}
+
 // Thread-safe structured logfmt logger writing to stderr (or a custom FILE* in tests).
+// Debug lines use a bounded non-blocking async queue + dedicated writer thread (when stderr is
+// active) so slow log pipes/Docker drivers can never stall epoll workers.
 class Logger {
 public:
     static Logger& instance() noexcept;
 
+    ~Logger();
+
     void set_level(LogLevel level) noexcept {
-        min_level_.store(level, std::memory_order_relaxed);
+        detail::g_log_level.level.store(level, std::memory_order_relaxed);
     }
 
     [[nodiscard]] LogLevel level() const noexcept {
-        return min_level_.load(std::memory_order_relaxed);
+        return detail::g_log_level.level.load(std::memory_order_relaxed);
     }
 
     [[nodiscard]] bool should_log(LogLevel lvl) const noexcept {
-        return static_cast<uint8_t>(lvl) >= static_cast<uint8_t>(level());
+        return log_enabled(lvl);
     }
 
     void set_sink_for_test(std::FILE* sink) noexcept;
+
+    // Flush any queued async debug records (called on shutdown / tests).
+    void flush() noexcept;
 
     void write_line(LogLevel lvl, std::string_view component, std::string_view message);
 
@@ -56,39 +84,69 @@ public:
              std::string_view component,
              std::format_string<Args...> fmt,
              Args&&... args) {
-        if (!should_log(lvl)) {
+        if (!log_enabled(lvl)) [[likely]] {
             return;
         }
         write_line(lvl, component, std::format(fmt, std::forward<Args>(args)...));
     }
 
 private:
-    std::atomic<LogLevel> min_level_{LogLevel::Info};
-    std::mutex mu_;
+    Logger() = default;
+    void ensure_async_thread_locked();
+    void stop_async_thread();
+    void async_writer_loop();
+
+    alignas(64) std::mutex mu_;
     std::FILE* sink_{stderr};
+    bool custom_sink_{false};
+
+    // Bounded async debug log queue (never blocks workers when stderr stalls).
+    static constexpr size_t kMaxAsyncLines = 4096;
+    std::mutex async_mu_;
+    std::condition_variable async_cv_;
+    std::condition_variable async_empty_cv_;
+    std::deque<std::string> async_queue_;
+    uint64_t async_dropped_{0};
+    bool async_started_{false};
+    bool async_stop_{false};
+    std::thread async_thread_;
 };
 
 // Format a single logfmt key=value pair (quoting values containing spaces/quotes/control chars).
 [[nodiscard]] std::string format_logfmt_value(std::string_view val);
 
+// Sanitize an attacker-controlled URI for debug logs: strips ?query (avoiding token/key leaks),
+// caps length, and quotes via format_logfmt_value() to prevent inner logfmt field spoofing.
+[[nodiscard]] std::string format_safe_log_uri(std::string_view uri, size_t max_len = 256);
+
 template <typename... Args>
 inline void log_debug(std::string_view comp, std::format_string<Args...> fmt, Args&&... args) {
-    Logger::instance().log(LogLevel::Debug, comp, fmt, std::forward<Args>(args)...);
+    if (!debug_log_enabled()) [[likely]] {
+        return;
+    }
+    Logger::instance().write_line(
+        LogLevel::Debug, comp, std::format(fmt, std::forward<Args>(args)...));
 }
 
 template <typename... Args>
 inline void log_info(std::string_view comp, std::format_string<Args...> fmt, Args&&... args) {
-    Logger::instance().log(LogLevel::Info, comp, fmt, std::forward<Args>(args)...);
+    if (!log_enabled(LogLevel::Info)) return;
+    Logger::instance().write_line(
+        LogLevel::Info, comp, std::format(fmt, std::forward<Args>(args)...));
 }
 
 template <typename... Args>
 inline void log_warn(std::string_view comp, std::format_string<Args...> fmt, Args&&... args) {
-    Logger::instance().log(LogLevel::Warn, comp, fmt, std::forward<Args>(args)...);
+    if (!log_enabled(LogLevel::Warn)) return;
+    Logger::instance().write_line(
+        LogLevel::Warn, comp, std::format(fmt, std::forward<Args>(args)...));
 }
 
 template <typename... Args>
 inline void log_error(std::string_view comp, std::format_string<Args...> fmt, Args&&... args) {
-    Logger::instance().log(LogLevel::Error, comp, fmt, std::forward<Args>(args)...);
+    if (!log_enabled(LogLevel::Error)) return;
+    Logger::instance().write_line(
+        LogLevel::Error, comp, std::format(fmt, std::forward<Args>(args)...));
 }
 
 } // namespace httpccache

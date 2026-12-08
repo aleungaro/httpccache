@@ -9,9 +9,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <vector>
 
 namespace httpccache::cache {
 
@@ -25,7 +26,8 @@ struct L0Options {
 };
 
 // Thread-local lock-free hot-object cache owned exclusively by one WorkerReactor thread.
-// Zero mutexes, zero atomic writes, zero cross-core cache-line invalidations on hot hits.
+// PERF2-03: Flat open-addressed power-of-2 hash table with inline single-variant fast path
+// (collapses 7 heap pointer chases -> 2 on L0 hot hits) + Clock eviction.
 // Linearizable with RFC 9111 §4.4 invalidations via 1 MESI S-state load from InvalEpochTable.
 class L0HotCache {
 public:
@@ -64,13 +66,38 @@ private:
         LocalResponsePtr resp;
     };
 
-    struct L0Bucket {
+    struct L0Overflow {
         std::array<L0Entry*, kHardMaxL0Variants> variants{};
         uint8_t count{0};
     };
 
+    // Flat open-addressed slot:
+    //   state: 0 = Empty, 1 = Tombstone, 2..255 = H2 hash tag (Occupied)
+    //   Common single-variant keys store their L0Entry* inline with zero overflow alloc.
+    struct FlatSlot {
+        uint64_t hash{0};
+        L0Entry* first{nullptr};
+        std::unique_ptr<L0Overflow> extra; // Allocated only when >1 Vary variant exists
+        uint8_t tag{0};
+
+        [[nodiscard]] bool is_empty() const noexcept { return tag == 0; }
+        [[nodiscard]] bool is_tombstone() const noexcept { return tag == 1; }
+        [[nodiscard]] bool is_occupied() const noexcept { return tag >= 2; }
+    };
+
+    [[nodiscard]] static uint8_t make_tag(uint64_t h) noexcept {
+        const uint8_t t = static_cast<uint8_t>((h >> 56) & 0xFFu);
+        return t < 2u ? static_cast<uint8_t>(t + 2u) : t;
+    }
+
+    [[nodiscard]] FlatSlot* find_slot(std::string_view key, uint64_t hash) noexcept;
+    [[nodiscard]] FlatSlot* find_or_insert_slot(std::string_view key, uint64_t hash);
+    void rehash(size_t new_cap);
+    void maybe_grow();
+
     void link_before_hand(L0Entry* e) noexcept;
     void unlink_from_ring(L0Entry* e) noexcept;
+    void remove_from_slot(FlatSlot& slot, L0Entry* e) noexcept;
     void evict_entry(L0Entry* e) noexcept;
     void evict_one_clock() noexcept;
 
@@ -79,7 +106,10 @@ private:
     size_t used_bytes_{0};
     size_t entry_count_{0};
     L0Entry* clock_hand_{nullptr};
-    std::unordered_map<PrehashedKey, L0Bucket, PrehashedKeyHash, PrehashedKeyEqual> index_;
+
+    std::vector<FlatSlot> table_;
+    size_t occupied_slots_{0};
+    size_t tombstone_slots_{0};
 };
 
 } // namespace httpccache::cache

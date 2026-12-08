@@ -267,6 +267,108 @@ TEST(L2DiskCache, PersistenceCrashTornTailCorruptionAndWrap) {
     std::filesystem::remove_all(dir);
 }
 
+TEST(L2DiskCache, TombstonePreventsRestartResurrectionAndPreservesWireCL) {
+    // SEC2-HIGH-07 + SEC2-MED-09: Invalidated keys write on-disk tombstones so restart cannot
+    // resurrect them, and wire_content_length survives L2 serialization!
+    const std::string dir = temp_l2_dir("tombstone");
+    std::filesystem::remove_all(dir);
+
+    FakeClock clk;
+    config::CacheL2Config cfg;
+    cfg.enabled = true;
+    cfg.dir = dir;
+    cfg.segment_size = 64 * 1024;
+    cfg.max_bytes = 256 * 1024;
+    cfg.reader_threads = 2;
+
+    const PrimaryKey k_inv = build_primary_key(Method::Get, "http", "a.com", "/deleted");
+    const PrimaryKey k_head = build_primary_key(Method::Head, "http", "a.com", "/head-meta");
+
+    {
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+        ASSERT_TRUE(l2.try_enqueue_write(k_inv, make_stored("secret-v1", 600, clk)));
+
+        auto mut_head = std::make_shared<StoredResponse>();
+        mut_head->status_code = 200;
+        mut_head->reason_phrase = "OK";
+        mut_head->freshness_lifetime_s = 600;
+        mut_head->response_mono_ns = clk.now_mono_ns();
+        mut_head->stored_at_wall_s = clk.now_wall_epoch_s();
+        mut_head->expires_at_wall_s = clk.now_wall_epoch_s() + 600;
+        mut_head->wire_content_length = 987654;
+        mut_head->update_fresh_until();
+        mut_head->pack_storage("Content-Length: 987654\r\n\r\n", {});
+        ASSERT_TRUE(l2.try_enqueue_write(k_head, mut_head));
+        l2.flush_writes_for_test();
+
+        // Invalidate k_inv -> writes on-disk tombstone
+        l2.invalidate(k_inv);
+        l2.flush_writes_for_test();
+        l2.shutdown();
+    }
+
+    // Reopen fresh L2 instance (simulating process restart)
+    {
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+        // k_inv MUST NOT be resurrected!
+        EXPECT_FALSE(l2.may_contain(k_inv.hash, clk.now_wall_epoch_s()));
+
+        // k_head MUST preserve wire_content_length == 987654!
+        ASSERT_TRUE(l2.may_contain(k_head.hash, clk.now_wall_epoch_s()));
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        ASSERT_TRUE(l2.try_enqueue_read(k_head, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+        const auto res = fut.get();
+        ASSERT_TRUE(res.hit);
+        ASSERT_TRUE(res.response != nullptr);
+        EXPECT_EQ(res.response->wire_content_length, 987654u);
+        l2.shutdown();
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(L1L0Cache, VarySchemaChangeEvictsOldUnvariedVariant) {
+    // SEC2-MED-02: Switching from un-varied -> Vary: Accept-Encoding evicts old un-varied entry
+    // in L1 AND bumps InvalEpochTable so L0 does not shadow the new variant!
+    FakeClock clk;
+    InvalEpochTable epochs{};
+    L1Options opts;
+    opts.max_bytes = 2 * 1024 * 1024;
+    opts.shards = 4;
+    L1S3FifoCache l1(opts, epochs);
+    L0HotCache l0(L0Options{}, epochs);
+
+    const PrimaryKey k = build_primary_key(Method::Get, "http", "a.com", "/vary-shift");
+    auto req_gzip = make_get("/vary-shift", "Accept-Encoding: gzip\r\n");
+    auto req_br = make_get("/vary-shift", "Accept-Encoding: br\r\n");
+
+    // 1. Store un-varied entry & promote to L0
+    ASSERT_TRUE(l1.put(k, make_stored("plain-old", 300, clk), std::nullopt, clk.now_mono_ns()));
+    auto r1 = l1.lookup(k, req_gzip.head(), req_gzip.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(r1.status, L1LookupResult::Status::Hit);
+    l0.promote(k, r1.observed_epoch, *r1.response);
+    ASSERT_TRUE(static_cast<bool>(l0.lookup(k, req_br.head(), req_br.head_buf(), clk.now_mono_ns())));
+
+    // 2. Origin starts returning Vary: Accept-Encoding (gzip variant stored)
+    VaryRule v_gzip;
+    v_gzip.header_names = {"accept-encoding"};
+    v_gzip.header_values = {std::string("gzip")};
+    v_gzip.recompute_hash();
+    ASSERT_TRUE(l1.put(k, make_stored("gzip-new", 300, clk, v_gzip), std::nullopt, clk.now_mono_ns()));
+
+    // Old un-varied copy must be evicted from L0 (epoch bumped) and L1 (br request must MISS!)
+    EXPECT_FALSE(static_cast<bool>(l0.lookup(k, req_br.head(), req_br.head_buf(), clk.now_mono_ns())));
+    auto r_br = l1.lookup(k, req_br.head(), req_br.head_buf(), clk.now_mono_ns());
+    EXPECT_EQ(r_br.status, L1LookupResult::Status::Miss);
+
+    auto r_gz = l1.lookup(k, req_gzip.head(), req_gzip.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(r_gz.status, L1LookupResult::Status::Hit);
+    EXPECT_EQ(r_gz.response->body_len, 8u);
+}
+
 TEST(CacheManager, TwelveThreadConcurrentStress) {
     const std::string dir = temp_l2_dir("stress");
     std::filesystem::remove_all(dir);

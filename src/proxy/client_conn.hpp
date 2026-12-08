@@ -22,6 +22,110 @@ namespace httpccache::proxy {
 
 class Worker;
 
+// PERF2-02: Cold upstream / singleflight / streaming state (~1.2 KiB) split out of ClientConn
+// and recycled via a per-worker freelist. Remains nullptr on 100% of L0/L1 hits!
+struct UpstreamTxn {
+    static constexpr size_t kLowWater = 16 * 1024;
+    static constexpr size_t kHighWater = 64 * 1024;
+
+    IoBuffer upstream_write_buf{kHighWater * 2};
+    IoBuffer upstream_read_buf{kHighWater};
+    http::HttpParser resp_parser;
+    std::string upstream_req_scratch;
+    std::string passthrough_hdr_scratch;
+
+    std::shared_ptr<const cache::StoredResponse> stale_entry;
+    cache::StoreDecision prelim_decision;
+    std::vector<std::byte> cache_body_buf;
+    std::vector<std::byte> pending_body_buf;
+    size_t pending_body_off{0};
+    size_t reserved_inflight_bytes{0};
+
+    std::string flight_key;
+    uint64_t flight_hash{0};
+    uint64_t flight_id{0};
+    uint64_t flight_leader_gen{0};
+    uint64_t waiter_id{0};
+
+    std::string route_matched_prefix;
+    std::string upstream_target_uri;
+    std::optional<size_t> backend_idx;
+    uint32_t backend_id{0};
+    std::string backend_endpoint_key;
+    net::PlainTcpTransport upstream_io{UniqueFd{}};
+    net::FdToken upstream_tok;
+
+    MonotonicNs upstream_start_mono_ns{0};
+    MonotonicNs upstream_headers_mono_ns{0};
+    MonotonicNs stream_deadline_ns{0};
+    uint64_t req_body_bytes_received{0};
+    uint8_t interim_1xx_count{0};
+
+    bool head_revalidating_get{false};
+    bool bypass_coalesce{false};
+    bool was_coalesced_waiter{false};
+    bool is_flight_leader{false};
+    bool is_flight_waiter{false};
+    bool req_body_bytes_consumed{false};
+    bool req_body_too_large{false};
+    bool upstream_reused{false};
+    bool upstream_retried{false};
+    bool upstream_req_bytes_written{false};
+    bool upstream_resp_bytes_received{false};
+    bool upstream_req_body_done{false};
+    bool upstream_started_in_balancer{false};
+    bool buffering_for_cache{false};
+    bool stream_chunked_to_client{false};
+    bool client_headers_sent{false};
+    bool pending_final_chunk{false};
+    bool prelim_decision_valid{false};
+
+    void reset_for_reuse() noexcept {
+        stale_entry.reset();
+        flight_key.clear();
+        flight_hash = 0;
+        flight_id = 0;
+        flight_leader_gen = 0;
+        waiter_id = 0;
+        route_matched_prefix.clear();
+        upstream_target_uri.clear();
+        backend_idx.reset();
+        backend_id = 0;
+        backend_endpoint_key.clear();
+        upstream_start_mono_ns = 0;
+        upstream_headers_mono_ns = 0;
+        stream_deadline_ns = 0;
+        req_body_bytes_received = 0;
+        interim_1xx_count = 0;
+        head_revalidating_get = false;
+        bypass_coalesce = false;
+        was_coalesced_waiter = false;
+        is_flight_leader = false;
+        is_flight_waiter = false;
+        req_body_bytes_consumed = false;
+        req_body_too_large = false;
+        upstream_reused = false;
+        upstream_retried = false;
+        upstream_req_bytes_written = false;
+        upstream_resp_bytes_received = false;
+        upstream_req_body_done = false;
+        upstream_started_in_balancer = false;
+        buffering_for_cache = false;
+        stream_chunked_to_client = false;
+        client_headers_sent = false;
+        pending_final_chunk = false;
+        prelim_decision_valid = false;
+        std::vector<std::byte>{}.swap(cache_body_buf);
+        std::vector<std::byte>{}.swap(pending_body_buf);
+        pending_body_off = 0;
+        reserved_inflight_bytes = 0;
+        upstream_write_buf.clear();
+        upstream_read_buf.clear();
+        upstream_write_buf.shrink_if_over(32 * 1024);
+        upstream_read_buf.shrink_if_over(32 * 1024);
+    }
+};
+
 // Per-client HTTP/1.1 keep-alive connection and active transaction state machine.
 // Owned exclusively by one Worker thread; never accessed from another thread.
 class ClientConn {
@@ -69,6 +173,7 @@ private:
         ClientBody,
         ClientWrite,
         CoalesceWait,
+        DiskRead,
         OrphanFetch,
         UpstreamConnect,
         UpstreamHeader,
@@ -81,12 +186,17 @@ private:
 
     [[nodiscard]] const RuntimeSnapshot& active_snap() const noexcept;
     void pin_snapshot();
+    UpstreamTxn& ensure_up();
+    void release_up() noexcept;
+    void refresh_peer_trusted_if_needed(const RuntimeSnapshot& snap) noexcept;
+    [[nodiscard]] bool is_client_backpressured() const noexcept;
     void free_cache_body_buf() noexcept;
     void free_pending_body_buf() noexcept;
     [[nodiscard]] bool append_passthrough_response_headers(std::string_view fwd_reason,
                                                            bool include_content_length);
     void drain_pending_body_into_write_buf();
     void abort_client_stall(uint16_t status_if_unsent);
+    void pump_request_body_to_upstream();
 
     // Client socket handlers
     void on_client_event(uint32_t events);
@@ -102,7 +212,9 @@ private:
                           bool collapsed_waiter,
                           std::string_view fwd_reason,
                           std::optional<uint16_t> fwd_status,
-                          bool stored_flag);
+                          bool stored_flag,
+                          std::optional<int64_t> precomputed_age_s = std::nullopt,
+                          std::optional<int64_t> precomputed_ttl_s = std::nullopt);
     void send_local_error(uint16_t status,
                           std::string_view body,
                           bool keep_alive = false,
@@ -135,6 +247,7 @@ private:
     void close_client_side_or_orphan();
     void destroy_self();
     void arm_timer(TimerKind kind, std::chrono::milliseconds delay) noexcept;
+    void arm_timer_deadline(TimerKind kind, MonotonicNs deadline_ns) noexcept;
     void cancel_timer() noexcept;
 
     Worker& worker_;
@@ -145,87 +258,52 @@ private:
     net::FdToken client_tok_;
     IoBuffer client_read_buf_{kHighWater};
     IoBuffer client_write_buf_{kHighWater * 2};
+
+    // Hot transaction flags & state (packed into first cache lines)
+    State state_{State::ReadingReqHeaders};
+    TimerKind timer_kind_{TimerKind::None};
     bool client_eof_{false};
-    bool orphaned_{false}; // Client closed while leader has singleflight waiters
+    bool orphaned_{false};
     bool force_close_after_txn_{false};
+    bool header_timer_armed_{false};
+    bool keep_alive_client_{true};
+    bool route_cache_enabled_{true};
+    bool route_strip_prefix_{false};
+    bool using_inline_l0_wire_{false};
+    bool peer_is_trusted_{false};
+    bool client_interest_updated_{false};
     uint32_t requests_served_{0};
 
-    // 2-iovec writev state for cached responses (avoids copying body into client_write_buf_)
+    MonotonicNs deadline_ns_{0};
+    MonotonicNs orphan_deadline_ns_{0};
+    MonotonicNs req_start_mono_ns_{0};
+    uint64_t limits_snap_gen_{0};
+    uint64_t trusted_snap_gen_{0};
+
+    // Cached hit delivery state (inline single-send for L0 or 2-iovec writev for L1/dynamic)
     CachedPayloadHandle cached_handle_;
-    std::string dynamic_prefix_;
-    std::string_view active_prefix_view_;
-    std::string via_scratch_;
-    std::string cs_scratch_;
+    const std::byte* inline_wire_ptr_{nullptr};
+    uint16_t inline_prefix_len_{0};
     size_t prefix_off_{0};
     size_t storage_off_{0};
     size_t storage_end_{0};
+    std::string_view active_prefix_view_;
+    std::string dynamic_prefix_;
+    std::string via_scratch_;
+    std::string cs_scratch_;
 
-    // Active transaction state
-    State state_{State::ReadingReqHeaders};
-    TimerKind timer_kind_{TimerKind::None};
-    MonotonicNs deadline_ns_{0};
-    bool header_timer_armed_{false};
+    // Request parsing & identity
     std::shared_ptr<const RuntimeSnapshot> txn_snap_;
     http::HttpParser req_parser_;
-    MonotonicNs req_start_mono_ns_{0};
-
-    // Normalized request & route metadata
     cache::NormalizedTarget target_;
     size_t cluster_idx_{0};
-    bool route_cache_enabled_{true};
-    bool route_strip_prefix_{false};
-    std::string route_matched_prefix_;
-    std::string upstream_target_uri_;
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
-    cache::PrimaryKey primary_key_;       // Effective key (GET or HEAD)
-    cache::PrimaryKey get_key_;           // Always GET key (for HEAD-from-GET)
-    bool head_revalidating_get_{false};
+    cache::PrimaryKey primary_key_;
+    cache::PrimaryKey get_key_;
     uint64_t start_inval_epoch_{0};
-    bool keep_alive_client_{true};
-    bool bypass_coalesce_{false};
-    bool was_coalesced_waiter_{false};
-    uint64_t req_body_bytes_received_{0};
-    bool req_body_bytes_consumed_{false};
-    bool req_body_too_large_{false};
 
-    // Revalidation state
-    std::shared_ptr<const cache::StoredResponse> stale_entry_;
-
-    // Singleflight ownership
-    std::string flight_key_;
-    uint64_t flight_id_{0};
-    uint64_t waiter_id_{0};
-    bool is_flight_leader_{false};
-    bool is_flight_waiter_{false};
-
-    // Upstream socket & response state
-    std::optional<size_t> backend_idx_;
-    std::string backend_endpoint_key_;
-    net::PlainTcpTransport upstream_io_{UniqueFd{}};
-    net::FdToken upstream_tok_;
-    bool upstream_reused_{false};
-    bool upstream_retried_{false};
-    bool upstream_req_bytes_written_{false};
-    bool upstream_resp_bytes_received_{false};
-    bool upstream_req_body_done_{false};
-    bool upstream_started_in_balancer_{false};
-    MonotonicNs upstream_start_mono_ns_{0};
-
-    IoBuffer upstream_write_buf_{kHighWater * 2};
-    IoBuffer upstream_read_buf_{kHighWater};
-    http::HttpParser resp_parser_;
-
-    // Response buffering vs streaming mode
-    bool buffering_for_cache_{false};
-    bool stream_chunked_to_client_{false};
-    bool client_headers_sent_{false};
-    bool pending_final_chunk_{false};
-    cache::StoreDecision prelim_decision_;
-    bool prelim_decision_valid_{false};
-    std::vector<std::byte> cache_body_buf_;
-    std::vector<std::byte> pending_body_buf_;
-    size_t pending_body_off_{0};
-    size_t reserved_inflight_bytes_{0};
+    // Cold upstream/singleflight/streaming state (nullptr on 100% of L0/L1 hits!)
+    std::unique_ptr<UpstreamTxn> up_;
 };
 
 } // namespace httpccache::proxy

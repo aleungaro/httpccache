@@ -147,11 +147,9 @@ What you should observe:
      - `comp=upstream msg="worker=0 event=fetch upstream=app backend=127.0.0.1:9001 reused=0 retry=0 uri=/api/items"`
      - `comp=access msg="worker=0 peer=127.0.0.1 method=GET host=127.0.0.1:8080 uri=/api/items status=200 cache=miss_stored upstream=app backend=127.0.0.1:9001 age_s=0 ttl_s=30 dur_us=..."`
    - Request 2:
-     - `comp=access msg="... status=200 cache=l1_hit ..."`
-   - Request 3:
      - `comp=cache msg="worker=0 event=l0_promote host=127.0.0.1:8080 uri=/api/items"`
      - `comp=access msg="... status=200 cache=l1_hit ..."`
-   - Request 4:
+   - Requests 3–4:
      - `comp=access msg="... status=200 cache=l0_hit ..."`
 
 > **Tip**: With `workers = 2` (or `0` for auto-detect), `SO_REUSEPORT` distributes new TCP connections across workers. Each worker promotes a hot key into its own thread-local L0 on its first L1 hit, and subsequent requests on that worker serve as `cache=l0_hit`.
@@ -306,7 +304,7 @@ pkill -f "docker/demo_backend.py"
 ```bash
 mkdir -p /tmp/httpccache-l2-test && chmod 0700 /tmp/httpccache-l2-test
 sed -e 's/enabled = false/enabled = true/' \
-    -e 's|dir = "/tmp/httpccache-l2"|dir = "/tmp/httpccache-l2-test"|' \
+    -e 's|dir = "./.httpccache-l2"|dir = "/tmp/httpccache-l2-test"|' \
     config/httpccache.local-multi.toml > /tmp/httpccache-l2.toml
 ```
 
@@ -358,9 +356,9 @@ sed -e 's/enabled = false/enabled = true/' \
 ## 5. Docker & Docker Compose Environment
 
 The repository includes:
-- [`Dockerfile`](../Dockerfile) — multi-stage `debian:trixie-slim` build (C++23 + Full RELRO / `_FORTIFY_SOURCE=3` hardening, non-root `uid=10001` runtime image with `/usr/local/bin/httpccache`, `bench_origin`, and `loadgen`).
-- [`docker/docker-compose.yml`](../docker/docker-compose.yml) — launches `httpccache` in front of 3 container backends (`api-1`, `api-2`, `static-app`) with a persistent `l2-cache` volume and debug logging enabled.
-- [`docker/httpccache.docker.toml`](../docker/httpccache.docker.toml) — multi-endpoint Docker Compose config using container DNS names (`api-1:9001`, `api-2:9002`, `static-app:9003`).
+- [`Dockerfile`](../Dockerfile) — multi-stage `debian:trixie-slim` build (C++23 + Full RELRO / explicit PIE / `_FORTIFY_SOURCE=3` hardening, non-root `uid=10001` minimal runtime image shipping only `/usr/local/bin/httpccache`; optional `--target tools` stage adds `bench_origin` and `loadgen`).
+- [`docker/docker-compose.yml`](../docker/docker-compose.yml) — launches `httpccache` bound to `127.0.0.1:8080` in front of 3 hardened non-root, read-only container backends (`api-1`, `api-2`, `static-app`, `cap_drop: ALL`, memory/PID limits) with a persistent `l2-cache` volume.
+- [`docker/httpccache.docker.toml`](../docker/httpccache.docker.toml) — multi-endpoint Docker Compose config using container DNS names (`api-1:9001`, `api-2:9002`, `static-app:9003`), explicit `allowed_hosts`, and production-safe `log_level = "info"` (pass `--log-level debug` or edit TOML + `SIGHUP` to trace requests live).
 
 ### Option A — Full Multi-Endpoint Docker Compose Stack (Recommended)
 
@@ -484,7 +482,9 @@ You have two ways to turn on per-request debug tracing:
    level=info comp=reload msg="applied live_changes=1 restart_ignored=0 log_level=debug"
    ```
 
-> **Performance Note**: At `log_level = "info"` (the production default), every hot-path debug call is guarded by a single relaxed atomic load (`[[unlikely]]`) — zero allocations and zero formatting overhead. Always switch back to `info` (or `warn`) before running throughput benchmarks.
+> **Performance & Privacy Notes**:
+> - At `log_level = "info"` (the production default), every hot-path debug call is guarded by a single cache-line-isolated relaxed atomic load (`[[unlikely]]`) — zero allocations and zero formatting overhead.
+> - At `log_level = "debug"`, debug records are handed off to a bounded non-blocking background writer thread (so slow `stderr` or Docker log pipes never stall `epoll` workers; lines drop under extreme saturation rather than blocking traffic), and query strings are automatically redacted as `uri=/path?<redacted>` to prevent secrets/tokens from leaking into logs. Always switch back to `info` (or `warn`) before running throughput benchmarks.
 
 ### Structured Logfmt Reference
 
@@ -553,11 +553,12 @@ for preset in debug release asan-ubsan tsan; do
 done
 ```
 
-### 44-Case Black-Box RFC 9111 & Security Conformance Suite
+### 52-Case Black-Box RFC 9111 & Security Conformance Suite
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
 python3 tests/conformance/run_conformance.py --binary build/asan-ubsan/httpccache
+python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
 ```
 
 ### Performance Benchmarks (`bench_origin` + `loadgen`)

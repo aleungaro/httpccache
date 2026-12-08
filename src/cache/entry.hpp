@@ -4,6 +4,7 @@
 #include "http/types.hpp"
 #include "util/clock.hpp"
 #include "util/hash.hpp"
+#include "util/string_util.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -67,6 +68,9 @@ struct VaryRule {
     }
 
     [[nodiscard]] bool matches(const http::ParsedHead& req, std::string_view req_base) const {
+        if (header_names.empty()) [[likely]] {
+            return true;
+        }
         for (size_t i = 0; i < header_names.size(); ++i) {
             const auto vals = req.all_headers(req_base, header_names[i]);
             const auto& expected = header_values[i];
@@ -100,7 +104,8 @@ struct VaryRule {
 };
 
 // Deeply immutable cached HTTP response shared across workers (zero lock held during writev).
-struct StoredResponse {
+// alignas(64) isolates read-only response fields from std::shared_ptr's atomic refcount block.
+struct alignas(64) StoredResponse {
     uint16_t status_code{200};
     std::string reason_phrase;
     std::vector<http::OwnedHeader> headers; // Cleaned non-hop-by-hop headers (for 304 merge & conditionals)
@@ -200,39 +205,71 @@ struct StoredResponse {
 
 // Strictly single-threaded response copy owned by one WorkerReactor's L0HotCache.
 // Non-atomic refcount eliminates cross-core lock xadd cache-line bouncing on hot hits!
+// PERF2-01 + SEC2-CRIT-01: Inline 256B prefix headroom precedes static_hdr+body inside `storage`
+// so both 1 KiB and 64 KiB L0 hits transmit via a SINGLE contiguous ::send() with 0 memcpy,
+// 0 sendmsg(), and 0 UAF risk (headroom is only mutated when refcount <= 2).
 struct LocalResponse {
+    static constexpr size_t kInlinePrefixHeadroom = 256;
+
     uint32_t refcount{1};
     uint16_t status_code{200};
-    std::string reason_phrase;
-    std::string upstream_via;
-    std::string etag;
-    std::optional<int64_t> last_modified_epoch_s;
-    std::vector<http::OwnedHeader> headers; // For cache-served 304/412 client conditionals
-    VaryRule vary;
+    bool forbid_stale{false};
+    mutable uint16_t cached_prefix_len{0}; // Bytes written right-aligned before kInlinePrefixHeadroom
 
     int64_t freshness_lifetime_s{0};
     int64_t corrected_initial_age_s{0};
     MonotonicNs response_mono_ns{0};
     MonotonicNs fresh_until_mono_ns{0};
-    bool forbid_stale{false};
 
-    // Per-second cached HTTP/1.1 keep-alive prefix (strictly single-threaded per worker!).
-    // Eliminates dynamic header formatting on 99.999% of L0 hot hits.
+    // PERF2-10: Per-second cached prefix validity window [sec_start, sec_end) + snapshot gen
+    // -> 0 64-bit idiv instructions and 0 string compares on 99.999% of L0 hot hits!
+    mutable MonotonicNs cached_prefix_sec_start_ns{0};
+    mutable MonotonicNs cached_prefix_sec_end_ns{0};
+    mutable uint64_t cached_prefix_cfg_gen{0};
     mutable int64_t cached_prefix_age_s{-1};
-    mutable bool cached_prefix_has_cs{false};
-    mutable std::string cached_prefix_via_pseudo;
-    mutable std::string cached_prefix;
+    mutable int64_t cached_prefix_ttl_s{0};
 
+    // Single contiguous allocation: [0..kInlinePrefixHeadroom) prefix headroom | static_hdr | body
     std::unique_ptr<std::byte[]> storage;
     size_t static_hdr_len{0};
     size_t body_len{0};
 
+    std::string reason_phrase;
+    std::string upstream_via;
+    std::string etag;
+    std::optional<int64_t> last_modified_epoch_s;
+    std::vector<http::OwnedHeader> headers; // Only 304-relevant headers (<=7)
+    VaryRule vary;
+
     [[nodiscard]] std::span<const std::byte> static_headers_and_body() const noexcept {
-        return {storage.get(), static_hdr_len + body_len};
+        return {storage.get() + kInlinePrefixHeadroom, static_hdr_len + body_len};
     }
 
     [[nodiscard]] std::span<const std::byte> static_headers_only() const noexcept {
-        return {storage.get(), static_hdr_len};
+        return {storage.get() + kInlinePrefixHeadroom, static_hdr_len};
+    }
+
+    // Contiguous [cached_prefix | static_hdr | body] span for 1-syscall ::send() on L0 hits.
+    [[nodiscard]] std::span<const std::byte> inline_wire_span(bool head_only) const noexcept {
+        const size_t start = kInlinePrefixHeadroom - cached_prefix_len;
+        const size_t len = cached_prefix_len + static_hdr_len + (head_only ? 0u : body_len);
+        return {storage.get() + start, len};
+    }
+
+    [[nodiscard]] std::string_view inline_prefix_view() const noexcept {
+        const size_t start = kInlinePrefixHeadroom - cached_prefix_len;
+        return {reinterpret_cast<const char*>(storage.get() + start), cached_prefix_len};
+    }
+
+    [[nodiscard]] bool write_inline_prefix(std::string_view prefix) const noexcept {
+        if (prefix.empty() || prefix.size() > kInlinePrefixHeadroom) {
+            cached_prefix_len = 0;
+            return false;
+        }
+        const size_t start = kInlinePrefixHeadroom - prefix.size();
+        std::memcpy(storage.get() + start, prefix.data(), prefix.size());
+        cached_prefix_len = static_cast<uint16_t>(prefix.size());
+        return true;
     }
 
     [[nodiscard]] int64_t current_age_s(MonotonicNs now_mono_ns) const noexcept {
@@ -257,7 +294,7 @@ struct LocalResponse {
     }
 
     [[nodiscard]] size_t total_charge_bytes() const noexcept {
-        size_t total = sizeof(LocalResponse) + static_hdr_len + body_len +
+        size_t total = sizeof(LocalResponse) + kInlinePrefixHeadroom + static_hdr_len + body_len +
                        reason_phrase.capacity() + upstream_via.capacity() +
                        etag.capacity() + vary.approx_bytes();
         total += headers.capacity() * sizeof(http::OwnedHeader);
@@ -267,26 +304,41 @@ struct LocalResponse {
         return total;
     }
 
+    [[nodiscard]] static bool is_304_relevant_header(std::string_view name) noexcept {
+        return ascii_iequals(name, "Date") || ascii_iequals(name, "ETag") ||
+               ascii_iequals(name, "Last-Modified") || ascii_iequals(name, "Cache-Control") ||
+               ascii_iequals(name, "Expires") || ascii_iequals(name, "Content-Location") ||
+               ascii_iequals(name, "Vary");
+    }
+
     [[nodiscard]] static LocalResponse* clone_from(const StoredResponse& src) {
         auto* lr = new LocalResponse();
         lr->status_code = src.status_code;
-        lr->reason_phrase = src.reason_phrase;
-        lr->upstream_via = src.upstream_via;
-        lr->etag = src.etag;
-        lr->last_modified_epoch_s = src.last_modified_epoch_s;
-        lr->headers = src.headers;
-        lr->vary = src.vary;
+        lr->forbid_stale = src.forbid_stale;
         lr->freshness_lifetime_s = src.freshness_lifetime_s;
         lr->corrected_initial_age_s = src.corrected_initial_age_s;
         lr->response_mono_ns = src.response_mono_ns;
         lr->fresh_until_mono_ns = src.fresh_until_mono_ns;
-        lr->forbid_stale = src.forbid_stale;
         lr->static_hdr_len = src.static_hdr_len;
         lr->body_len = src.body_len;
-        const size_t total = src.static_hdr_len + src.body_len;
-        lr->storage = std::make_unique<std::byte[]>(total);
-        if (total > 0) {
-            std::memcpy(lr->storage.get(), src.storage.get(), total);
+        lr->reason_phrase = src.reason_phrase;
+        lr->upstream_via = src.upstream_via;
+        lr->etag = src.etag;
+        lr->last_modified_epoch_s = src.last_modified_epoch_s;
+        lr->vary = src.vary;
+
+        // PERF2-04: Copy only the <=7 headers needed for cache-served 304 responses.
+        lr->headers.reserve(std::min<size_t>(src.headers.size(), 7));
+        for (const auto& h : src.headers) {
+            if (is_304_relevant_header(h.name)) {
+                lr->headers.push_back(h);
+            }
+        }
+
+        const size_t payload_total = src.static_hdr_len + src.body_len;
+        lr->storage = std::make_unique<std::byte[]>(kInlinePrefixHeadroom + payload_total);
+        if (payload_total > 0) {
+            std::memcpy(lr->storage.get() + kInlinePrefixHeadroom, src.storage.get(), payload_total);
         }
         return lr;
     }

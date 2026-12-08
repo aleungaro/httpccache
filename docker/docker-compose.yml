@@ -1,7 +1,15 @@
 services:
   api-1:
     image: python:3.12-slim
-    command: ["python3", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9001", "--name", "api-1"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 64
+    command: ["python3", "-B", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9001", "--name", "api-1"]
     volumes:
       - ./demo_backend.py:/app/demo_backend.py:ro
     healthcheck:
@@ -12,7 +20,15 @@ services:
 
   api-2:
     image: python:3.12-slim
-    command: ["python3", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9002", "--name", "api-2"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 64
+    command: ["python3", "-B", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9002", "--name", "api-2"]
     volumes:
       - ./demo_backend.py:/app/demo_backend.py:ro
     healthcheck:
@@ -23,7 +39,15 @@ services:
 
   static-app:
     image: python:3.12-slim
-    command: ["python3", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9003", "--name", "static-app"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 64
+    command: ["python3", "-B", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9003", "--name", "static-app"]
     volumes:
       - ./demo_backend.py:/app/demo_backend.py:ro
     healthcheck:
@@ -36,8 +60,15 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ./httpccache.docker.toml:/etc/httpccache/httpccache.toml:ro
       - l2-cache:/var/cache/httpccache
@@ -48,7 +79,8 @@ services:
         condition: service_healthy
       static-app:
         condition: service_healthy
-    command: ["--config", "/etc/httpccache/httpccache.toml", "--log-level", "debug"]
+    # Pass "--log-level", "debug" below when interactively tracing requests.
+    command: ["--config", "/etc/httpccache/httpccache.toml"]
 
 volumes:
   l2-cache:

@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
 """Zero-dependency HTTP/1.1 demo origin for testing httpccache locally and in Docker.
 
-Exposes realistic endpoints to verify every caching, routing, Vary, ETag/304,
-invalidation, bypass, and failover behavior:
-
-  GET  /healthz            -> 200 OK (active health-check endpoint)
-  GET  /api/items          -> 200 JSON, Cache-Control: public, max-age=30, ETag
-  GET  /api/items/<id>     -> 200 JSON, Cache-Control: public, max-age=30, ETag
-  POST /api/items          -> 201 JSON (triggers RFC 9111 §4.4 invalidation of /api/items)
-  DELETE /api/items/<id>   -> 200 JSON (triggers invalidation of /api/items/<id>)
-  GET  /api/short          -> 200 JSON, Cache-Control: public, max-age=2, ETag (for 304 tests)
-  GET  /api/vary           -> 200 JSON, Vary: Accept-Encoding, Cache-Control: max-age=60
-  GET  /api/private        -> 200 JSON, Cache-Control: private, max-age=60 (never cached)
-  GET  /api/cookie         -> 200 JSON, Set-Cookie: session=demo (bypassed under no_store)
-  GET  /api/slow           -> 200 JSON after ?delay_ms=200 (tests singleflight coalescing)
-  GET  /static/<anything>  -> 200 text/plain, Cache-Control: public, max-age=300, ETag
-  GET  /admin/<anything>   -> 200 JSON, Cache-Control: public, max-age=60 (route has cache=off)
+Hardened against TE.0 request smuggling, malformed query/Content-Length headers,
+unbounded thread creation, and unbounded path-map growth.
 """
 
 from __future__ import annotations
@@ -30,6 +17,15 @@ import threading
 import time
 import urllib.parse
 
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+MAX_PATH_KEYS = 4096
+MAX_CONCURRENT_REQS = 64
+SOCKET_TIMEOUT_S = 15.0
+
+
+def _sanitize_log(s: str) -> str:
+    return "".join(ch if 0x20 <= ord(ch) <= 0x7E else "?" for ch in s)
+
 
 class State:
     def __init__(self, name: str) -> None:
@@ -38,12 +34,17 @@ class State:
         self.total_hits = 0
         self.path_hits: dict[str, int] = {}
         self.items_version = 1
+        self.inflight_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQS)
 
     def record(self, path: str) -> tuple[int, int, int]:
         with self.lock:
             self.total_hits += 1
-            self.path_hits[path] = self.path_hits.get(path, 0) + 1
-            return self.total_hits, self.path_hits[path], self.items_version
+            if path in self.path_hits or len(self.path_hits) < MAX_PATH_KEYS:
+                self.path_hits[path] = self.path_hits.get(path, 0) + 1
+                per_path = self.path_hits[path]
+            else:
+                per_path = 1
+            return self.total_hits, per_path, self.items_version
 
     def bump_version(self) -> int:
         with self.lock:
@@ -59,9 +60,15 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
     class DemoHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT_S
+
+        def setup(self) -> None:
+            super().setup()
+            self.request.settimeout(SOCKET_TIMEOUT_S)
 
         def log_message(self, fmt: str, *args: object) -> None:
-            print(f"[{state.name}] {self.address_string()} - {fmt % args}", flush=True)
+            safe = _sanitize_log(fmt % args)
+            print(f"[{state.name}] {self.address_string()} - {safe}", flush=True)
 
         def _send_bytes(
             self,
@@ -70,12 +77,17 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
             content_type: str = "application/json",
             headers: dict[str, str] | None = None,
             head_only: bool = False,
+            force_close: bool = False,
         ) -> None:
+            if force_close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Date", email.utils.formatdate(usegmt=True))
             self.send_header("X-Backend", state.name)
+            if force_close:
+                self.send_header("Connection", "close")
             if headers:
                 for k, v in headers.items():
                     self.send_header(k, v)
@@ -83,176 +95,223 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
             if not head_only and body:
                 self.wfile.write(body)
 
+        def _reject_transfer_encoding(self) -> bool:
+            # SEC2-HIGH-10: Reject Transfer-Encoding cleanly + close socket to prevent TE.0 smuggling.
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send_bytes(
+                    411,
+                    b'{"error":"Transfer-Encoding not supported by demo backend"}\n',
+                    force_close=True,
+                )
+                return True
+            return False
+
         def _handle_read(self, head_only: bool) -> None:
-            parsed = urllib.parse.urlsplit(self.path)
-            path = parsed.path
-            qs = urllib.parse.parse_qs(parsed.query)
-
-            if path == "/healthz":
-                self._send_bytes(200, b"ok\n", "text/plain", {"Cache-Control": "no-store"}, head_only)
+            if not state.inflight_sem.acquire(blocking=False):
+                self._send_bytes(503, b'{"error":"busy"}\n', head_only=head_only, force_close=True)
                 return
+            try:
+                if self._reject_transfer_encoding():
+                    return
 
-            total, per_path, ver = state.record(path)
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
 
-            if path == "/api/short":
-                etag = f'"short-v{ver}"'
+                if path == "/healthz":
+                    self._send_bytes(
+                        200, b"ok\n", "text/plain", {"Cache-Control": "no-store"}, head_only
+                    )
+                    return
+
+                total, per_path, ver = state.record(path)
+
+                if path == "/api/short":
+                    etag = f'"short-v{ver}"'
+                    if self.headers.get("If-None-Match") == etag:
+                        self._send_bytes(
+                            304,
+                            b"",
+                            "application/json",
+                            {"Cache-Control": "public, max-age=2", "ETag": etag},
+                            head_only=True,
+                        )
+                        return
+                    payload = (
+                        json.dumps(
+                            {
+                                "backend": state.name,
+                                "endpoint": path,
+                                "version": ver,
+                                "origin_hits": per_path,
+                                "total_hits": total,
+                                "ts": round(time.time(), 3),
+                            }
+                        ).encode()
+                        + b"\n"
+                    )
+                    self._send_bytes(
+                        200,
+                        payload,
+                        "application/json",
+                        {"Cache-Control": "public, max-age=2", "ETag": etag},
+                        head_only,
+                    )
+                    return
+
+                if path == "/api/vary":
+                    ae = self.headers.get("Accept-Encoding", "identity")
+                    payload = (
+                        json.dumps(
+                            {
+                                "backend": state.name,
+                                "endpoint": path,
+                                "accept_encoding": ae,
+                                "origin_hits": per_path,
+                                "ts": round(time.time(), 3),
+                            }
+                        ).encode()
+                        + b"\n"
+                    )
+                    self._send_bytes(
+                        200,
+                        payload,
+                        "application/json",
+                        {"Cache-Control": "public, max-age=60", "Vary": "Accept-Encoding"},
+                        head_only,
+                    )
+                    return
+
+                if path == "/api/private":
+                    payload = (
+                        json.dumps(
+                            {"backend": state.name, "endpoint": path, "origin_hits": per_path}
+                        ).encode()
+                        + b"\n"
+                    )
+                    self._send_bytes(
+                        200,
+                        payload,
+                        "application/json",
+                        {"Cache-Control": "private, max-age=60"},
+                        head_only,
+                    )
+                    return
+
+                if path == "/api/cookie":
+                    payload = (
+                        json.dumps(
+                            {"backend": state.name, "endpoint": path, "origin_hits": per_path}
+                        ).encode()
+                        + b"\n"
+                    )
+                    self._send_bytes(
+                        200,
+                        payload,
+                        "application/json",
+                        {"Cache-Control": "public, max-age=60", "Set-Cookie": "sid=demo123; Path=/"},
+                        head_only,
+                    )
+                    return
+
+                if path == "/api/slow":
+                    raw_delay = qs.get("delay_ms", ["200"])[0]
+                    try:
+                        delay_ms = int(raw_delay)
+                    except ValueError:
+                        self._send_bytes(400, b'{"error":"invalid delay_ms"}\n', head_only=head_only)
+                        return
+                    time.sleep(max(0, min(delay_ms, 5000)) / 1000.0)
+                    payload = (
+                        json.dumps(
+                            {
+                                "backend": state.name,
+                                "endpoint": path,
+                                "delay_ms": delay_ms,
+                                "origin_hits": per_path,
+                                "ts": round(time.time(), 3),
+                            }
+                        ).encode()
+                        + b"\n"
+                    )
+                    self._send_bytes(
+                        200,
+                        payload,
+                        "application/json",
+                        {"Cache-Control": "public, max-age=30"},
+                        head_only,
+                    )
+                    return
+
+                if path.startswith("/static/"):
+                    etag = f'"static-{ver}"'
+                    body = (
+                        f"static asset {path} served by {state.name} "
+                        f"(origin_hits={per_path}, total={total})\n"
+                    ).encode()
+                    self._send_bytes(
+                        200,
+                        body,
+                        "text/plain",
+                        {"Cache-Control": "public, max-age=300", "ETag": etag},
+                        head_only,
+                    )
+                    return
+
+                if path.startswith("/admin/"):
+                    payload = (
+                        json.dumps(
+                            {
+                                "backend": state.name,
+                                "endpoint": path,
+                                "note": "route cache_enabled=false should bypass cache",
+                                "origin_hits": per_path,
+                            }
+                        ).encode()
+                        + b"\n"
+                    )
+                    self._send_bytes(
+                        200,
+                        payload,
+                        "application/json",
+                        {"Cache-Control": "public, max-age=60"},
+                        head_only,
+                    )
+                    return
+
+                etag = f'"items-v{ver}"'
                 if self.headers.get("If-None-Match") == etag:
                     self._send_bytes(
                         304,
                         b"",
                         "application/json",
-                        {"Cache-Control": "public, max-age=2", "ETag": etag},
+                        {"Cache-Control": "public, max-age=30", "ETag": etag},
                         head_only=True,
                     )
                     return
-                payload = json.dumps(
-                    {
-                        "backend": state.name,
-                        "endpoint": path,
-                        "version": ver,
-                        "origin_hits": per_path,
-                        "total_hits": total,
-                        "ts": round(time.time(), 3),
-                    }
-                ).encode() + b"\n"
+                payload = (
+                    json.dumps(
+                        {
+                            "backend": state.name,
+                            "host": self.headers.get("Host", ""),
+                            "endpoint": path,
+                            "version": ver,
+                            "origin_hits": per_path,
+                            "total_hits": total,
+                            "ts": round(time.time(), 3),
+                        }
+                    ).encode()
+                    + b"\n"
+                )
                 self._send_bytes(
                     200,
                     payload,
-                    "application/json",
-                    {"Cache-Control": "public, max-age=2", "ETag": etag},
-                    head_only,
-                )
-                return
-
-            if path == "/api/vary":
-                ae = self.headers.get("Accept-Encoding", "identity")
-                payload = json.dumps(
-                    {
-                        "backend": state.name,
-                        "endpoint": path,
-                        "accept_encoding": ae,
-                        "origin_hits": per_path,
-                        "ts": round(time.time(), 3),
-                    }
-                ).encode() + b"\n"
-                self._send_bytes(
-                    200,
-                    payload,
-                    "application/json",
-                    {"Cache-Control": "public, max-age=60", "Vary": "Accept-Encoding"},
-                    head_only,
-                )
-                return
-
-            if path == "/api/private":
-                payload = json.dumps(
-                    {"backend": state.name, "endpoint": path, "origin_hits": per_path}
-                ).encode() + b"\n"
-                self._send_bytes(
-                    200,
-                    payload,
-                    "application/json",
-                    {"Cache-Control": "private, max-age=60"},
-                    head_only,
-                )
-                return
-
-            if path == "/api/cookie":
-                payload = json.dumps(
-                    {"backend": state.name, "endpoint": path, "origin_hits": per_path}
-                ).encode() + b"\n"
-                self._send_bytes(
-                    200,
-                    payload,
-                    "application/json",
-                    {"Cache-Control": "public, max-age=60", "Set-Cookie": "sid=demo123; Path=/"},
-                    head_only,
-                )
-                return
-
-            if path == "/api/slow":
-                delay_ms = int(qs.get("delay_ms", ["200"])[0])
-                time.sleep(max(0, min(delay_ms, 5000)) / 1000.0)
-                payload = json.dumps(
-                    {
-                        "backend": state.name,
-                        "endpoint": path,
-                        "delay_ms": delay_ms,
-                        "origin_hits": per_path,
-                        "ts": round(time.time(), 3),
-                    }
-                ).encode() + b"\n"
-                self._send_bytes(
-                    200,
-                    payload,
-                    "application/json",
-                    {"Cache-Control": "public, max-age=30"},
-                    head_only,
-                )
-                return
-
-            if path.startswith("/static/"):
-                etag = f'"static-{ver}"'
-                body = (
-                    f"static asset {path} served by {state.name} "
-                    f"(origin_hits={per_path}, total={total})\n"
-                ).encode()
-                self._send_bytes(
-                    200,
-                    body,
-                    "text/plain",
-                    {"Cache-Control": "public, max-age=300", "ETag": etag},
-                    head_only,
-                )
-                return
-
-            if path.startswith("/admin/"):
-                payload = json.dumps(
-                    {
-                        "backend": state.name,
-                        "endpoint": path,
-                        "note": "route cache_enabled=false should bypass cache",
-                        "origin_hits": per_path,
-                    }
-                ).encode() + b"\n"
-                self._send_bytes(
-                    200,
-                    payload,
-                    "application/json",
-                    {"Cache-Control": "public, max-age=60"},
-                    head_only,
-                )
-                return
-
-            # Default cacheable JSON API response (/api/items, /api/items/<id>, /, etc.)
-            etag = f'"items-v{ver}"'
-            if self.headers.get("If-None-Match") == etag:
-                self._send_bytes(
-                    304,
-                    b"",
                     "application/json",
                     {"Cache-Control": "public, max-age=30", "ETag": etag},
-                    head_only=True,
+                    head_only,
                 )
-                return
-            payload = json.dumps(
-                {
-                    "backend": state.name,
-                    "host": self.headers.get("Host", ""),
-                    "endpoint": path,
-                    "version": ver,
-                    "origin_hits": per_path,
-                    "total_hits": total,
-                    "ts": round(time.time(), 3),
-                }
-            ).encode() + b"\n"
-            self._send_bytes(
-                200,
-                payload,
-                "application/json",
-                {"Cache-Control": "public, max-age=30", "ETag": etag},
-                head_only,
-            )
+            finally:
+                state.inflight_sem.release()
 
         def do_GET(self) -> None:
             self._handle_read(head_only=False)
@@ -261,25 +320,44 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
             self._handle_read(head_only=True)
 
         def _handle_mutation(self, status: int) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length > 0:
-                _ = self.rfile.read(length)
-            new_ver = state.bump_version()
-            payload = json.dumps(
-                {
-                    "backend": state.name,
-                    "method": self.command,
-                    "endpoint": self.path,
-                    "new_version": new_ver,
-                }
-            ).encode() + b"\n"
-            self._send_bytes(
-                status,
-                payload,
-                "application/json",
-                {"Cache-Control": "no-store"},
-                head_only=False,
-            )
+            if not state.inflight_sem.acquire(blocking=False):
+                self._send_bytes(503, b'{"error":"busy"}\n', force_close=True)
+                return
+            try:
+                if self._reject_transfer_encoding():
+                    return
+                raw_cl = self.headers.get("Content-Length", "0")
+                try:
+                    length = int(raw_cl)
+                except ValueError:
+                    self._send_bytes(400, b'{"error":"invalid Content-Length"}\n', force_close=True)
+                    return
+                if length < 0 or length > MAX_BODY_BYTES:
+                    self._send_bytes(413, b'{"error":"payload too large"}\n', force_close=True)
+                    return
+                if length > 0:
+                    _ = self.rfile.read(length)
+                new_ver = state.bump_version()
+                payload = (
+                    json.dumps(
+                        {
+                            "backend": state.name,
+                            "method": self.command,
+                            "endpoint": self.path,
+                            "new_version": new_ver,
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+                self._send_bytes(
+                    status,
+                    payload,
+                    "application/json",
+                    {"Cache-Control": "no-store"},
+                    head_only=False,
+                )
+            finally:
+                state.inflight_sem.release()
 
         def do_POST(self) -> None:
             self._handle_mutation(201)

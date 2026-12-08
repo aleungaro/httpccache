@@ -177,13 +177,29 @@ bool CidrPrefix::matches_ip(std::string_view ip) const noexcept {
     std::memcpy(buf, ip.data(), ip.size());
 
     std::array<uint8_t, 16> raw{};
-    const int family = is_ipv6 ? AF_INET6 : AF_INET;
-    const size_t addr_len = is_ipv6 ? 16 : 4;
-    if (::inet_pton(family, buf, raw.data()) != 1) {
+    if (!is_ipv6) {
+        if (::inet_pton(AF_INET, buf, raw.data()) != 1) {
+            // SEC2-HIGH-09: Unwrap IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) for IPv4 CIDRs.
+            std::array<uint8_t, 16> v6{};
+            if (::inet_pton(AF_INET6, buf, v6.data()) != 1) {
+                return false;
+            }
+            static constexpr std::array<uint8_t, 12> kV4MappedPrefix{
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+            if (std::memcmp(v6.data(), kV4MappedPrefix.data(), 12) != 0) {
+                return false;
+            }
+            std::memcpy(raw.data(), v6.data() + 12, 4);
+        }
+        apply_prefix_mask(raw, 4, prefix_len);
+        return std::memcmp(raw.data(), network.data(), 4) == 0;
+    }
+
+    if (::inet_pton(AF_INET6, buf, raw.data()) != 1) {
         return false;
     }
-    apply_prefix_mask(raw, addr_len, prefix_len);
-    return std::memcmp(raw.data(), network.data(), addr_len) == 0;
+    apply_prefix_mask(raw, 16, prefix_len);
+    return std::memcmp(raw.data(), network.data(), 16) == 0;
 }
 
 Result<CidrPrefix> parse_cidr(std::string_view sv) {

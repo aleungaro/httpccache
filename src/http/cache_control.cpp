@@ -120,7 +120,9 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
                     const int64_t clamped = *parsed > static_cast<uint64_t>(kMaxDeltaSeconds)
                                                 ? kMaxDeltaSeconds
                                                 : static_cast<int64_t>(*parsed);
-                    merge_min(out.min_fresh, clamped);
+                    if (!out.min_fresh || clamped > *out.min_fresh) {
+                        out.min_fresh = clamped;
+                    }
                 }
             }
         } else if (ascii_iequals(name, "max-stale")) {

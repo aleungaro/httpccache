@@ -59,6 +59,11 @@ void append_u32(std::vector<std::byte>& dst, uint32_t v) {
     dst.insert(dst.end(), p, p + sizeof(v));
 }
 
+void append_u64(std::vector<std::byte>& dst, uint64_t v) {
+    const auto* p = reinterpret_cast<const std::byte*>(&v);
+    dst.insert(dst.end(), p, p + sizeof(v));
+}
+
 void append_i64(std::vector<std::byte>& dst, int64_t v) {
     const auto* p = reinterpret_cast<const std::byte*>(&v);
     dst.insert(dst.end(), p, p + sizeof(v));
@@ -77,6 +82,13 @@ bool read_u32(std::span<const std::byte>& src, uint32_t& out) noexcept {
     return true;
 }
 
+bool read_u64(std::span<const std::byte>& src, uint64_t& out) noexcept {
+    if (src.size() < sizeof(uint64_t)) return false;
+    std::memcpy(&out, src.data(), sizeof(uint64_t));
+    src = src.subspan(sizeof(uint64_t));
+    return true;
+}
+
 bool read_i64(std::span<const std::byte>& src, int64_t& out) noexcept {
     if (src.size() < sizeof(int64_t)) return false;
     std::memcpy(&out, src.data(), sizeof(int64_t));
@@ -92,15 +104,16 @@ bool read_str(std::span<const std::byte>& src, std::string& out) {
     return true;
 }
 
-std::vector<std::byte> serialize_meta(const StoredResponse& resp) {
-    std::vector<std::byte> out;
-    out.reserve(256);
+// PERF2-05 + SEC2-MED-09: Serialize metadata directly into caller's scratch buffer (0 temp vector)
+// including wire_content_length (preserves HEAD Content-Length across L2 -> 304).
+void serialize_meta_into(std::vector<std::byte>& out, const StoredResponse& resp) {
     append_str(out, resp.reason_phrase);
     append_str(out, resp.etag);
     append_str(out, resp.last_modified);
     append_u32(out, resp.last_modified_epoch_s.has_value() ? 1u : 0u);
     append_i64(out, resp.last_modified_epoch_s.value_or(0));
     append_str(out, resp.upstream_via);
+    append_u64(out, resp.wire_content_length);
 
     // VaryRule
     append_u32(out, static_cast<uint32_t>(resp.vary.header_names.size()));
@@ -120,7 +133,6 @@ std::vector<std::byte> serialize_meta(const StoredResponse& resp) {
         append_str(out, h.name);
         append_str(out, h.value);
     }
-    return out;
 }
 
 bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
@@ -132,6 +144,7 @@ bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
     if (!read_u32(blob, has_lm) || !read_i64(blob, lm_val)) return false;
     if (has_lm != 0u) resp.last_modified_epoch_s = lm_val;
     if (!read_str(blob, resp.upstream_via)) return false;
+    if (!read_u64(blob, resp.wire_content_length)) return false;
 
     uint32_t vary_cnt = 0;
     if (!read_u32(blob, vary_cnt) || vary_cnt > 64) return false;
@@ -165,6 +178,9 @@ bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
 
 bool vary_matches_owned(const VaryRule& vary,
                         const std::vector<http::OwnedHeader>& req_headers) {
+    if (vary.header_names.empty()) [[likely]] {
+        return true;
+    }
     for (size_t i = 0; i < vary.header_names.size(); ++i) {
         std::vector<std::string_view> vals;
         for (const auto& h : req_headers) {
@@ -205,8 +221,28 @@ VoidResult L2DiskCache::open() {
         return std::unexpected(Error::make(
             ErrorCode::IoError, std::format("create L2 dir '{}': {}", cfg_.dir, ec.message())));
     }
-    // SEC-25: restrict L2 cache directory permissions to owner (0700).
-    (void)::chmod(cfg_.dir.c_str(), 0700);
+
+    // SEC2-HIGH-06: Open directory with O_DIRECTORY | O_NOFOLLOW, verify ownership, and use
+    // fchmod(dir_fd, 0700) + openat() to prevent symlink chmod & pre-created 0666 file hijacks.
+    UniqueFd dir_fd(::open(cfg_.dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!dir_fd.valid()) {
+        return std::unexpected(
+            Error::from_errno(errno, std::format("open L2 dir '{}'", cfg_.dir)));
+    }
+    const uid_t my_uid = ::geteuid();
+    struct stat dir_st{};
+    if (::fstat(dir_fd.get(), &dir_st) != 0) {
+        return std::unexpected(Error::from_errno(errno, "fstat L2 dir"));
+    }
+    if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != my_uid) {
+        return std::unexpected(Error::make(
+            ErrorCode::IoError,
+            std::format("L2 dir '{}' is not owned by current user (uid={})", cfg_.dir, my_uid)));
+    }
+    if (::fchmod(dir_fd.get(), 0700) != 0) {
+        return std::unexpected(
+            Error::from_errno(errno, std::format("fchmod(0700) L2 dir '{}'", cfg_.dir)));
+    }
 
     num_segments_ = static_cast<uint32_t>(cfg_.max_bytes / cfg_.segment_size);
     if (num_segments_ < 2) {
@@ -222,11 +258,12 @@ VoidResult L2DiskCache::open() {
     std::vector<FoundSeg> valid_segs;
 
     for (uint32_t i = 0; i < num_segments_; ++i) {
-        const std::string path = std::format("{}/seg_{:04d}.dat", cfg_.dir, i);
-        // SEC-25: O_NOFOLLOW + 0600 prevents symlink clobbering & local cache leakage.
-        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        const std::string seg_name = std::format("seg_{:04d}.dat", i);
+        const int fd =
+            ::openat(dir_fd.get(), seg_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) {
-            return std::unexpected(Error::from_errno(errno, std::format("open L2 '{}'", path)));
+            return std::unexpected(Error::from_errno(
+                errno, std::format("openat L2 '{}/{}'", cfg_.dir, seg_name)));
         }
 
         auto seg = std::make_unique<SegmentState>();
@@ -239,13 +276,39 @@ VoidResult L2DiskCache::open() {
         }
         if (!S_ISREG(st.st_mode)) {
             return std::unexpected(Error::make(
-                ErrorCode::IoError, std::format("L2 segment '{}' is not a regular file", path)));
+                ErrorCode::IoError, std::format("L2 segment '{}' is not a regular file", seg_name)));
+        }
+        if (st.st_uid != my_uid) {
+            return std::unexpected(Error::make(
+                ErrorCode::IoError,
+                std::format("L2 segment '{}' is not owned by current user", seg_name)));
+        }
+        if ((st.st_mode & 0077) != 0) {
+            return std::unexpected(Error::make(
+                ErrorCode::IoError,
+                std::format("L2 segment '{}' has insecure permissions ({:04o})",
+                            seg_name, static_cast<unsigned>(st.st_mode & 0777))));
         }
 
         const auto seg_bytes = static_cast<off_t>(cfg_.segment_size);
         if (st.st_size != seg_bytes) {
-            if (::ftruncate(fd, seg_bytes) != 0) {
-                return std::unexpected(Error::from_errno(errno, "ftruncate L2 segment"));
+            // SEC2-MED-09: Prefer posix_fallocate() to reserve real disk blocks and avoid ENOSPC.
+            if (st.st_size > seg_bytes) {
+                if (::ftruncate(fd, seg_bytes) != 0) {
+                    return std::unexpected(Error::from_errno(errno, "ftruncate L2 segment"));
+                }
+            } else {
+                const int fa_rc = ::posix_fallocate(fd, 0, seg_bytes);
+                if (fa_rc != 0) {
+                    if (fa_rc == EOPNOTSUPP || fa_rc == EINVAL) {
+                        if (::ftruncate(fd, seg_bytes) != 0) {
+                            return std::unexpected(Error::from_errno(errno, "ftruncate L2 segment"));
+                        }
+                    } else {
+                        return std::unexpected(
+                            Error::from_errno(fa_rc, "posix_fallocate L2 segment"));
+                    }
+                }
             }
         } else {
             SegmentHeader hdr{};
@@ -263,7 +326,7 @@ VoidResult L2DiskCache::open() {
         segments_.push_back(std::move(seg));
     }
 
-    // Recover valid segments in ascending generation order so newer entries win.
+    // Recover valid segments in ascending generation order so newer entries & tombstones win.
     std::sort(valid_segs.begin(), valid_segs.end(),
               [](const FoundSeg& a, const FoundSeg& b) { return a.gen < b.gen; });
 
@@ -281,28 +344,39 @@ VoidResult L2DiskCache::open() {
         active_generation_ = valid_segs.back().gen + 1u;
     }
 
-    // Initialize initial active segment header cleanly.
+    // Initialize initial active segment header + zeroed first record header cleanly.
     auto& active_seg = *segments_[active_seg_idx_];
-    active_seg.generation.store(active_generation_, std::memory_order_release);
     SegmentHeader init_hdr{};
     init_hdr.segment_id = active_seg_idx_;
     init_hdr.generation = active_generation_;
     init_hdr.segment_bytes = cfg_.segment_size;
     init_hdr.header_crc32c =
         crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&init_hdr), 32});
-    if (!pwrite_all(active_seg.fd.get(), &init_hdr, sizeof(init_hdr), 0)) {
+    RecordHeader zero_rec{};
+    zero_rec.magic = 0;
+    if (!pwrite_all(active_seg.fd.get(), &init_hdr, sizeof(init_hdr), 0) ||
+        !pwrite_all(active_seg.fd.get(), &zero_rec, sizeof(zero_rec),
+                    static_cast<off_t>(kDataStartOffset))) {
         return std::unexpected(Error::from_errno(errno, "write initial L2 SegmentHeader"));
     }
+    active_seg.generation.store(active_generation_, std::memory_order_release);
+    // SEC2-LOW-03: Prune any recovered slots that pointed into the newly overwritten active segment.
+    prune_index_on_wrap(active_seg_idx_, active_generation_, now_wall_s);
     write_offset_ = kDataStartOffset;
 
     write_stopping_ = false;
-    read_stopping_ = false;
+    reader_queues_.clear();
+    reader_queues_.reserve(cfg_.reader_threads);
+    for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
+        reader_queues_.push_back(std::make_unique<ReaderQueue>());
+    }
     opened_ = true;
 
     writer_thread_ = std::jthread([this](std::stop_token st) { writer_loop(st); });
     reader_threads_.reserve(cfg_.reader_threads);
     for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
-        reader_threads_.emplace_back([this](std::stop_token st) { reader_loop(st); });
+        reader_threads_.emplace_back(
+            [this, i](std::stop_token st) { reader_loop(st, static_cast<size_t>(i)); });
     }
 
     return {};
@@ -316,11 +390,13 @@ void L2DiskCache::shutdown() {
         write_stopping_ = true;
     }
     write_cv_.notify_all();
-    {
-        std::scoped_lock lk(read_mu_);
-        read_stopping_ = true;
+    for (auto& rq : reader_queues_) {
+        {
+            std::scoped_lock lk(rq->mu);
+            rq->stopping = true;
+        }
+        rq->cv.notify_all();
     }
-    read_cv_.notify_all();
 
     if (writer_thread_.joinable()) {
         writer_thread_.request_stop();
@@ -332,13 +408,16 @@ void L2DiskCache::shutdown() {
             rt.request_stop();
         }
     }
-    read_cv_.notify_all();
+    for (auto& rq : reader_queues_) {
+        rq->cv.notify_all();
+    }
     for (auto& rt : reader_threads_) {
         if (rt.joinable()) {
             rt.join();
         }
     }
     reader_threads_.clear();
+    reader_queues_.clear();
     segments_.clear();
     opened_ = false;
 }
@@ -356,8 +435,8 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
         const uint32_t expected_hcrc =
             crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&rec),
                                               sizeof(RecordHeader) - sizeof(uint32_t)});
-        if (rec.magic != kRecordMagic || rec.generation != seg_gen ||
-            rec.header_crc32c != expected_hcrc) {
+        if ((rec.magic != kRecordMagic && rec.magic != kTombstoneMagic) ||
+            rec.generation != seg_gen || rec.header_crc32c != expected_hcrc) {
             break; // Reached end of valid records or crash-torn tail
         }
 
@@ -371,7 +450,17 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
             break;
         }
 
-        if (rec.expires_at_wall_s > now_wall_s) {
+        if (rec.magic == kTombstoneMagic) {
+            // SEC2-HIGH-07: Apply persisted invalidation tombstone so restarts never resurrect!
+            std::string key_str(rec.key_len, '\0');
+            const off_t key_off = static_cast<off_t>(off + sizeof(RecordHeader));
+            if (pread_all(seg.fd.get(), key_str.data(), rec.key_len, key_off)) {
+                const uint32_t actual_pcrc = crc32c(key_str);
+                if (actual_pcrc == rec.payload_crc32c) {
+                    erase_from_index(hash64(key_str), seg_gen);
+                }
+            }
+        } else if (rec.expires_at_wall_s > now_wall_s) {
             // Read primary_key + meta_len to compute current-process SipHash-2-4 & vary_sig_hash.
             std::string key_str(rec.key_len, '\0');
             std::vector<std::byte> meta_buf(rec.meta_len);
@@ -383,14 +472,16 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
                 StoredResponse tmp;
                 if (deserialize_meta(meta_buf, tmp)) {
                     const uint64_t p_hash = hash64(key_str);
-                    upsert_index(p_hash, L2Slot{
-                                             .vary_sig_hash = tmp.vary.vary_sig_hash,
-                                             .generation = seg_gen,
-                                             .seg_id = seg.segment_id,
-                                             .offset = off,
-                                             .total_record_bytes = total_rec,
-                                             .expires_at_wall_s = rec.expires_at_wall_s,
-                                         });
+                    (void)upsert_index(p_hash,
+                                       L2Slot{
+                                           .vary_sig_hash = tmp.vary.vary_sig_hash,
+                                           .generation = seg_gen,
+                                           .seg_id = seg.segment_id,
+                                           .offset = off,
+                                           .total_record_bytes = total_rec,
+                                           .expires_at_wall_s = rec.expires_at_wall_s,
+                                       },
+                                       std::nullopt);
                 }
             }
         }
@@ -399,21 +490,34 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
     }
 }
 
-void L2DiskCache::upsert_index(uint64_t primary_hash, const L2Slot& slot) {
+bool L2DiskCache::upsert_index(uint64_t primary_hash,
+                               const L2Slot& slot,
+                               std::optional<uint64_t> expected_epoch) {
     auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
     std::scoped_lock lk(shard.mu);
+
+    // SEC2-HIGH-07: Check inval_epochs_ STRICTLY UNDER shard.mu so invalidate_keys()
+    // (which bumps inval_epochs_ before acquiring shard.mu) can never race with upsert!
+    if (inval_epochs_ && expected_epoch.has_value()) {
+        const uint64_t cur_ep =
+            (*inval_epochs_)[primary_hash & (kNumEpochSlots - 1)].epoch.load(
+                std::memory_order_acquire);
+        if (cur_ep != *expected_epoch) {
+            return false;
+        }
+    }
 
     auto it = shard.map.find(primary_hash);
     if (it == shard.map.end()) {
         if (total_index_entries_.load(std::memory_order_relaxed) >= cfg_.max_index_entries) {
-            return;
+            return false;
         }
         L2Bucket b;
         b.slots[0] = slot;
         b.count = 1;
         shard.map.emplace(primary_hash, b);
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return true;
     }
 
     auto& bucket = it->second;
@@ -422,18 +526,17 @@ void L2DiskCache::upsert_index(uint64_t primary_hash, const L2Slot& slot) {
             if (slot.generation >= bucket.slots[i].generation) {
                 bucket.slots[i] = slot;
             }
-            return;
+            return true;
         }
     }
 
     if (bucket.count < kMaxSlotsPerKey) {
         if (total_index_entries_.load(std::memory_order_relaxed) >= cfg_.max_index_entries) {
-            return;
+            return false;
         }
         bucket.slots[bucket.count++] = slot;
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
     } else {
-        // Replace oldest-generation slot inside bucket
         uint8_t victim = 0;
         for (uint8_t i = 1; i < bucket.count; ++i) {
             if (bucket.slots[i].generation < bucket.slots[victim].generation) {
@@ -441,6 +544,36 @@ void L2DiskCache::upsert_index(uint64_t primary_hash, const L2Slot& slot) {
             }
         }
         bucket.slots[victim] = slot;
+    }
+    return true;
+}
+
+void L2DiskCache::erase_from_index(uint64_t primary_hash, std::optional<uint64_t> max_gen) {
+    auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
+    std::scoped_lock lk(shard.mu);
+    const auto it = shard.map.find(primary_hash);
+    if (it == shard.map.end()) return;
+    if (!max_gen.has_value()) {
+        total_index_entries_.fetch_sub(it->second.count, std::memory_order_relaxed);
+        shard.map.erase(it);
+        return;
+    }
+    auto& bucket = it->second;
+    uint8_t removed = 0;
+    for (uint8_t i = 0; i < bucket.count;) {
+        if (bucket.slots[i].generation <= *max_gen) {
+            bucket.slots[i] = bucket.slots[bucket.count - 1];
+            --bucket.count;
+            ++removed;
+        } else {
+            ++i;
+        }
+    }
+    if (removed > 0) {
+        total_index_entries_.fetch_sub(removed, std::memory_order_relaxed);
+    }
+    if (bucket.count == 0) {
+        shard.map.erase(it);
     }
 }
 
@@ -460,12 +593,37 @@ bool L2DiskCache::may_contain(uint64_t primary_hash, int64_t now_wall_s) const n
 
 void L2DiskCache::invalidate(uint64_t primary_hash) {
     if (!opened_) return;
-    auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
-    std::scoped_lock lk(shard.mu);
-    const auto it = shard.map.find(primary_hash);
-    if (it != shard.map.end()) {
-        total_index_entries_.fetch_sub(it->second.count, std::memory_order_relaxed);
-        shard.map.erase(it);
+    erase_from_index(primary_hash, std::nullopt);
+}
+
+void L2DiskCache::invalidate(const PrimaryKey& key) {
+    if (!opened_) return;
+    erase_from_index(key.hash, std::nullopt);
+
+    // SEC2-HIGH-07: Enqueue lightweight on-disk Tombstone record so restarts cannot resurrect.
+    const size_t est = key.raw.size() + sizeof(RecordHeader);
+    if (est + kDataStartOffset > cfg_.segment_size) {
+        return;
+    }
+    bool notify = false;
+    {
+        std::scoped_lock lk(write_mu_);
+        if (write_stopping_) return;
+        // Always admit small tombstones even if normal write queue is near capacity.
+        if (write_queue_.size() < kMaxWriteJobs * 2) {
+            notify = write_queue_.empty();
+            pending_write_bytes_ += est;
+            write_queue_.push_back(WriteJob{
+                .is_tombstone = true,
+                .key = key,
+                .resp = nullptr,
+                .est_bytes = est,
+                .expected_epoch = std::nullopt,
+            });
+        }
+    }
+    if (notify) {
+        write_cv_.notify_one();
     }
 }
 
@@ -478,6 +636,7 @@ bool L2DiskCache::try_enqueue_write(PrimaryKey key,
         return false;
     }
 
+    bool notify = false;
     {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_ || write_queue_.size() >= kMaxWriteJobs ||
@@ -485,15 +644,43 @@ bool L2DiskCache::try_enqueue_write(PrimaryKey key,
             write_drops_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        notify = write_queue_.empty();
         pending_write_bytes_ += est;
         write_queue_.push_back(WriteJob{
+            .is_tombstone = false,
             .key = std::move(key),
             .resp = std::move(resp),
             .est_bytes = est,
             .expected_epoch = expected_epoch,
         });
     }
-    write_cv_.notify_one();
+    if (notify) {
+        write_cv_.notify_one();
+    }
+    return true;
+}
+
+bool L2DiskCache::enqueue_read_job(ReadJob job) {
+    if (reader_queues_.empty()) return false;
+    const size_t q_idx =
+        static_cast<size_t>(read_rr_.fetch_add(1, std::memory_order_relaxed)) %
+        reader_queues_.size();
+    auto& rq = *reader_queues_[q_idx];
+    const size_t per_q_cap =
+        std::max<size_t>(64, (kMaxReadJobsTotal + reader_queues_.size() - 1) / reader_queues_.size());
+    bool should_notify = false;
+    {
+        std::scoped_lock lk(rq.mu);
+        if (rq.stopping || rq.queue.size() >= per_q_cap) {
+            read_sheds_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        should_notify = rq.sleeping;
+        rq.queue.push_back(std::move(job));
+    }
+    if (should_notify) {
+        rq.cv.notify_one();
+    }
     return true;
 }
 
@@ -503,7 +690,7 @@ bool L2DiskCache::try_enqueue_read(PrimaryKey key,
     if (!opened_ || !cb) return false;
 
     const int64_t now_wall_s = clock_.now_wall_epoch_s();
-    std::vector<L2Slot> candidates;
+    ReadJob job;
     {
         const auto& shard = index_shards_[key.hash & (kNumIndexShards - 1)];
         std::scoped_lock lk(shard.mu);
@@ -511,36 +698,75 @@ bool L2DiskCache::try_enqueue_read(PrimaryKey key,
         if (it == shard.map.end()) {
             return false;
         }
-        candidates.reserve(it->second.count);
         for (uint8_t i = 0; i < it->second.count; ++i) {
-            if (it->second.slots[i].expires_at_wall_s > now_wall_s) {
-                candidates.push_back(it->second.slots[i]);
+            if (it->second.slots[i].expires_at_wall_s > now_wall_s &&
+                job.candidate_count < kMaxSlotsPerKey) {
+                job.candidates[job.candidate_count++] = it->second.slots[i];
             }
         }
     }
-    if (candidates.empty()) {
+    if (job.candidate_count == 0) {
         return false;
     }
 
-    // Check newest generation first
-    std::sort(candidates.begin(), candidates.end(),
-              [](const L2Slot& a, const L2Slot& b) { return a.generation > b.generation; });
+    if (job.candidate_count > 1) {
+        std::sort(job.candidates.begin(), job.candidates.begin() + job.candidate_count,
+                  [](const L2Slot& a, const L2Slot& b) { return a.generation > b.generation; });
+    }
+    job.key = std::move(key);
+    job.req_headers = std::move(req_headers_for_vary);
+    job.cb = std::move(cb);
+    return enqueue_read_job(std::move(job));
+}
 
+bool L2DiskCache::try_enqueue_read_fused(const PrimaryKey& key,
+                                         const http::ParsedHead& req,
+                                         std::string_view req_base,
+                                         int64_t now_wall_s,
+                                         L2ReadTarget target) {
+    if (!opened_ || !target.fn) return false;
+
+    ReadJob job;
+    bool needs_vary_headers = false;
     {
-        std::scoped_lock lk(read_mu_);
-        if (read_stopping_ || read_queue_.size() >= kMaxReadJobs) {
-            read_sheds_.fetch_add(1, std::memory_order_relaxed);
+        const auto& shard = index_shards_[key.hash & (kNumIndexShards - 1)];
+        std::scoped_lock lk(shard.mu);
+        const auto it = shard.map.find(key.hash);
+        if (it == shard.map.end()) {
             return false;
         }
-        read_queue_.push_back(ReadJob{
-            .key = std::move(key),
-            .req_headers = std::move(req_headers_for_vary),
-            .candidates = std::move(candidates),
-            .cb = std::move(cb),
-        });
+        for (uint8_t i = 0; i < it->second.count; ++i) {
+            const auto& sl = it->second.slots[i];
+            if (sl.expires_at_wall_s > now_wall_s && job.candidate_count < kMaxSlotsPerKey) {
+                if (sl.vary_sig_hash != 0) {
+                    needs_vary_headers = true;
+                }
+                job.candidates[job.candidate_count++] = sl;
+            }
+        }
     }
-    read_cv_.notify_one();
-    return true;
+    if (job.candidate_count == 0) {
+        return false;
+    }
+
+    if (job.candidate_count > 1) {
+        std::sort(job.candidates.begin(), job.candidates.begin() + job.candidate_count,
+                  [](const L2Slot& a, const L2Slot& b) { return a.generation > b.generation; });
+    }
+
+    // PERF2-05: Only copy request headers when at least one L2 candidate has Vary!
+    if (needs_vary_headers) {
+        job.req_headers.reserve(req.headers.size());
+        for (const auto& h : req.headers) {
+            job.req_headers.push_back(http::OwnedHeader{
+                .name = std::string(h.name.view(req_base)),
+                .value = std::string(h.value.view(req_base)),
+            });
+        }
+    }
+    job.key = key;
+    job.target = target;
+    return enqueue_read_job(std::move(job));
 }
 
 void L2DiskCache::flush_writes_for_test() {
@@ -555,7 +781,6 @@ size_t L2DiskCache::indexed_entries() const noexcept {
 void L2DiskCache::prune_index_on_wrap(uint32_t wrapped_seg_id,
                                       uint64_t new_gen,
                                       int64_t now_wall_s) {
-    // SEC-22: reclaim wrapped & expired L2Index slots so max_index_entries never permanently fills.
     for (auto& shard : index_shards_) {
         std::scoped_lock lk(shard.mu);
         for (auto it = shard.map.begin(); it != shard.map.end();) {
@@ -589,142 +814,284 @@ bool L2DiskCache::advance_writer_segment() {
     auto& prev_seg = *segments_[active_seg_idx_];
     (void)::posix_fadvise(prev_seg.fd.get(), 0, 0, POSIX_FADV_DONTNEED);
 
-    active_seg_idx_ = (active_seg_idx_ + 1u) % num_segments_;
-    ++active_generation_;
+    const uint32_t next_seg_idx = (active_seg_idx_ + 1u) % num_segments_;
+    const uint64_t next_gen = active_generation_ + 1u;
+    auto& seg = *segments_[next_seg_idx];
 
-    auto& seg = *segments_[active_seg_idx_];
-    // SEC-10: seq_cst Dekker ordering guarantees readers & writer cannot miss each other's updates.
-    seg.generation.store(active_generation_, std::memory_order_seq_cst);
-
+    // SEC-10 + PERF2-05: Publish new generation & wait for active readers before overwriting.
+    const uint64_t prev_gen = seg.generation.load(std::memory_order_relaxed);
+    seg.generation.store(next_gen, std::memory_order_seq_cst);
+    seg.writer_waiting.store(true, std::memory_order_seq_cst);
     uint32_t r = seg.active_readers.load(std::memory_order_seq_cst);
     while (r != 0u) {
         seg.active_readers.wait(r, std::memory_order_seq_cst);
         r = seg.active_readers.load(std::memory_order_seq_cst);
     }
+    seg.writer_waiting.store(false, std::memory_order_release);
 
-    // Prune dead index entries pointing at the wrapped segment (and expired slots).
-    prune_index_on_wrap(active_seg_idx_, active_generation_, clock_.now_wall_epoch_s());
-
-    // 3. Write new SegmentHeader at offset 0 and invalidate next record slot magic.
+    // SEC2-MED-09: Write new SegmentHeader AND zero first RecordHeader BEFORE committing
+    // active_seg_idx_ / pruning index, so ENOSPC cannot cause cascading wipes of live segments.
     SegmentHeader hdr{};
-    hdr.segment_id = active_seg_idx_;
-    hdr.generation = active_generation_;
+    hdr.segment_id = next_seg_idx;
+    hdr.generation = next_gen;
     hdr.segment_bytes = cfg_.segment_size;
     hdr.header_crc32c =
         crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&hdr), 32});
-    if (!pwrite_all(seg.fd.get(), &hdr, sizeof(hdr), 0)) {
+    RecordHeader zero_rec{};
+    zero_rec.magic = 0;
+    if (!pwrite_all(seg.fd.get(), &hdr, sizeof(hdr), 0) ||
+        !pwrite_all(seg.fd.get(), &zero_rec, sizeof(zero_rec),
+                    static_cast<off_t>(kDataStartOffset))) {
+        seg.generation.store(prev_gen, std::memory_order_seq_cst);
         return false;
     }
 
+    active_seg_idx_ = next_seg_idx;
+    active_generation_ = next_gen;
     write_offset_ = kDataStartOffset;
+    prune_index_on_wrap(active_seg_idx_, active_generation_, clock_.now_wall_epoch_s());
     return true;
 }
 
-void L2DiskCache::process_write(const WriteJob& job) {
-    // SEC-09: refuse to write an evicted entry if the key was invalidated while queued.
-    if (inval_epochs_ && job.expected_epoch.has_value()) {
-        const uint64_t cur_ep =
-            (*inval_epochs_)[job.key.hash & (kNumEpochSlots - 1)].epoch.load(
-                std::memory_order_acquire);
-        if (cur_ep != *job.expected_epoch) {
-            return;
+void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
+    struct PendingIndexEntry {
+        uint64_t primary_hash{0};
+        L2Slot slot{};
+        std::optional<uint64_t> expected_epoch;
+    };
+    std::vector<PendingIndexEntry> pending_idx;
+    pending_idx.reserve(batch.size());
+
+    writer_scratch_.clear();
+    uint32_t batch_start_off = write_offset_;
+
+    auto flush_staged = [&]() -> bool {
+        if (writer_scratch_.empty()) return true;
+        auto& seg = *segments_[active_seg_idx_];
+        const bool ok =
+            pwrite_all(seg.fd.get(), writer_scratch_.data(), writer_scratch_.size(),
+                       static_cast<off_t>(batch_start_off));
+        writer_scratch_.clear();
+        if (!ok) {
+            pending_idx.clear();
+            return false;
         }
-    }
-
-    const auto& resp = *job.resp;
-    const std::vector<std::byte> meta = serialize_meta(resp);
-
-    const uint32_t key_len = static_cast<uint32_t>(job.key.raw.size());
-    const uint32_t meta_len = static_cast<uint32_t>(meta.size());
-    const uint32_t sh_len = static_cast<uint32_t>(resp.static_hdr_len);
-    const uint32_t body_len = static_cast<uint32_t>(resp.body_len);
-
-    const uint32_t total_len = align8(static_cast<uint32_t>(
-        sizeof(RecordHeader) + key_len + meta_len + sh_len + body_len));
-    if (kDataStartOffset + total_len > cfg_.segment_size) {
-        return;
-    }
-
-    if (write_offset_ + total_len > cfg_.segment_size) {
-        if (!advance_writer_segment()) {
-            return;
+        write_offset_ = batch_start_off + static_cast<uint32_t>(0); // updated per item below
+        uint64_t completed = 0;
+        for (const auto& pe : pending_idx) {
+            if (upsert_index(pe.primary_hash, pe.slot, pe.expected_epoch)) {
+                ++completed;
+            }
         }
-    }
-
-    RecordHeader rec{};
-    rec.status_code = resp.status_code;
-    rec.flags = static_cast<uint16_t>((resp.forbid_stale ? 1u : 0u) |
-                                      (resp.requires_revalidation ? 2u : 0u));
-    rec.generation = active_generation_;
-    rec.stored_at_wall_s = resp.stored_at_wall_s;
-    rec.expires_at_wall_s = resp.expires_at_wall_s;
-    rec.freshness_lifetime_s = resp.freshness_lifetime_s;
-    rec.corrected_initial_age_s = resp.corrected_initial_age_s;
-    rec.key_len = key_len;
-    rec.meta_len = meta_len;
-    rec.static_hdr_len = sh_len;
-    rec.body_len = body_len;
-
-    // PERF-10: reuse writer_scratch_ instead of allocating & zero-filling a fresh vector every write.
-    writer_scratch_.resize(total_len);
-    size_t pos = sizeof(RecordHeader);
-    std::memcpy(writer_scratch_.data() + pos, job.key.raw.data(), key_len);
-    pos += key_len;
-    if (meta_len > 0) {
-        std::memcpy(writer_scratch_.data() + pos, meta.data(), meta_len);
-        pos += meta_len;
-    }
-    if (sh_len + body_len > 0) {
-        std::memcpy(writer_scratch_.data() + pos, resp.storage.get(), sh_len + body_len);
-        pos += sh_len + body_len;
-    }
-    if (pos < total_len) {
-        std::memset(writer_scratch_.data() + pos, 0, total_len - pos);
-    }
-
-    rec.payload_crc32c =
-        crc32c(std::span<const std::byte>{writer_scratch_.data() + sizeof(RecordHeader),
-                                          pos - sizeof(RecordHeader)});
-    rec.header_crc32c =
-        crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&rec),
-                                          sizeof(RecordHeader) - sizeof(uint32_t)});
-    std::memcpy(writer_scratch_.data(), &rec, sizeof(RecordHeader));
-
-    auto& seg = *segments_[active_seg_idx_];
-    if (!pwrite_all(seg.fd.get(), writer_scratch_.data(), total_len,
-                    static_cast<off_t>(write_offset_))) {
-        return;
-    }
-
-    const uint32_t written_off = write_offset_;
-    write_offset_ += total_len;
-
-    // Re-check epoch right before indexing so concurrent invalidations never get resurrected.
-    if (inval_epochs_ && job.expected_epoch.has_value()) {
-        const uint64_t cur_ep =
-            (*inval_epochs_)[job.key.hash & (kNumEpochSlots - 1)].epoch.load(
-                std::memory_order_acquire);
-        if (cur_ep != *job.expected_epoch) {
-            return;
+        if (completed > 0) {
+            writes_completed_.fetch_add(completed, std::memory_order_relaxed);
         }
+        pending_idx.clear();
+        return true;
+    };
+
+    uint32_t staged_bytes = 0;
+    auto commit_flush = [&]() -> bool {
+        const uint32_t written = staged_bytes;
+        staged_bytes = 0;
+        if (!flush_staged()) {
+            return false;
+        }
+        write_offset_ = batch_start_off + written;
+        batch_start_off = write_offset_;
+        return true;
+    };
+
+    for (const auto& job : batch) {
+        if (job.is_tombstone) {
+            const uint32_t key_len = static_cast<uint32_t>(job.key.raw.size());
+            const uint32_t total_len =
+                align8(static_cast<uint32_t>(sizeof(RecordHeader) + key_len));
+            if (kDataStartOffset + total_len > cfg_.segment_size) {
+                continue;
+            }
+            if (batch_start_off + staged_bytes + total_len > cfg_.segment_size) {
+                if (!commit_flush() || !advance_writer_segment()) {
+                    return;
+                }
+                batch_start_off = write_offset_;
+            }
+
+            const size_t rec_base = writer_scratch_.size();
+            writer_scratch_.resize(rec_base + total_len);
+            std::memcpy(writer_scratch_.data() + rec_base + sizeof(RecordHeader),
+                        job.key.raw.data(), key_len);
+            const size_t pad_off = sizeof(RecordHeader) + key_len;
+            if (pad_off < total_len) {
+                std::memset(writer_scratch_.data() + rec_base + pad_off, 0, total_len - pad_off);
+            }
+
+            RecordHeader rec{};
+            rec.magic = kTombstoneMagic;
+            rec.generation = active_generation_;
+            rec.key_len = key_len;
+            rec.payload_crc32c = crc32c(std::span<const std::byte>{
+                writer_scratch_.data() + rec_base + sizeof(RecordHeader), key_len});
+            rec.header_crc32c = crc32c(std::span<const std::byte>{
+                reinterpret_cast<const std::byte*>(&rec), sizeof(RecordHeader) - sizeof(uint32_t)});
+            std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+            staged_bytes += total_len;
+            continue;
+        }
+
+        // Pre-check epoch before serializing (still re-checked atomically inside upsert_index!).
+        if (inval_epochs_ && job.expected_epoch.has_value()) {
+            const uint64_t cur_ep =
+                (*inval_epochs_)[job.key.hash & (kNumEpochSlots - 1)].epoch.load(
+                    std::memory_order_acquire);
+            if (cur_ep != *job.expected_epoch) {
+                continue;
+            }
+        }
+
+        const auto& resp = *job.resp;
+        const uint32_t key_len = static_cast<uint32_t>(job.key.raw.size());
+        const uint32_t sh_len = static_cast<uint32_t>(resp.static_hdr_len);
+        const uint32_t body_len = static_cast<uint32_t>(resp.body_len);
+
+        // Stage directly into writer_scratch_ (0 temp meta vector!).
+        const size_t rec_base = writer_scratch_.size();
+        writer_scratch_.resize(rec_base + sizeof(RecordHeader) + key_len);
+        std::memcpy(writer_scratch_.data() + rec_base + sizeof(RecordHeader),
+                    job.key.raw.data(), key_len);
+        const size_t meta_start = writer_scratch_.size();
+        serialize_meta_into(writer_scratch_, resp);
+        const uint32_t meta_len = static_cast<uint32_t>(writer_scratch_.size() - meta_start);
+
+        const uint32_t payload_len = key_len + meta_len + sh_len + body_len;
+        const uint32_t total_len =
+            align8(static_cast<uint32_t>(sizeof(RecordHeader) + payload_len));
+
+        if (kDataStartOffset + total_len > cfg_.segment_size) {
+            writer_scratch_.resize(rec_base);
+            continue;
+        }
+
+        if (batch_start_off + staged_bytes + total_len > cfg_.segment_size) {
+            // Copy serialized meta tail aside only across rare segment wrap boundary.
+            std::vector<std::byte> saved_meta(
+                writer_scratch_.begin() + static_cast<ptrdiff_t>(meta_start),
+                writer_scratch_.end());
+            writer_scratch_.resize(rec_base);
+            if (!commit_flush() || !advance_writer_segment()) {
+                return;
+            }
+            batch_start_off = write_offset_;
+            const size_t new_base = writer_scratch_.size();
+            writer_scratch_.resize(new_base + total_len);
+            size_t pos = new_base + sizeof(RecordHeader);
+            std::memcpy(writer_scratch_.data() + pos, job.key.raw.data(), key_len);
+            pos += key_len;
+            if (!saved_meta.empty()) {
+                std::memcpy(writer_scratch_.data() + pos, saved_meta.data(), saved_meta.size());
+                pos += saved_meta.size();
+            }
+            if (sh_len + body_len > 0) {
+                std::memcpy(writer_scratch_.data() + pos, resp.storage.get(), sh_len + body_len);
+                pos += sh_len + body_len;
+            }
+            if (pos < new_base + total_len) {
+                std::memset(writer_scratch_.data() + pos, 0, new_base + total_len - pos);
+            }
+
+            RecordHeader rec{};
+            rec.status_code = resp.status_code;
+            rec.flags = static_cast<uint16_t>((resp.forbid_stale ? 1u : 0u) |
+                                              (resp.requires_revalidation ? 2u : 0u));
+            rec.generation = active_generation_;
+            rec.stored_at_wall_s = resp.stored_at_wall_s;
+            rec.expires_at_wall_s = resp.expires_at_wall_s;
+            rec.freshness_lifetime_s = resp.freshness_lifetime_s;
+            rec.corrected_initial_age_s = resp.corrected_initial_age_s;
+            rec.key_len = key_len;
+            rec.meta_len = meta_len;
+            rec.static_hdr_len = sh_len;
+            rec.body_len = body_len;
+            rec.payload_crc32c = crc32c(std::span<const std::byte>{
+                writer_scratch_.data() + new_base + sizeof(RecordHeader), payload_len});
+            rec.header_crc32c = crc32c(std::span<const std::byte>{
+                reinterpret_cast<const std::byte*>(&rec), sizeof(RecordHeader) - sizeof(uint32_t)});
+            std::memcpy(writer_scratch_.data() + new_base, &rec, sizeof(RecordHeader));
+
+            pending_idx.push_back(PendingIndexEntry{
+                .primary_hash = job.key.hash,
+                .slot =
+                    L2Slot{
+                        .vary_sig_hash = resp.vary.vary_sig_hash,
+                        .generation = active_generation_,
+                        .seg_id = active_seg_idx_,
+                        .offset = batch_start_off + staged_bytes,
+                        .total_record_bytes = total_len,
+                        .expires_at_wall_s = resp.expires_at_wall_s,
+                    },
+                .expected_epoch = job.expected_epoch,
+            });
+            staged_bytes += total_len;
+            continue;
+        }
+
+        // Fast path: fits in current segment; append static_hdr+body + padding in-place!
+        const size_t data_pos = writer_scratch_.size();
+        writer_scratch_.resize(rec_base + total_len);
+        if (sh_len + body_len > 0) {
+            std::memcpy(writer_scratch_.data() + data_pos, resp.storage.get(), sh_len + body_len);
+        }
+        const size_t end_pos = data_pos + sh_len + body_len;
+        if (end_pos < rec_base + total_len) {
+            std::memset(writer_scratch_.data() + end_pos, 0, rec_base + total_len - end_pos);
+        }
+
+        RecordHeader rec{};
+        rec.status_code = resp.status_code;
+        rec.flags = static_cast<uint16_t>((resp.forbid_stale ? 1u : 0u) |
+                                          (resp.requires_revalidation ? 2u : 0u));
+        rec.generation = active_generation_;
+        rec.stored_at_wall_s = resp.stored_at_wall_s;
+        rec.expires_at_wall_s = resp.expires_at_wall_s;
+        rec.freshness_lifetime_s = resp.freshness_lifetime_s;
+        rec.corrected_initial_age_s = resp.corrected_initial_age_s;
+        rec.key_len = key_len;
+        rec.meta_len = meta_len;
+        rec.static_hdr_len = sh_len;
+        rec.body_len = body_len;
+        rec.payload_crc32c = crc32c(std::span<const std::byte>{
+            writer_scratch_.data() + rec_base + sizeof(RecordHeader), payload_len});
+        rec.header_crc32c = crc32c(std::span<const std::byte>{
+            reinterpret_cast<const std::byte*>(&rec), sizeof(RecordHeader) - sizeof(uint32_t)});
+        std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+
+        pending_idx.push_back(PendingIndexEntry{
+            .primary_hash = job.key.hash,
+            .slot =
+                L2Slot{
+                    .vary_sig_hash = resp.vary.vary_sig_hash,
+                    .generation = active_generation_,
+                    .seg_id = active_seg_idx_,
+                    .offset = batch_start_off + staged_bytes,
+                    .total_record_bytes = total_len,
+                    .expires_at_wall_s = resp.expires_at_wall_s,
+                },
+            .expected_epoch = job.expected_epoch,
+        });
+        staged_bytes += total_len;
     }
 
-    upsert_index(job.key.hash, L2Slot{
-                                   .vary_sig_hash = resp.vary.vary_sig_hash,
-                                   .generation = active_generation_,
-                                   .seg_id = active_seg_idx_,
-                                   .offset = written_off,
-                                   .total_record_bytes = total_len,
-                                   .expires_at_wall_s = resp.expires_at_wall_s,
-                               });
-    writes_completed_.fetch_add(1, std::memory_order_relaxed);
+    (void)commit_flush();
 }
 
-L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
+L2ReadResult L2DiskCache::process_read(const ReadJob& job,
+                                       std::unique_ptr<std::byte[]>& scratch,
+                                       size_t& scratch_cap) {
     const int64_t now_wall_s = clock_.now_wall_epoch_s();
     const MonotonicNs now_mono_ns = clock_.now_mono_ns();
 
-    for (const auto& slot : job.candidates) {
+    for (uint8_t ci = 0; ci < job.candidate_count; ++ci) {
+        const auto& slot = job.candidates[ci];
         if (slot.seg_id >= segments_.size() || slot.expires_at_wall_s <= now_wall_s) {
             continue;
         }
@@ -736,25 +1103,34 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
             SegmentState& s;
             ~ReaderGuard() {
                 if (s.active_readers.fetch_sub(1, std::memory_order_seq_cst) == 1u) {
-                    s.active_readers.notify_one();
+                    // PERF2-05: Only issue futex notify when writer is actually wrapping.
+                    if (s.writer_waiting.load(std::memory_order_seq_cst)) [[unlikely]] {
+                        s.active_readers.notify_one();
+                    }
                 }
             }
         } guard{seg};
 
         if (seg.generation.load(std::memory_order_seq_cst) != slot.generation) {
-            continue; // Segment wrapped since index lookup
-        }
-
-        std::vector<std::byte> buf(slot.total_record_bytes);
-        if (!pread_all(seg.fd.get(), buf.data(), buf.size(), static_cast<off_t>(slot.offset))) {
             continue;
         }
-        if (buf.size() < sizeof(RecordHeader)) {
+
+        // PERF2-05: Reuse unzeroed per-reader buffer (0 malloc & 0 memset per L2 read!).
+        if (slot.total_record_bytes > scratch_cap) {
+            const size_t next_cap = std::max<size_t>(slot.total_record_bytes, 64 * 1024);
+            scratch = std::make_unique_for_overwrite<std::byte[]>(next_cap);
+            scratch_cap = next_cap;
+        }
+        std::byte* buf = scratch.get();
+        if (!pread_all(seg.fd.get(), buf, slot.total_record_bytes, static_cast<off_t>(slot.offset))) {
+            continue;
+        }
+        if (slot.total_record_bytes < sizeof(RecordHeader)) {
             continue;
         }
 
         RecordHeader rec{};
-        std::memcpy(&rec, buf.data(), sizeof(RecordHeader));
+        std::memcpy(&rec, buf, sizeof(RecordHeader));
         const uint32_t expected_hcrc =
             crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&rec),
                                               sizeof(RecordHeader) - sizeof(uint32_t)});
@@ -765,27 +1141,25 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
 
         const size_t payload_len = static_cast<size_t>(rec.key_len) + rec.meta_len +
                                    rec.static_hdr_len + rec.body_len;
-        if (sizeof(RecordHeader) + payload_len > buf.size()) {
+        if (sizeof(RecordHeader) + payload_len > slot.total_record_bytes) {
             continue;
         }
 
         const uint32_t actual_pcrc =
-            crc32c(std::span<const std::byte>{buf.data() + sizeof(RecordHeader), payload_len});
+            crc32c(std::span<const std::byte>{buf + sizeof(RecordHeader), payload_len});
         if (actual_pcrc != rec.payload_crc32c) {
-            continue; // Corrupt payload -> safely treat as miss
+            continue;
         }
 
-        // Exact primary key equality check (guards against 64-bit hash collision)
         const std::string_view disk_key(
-            reinterpret_cast<const char*>(buf.data() + sizeof(RecordHeader)), rec.key_len);
+            reinterpret_cast<const char*>(buf + sizeof(RecordHeader)), rec.key_len);
         if (disk_key != job.key.raw) {
             continue;
         }
 
         auto resp = std::make_shared<StoredResponse>();
         const size_t meta_off = sizeof(RecordHeader) + rec.key_len;
-        if (!deserialize_meta(std::span<const std::byte>{buf.data() + meta_off, rec.meta_len},
-                              *resp)) {
+        if (!deserialize_meta(std::span<const std::byte>{buf + meta_off, rec.meta_len}, *resp)) {
             continue;
         }
 
@@ -813,9 +1187,9 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
         const size_t sh_off = meta_off + rec.meta_len;
         resp->static_hdr_len = rec.static_hdr_len;
         resp->body_len = rec.body_len;
-        resp->storage = std::make_unique<std::byte[]>(rec.static_hdr_len + rec.body_len);
+        resp->storage = std::make_unique_for_overwrite<std::byte[]>(rec.static_hdr_len + rec.body_len);
         if (rec.static_hdr_len + rec.body_len > 0) {
-            std::memcpy(resp->storage.get(), buf.data() + sh_off, rec.static_hdr_len + rec.body_len);
+            std::memcpy(resp->storage.get(), buf + sh_off, rec.static_hdr_len + rec.body_len);
         }
 
         return L2ReadResult{.hit = true, .response = std::move(resp)};
@@ -825,8 +1199,12 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job) {
 }
 
 void L2DiskCache::writer_loop(std::stop_token st) {
+    std::vector<WriteJob> batch;
+    batch.reserve(32);
+
     while (true) {
-        WriteJob job;
+        batch.clear();
+        size_t batch_est_bytes = 0;
         {
             std::unique_lock lk(write_mu_);
             write_cv_.wait(lk, [&]() {
@@ -839,15 +1217,20 @@ void L2DiskCache::writer_loop(std::stop_token st) {
                 }
                 continue;
             }
-            job = std::move(write_queue_.front());
-            write_queue_.pop_front();
+            // PERF2-05: Drain up to 32 jobs / 256 KiB per write_mu_ acquisition for batched pwrite.
+            while (!write_queue_.empty() && batch.size() < 32 &&
+                   (batch.empty() || batch_est_bytes + write_queue_.front().est_bytes <= 256 * 1024)) {
+                batch_est_bytes += write_queue_.front().est_bytes;
+                batch.push_back(std::move(write_queue_.front()));
+                write_queue_.pop_front();
+            }
         }
 
-        process_write(job);
+        process_write_batch(batch);
 
         {
             std::scoped_lock lk(write_mu_);
-            pending_write_bytes_ -= job.est_bytes;
+            pending_write_bytes_ -= batch_est_bytes;
             if (write_queue_.empty() && pending_write_bytes_ == 0) {
                 write_empty_cv_.notify_all();
             }
@@ -855,27 +1238,39 @@ void L2DiskCache::writer_loop(std::stop_token st) {
     }
 }
 
-void L2DiskCache::reader_loop(std::stop_token st) {
+void L2DiskCache::reader_loop(std::stop_token st, size_t reader_idx) {
+    auto& rq = *reader_queues_[reader_idx];
+    std::unique_ptr<std::byte[]> scratch;
+    size_t scratch_cap = 0;
+    std::vector<ReadJob> batch;
+    batch.reserve(8);
+
     while (true) {
-        ReadJob job;
+        batch.clear();
         {
-            std::unique_lock lk(read_mu_);
-            read_cv_.wait(lk, [&]() {
-                return !read_queue_.empty() || read_stopping_ || st.stop_requested();
-            });
-            if (read_stopping_ || st.stop_requested()) {
+            std::unique_lock lk(rq.mu);
+            while (rq.queue.empty() && !rq.stopping && !st.stop_requested()) {
+                rq.sleeping = true;
+                rq.cv.wait(lk);
+                rq.sleeping = false;
+            }
+            if (rq.stopping || st.stop_requested()) {
                 return;
             }
-            if (read_queue_.empty()) {
-                continue;
+            while (!rq.queue.empty() && batch.size() < 8) {
+                batch.push_back(std::move(rq.queue.front()));
+                rq.queue.pop_front();
             }
-            job = std::move(read_queue_.front());
-            read_queue_.pop_front();
         }
 
-        L2ReadResult res = process_read(job);
-        if (job.cb) {
-            job.cb(std::move(res));
+        for (auto& job : batch) {
+            L2ReadResult res = process_read(job, scratch, scratch_cap);
+            if (job.target.fn) {
+                job.target.fn(job.target.ctx, job.target.conn_id, job.target.flight_id,
+                              std::move(res));
+            } else if (job.cb) {
+                job.cb(std::move(res));
+            }
         }
     }
 }

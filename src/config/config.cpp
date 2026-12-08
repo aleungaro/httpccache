@@ -440,6 +440,12 @@ VoidResult validate_config(const Config& cfg) {
     if (cfg.server.shutdown_grace.count() <= 0) {
         return err("server.shutdown_grace must be > 0");
     }
+    if (cfg.server.workers > 1024) {
+        return err("server.workers must be <= 1024");
+    }
+    if (!cfg.server.reuseport && cfg.server.workers > 1) {
+        return err("server.workers > 1 requires server.reuseport = true");
+    }
 
     // [limits]
     if (cfg.limits.max_request_line_bytes < 128) {
@@ -447,6 +453,9 @@ VoidResult validate_config(const Config& cfg) {
     }
     if (cfg.limits.max_header_bytes < 512) {
         return err("limits.max_header_bytes must be >= 512");
+    }
+    if (cfg.limits.max_request_line_bytes + cfg.limits.max_header_bytes > 112ULL * 1024ULL) {
+        return err("limits.max_request_line_bytes + limits.max_header_bytes must be <= 112KiB");
     }
     if (cfg.limits.max_headers_count == 0) {
         return err("limits.max_headers_count must be >= 1");
@@ -524,8 +533,8 @@ VoidResult validate_config(const Config& cfg) {
         if (cfg.cache.l2.max_bytes / cfg.cache.l2.segment_size > 4096ULL) {
             return err("cache.l2 segment count (max_bytes / segment_size) must be <= 4096");
         }
-        if (cfg.cache.l2.reader_threads == 0) {
-            return err("cache.l2.reader_threads must be >= 1");
+        if (cfg.cache.l2.reader_threads == 0 || cfg.cache.l2.reader_threads > 256) {
+            return err("cache.l2.reader_threads must be in [1, 256]");
         }
         if (cfg.cache.l2.max_pending_write_bytes < cfg.cache.max_object_bytes) {
             return err("cache.l2.max_pending_write_bytes must be >= cache.max_object_bytes");

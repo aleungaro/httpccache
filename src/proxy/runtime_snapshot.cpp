@@ -1,35 +1,75 @@
 #include "proxy/runtime_snapshot.hpp"
 
+#include "http/parser.hpp"
 #include "net/socket.hpp"
 #include "util/hash.hpp"
 
+#include <atomic>
+#include <cstring>
 #include <unordered_map>
 
 namespace httpccache::proxy {
 
+namespace {
+
+bool resolved_addr_equal(const net::ResolvedAddr& a, const net::ResolvedAddr& b) noexcept {
+    return a.len == b.len && std::memcmp(&a.addr, &b.addr, a.len) == 0;
+}
+
+std::atomic<uint64_t> g_snapshot_gen{1};
+
+} // namespace
+
 Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::shared_ptr<const config::Config> cfg,
     const RuntimeSnapshot* prev) {
-    // Reuse SharedBackendHealth across SIGHUP for unchanged endpoints so healthy backends
-    // do not flash unhealthy on reload.
-    std::unordered_map<std::string_view, std::shared_ptr<upstream::SharedBackendHealth>>
-        prev_health;
+    struct PrevBackend {
+        net::ResolvedAddr resolved;
+        std::shared_ptr<upstream::SharedBackendHealth> health;
+    };
+
+    std::unordered_map<std::string_view, PrevBackend> prev_backends;
     if (prev) {
         for (const auto& cl : prev->clusters) {
             for (const auto& b : cl.backends) {
-                prev_health.emplace(b.endpoint_key, b.health);
+                prev_backends.emplace(b.endpoint_key,
+                                      PrevBackend{.resolved = b.resolved, .health = b.health});
             }
         }
     }
 
     auto snap = std::make_shared<RuntimeSnapshot>();
+    snap->generation = g_snapshot_gen.fetch_add(1, std::memory_order_relaxed);
     snap->cfg = cfg;
     snap->routes = upstream::RouteTable::build(*cfg);
     snap->clusters.reserve(cfg->upstreams.size());
 
-    std::unordered_map<std::string, std::shared_ptr<upstream::SharedBackendHealth>,
-                       TransparentStringHash, TransparentStringEqual>
-        dedup_health;
+    // PERF2-12: Pre-normalize allowed_hosts for both http and https once per snapshot.
+    if (!cfg->server.allowed_hosts.empty()) {
+        snap->allowed_hosts_http.reserve(cfg->server.allowed_hosts.size());
+        snap->allowed_hosts_https.reserve(cfg->server.allowed_hosts.size());
+        std::string norm;
+        for (const auto& ah : cfg->server.allowed_hosts) {
+            if (http::HttpParser::validate_and_normalize_host(ah, "http", norm)) {
+                snap->allowed_hosts_http.push_back(norm);
+            } else {
+                snap->allowed_hosts_http.push_back(ah);
+            }
+            if (http::HttpParser::validate_and_normalize_host(ah, "https", norm)) {
+                snap->allowed_hosts_https.push_back(norm);
+            } else {
+                snap->allowed_hosts_https.push_back(ah);
+            }
+        }
+    }
+
+    struct DedupEntry {
+        uint32_t backend_id{0};
+        std::shared_ptr<upstream::SharedBackendHealth> health;
+    };
+    std::unordered_map<std::string, DedupEntry, TransparentStringHash, TransparentStringEqual>
+        dedup_backends;
+    uint32_t next_backend_id = 0;
 
     for (const auto& u : cfg->upstreams) {
         upstream::ClusterInfo ci;
@@ -43,19 +83,31 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 return std::unexpected(resolved.error());
             }
             std::string key = ep.to_string();
+            uint32_t bid = 0;
             std::shared_ptr<upstream::SharedBackendHealth> health_ptr;
-            if (const auto it = dedup_health.find(key); it != dedup_health.end()) {
-                health_ptr = it->second;
-            } else if (const auto pit = prev_health.find(key); pit != prev_health.end()) {
-                health_ptr = pit->second;
-                dedup_health.emplace(key, health_ptr);
+
+            if (const auto it = dedup_backends.find(key); it != dedup_backends.end()) {
+                bid = it->second.backend_id;
+                health_ptr = it->second.health;
             } else {
-                health_ptr = std::make_shared<upstream::SharedBackendHealth>();
-                dedup_health.emplace(key, health_ptr);
+                bid = next_backend_id++;
+                if (const auto pit = prev_backends.find(key); pit != prev_backends.end()) {
+                    if (resolved_addr_equal(pit->second.resolved, *resolved)) {
+                        health_ptr = pit->second.health;
+                    } else {
+                        // SEC2-MED-08: DNS IP changed -> fresh health + purge stale idle pool!
+                        health_ptr = std::make_shared<upstream::SharedBackendHealth>();
+                        snap->changed_ip_endpoints.push_back(key);
+                    }
+                } else {
+                    health_ptr = std::make_shared<upstream::SharedBackendHealth>();
+                }
+                dedup_backends.emplace(key, DedupEntry{.backend_id = bid, .health = health_ptr});
             }
 
             snap->active_endpoints.insert(key);
             ci.backends.push_back(upstream::BackendInfo{
+                .backend_id = bid,
                 .endpoint = ep,
                 .resolved = *resolved,
                 .endpoint_key = std::move(key),

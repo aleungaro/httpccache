@@ -63,8 +63,13 @@ struct Error {
 
     [[nodiscard]] static Error from_errno(int err, std::string_view context) {
         char buf[128]{};
-        // GNU strerror_r returns char* (may or may not use buf)
-        const char* desc = ::strerror_r(err, buf, sizeof(buf));
+        const char* desc = nullptr;
+        auto res = ::strerror_r(err, buf, sizeof(buf));
+        if constexpr (std::is_same_v<decltype(res), char*>) {
+            desc = res;
+        } else {
+            desc = (res == 0) ? buf : "unknown";
+        }
         std::string msg = context.empty()
                               ? std::format("{} (errno={})", desc ? desc : "unknown", err)
                               : std::format("{}: {} (errno={})", context, desc ? desc : "unknown", err);

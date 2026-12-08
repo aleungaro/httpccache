@@ -30,8 +30,9 @@ VoidResult Reactor::init() {
     timer_tok_ = *t_tok;
 
     auto e_tok = add_fd(efd_.get(), EPOLLIN, [this](uint32_t) {
+        // PERF2-13: Non-semaphore eventfd drains to 0 in a single read() (avoid 2nd EAGAIN syscall).
         uint64_t val = 0;
-        while (::read(efd_.get(), &val, sizeof(val)) > 0) {}
+        while (::read(efd_.get(), &val, sizeof(val)) < 0 && errno == EINTR) {}
         wakeup_pending_.store(false, std::memory_order_seq_cst);
         if (wakeup_fn_) {
             wakeup_fn_();
@@ -120,7 +121,10 @@ void Reactor::remove_fd(FdToken& tok) noexcept {
 
 void Reactor::notify_wakeup() noexcept {
     if (!efd_.valid()) return;
-    if (!wakeup_pending_.exchange(true, std::memory_order_seq_cst)) {
+    const bool already = wakeup_pending_.exchange(true, std::memory_order_seq_cst);
+    // PERF2-13: Dekker wakeup suppression — if the worker is actively executing a batch
+    // (not in epoll_wait), it will drain wakeup_fn_() right before sleeping without a syscall.
+    if (!already && in_epoll_wait_.load(std::memory_order_seq_cst)) {
         const uint64_t one = 1;
         const ssize_t n = ::write(efd_.get(), &one, sizeof(one));
         (void)n;
@@ -129,29 +133,60 @@ void Reactor::notify_wakeup() noexcept {
 
 void Reactor::reap_deferred() {
     while (!deferred_.empty()) {
-        std::vector<DeferredCallback> batch;
-        batch.swap(deferred_);
-        for (auto& fn : batch) {
+        deferred_drain_.clear();
+        deferred_drain_.swap(deferred_);
+        for (auto& fn : deferred_drain_) {
             if (fn) fn();
         }
     }
 }
 
 void Reactor::run() {
+    // SEC2-CRIT-04: Never re-enter run() if stop() was already requested before run() started.
+    if (stop_requested_) {
+        reap_deferred();
+        return;
+    }
     running_ = true;
     constexpr int kMaxEvents = 256;
     struct epoll_event events[kMaxEvents];
 
+    cached_mono_ns_ = clock_.now_mono_ns();
+    cached_wall_epoch_s_ = clock_.now_wall_epoch_s();
+    last_wall_refresh_mono_ns_ = cached_mono_ns_;
+
     while (running_) {
-        cached_mono_ns_ = clock_.now_mono_ns();
+        // Drain any cross-thread wakeup posted before sleeping without needing an eventfd write.
+        if (wakeup_pending_.exchange(false, std::memory_order_seq_cst)) {
+            if (wakeup_fn_) {
+                wakeup_fn_();
+            }
+            reap_deferred();
+            if (!running_) break;
+        }
+
         timers_.sync_timerfd(cached_mono_ns_);
+
+        // Dekker protocol: publish in_epoll_wait_=true BEFORE re-checking wakeup_pending_.
+        in_epoll_wait_.store(true, std::memory_order_seq_cst);
+        if (wakeup_pending_.load(std::memory_order_seq_cst)) {
+            in_epoll_wait_.store(false, std::memory_order_relaxed);
+            continue;
+        }
+
         const int n = ::epoll_wait(epfd_.get(), events, kMaxEvents, 100);
+        in_epoll_wait_.store(false, std::memory_order_relaxed);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        // PERF-04: refresh cached monotonic clock once per epoll_wait batch.
+        // PERF2-13: Single clock_gettime(CLOCK_MONOTONIC) per epoll_wait batch; refresh wall
+        // clock at most once every 100ms to avoid redundant CLOCK_REALTIME calls on L2 reads.
         cached_mono_ns_ = clock_.now_mono_ns();
+        if (cached_mono_ns_ - last_wall_refresh_mono_ns_ >= 100'000'000LL) {
+            cached_wall_epoch_s_ = clock_.now_wall_epoch_s();
+            last_wall_refresh_mono_ns_ = cached_mono_ns_;
+        }
         for (int i = 0; i < n && running_; ++i) {
             const FdToken tok = FdToken::unpack(events[i].data.u64);
             if (tok.slot >= slots_.size()) continue;

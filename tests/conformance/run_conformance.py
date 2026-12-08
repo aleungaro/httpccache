@@ -615,6 +615,164 @@ def run_suite(binary_path):
         assert len(body) == len(big), f"truncated! got {len(body)} != {len(big)}"
         assert "httpccache" in hdr(hdrs, "via"), f"missing Via: {hdrs}"
 
+    def t45_sec2_crit01_l0_slow_client_prefix_tick():
+        # SEC2-CRIT-01: Slow client pausing on L0 hot hit across a 1-second Age tick while
+        # another client hits the same L0 key must NOT corrupt framing or UAF under ASan!
+        payload = b"L" * (48 * 1024)
+        state.set_route("/t45-l0", {"headers": [("Cache-Control", "max-age=100")], "body": payload})
+        # Warm L1 -> L0 (miss + L1 hit promotes to L0)
+        for _ in range(3):
+            st, _, b, _ = raw_request(proxy_port, b"GET /t45-l0 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st == 200 and b == payload
+        # Open slow client with tiny SO_RCVBUF and stall reading across 1.1s tick
+        s = socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.sendall(b"GET /t45-l0 HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n")
+        first_chunk = s.recv(64)
+        time.sleep(1.15)
+        # Second client hits same L0 key on the new second (mutates/refreshes prefix!)
+        st2, h2, b2, _ = raw_request(proxy_port, b"GET /t45-l0 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 200 and b2 == payload and "hit" in hdr(h2, "cache-status")
+        # Drain slow client completely and verify intact HTTP framing + exact payload!
+        chunks = [first_chunk]
+        while True:
+            d = s.recv(16384)
+            if not d:
+                break
+            chunks.append(d)
+        s.close()
+        raw = b"".join(chunks)
+        assert b"\r\n\r\n" in raw and b"\x00" not in raw.split(b"\r\n\r\n", 1)[0], "corrupted headers"
+        assert raw.split(b"\r\n\r\n", 1)[1] == payload, "corrupted body"
+
+    def t46_sec2_high01_full_read_buf_fin_no_spin():
+        # SEC2-HIGH-01: Filling 64 KiB client_read_buf_ + FIN must not hang or spin the worker!
+        state.set_route("/t46-ok", {"headers": [("Cache-Control", "no-store")], "body": "ok46"})
+        s = socket.create_connection(("127.0.0.1", proxy_port), timeout=3.0)
+        junk = (b"GET /t46-ok HTTP/1.1\r\nHost: a.com\r\n\r\n") * 2200  # > 75 KiB
+        s.setblocking(False)
+        try:
+            s.sendall(junk)
+        except OSError:
+            pass
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        # Worker must remain immediately responsive to a fresh client!
+        t0 = time.monotonic()
+        st, _, b, _ = raw_request(proxy_port, b"GET /t46-ok HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        dt = time.monotonic() - t0
+        s.close()
+        assert st == 200 and b == b"ok46" and dt < 1.0, f"st={st} dt={dt:.2f}s"
+
+    def t47_sec2_high04_large_post_upload():
+        # SEC2-HIGH-04: >160 KiB POST body exceeds 128 KiB upstream_write_buf_ and must NOT 408!
+        big_req = b"P" * (180 * 1024)
+        state.set_route("/t47-up", {"status": 201, "headers": [("Cache-Control", "no-store")], "body": "uploaded"})
+        req = (
+            f"POST /t47-up HTTP/1.1\r\nHost: a.com\r\nContent-Length: {len(big_req)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode() + big_req
+        st, _, b, _ = raw_request(proxy_port, req)
+        assert st == 201 and b == b"uploaded", f"got st={st} b={b!r}"
+
+    def t48_sec2_med01_forwarding_strip_and_412_no_cache():
+        # SEC2-MED-01: Unkeyed forwarding headers stripped; Vary: X-Forwarded-Proto from untrusted
+        # peer not cached; 412 with Cache-Control not cached!
+        state.set_route("/t48-fwd", {"headers": [("Cache-Control", "no-store")], "body": "ok"})
+        st, _, _, _ = raw_request(
+            proxy_port,
+            b"GET /t48-fwd HTTP/1.1\r\nHost: a.com\r\n"
+            b"X-Forwarded-Prefix: /evil\r\nX-Forwarded-Ssl: on\r\n"
+            b"Front-End-Https: on\r\nX-Original-Host: evil.com\r\n\r\n",
+        )
+        assert st == 200
+        seen = state.get_log("/t48-fwd")[-1]["headers"]
+        for bad in ("x-forwarded-prefix", "x-forwarded-ssl", "front-end-https", "x-original-host"):
+            assert bad not in seen, f"header {bad} leaked upstream: {seen}"
+
+        state.set_route("/t48-vxfp", {
+            "headers": [("Cache-Control", "public, max-age=60"), ("Vary", "X-Forwarded-Proto")],
+            "body": "vxfp",
+        })
+        st1, h1, _, _ = raw_request(proxy_port, b"GET /t48-vxfp HTTP/1.1\r\nHost: a.com\r\nX-Forwarded-Proto: https\r\n\r\n")
+        assert st1 == 200 and "stored" not in hdr(h1, "cache-status"), f"stored unsafe Vary:XFP: {h1}"
+
+        state.set_route("/t48-412", {"status": 412, "headers": [("Cache-Control", "public, max-age=60")], "body": "precond"})
+        st2, h2, _, _ = raw_request(proxy_port, b"GET /t48-412 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 412 and "stored" not in hdr(h2, "cache-status"), f"cached 412!: {h2}"
+
+    def t49_sec2_med02_vary_schema_change():
+        # SEC2-MED-02: Switching an endpoint from no-Vary -> Vary: Accept-Encoding must evict old entry!
+        state.set_route("/t49-vshift", {"headers": [("Cache-Control", "max-age=1")], "body": "plain-v1"})
+        st1, _, b1, _ = raw_request(proxy_port, b"GET /t49-vshift HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200 and b1 == b"plain-v1"
+        time.sleep(1.15)
+        state.set_route("/t49-vshift", {
+            "headers": [("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding")],
+            "body": "gzip-v2",
+        })
+        st2, _, b2, _ = raw_request(proxy_port, b"GET /t49-vshift HTTP/1.1\r\nHost: a.com\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert st2 == 200 and b2 == b"gzip-v2"
+        state.set_route("/t49-vshift", {
+            "headers": [("Cache-Control", "max-age=60"), ("Vary", "Accept-Encoding")],
+            "body": "br-v2",
+        })
+        st3, _, b3, _ = raw_request(proxy_port, b"GET /t49-vshift HTTP/1.1\r\nHost: a.com\r\nAccept-Encoding: br\r\n\r\n")
+        assert st3 == 200 and b3 == b"br-v2", f"old un-varied entry shadowed br variant: {b3!r}"
+
+    def t50_sec2_low02_location_encoded_dot_invalidation():
+        # SEC2-LOW-02: Location: /api/%2e%2e/t50-target must decode %2e%2e BEFORE dot collapse!
+        state.set_route("/t50-target", {"headers": [("Cache-Control", "max-age=60")], "body": "v1"})
+        st1, _, b1, _ = raw_request(proxy_port, b"GET /t50-target HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200 and b1 == b"v1"
+        state.set_route("/t50-mutate", {
+            "status": 201,
+            "headers": [("Location", "/api/%2e%2e/t50-target"), ("Cache-Control", "no-store")],
+            "body": "created",
+        })
+        st_p, _, _, _ = raw_request(proxy_port, b"POST /t50-mutate HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n")
+        assert st_p == 201
+        state.set_route("/t50-target", {"headers": [("Cache-Control", "max-age=60")], "body": "v2"})
+        st2, _, b2, _ = raw_request(proxy_port, b"GET /t50-target HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 200 and b2 == b"v2", f"encoded Location failed to invalidate: got {b2!r}"
+
+    def t51_sec2_med01_304_connection_stripped_vary():
+        # SEC2-MED-01: 304 adding Vary: X-Custom-Tag while client sent Connection: X-Custom-Tag
+        # must evict instead of caching a poisoned entry!
+        state.set_route("/t51-304v", {
+            "headers": [("Cache-Control", "max-age=1"), ("ETag", '"e51"')],
+            "body": "body51",
+        })
+        st1, _, _, _ = raw_request(proxy_port, b"GET /t51-304v HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200
+        time.sleep(1.15)
+        state.set_route("/t51-304v", {
+            "status": 304,
+            "headers": [("Cache-Control", "max-age=60"), ("ETag", '"e51"'), ("Vary", "X-Custom-Tag")],
+            "body": "",
+        })
+        st2, h2, _, _ = raw_request(
+            proxy_port,
+            b"GET /t51-304v HTTP/1.1\r\nHost: a.com\r\nConnection: X-Custom-Tag\r\nX-Custom-Tag: evil\r\n\r\n",
+        )
+        assert st2 == 200 and "stored" not in hdr(h2, "cache-status"), f"304 cached stripped Vary: {h2}"
+
+    def t52_sec2_crit02_early_401_no_upstream_pool_poison():
+        # SEC2-CRIT-02: Early upstream 401 on POST with body must NOT poison pooled upstream conn!
+        state.set_route("/t52-post", {"status": 401, "headers": [("Cache-Control", "no-store")], "body": "unauth"})
+        state.set_route("/t52-next", {"status": 200, "headers": [("Cache-Control", "no-store")], "body": "clean-next"})
+        req_body = b"X" * 8192
+        st1, _, b1, _ = raw_request(
+            proxy_port,
+            f"POST /t52-post HTTP/1.1\r\nHost: a.com\r\nContent-Length: {len(req_body)}\r\n\r\n".encode()
+            + req_body,
+        )
+        assert st1 == 401 and b1 == b"unauth"
+        st2, _, b2, _ = raw_request(proxy_port, b"GET /t52-next HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 200 and b2 == b"clean-next", f"pool poisoned! st2={st2} b2={b2!r}"
+
     cases = [
         ("T01", "Host normalization & default :80 strip", t01),
         ("T02", "Absolute-form authority mismatch -> 400", t02),
@@ -658,6 +816,14 @@ def run_suite(binary_path):
         ("T42", "SEC-07: Untrusted absolute-form https:// spoof -> 400", t42_sec07_absolute_scheme_spoof),
         ("T43", "SEC-08: Encoded dot-segments -> 400 & // canonicalization", t43_sec08_encoded_traversal_and_slash_canon),
         ("T44", "SEC-02: Oversized 1.2MiB chunked passthrough zero truncation", t44_sec02_oversized_chunked_passthrough),
+        ("T45", "SEC2-CRIT-01: L0 slow-client prefix tick zero UAF/corruption", t45_sec2_crit01_l0_slow_client_prefix_tick),
+        ("T46", "SEC2-HIGH-01: Full read_buf + FIN no EPOLLRDHUP CPU spin", t46_sec2_high01_full_read_buf_fin_no_spin),
+        ("T47", "SEC2-HIGH-04: >160KiB POST upload under backpressure no 408", t47_sec2_high04_large_post_upload),
+        ("T48", "SEC2-MED-01: Forwarding headers stripped, Vary:XFP & 412 uncached", t48_sec2_med01_forwarding_strip_and_412_no_cache),
+        ("T49", "SEC2-MED-02: Vary schema change evicts old un-varied variant", t49_sec2_med02_vary_schema_change),
+        ("T50", "SEC2-LOW-02: Encoded %2e%2e Location invalidates target", t50_sec2_low02_location_encoded_dot_invalidation),
+        ("T51", "SEC2-MED-01: 304 with Connection-stripped Vary evicts safely", t51_sec2_med01_304_connection_stripped_vary),
+        ("T52", "SEC2-CRIT-02: Early upstream 401 does not poison keep-alive pool", t52_sec2_crit02_early_401_no_upstream_pool_poison),
     ]
 
     for cid, name, fn in cases:

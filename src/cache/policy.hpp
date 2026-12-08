@@ -46,7 +46,8 @@ struct StoreDecision {
                                                  MonotonicNs req_mono_ns,
                                                  MonotonicNs resp_mono_ns,
                                                  int64_t resp_wall_s,
-                                                 const config::CacheConfig& cfg);
+                                                 const config::CacheConfig& cfg,
+                                                 bool peer_is_trusted = false);
 
 // Build an immutable StoredResponse from a storable upstream exchange.
 [[nodiscard]] std::shared_ptr<const StoredResponse> build_stored_response(
@@ -111,7 +112,8 @@ struct Merge304Result {
                                                 MonotonicNs req_mono_ns,
                                                 MonotonicNs resp_mono_ns,
                                                 int64_t resp_wall_s,
-                                                const config::CacheConfig& cfg);
+                                                const config::CacheConfig& cfg,
+                                                bool peer_is_trusted = false);
 
 // RFC 9111 §4.4: collect all GET and HEAD PrimaryKeys to invalidate after a non-error
 // (200..399) response to an unsafe method.
@@ -120,6 +122,8 @@ struct Merge304Result {
     uint16_t resp_status,
     const NormalizedTarget& target,
     const http::ParsedHead& resp,
-    std::string_view resp_base);
+    std::string_view resp_base,
+    bool include_head = true,
+    std::string_view stripped_prefix = {});
 
 } // namespace httpccache::cache

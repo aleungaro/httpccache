@@ -18,7 +18,11 @@ Worker::Worker(uint16_t worker_id,
       stats_(stats),
       snapshot_(std::move(initial_snapshot)),
       l0_(cache_mgr_.create_l0_cache()),
-      pool_(reactor_) {}
+      pool_(reactor_) {
+    if (snapshot_) {
+        balancer_.sync_backends(snapshot_->clusters);
+    }
+}
 
 Worker::~Worker() {
     join();
@@ -51,6 +55,8 @@ VoidResult Worker::start() {
     }
 
     thread_ = std::jthread([this]() { run_thread(); });
+    // SEC2-CRIT-04: Ensure any events posted prior to reactor_.run() are drained inside run().
+    reactor_.notify_wakeup();
     return {};
 }
 
@@ -69,8 +75,8 @@ void Worker::post(WorkerEvent ev) {
 }
 
 void Worker::run_thread() {
-    // Drain any events posted right before the thread entered reactor_.run().
-    drain_inbox();
+    // SEC2-CRIT-04: Never drain EvStartDrain before reactor_.run(); Reactor drains wakeup_fn_()
+    // at the top of its loop and preserves stop_requested_ if stop() was already called.
     reactor_.run();
 
     // Clean teardown on worker thread before exit.
@@ -81,16 +87,33 @@ void Worker::run_thread() {
     listen_fd_.reset();
     pool_.close_all();
     conns_.clear();
+    txn_freelist_.clear();
     l0_->clear();
 }
 
+std::unique_ptr<UpstreamTxn> Worker::acquire_upstream_txn() {
+    if (!txn_freelist_.empty()) {
+        auto ptr = std::move(txn_freelist_.back());
+        txn_freelist_.pop_back();
+        return ptr;
+    }
+    return std::make_unique<UpstreamTxn>();
+}
+
+void Worker::release_upstream_txn(std::unique_ptr<UpstreamTxn> txn) noexcept {
+    if (!txn) return;
+    if (txn_freelist_.size() < 64) {
+        txn_freelist_.push_back(std::move(txn));
+    }
+}
+
 void Worker::drain_inbox() {
-    std::vector<WorkerEvent> batch;
+    inbox_drain_buf_.clear();
     {
         std::scoped_lock lk(inbox_mu_);
-        batch.swap(inbox_);
+        inbox_drain_buf_.swap(inbox_);
     }
-    for (auto& ev : batch) {
+    for (auto& ev : inbox_drain_buf_) {
         handle_event(ev);
     }
 }
@@ -102,7 +125,11 @@ void Worker::handle_event(WorkerEvent& ev) {
             if constexpr (std::is_same_v<T, EvReloadSnapshot>) {
                 snapshot_ = std::move(e.snapshot);
                 pool_.prune_except(snapshot_->active_endpoints);
+                for (const auto& ep : snapshot_->changed_ip_endpoints) {
+                    pool_.purge_endpoint(ep);
+                }
                 balancer_.prune_except(snapshot_->active_endpoints);
+                balancer_.sync_backends(snapshot_->clusters, snapshot_->changed_ip_endpoints);
             } else if constexpr (std::is_same_v<T, EvStartDrain>) {
                 if (draining_) return;
                 draining_ = true;
@@ -144,8 +171,10 @@ void Worker::handle_event(WorkerEvent& ev) {
                     it->second->on_coalesce_done(std::move(e.notif));
                 } else if (e.notif.outcome == cache::CoalesceOutcome::PromotedToLeader &&
                            !e.notif.flight_key.empty()) {
-                    // SEC-04: promoted waiter disconnected before receiving event -> re-abort!
-                    cache_mgr_.coalesce().leader_abort(e.notif.flight_key, e.notif.flight_id);
+                    // SEC-04 + SEC2-CRIT-03: re-abort with exact leader_gen!
+                    cache_mgr_.coalesce().leader_abort(
+                        e.notif.flight_key, e.notif.flight_id, e.notif.leader_gen,
+                        e.notif.flight_hash);
                 }
             } else if constexpr (std::is_same_v<T, EvDiskReadDone>) {
                 if (auto it = conns_.find(e.conn_id); it != conns_.end()) {
@@ -211,6 +240,8 @@ void Worker::schedule_timeout_sweep() {
 
 void Worker::run_timeout_sweep() {
     const MonotonicNs now_ns = reactor_.cached_mono_ns();
+    // PERF2-07: Expire idle upstream pool connections during periodic sweep (0 TimerHeap ops/req).
+    pool_.sweep_expired(now_ns);
     std::vector<uint64_t> expired;
     for (const auto& [cid, conn] : conns_) {
         const MonotonicNs dl = conn->deadline_ns();

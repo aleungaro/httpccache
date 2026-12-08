@@ -1,10 +1,14 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 1.2.0
+    VERSION 1.3.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
     LANGUAGES CXX
 )
+
+if(NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,6 +63,12 @@ if(HTTPCCACHE_HARDENING)
         -Wl,-z,relro,-z,now
         -Wl,-z,noexecstack
     )
+    include(CheckPIESupported)
+    check_pie_supported(OUTPUT_VARIABLE _pie_err LANGUAGES CXX)
+    if(CMAKE_CXX_LINK_PIE_SUPPORTED)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+        target_link_options(httpccache_warnings INTERFACE -pie)
+    endif()
 endif()
 
 # Layer 0: Core zero-dependency utilities

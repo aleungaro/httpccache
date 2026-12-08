@@ -17,6 +17,10 @@ namespace httpccache::http {
 // Untrusted forwarding/poisoning headers stripped by default before sending upstream.
 [[nodiscard]] bool is_untrusted_proxy_header(std::string_view name) noexcept;
 
+// Headers stripped or rewritten by serialize_upstream_request_head() (unsafe as Vary keys
+// because the upstream observes the proxy's value rather than the raw client value).
+[[nodiscard]] bool is_proxy_rewritten_header(std::string_view name, bool peer_is_trusted) noexcept;
+
 // Headers that Connection-nominated hop-by-hop stripping must NEVER remove (anti-poisoning).
 [[nodiscard]] bool is_protected_end_to_end_header(std::string_view name) noexcept;
 
@@ -46,8 +50,12 @@ struct UpstreamRequestOptions {
     std::optional<std::string_view> if_modified_since{};
 };
 
-// Serialize a clean HTTP/1.1 request head to send upstream.
+// Serialize a clean HTTP/1.1 request head to send upstream (zero-alloc reuse variant).
 // Strips client Connection-nominated headers BEFORE injecting Host/Via/X-Forwarded-*.
+void serialize_upstream_request_head_into(std::string& out,
+                                          const ParsedHead& req,
+                                          std::string_view req_base,
+                                          const UpstreamRequestOptions& opts);
 [[nodiscard]] std::string serialize_upstream_request_head(const ParsedHead& req,
                                                           std::string_view req_base,
                                                           const UpstreamRequestOptions& opts);
@@ -90,6 +98,8 @@ void format_dynamic_response_prefix_into(std::string& out, const DynamicPrefixOp
 
 // Format a single HTTP/1.1 chunk ("<hex>\r\n<data>\r\n").
 [[nodiscard]] std::string format_chunk(std::span<const std::byte> data);
+// Write "<hex>\r\n" chunk header into a stack buffer, returning byte count written.
+[[nodiscard]] size_t format_chunk_header_into(char (&buf)[24], size_t chunk_len) noexcept;
 inline constexpr std::string_view kFinalChunk = "0\r\n\r\n";
 
 } // namespace httpccache::http

@@ -169,6 +169,12 @@ TEST(Units, ByteSizeDurationCidrAndEndpoint) {
     EXPECT_EQ(v4_host->prefix_len, 32u);
     EXPECT_TRUE(v4_host->matches_ip("127.0.0.1"));
     EXPECT_FALSE(v4_host->matches_ip("127.0.0.2"));
+    // SEC2-HIGH-09: Dual-stack IPv4-mapped IPv6 peer strings match IPv4 CIDRs!
+    EXPECT_TRUE(v4_host->matches_ip("::ffff:127.0.0.1"));
+    EXPECT_FALSE(v4_host->matches_ip("::ffff:127.0.0.2"));
+    EXPECT_TRUE(v4->matches_ip("::ffff:10.20.9.8"));
+    EXPECT_FALSE(v4->matches_ip("::ffff:10.21.0.1"));
+    EXPECT_FALSE(v4->matches_ip("::ffff:192.168.1.1"));
 
     auto v6 = parse_cidr("2001:db8::1/32");
     ASSERT_OK(v6);
@@ -257,6 +263,14 @@ host = "*"
 prefix = "/"
 upstream = "dup"
 )toml"));
+
+    // SEC2-LOW-01: Upper bounds & !reuseport with workers > 1 rejected in validate_config()
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) + "\n[server]\nworkers = 2000\n"));
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) + "\n[server]\nworkers = 2\nreuseport = false\n"));
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) + "\n[limits]\nmax_header_bytes = \"128KiB\"\n"));
 
     // Non-power-of-2 L1 shards
     EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) + "\n[cache.l1]\nshards = 12\n"));

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <vector>
 
 namespace httpccache {
 
@@ -20,9 +21,92 @@ Logger& Logger::instance() noexcept {
     return logger;
 }
 
+Logger::~Logger() {
+    stop_async_thread();
+}
+
 void Logger::set_sink_for_test(std::FILE* sink) noexcept {
+    flush();
     std::scoped_lock lk(mu_);
     sink_ = sink ? sink : stderr;
+    custom_sink_ = (sink != nullptr);
+}
+
+void Logger::ensure_async_thread_locked() {
+    if (!async_started_ && !async_stop_) {
+        async_started_ = true;
+        async_thread_ = std::thread([this]() { async_writer_loop(); });
+    }
+}
+
+void Logger::stop_async_thread() {
+    std::thread to_join;
+    {
+        std::scoped_lock lk(async_mu_);
+        if (!async_started_) return;
+        async_stop_ = true;
+        to_join = std::move(async_thread_);
+        async_started_ = false;
+    }
+    async_cv_.notify_one();
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+}
+
+void Logger::flush() noexcept {
+    std::unique_lock lk(async_mu_);
+    if (!async_started_) return;
+    async_cv_.notify_one();
+    async_empty_cv_.wait(lk, [this]() { return async_queue_.empty() || async_stop_; });
+}
+
+void Logger::async_writer_loop() {
+    std::vector<std::string> batch;
+    batch.reserve(64);
+    std::string combined;
+    combined.reserve(16384);
+
+    while (true) {
+        batch.clear();
+        uint64_t dropped = 0;
+        {
+            std::unique_lock lk(async_mu_);
+            async_cv_.wait(lk, [this]() { return !async_queue_.empty() || async_stop_; });
+            while (!async_queue_.empty() && batch.size() < 128) {
+                batch.push_back(std::move(async_queue_.front()));
+                async_queue_.pop_front();
+            }
+            dropped = async_dropped_;
+            async_dropped_ = 0;
+            if (batch.empty() && async_stop_) {
+                async_empty_cv_.notify_all();
+                break;
+            }
+        }
+
+        combined.clear();
+        for (const auto& s : batch) {
+            combined.append(s);
+        }
+        if (dropped > 0) {
+            combined.append(std::format(
+                "level=warn comp=logger msg=\"dropped_debug_lines={}\"\n", dropped));
+        }
+
+        if (!combined.empty()) {
+            std::scoped_lock lk(mu_);
+            (void)std::fwrite(combined.data(), 1, combined.size(), sink_);
+            (void)std::fflush(sink_);
+        }
+
+        {
+            std::scoped_lock lk(async_mu_);
+            if (async_queue_.empty()) {
+                async_empty_cv_.notify_all();
+            }
+        }
+    }
 }
 
 std::string format_logfmt_value(std::string_view val) {
@@ -65,30 +149,85 @@ std::string format_logfmt_value(std::string_view val) {
     return out;
 }
 
+std::string format_safe_log_uri(std::string_view uri, size_t max_len) {
+    if (uri.empty()) {
+        return "-";
+    }
+    const size_t q = uri.find('?');
+    const bool has_query = (q != std::string_view::npos);
+    std::string_view path = has_query ? uri.substr(0, q) : uri;
+    const bool truncated = path.size() > max_len;
+    if (truncated) {
+        path = path.substr(0, max_len);
+    }
+    if (!has_query && !truncated) {
+        return format_logfmt_value(path);
+    }
+    std::string tmp;
+    tmp.reserve(path.size() + 16);
+    tmp.append(path);
+    if (truncated) tmp.append("...");
+    if (has_query) tmp.append("?<redacted>");
+    return format_logfmt_value(tmp);
+}
+
 void Logger::write_line(LogLevel lvl, std::string_view component, std::string_view message) {
-    if (!should_log(lvl)) {
+    if (!log_enabled(lvl)) {
         return;
     }
+
+    // Per-thread cached UTC YYYY-MM-DDTHH:MM:SS prefix (avoids gmtime_r on every log line).
+    thread_local std::time_t tl_cached_sec = -1;
+    thread_local char tl_sec_prefix[80]{};
 
     const auto now = std::chrono::system_clock::now();
     const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - secs).count();
     const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
-    std::tm utc{};
-    ::gmtime_r(&tt, &utc);
+    if (tt != tl_cached_sec) {
+        std::tm utc{};
+        ::gmtime_r(&tt, &utc);
+        (void)std::snprintf(tl_sec_prefix, sizeof(tl_sec_prefix),
+                            "%04d-%02d-%02dT%02d:%02d:%02d",
+                            utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                            utc.tm_hour, utc.tm_min, utc.tm_sec);
+        tl_cached_sec = tt;
+    }
 
-    const std::string line = std::format(
-        "ts={:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{:03d}Z level={} comp={} msg={}\n",
-        utc.tm_year + 1900,
-        utc.tm_mon + 1,
-        utc.tm_mday,
-        utc.tm_hour,
-        utc.tm_min,
-        utc.tm_sec,
+    std::string line = std::format(
+        "ts={}.{:03d}Z level={} comp={} msg={}\n",
+        tl_sec_prefix,
         ms,
         to_string(lvl),
         format_logfmt_value(component),
         format_logfmt_value(message));
+
+    // PERF2-09: Route Debug lines through bounded async queue (when writing to stderr)
+    // so slow stderr/Docker log drivers can never block worker epoll reactors.
+    if (lvl == LogLevel::Debug) {
+        bool use_async = false;
+        {
+            std::scoped_lock lk(mu_);
+            use_async = !custom_sink_;
+        }
+        if (use_async) {
+            bool notify = false;
+            {
+                std::scoped_lock lk(async_mu_);
+                ensure_async_thread_locked();
+                if (async_queue_.size() < kMaxAsyncLines) {
+                    notify = async_queue_.empty();
+                    async_queue_.push_back(std::move(line));
+                } else {
+                    ++async_dropped_;
+                }
+            }
+            if (notify) {
+                async_cv_.notify_one();
+            }
+            return;
+        }
+    }
 
     std::scoped_lock lk(mu_);
     (void)std::fwrite(line.data(), 1, line.size(), sink_);

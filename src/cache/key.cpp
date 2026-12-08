@@ -43,6 +43,7 @@ void canonicalize_path_into(std::string& out, std::string_view path) {
         return;
     }
     out.reserve(path.size());
+    static constexpr char kUpperHex[] = "0123456789ABCDEF";
     for (size_t i = 0; i < path.size(); ++i) {
         char c = path[i];
         if (c == '%' && i + 2 < path.size()) {
@@ -53,6 +54,13 @@ void canonicalize_path_into(std::string& out, std::string_view path) {
                 if (is_rfc3986_unreserved(decoded)) {
                     c = static_cast<char>(decoded);
                     i += 2;
+                } else {
+                    // SEC2-LOW-02: Normalize non-unreserved percent-escapes to uppercase hex.
+                    out.push_back('%');
+                    out.push_back(kUpperHex[*hi]);
+                    out.push_back(kUpperHex[*lo]);
+                    i += 2;
+                    continue;
                 }
             }
         }
@@ -69,7 +77,7 @@ void canonicalize_path_into(std::string& out, std::string_view path) {
 std::string remove_dot_segments(std::string_view input) {
     std::vector<std::string_view> stack;
     const bool leading_slash = !input.empty() && input.front() == '/';
-    const bool trailing_slash = input.size() > 1 && input.back() == '/';
+    bool trailing_slash = input.size() > 1 && input.back() == '/';
 
     size_t pos = 0;
     while (pos < input.size()) {
@@ -78,18 +86,21 @@ std::string remove_dot_segments(std::string_view input) {
             continue;
         }
         const size_t next = input.find('/', pos);
-        const std::string_view seg =
-            (next == std::string_view::npos) ? input.substr(pos) : input.substr(pos, next - pos);
+        const bool is_last = (next == std::string_view::npos);
+        const std::string_view seg = is_last ? input.substr(pos) : input.substr(pos, next - pos);
         if (seg == ".") {
-            // drop
+            // RFC 3986 §5.2.4: terminal "/." preserves a trailing '/'.
+            if (is_last) trailing_slash = true;
         } else if (seg == "..") {
             if (!stack.empty()) {
                 stack.pop_back();
             }
+            // RFC 3986 §5.2.4: terminal "/.." preserves a trailing '/'.
+            if (is_last) trailing_slash = true;
         } else {
             stack.push_back(seg);
         }
-        if (next == std::string_view::npos) break;
+        if (is_last) break;
         pos = next + 1;
     }
 
@@ -106,6 +117,14 @@ std::string remove_dot_segments(std::string_view input) {
         out = "/";
     }
     return out;
+}
+
+void canonicalize_and_collapse_into(std::string& out, std::string_view raw_path) {
+    // SEC2-LOW-02: Decode unreserved escapes (%2e -> '.') BEFORE collapsing dot-segments.
+    std::string canon;
+    canonicalize_path_into(canon, raw_path);
+    const std::string collapsed = remove_dot_segments(canon);
+    canonicalize_path_into(out, collapsed);
 }
 
 } // namespace
@@ -145,8 +164,11 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
                                          const http::ParsedHead& req,
                                          std::string_view req_base,
                                          std::string_view peer_ip,
-                                         const config::ServerConfig& server_cfg) {
-    const bool trusted = peer_matches_trusted(peer_ip, server_cfg.trusted_proxies);
+                                         const config::ServerConfig& server_cfg,
+                                         const TargetNormHints& hints) {
+    const bool trusted = hints.peer_is_trusted.has_value()
+                             ? *hints.peer_is_trusted
+                             : peer_matches_trusted(peer_ip, server_cfg.trusted_proxies);
 
     dst.scheme.assign(server_cfg.default_scheme);
     if (trusted) {
@@ -204,18 +226,31 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
     }
 
     // Security (SEC-16): exact normalized authority match prevents arbitrary port injection.
+    // PERF2-12: use pre-normalized RuntimeSnapshot allowlist when provided (0 per-req work).
     if (!server_cfg.allowed_hosts.empty()) {
         bool allowed = false;
-        std::string norm_ah;
-        for (const auto& ah : server_cfg.allowed_hosts) {
-            if (ah == dst.normalized_authority) {
-                allowed = true;
-                break;
+        const std::vector<std::string>* prenorm =
+            (dst.scheme == "https") ? hints.prenormalized_allowed_https
+                                    : hints.prenormalized_allowed_http;
+        if (prenorm != nullptr) {
+            for (const auto& ah : *prenorm) {
+                if (ah == dst.normalized_authority) {
+                    allowed = true;
+                    break;
+                }
             }
-            if (http::HttpParser::validate_and_normalize_host(ah, dst.scheme, norm_ah) &&
-                norm_ah == dst.normalized_authority) {
-                allowed = true;
-                break;
+        } else {
+            std::string norm_ah;
+            for (const auto& ah : server_cfg.allowed_hosts) {
+                if (ah == dst.normalized_authority) {
+                    allowed = true;
+                    break;
+                }
+                if (http::HttpParser::validate_and_normalize_host(ah, dst.scheme, norm_ah) &&
+                    norm_ah == dst.normalized_authority) {
+                    allowed = true;
+                    break;
+                }
             }
         }
         if (!allowed) {
@@ -229,16 +264,28 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
         dst.target_uri.assign("*");
     } else if (req.target_form == http::TargetForm::Origin) {
         const std::string_view raw_t = req.raw_target.view(req_base);
-        const size_t qpos = raw_t.find('?');
-        const std::string_view raw_path =
-            (qpos == std::string_view::npos) ? raw_t : raw_t.substr(0, qpos);
-        canonicalize_path_into(dst.target_uri, raw_path);
-        if (qpos != std::string_view::npos) {
-            dst.target_uri.append(raw_t.substr(qpos));
+        // PERF2-11: Fast path when single-pass parser verified no '%', '//', or dot-collapse.
+        if (req.flags_populated && !req.target_has_pct && !req.target_has_double_slash &&
+            (!hints.collapse_dot_segments || !req.target_has_dot)) {
+            dst.target_uri.assign(raw_t);
+        } else {
+            const std::string_view raw_path = req.path.view(req_base);
+            if (hints.collapse_dot_segments && (req.target_has_dot || req.target_has_pct)) {
+                canonicalize_and_collapse_into(dst.target_uri, raw_path);
+            } else {
+                canonicalize_path_into(dst.target_uri, raw_path);
+            }
+            if (!req.query.empty() || raw_t.size() > raw_path.size()) {
+                dst.target_uri.append(raw_t.substr(raw_path.size()));
+            }
         }
     } else {
         const std::string_view path = req.path.empty() ? "/" : req.path.view(req_base);
-        canonicalize_path_into(dst.target_uri, path);
+        if (hints.collapse_dot_segments) {
+            canonicalize_and_collapse_into(dst.target_uri, path);
+        } else {
+            canonicalize_path_into(dst.target_uri, path);
+        }
         if (!req.query.empty() ||
             req.raw_target.view(req_base).find('?') != std::string_view::npos) {
             dst.target_uri.push_back('?');
@@ -327,7 +374,7 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
             }
 
             std::string resolved;
-            canonicalize_path_into(resolved, remove_dot_segments(raw_path));
+            canonicalize_and_collapse_into(resolved, raw_path);
             if (has_query) {
                 resolved.push_back('?');
                 resolved.append(raw_query);
@@ -359,8 +406,8 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
         }
         const size_t q = rest.find('?');
         std::string out;
-        canonicalize_path_into(
-            out, remove_dot_segments(q == std::string_view::npos ? rest : rest.substr(0, q)));
+        canonicalize_and_collapse_into(
+            out, q == std::string_view::npos ? rest : rest.substr(0, q));
         if (q != std::string_view::npos) {
             out.append(rest.substr(q));
         }
@@ -371,9 +418,8 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
     if (header_uri.front() == '/') {
         const size_t q = header_uri.find('?');
         std::string out;
-        canonicalize_path_into(
-            out, remove_dot_segments(
-                     q == std::string_view::npos ? header_uri : header_uri.substr(0, q)));
+        canonicalize_and_collapse_into(
+            out, q == std::string_view::npos ? header_uri : header_uri.substr(0, q));
         if (q != std::string_view::npos) {
             out.append(header_uri.substr(q));
         }
@@ -401,7 +447,7 @@ std::optional<std::string> resolve_same_origin_target(std::string_view req_schem
     const size_t q = header_uri.find('?');
     merged.append(q == std::string_view::npos ? header_uri : header_uri.substr(0, q));
     std::string out;
-    canonicalize_path_into(out, remove_dot_segments(merged));
+    canonicalize_and_collapse_into(out, merged);
     if (q != std::string_view::npos) {
         out.append(header_uri.substr(q));
     }

@@ -409,16 +409,37 @@ HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
     if (sv.empty()) {
         return fail(ParseError::BadRequest, "empty request target");
     }
-    for (char c : sv) {
+
+    // PERF2-11: Single-pass URI character validation + flag/query extraction.
+    bool has_pct = false;
+    bool has_dot = false;
+    bool has_double_slash = false;
+    size_t first_q = std::string_view::npos;
+    char prev = '\0';
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const char c = sv[i];
         if (!is_valid_uri_char(c)) {
             return fail(ParseError::BadRequest, "invalid character in request target");
         }
+        if (c == '%') {
+            has_pct = true;
+        } else if (c == '.') {
+            has_dot = true;
+        } else if (c == '/' && prev == '/') {
+            has_double_slash = true;
+        } else if (c == '?' && first_q == std::string_view::npos) {
+            first_q = i;
+        }
+        prev = c;
     }
-    if (!validate_percent_escapes(sv)) {
+    if (has_pct && !validate_percent_escapes(sv)) {
         return fail(ParseError::BadRequest, "malformed percent-encoding in request target");
     }
 
     head_.raw_target = target;
+    head_.target_has_pct = has_pct;
+    head_.target_has_dot = has_dot;
+    head_.target_has_double_slash = has_double_slash;
 
     if (sv == "*") {
         if (head_.method != Method::Options) {
@@ -431,18 +452,18 @@ HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
 
     if (sv.front() == '/') {
         head_.target_form = TargetForm::Origin;
-        const size_t q = sv.find('?');
-        if (q == std::string_view::npos) {
+        if (first_q == std::string_view::npos) {
             head_.path = target;
             head_.query = Slice{target.off + target.len, 0};
         } else {
-            head_.path = Slice{target.off, static_cast<uint32_t>(q)};
+            head_.path = Slice{target.off, static_cast<uint32_t>(first_q)};
             head_.query = Slice{
-                static_cast<uint32_t>(target.off + q + 1),
-                static_cast<uint32_t>(sv.size() - q - 1),
+                static_cast<uint32_t>(target.off + first_q + 1),
+                static_cast<uint32_t>(sv.size() - first_q - 1),
             };
         }
-        if (limits_.reject_dot_segments && has_dot_segment(head_.path.view(head_buf_))) {
+        if (limits_.reject_dot_segments && (has_dot || has_pct) &&
+            has_dot_segment(head_.path.view(head_buf_))) {
             return fail(ParseError::BadRequest, "dot-segments in URI path rejected");
         }
         return {};
@@ -603,85 +624,128 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
 
     const std::string_view val_sv = val_sl.view(head_buf_);
 
-    // Incremental semantic extraction and header-presence bitmasking (eliminates hot-path scans).
-    if (ascii_iequals(name_sv, "Content-Length")) {
-        if (head_.has_content_length) {
-            return fail(mode_error(), "duplicate Content-Length header");
-        }
-        const auto parsed_cl = parse_uint64_strict(val_sv);
-        if (!parsed_cl) {
-            return fail(mode_error(), "invalid Content-Length value");
-        }
-        head_.has_content_length = true;
-        head_.content_length = *parsed_cl;
-    } else if (ascii_iequals(name_sv, "Transfer-Encoding")) {
-        if (head_.minor_version == 0) {
-            return fail(mode_error(), "Transfer-Encoding forbidden in HTTP/1.0");
-        }
-        if (head_.has_transfer_encoding) {
-            return fail(mode_error(), "duplicate Transfer-Encoding header");
-        }
-        if (!ascii_iequals(val_sv, "chunked")) {
-            return fail(mode_error(), "unsupported or obfuscated Transfer-Encoding");
-        }
-        head_.has_transfer_encoding = true;
-    } else if (mode_ == Mode::Request && ascii_iequals(name_sv, "Host")) {
-        if (!head_.host.empty()) {
-            return fail(ParseError::BadRequest, "duplicate Host header");
-        }
-        if (val_sv.empty()) {
-            return fail(ParseError::BadRequest, "empty Host header");
-        }
-        head_.host = val_sl;
-    } else if (ascii_iequals(name_sv, "Connection")) {
-        head_.header_flags |= kHdrConnection;
-        size_t pos = 0;
-        while (pos < val_sv.size()) {
-            const size_t comma = val_sv.find(',', pos);
-            const std::string_view tok = trim_ows(
-                comma == std::string_view::npos ? val_sv.substr(pos)
-                                                : val_sv.substr(pos, comma - pos));
-            if (ascii_iequals(tok, "close")) {
-                head_.connection_close = true;
-            } else if (ascii_iequals(tok, "keep-alive")) {
-                head_.connection_keep_alive = true;
-            } else if (mode_ == Mode::Request &&
-                       (ascii_iequals(tok, "Host") || ascii_iequals(tok, "Content-Length"))) {
-                return fail(ParseError::BadRequest,
-                            "Connection header cannot nominate Host or Content-Length");
+    // PERF2-11: Length-switched header dispatch (1-2 comparisons instead of 16 linear scans).
+    switch (name_sv.size()) {
+        case 3:
+            if (ascii_iequals(name_sv, "Via")) {
+                head_.header_flags |= kHdrVia;
             }
-            if (comma == std::string_view::npos) break;
-            pos = comma + 1;
-        }
-    } else if (mode_ == Mode::Request && ascii_iequals(name_sv, "Expect")) {
-        head_.header_flags |= kHdrExpect;
-        if (ascii_iequals(val_sv, "100-continue")) {
-            head_.expect_100_continue = true;
-        } else {
-            return fail(ParseError::ExpectationFailed, "unsupported Expect header");
-        }
-    } else if (ascii_iequals(name_sv, "Via")) {
-        head_.header_flags |= kHdrVia;
-    } else if (ascii_iequals(name_sv, "Range")) {
-        head_.header_flags |= kHdrRange;
-    } else if (ascii_iequals(name_sv, "If-Range")) {
-        head_.header_flags |= kHdrIfRange;
-    } else if (ascii_iequals(name_sv, "Cache-Control")) {
-        head_.header_flags |= kHdrCacheControl;
-    } else if (ascii_iequals(name_sv, "Pragma")) {
-        head_.header_flags |= kHdrPragma;
-    } else if (ascii_iequals(name_sv, "Authorization")) {
-        head_.header_flags |= kHdrAuthorization;
-    } else if (ascii_iequals(name_sv, "Cookie")) {
-        head_.header_flags |= kHdrCookie;
-    } else if (ascii_iequals(name_sv, "If-Match")) {
-        head_.header_flags |= kHdrIfMatch;
-    } else if (ascii_iequals(name_sv, "If-None-Match")) {
-        head_.header_flags |= kHdrIfNoneMatch;
-    } else if (ascii_iequals(name_sv, "If-Modified-Since")) {
-        head_.header_flags |= kHdrIfModifiedSince;
-    } else if (ascii_iequals(name_sv, "If-Unmodified-Since")) {
-        head_.header_flags |= kHdrIfUnmodifiedSince;
+            break;
+        case 4:
+            if (mode_ == Mode::Request && ascii_iequals(name_sv, "Host")) {
+                if (!head_.host.empty()) {
+                    return fail(ParseError::BadRequest, "duplicate Host header");
+                }
+                if (val_sv.empty()) {
+                    return fail(ParseError::BadRequest, "empty Host header");
+                }
+                head_.host = val_sl;
+            }
+            break;
+        case 5:
+            if (ascii_iequals(name_sv, "Range")) {
+                head_.header_flags |= kHdrRange;
+            }
+            break;
+        case 6:
+            if (ascii_iequals(name_sv, "Cookie")) {
+                head_.header_flags |= kHdrCookie;
+            } else if (ascii_iequals(name_sv, "Pragma")) {
+                head_.header_flags |= kHdrPragma;
+            } else if (mode_ == Mode::Request && ascii_iequals(name_sv, "Expect")) {
+                head_.header_flags |= kHdrExpect;
+                if (ascii_iequals(val_sv, "100-continue")) {
+                    head_.expect_100_continue = true;
+                } else {
+                    return fail(ParseError::ExpectationFailed, "unsupported Expect header");
+                }
+            }
+            break;
+        case 8:
+            if (ascii_iequals(name_sv, "Location")) {
+                head_.header_flags |= kHdrLocation;
+            } else if (ascii_iequals(name_sv, "If-Range")) {
+                head_.header_flags |= kHdrIfRange;
+            } else if (ascii_iequals(name_sv, "If-Match")) {
+                head_.header_flags |= kHdrIfMatch;
+            }
+            break;
+        case 10:
+            if (ascii_iequals(name_sv, "Connection")) {
+                head_.header_flags |= kHdrConnection;
+                size_t pos = 0;
+                while (pos < val_sv.size()) {
+                    const size_t comma = val_sv.find(',', pos);
+                    const std::string_view tok = trim_ows(
+                        comma == std::string_view::npos ? val_sv.substr(pos)
+                                                        : val_sv.substr(pos, comma - pos));
+                    if (ascii_iequals(tok, "close")) {
+                        head_.connection_close = true;
+                    } else if (ascii_iequals(tok, "keep-alive")) {
+                        head_.connection_keep_alive = true;
+                    } else if (!tok.empty()) {
+                        if (mode_ == Mode::Request &&
+                            (ascii_iequals(tok, "Host") || ascii_iequals(tok, "Content-Length"))) {
+                            return fail(ParseError::BadRequest,
+                                        "Connection header cannot nominate Host or Content-Length");
+                        }
+                        head_.has_connection_nominated = true;
+                    }
+                    if (comma == std::string_view::npos) break;
+                    pos = comma + 1;
+                }
+            }
+            break;
+        case 13:
+            if (ascii_iequals(name_sv, "Cache-Control")) {
+                head_.header_flags |= kHdrCacheControl;
+            } else if (ascii_iequals(name_sv, "Authorization")) {
+                head_.header_flags |= kHdrAuthorization;
+            } else if (ascii_iequals(name_sv, "If-None-Match")) {
+                head_.header_flags |= kHdrIfNoneMatch;
+            }
+            break;
+        case 14:
+            if (ascii_iequals(name_sv, "Content-Length")) {
+                if (head_.has_content_length) {
+                    return fail(mode_error(), "duplicate Content-Length header");
+                }
+                const auto parsed_cl = parse_uint64_strict(val_sv);
+                if (!parsed_cl) {
+                    return fail(mode_error(), "invalid Content-Length value");
+                }
+                head_.has_content_length = true;
+                head_.content_length = *parsed_cl;
+            }
+            break;
+        case 16:
+            if (ascii_iequals(name_sv, "Content-Location")) {
+                head_.header_flags |= kHdrContentLocation;
+            }
+            break;
+        case 17:
+            if (ascii_iequals(name_sv, "Transfer-Encoding")) {
+                if (head_.minor_version == 0) {
+                    return fail(mode_error(), "Transfer-Encoding forbidden in HTTP/1.0");
+                }
+                if (head_.has_transfer_encoding) {
+                    return fail(mode_error(), "duplicate Transfer-Encoding header");
+                }
+                if (!ascii_iequals(val_sv, "chunked")) {
+                    return fail(mode_error(), "unsupported or obfuscated Transfer-Encoding");
+                }
+                head_.has_transfer_encoding = true;
+            } else if (ascii_iequals(name_sv, "If-Modified-Since")) {
+                head_.header_flags |= kHdrIfModifiedSince;
+            }
+            break;
+        case 19:
+            if (ascii_iequals(name_sv, "If-Unmodified-Since")) {
+                head_.header_flags |= kHdrIfUnmodifiedSince;
+            }
+            break;
+        default:
+            break;
     }
 
     return {};

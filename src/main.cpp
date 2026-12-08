@@ -35,15 +35,30 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.2.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.3.0 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
-        if ((arg == "-c" || arg == "--config") && i + 1 < argc) {
+        if (arg == "-c" || arg == "--config") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
             config_path = argv[++i];
-        } else if (arg == "--check-config" && i + 1 < argc) {
+        } else if (arg == "--check-config") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
             config_path = argv[++i];
             check_only = true;
-        } else if (arg == "--log-level" && i + 1 < argc) {
+        } else if (arg == "--log-level") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
             const std::string_view lvl_sv(argv[++i]);
             auto parsed = httpccache::parse_log_level(lvl_sv);
             if (!parsed) {
@@ -71,6 +86,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const httpccache::LogLevel file_log_level = cfg_res->server.log_level;
     if (log_level_override) {
         cfg_res->server.log_level = *log_level_override;
     }
@@ -84,7 +100,8 @@ int main(int argc, char** argv) {
     httpccache::net::block_daemon_signals();
 
     auto cfg = std::make_shared<const httpccache::config::Config>(std::move(*cfg_res));
-    httpccache::proxy::Server server(std::move(cfg), config_path);
+    httpccache::proxy::Server server(
+        std::move(cfg), config_path, log_level_override, file_log_level);
 
     if (auto r = server.start(); !r) {
         httpccache::log_error("main", "failed to start server: {}", r.error().format());

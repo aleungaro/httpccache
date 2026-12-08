@@ -133,7 +133,8 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
                                    MonotonicNs req_mono_ns,
                                    MonotonicNs resp_mono_ns,
                                    int64_t resp_wall_s,
-                                   const config::CacheConfig& cfg) {
+                                   const config::CacheConfig& cfg,
+                                   bool peer_is_trusted) {
     StoreDecision out;
 
     // 1. Method must be GET or HEAD
@@ -150,9 +151,9 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         out.should_mark_hit_for_miss = (body_len > cfg.max_object_bytes);
         return out;
     }
-    // 4. Excluded status codes (1xx, 206, 304, optional 5xx guard)
+    // 4. Excluded status codes (1xx, 206, 304, 412, 416, optional 5xx guard)
     const uint16_t st = resp.status_code;
-    if (st < 200 || st == 206 || st == 304 || st > 599) {
+    if (st < 200 || st == 206 || st == 304 || st == 412 || st == 416 || st > 599) {
         return out;
     }
     if (!cfg.cache_5xx && st >= 500) {
@@ -179,13 +180,21 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         out.should_mark_hit_for_miss = true;
         return out;
     }
-    if (!parsed_vary.fields.empty() && req.has_flag(http::kHdrConnection)) {
-        const auto req_nominated = http::collect_connection_nominated(req, req_base);
+    if (!parsed_vary.fields.empty()) {
+        // SEC2-MED-01: Never cache when a Vary field was stripped or rewritten by the proxy
+        // (either via client Connection nomination or proxy forwarding-header sanitization).
         for (const auto& vf : parsed_vary.fields) {
-            for (const auto& nom : req_nominated) {
-                if (ascii_iequals(vf, nom)) {
-                    // Security (SEC-06): never cache a response whose Vary header was stripped!
-                    return out;
+            if (http::is_proxy_rewritten_header(vf, peer_is_trusted)) {
+                return out;
+            }
+        }
+        if (req.has_flag(http::kHdrConnection)) {
+            const auto req_nominated = http::collect_connection_nominated(req, req_base);
+            for (const auto& vf : parsed_vary.fields) {
+                for (const auto& nom : req_nominated) {
+                    if (ascii_iequals(vf, nom)) {
+                        return out;
+                    }
                 }
             }
         }
@@ -215,9 +224,9 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     const auto date_epoch = date_hdr ? http::parse_http_date(*date_hdr) : std::nullopt;
     const int64_t date_ref = date_epoch.value_or(resp_wall_s);
 
-    const auto expires_hdr = resp.find_header(resp_base, "Expires");
+    const auto expires_vals = resp.all_headers(resp_base, "Expires");
     const bool has_explicit_freshness =
-        resp_cc.s_maxage.has_value() || resp_cc.max_age.has_value() || expires_hdr.has_value();
+        resp_cc.s_maxage.has_value() || resp_cc.max_age.has_value() || !expires_vals.empty();
 
     int64_t freshness_s = 0;
     bool used_heuristic = false;
@@ -226,12 +235,19 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         freshness_s = *resp_cc.s_maxage;
     } else if (resp_cc.max_age.has_value()) {
         freshness_s = *resp_cc.max_age;
-    } else if (expires_hdr.has_value()) {
-        if (const auto exp_s = http::parse_http_date(*expires_hdr)) {
-            freshness_s = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
-        } else {
-            freshness_s = 0; // Invalid Expires date (e.g. "0", "-1") -> already expired
+    } else if (!expires_vals.empty()) {
+        // SEC2-LOW-03: Fail-closed across duplicate Expires headers (take minimum freshness).
+        int64_t min_exp_s = http::kMaxDeltaSeconds;
+        for (const auto ev : expires_vals) {
+            if (const auto exp_s = http::parse_http_date(ev)) {
+                const int64_t cand = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
+                min_exp_s = std::min(min_exp_s, cand);
+            } else {
+                min_exp_s = 0; // Invalid Expires date (e.g. "0", "-1") -> already expired
+                break;
+            }
         }
+        freshness_s = min_exp_s;
     } else if (cfg.heuristic_freshness_enabled && is_heuristically_cacheable_status(st) &&
                !req.has_header(req_base, "Cookie") && !req.has_header(req_base, "Authorization")) {
         if (const auto lm_hdr = resp.find_header(resp_base, "Last-Modified")) {
@@ -553,7 +569,8 @@ Merge304Result merge_304_response(const StoredResponse& existing,
                                   MonotonicNs req_mono_ns,
                                   MonotonicNs resp_mono_ns,
                                   int64_t resp_wall_s,
-                                  const config::CacheConfig& cfg) {
+                                  const config::CacheConfig& cfg,
+                                  bool peer_is_trusted) {
     Merge304Result res;
 
     // 1. Validate ETag consistency if 304 includes an ETag
@@ -615,8 +632,8 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     // Re-evaluate merged headers for storability / eviction & refreshed freshness lifetime
     std::vector<std::string_view> cc_vals;
     std::vector<std::string_view> vary_vals;
+    std::vector<std::string_view> expires_vals;
     std::optional<std::string_view> date_val;
-    std::optional<std::string_view> expires_val;
     std::optional<std::string_view> lm_val;
     std::string etag_val;
     bool has_set_cookie = false;
@@ -625,7 +642,7 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         if (ascii_iequals(h.name, "Cache-Control")) cc_vals.push_back(h.value);
         else if (ascii_iequals(h.name, "Vary")) vary_vals.push_back(h.value);
         else if (ascii_iequals(h.name, "Date")) date_val = h.value;
-        else if (ascii_iequals(h.name, "Expires")) expires_val = h.value;
+        else if (ascii_iequals(h.name, "Expires")) expires_vals.push_back(h.value);
         else if (ascii_iequals(h.name, "Last-Modified")) lm_val = h.value;
         else if (ascii_iequals(h.name, "ETag")) etag_val = h.value;
         else if (ascii_iequals(h.name, "Set-Cookie")) has_set_cookie = true;
@@ -640,6 +657,27 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         merged_vary.fields.size() > cfg.max_vary_fields ||
         (has_set_cookie && cfg.set_cookie_policy == config::SetCookiePolicy::NoStore)) {
         res.should_evict = true;
+    }
+    // SEC2-MED-01: Apply same stripped/rewritten Vary guard on 304 merge as evaluate_storability.
+    if (!res.should_evict && !merged_vary.fields.empty()) {
+        for (const auto& vf : merged_vary.fields) {
+            if (http::is_proxy_rewritten_header(vf, peer_is_trusted)) {
+                res.should_evict = true;
+                break;
+            }
+        }
+        if (!res.should_evict && req.has_flag(http::kHdrConnection)) {
+            const auto req_nominated = http::collect_connection_nominated(req, req_base);
+            for (const auto& vf : merged_vary.fields) {
+                for (const auto& nom : req_nominated) {
+                    if (ascii_iequals(vf, nom)) {
+                        res.should_evict = true;
+                        break;
+                    }
+                }
+                if (res.should_evict) break;
+            }
+        }
     }
     // RFC 9111 §3.5: revalidated Authorization requests still require public/s-maxage/must-revalidate.
     if (req.has_flag(http::kHdrAuthorization) && req.has_header(req_base, "Authorization")) {
@@ -661,10 +699,18 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         freshness_s = *merged_cc.s_maxage;
     } else if (merged_cc.max_age.has_value()) {
         freshness_s = *merged_cc.max_age;
-    } else if (expires_val) {
-        if (const auto exp_s = http::parse_http_date(*expires_val)) {
-            freshness_s = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
+    } else if (!expires_vals.empty()) {
+        int64_t min_exp_s = http::kMaxDeltaSeconds;
+        for (const auto ev : expires_vals) {
+            if (const auto exp_s = http::parse_http_date(ev)) {
+                const int64_t cand = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
+                min_exp_s = std::min(min_exp_s, cand);
+            } else {
+                min_exp_s = 0;
+                break;
+            }
         }
+        freshness_s = min_exp_s;
     }
 
     auto updated = std::make_shared<StoredResponse>();
@@ -717,18 +763,43 @@ std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
                                                   uint16_t resp_status,
                                                   const NormalizedTarget& target,
                                                   const http::ParsedHead& resp,
-                                                  std::string_view resp_base) {
+                                                  std::string_view resp_base,
+                                                  bool include_head,
+                                                  std::string_view stripped_prefix) {
     std::vector<PrimaryKey> keys;
     // RFC 9111 §4.4: only unsafe methods with non-error status (200..399) invalidate.
     if (http::is_safe_method(req_method) || resp_status < 200 || resp_status > 399) {
         return keys;
     }
 
+    keys.reserve(include_head ? 2u : 1u);
     auto add_uri = [&](std::string_view uri) {
-        for (const auto m : {http::Method::Get, http::Method::Head}) {
+        auto add_one = [&](http::Method m) {
             PrimaryKey k = build_primary_key(m, target.scheme, target.normalized_authority, uri);
             if (std::find(keys.begin(), keys.end(), k) == keys.end()) {
                 keys.push_back(std::move(k));
+            }
+        };
+        add_one(http::Method::Get);
+        if (include_head) {
+            add_one(http::Method::Head);
+        }
+    };
+
+    auto add_resolved_header_uri = [&](std::string_view hdr_val) {
+        if (const auto resolved = resolve_same_origin_target(
+                target.scheme, target.normalized_authority, target.target_uri, hdr_val)) {
+            add_uri(*resolved);
+            // SEC2-LOW-02: If route used strip_prefix, also invalidate the public prefixed URI.
+            if (!stripped_prefix.empty() && stripped_prefix != "/" && !resolved->starts_with(stripped_prefix)) {
+                std::string prefixed;
+                prefixed.reserve(stripped_prefix.size() + resolved->size());
+                prefixed.append(stripped_prefix);
+                if (prefixed.back() == '/' && !resolved->empty() && resolved->front() == '/') {
+                    prefixed.pop_back();
+                }
+                prefixed.append(*resolved);
+                add_uri(prefixed);
             }
         }
     };
@@ -736,19 +807,17 @@ std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
     // Target 1: Effective Request URI
     add_uri(target.target_uri);
 
-    // Target 2: Location (same-origin only)
-    if (const auto loc = resp.find_header(resp_base, "Location")) {
-        if (const auto resolved = resolve_same_origin_target(
-                target.scheme, target.normalized_authority, target.target_uri, *loc)) {
-            add_uri(*resolved);
+    // Target 2: Location (same-origin only; PERF2-15 O(1) HeaderFlag skip)
+    if (resp.has_flag(http::kHdrLocation)) {
+        if (const auto loc = resp.find_header(resp_base, "Location")) {
+            add_resolved_header_uri(*loc);
         }
     }
 
-    // Target 3: Content-Location (same-origin only)
-    if (const auto cloc = resp.find_header(resp_base, "Content-Location")) {
-        if (const auto resolved = resolve_same_origin_target(
-                target.scheme, target.normalized_authority, target.target_uri, *cloc)) {
-            add_uri(*resolved);
+    // Target 3: Content-Location (same-origin only; PERF2-15 O(1) HeaderFlag skip)
+    if (resp.has_flag(http::kHdrContentLocation)) {
+        if (const auto cloc = resp.find_header(resp_base, "Content-Location")) {
+            add_resolved_header_uri(*cloc);
         }
     }
 

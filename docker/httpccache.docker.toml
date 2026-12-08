@@ -11,8 +11,8 @@ via_pseudonym = "httpccache"
 max_via_hops = 16
 default_scheme = "http"
 trusted_proxies = []
-allowed_hosts = []
-log_level = "debug"              # Set to "info" for production hot-path throughput
+allowed_hosts = ["localhost:8080", "127.0.0.1:8080", "static.local", "static.local:8080"]
+log_level = "info"               # Override with --log-level debug when tracing requests
 
 [limits]
 max_request_line_bytes = "8KiB"

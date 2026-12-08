@@ -41,6 +41,14 @@ struct NormalizedTarget {
     bool peer_is_trusted{false};
 };
 
+// Optional pre-computed per-connection / per-snapshot hints avoiding inet_pton & allowlist work.
+struct TargetNormHints {
+    std::optional<bool> peer_is_trusted{};
+    const std::vector<std::string>* prenormalized_allowed_http{nullptr};
+    const std::vector<std::string>* prenormalized_allowed_https{nullptr};
+    bool collapse_dot_segments{false}; // True when reject_dot_segments == false
+};
+
 // Extract scheme (respecting trusted_proxies X-Forwarded-Proto), normalized Host, and
 // origin-form target_uri. Returns BadRequest / 421 error on invalid proxy headers or
 // disallowed Host.
@@ -50,7 +58,8 @@ struct NormalizedTarget {
     const http::ParsedHead& req,
     std::string_view req_base,
     std::string_view peer_ip,
-    const config::ServerConfig& server_cfg);
+    const config::ServerConfig& server_cfg,
+    const TargetNormHints& hints = {});
 
 [[nodiscard]] Result<NormalizedTarget> normalize_request_target(
     const http::ParsedHead& req,

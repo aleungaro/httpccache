@@ -11,8 +11,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace httpccache::proxy {
@@ -21,7 +24,10 @@ namespace httpccache::proxy {
 // SignalWatcher, SIGHUP hot-reload, SIGUSR1 stats dump, and SIGTERM graceful drain.
 class Server {
 public:
-    Server(std::shared_ptr<const config::Config> initial_cfg, std::string config_path = {});
+    Server(std::shared_ptr<const config::Config> initial_cfg,
+           std::string config_path = {},
+           std::optional<LogLevel> cli_log_level_override = std::nullopt,
+           std::optional<LogLevel> initial_file_log_level = std::nullopt);
     ~Server();
 
     Server(const Server&) = delete;
@@ -46,6 +52,8 @@ public:
 
 private:
     std::string config_path_;
+    std::optional<LogLevel> cli_log_level_override_;
+    std::optional<LogLevel> last_file_log_level_;
     std::shared_ptr<const RuntimeSnapshot> active_snapshot_;
 
     std::unique_ptr<cache::CacheManager> cache_mgr_;

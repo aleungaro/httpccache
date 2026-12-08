@@ -4,6 +4,8 @@
 #include "cache/key.hpp"
 #include "util/hash.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -26,8 +28,10 @@ enum class CoalesceOutcome : uint8_t {
 struct CoalesceNotification {
     uint64_t conn_id{0};
     uint64_t flight_id{0};
+    uint64_t leader_gen{0}; // Populated on PromotedToLeader (SEC2-CRIT-03)
     CoalesceOutcome outcome{CoalesceOutcome::BypassToUpstream};
     std::string flight_key; // Populated on PromotedToLeader so undeliverable promotions can re-abort
+    uint64_t flight_hash{0};
     std::shared_ptr<const StoredResponse> response;
 };
 
@@ -38,6 +42,7 @@ struct JoinResult {
 
     Role role{Role::Leader};
     uint64_t flight_id{0};
+    uint64_t leader_gen{0}; // Non-zero for Leader (SEC2-CRIT-03)
     uint64_t waiter_id{0};
 };
 
@@ -51,6 +56,9 @@ struct JoinResult {
 
 // 64-shard Singleflight table collapsing concurrent cache misses & revalidations.
 // Never holds a shard mutex while invoking wakeup callbacks.
+// SEC2-CRIT-03: Tracks monotonic `leader_gen` per flight so stale re-aborts can never kill a
+// newly promoted healthy leader.
+// PERF2-14: Prehashed key lookup, value-stored Flight (0 make_unique), lock-free wakeup dispatch.
 class CoalesceTable {
 public:
     static constexpr size_t kNumShards = 64;
@@ -63,31 +71,82 @@ public:
 
     [[nodiscard]] JoinResult join_or_lead(std::string_view flight_key,
                                           uint16_t reactor_id,
-                                          uint64_t conn_id);
+                                          uint64_t conn_id,
+                                          uint64_t precomputed_hash = 0);
 
     // Terminal completions invoked by the active flight leader.
-    // Returns number of waiters woken.
+    // Returns number of waiters woken. expected_leader_gen == 0 matches any generation (legacy).
     size_t finish_cached(std::string_view flight_key,
                          uint64_t flight_id,
-                         std::shared_ptr<const StoredResponse> resp);
-    size_t finish_pass(std::string_view flight_key, uint64_t flight_id);
-    size_t finish_error(std::string_view flight_key, uint64_t flight_id);
+                         std::shared_ptr<const StoredResponse> resp,
+                         uint64_t expected_leader_gen = 0,
+                         uint64_t precomputed_hash = 0);
+    size_t finish_pass(std::string_view flight_key,
+                       uint64_t flight_id,
+                       uint64_t expected_leader_gen = 0,
+                       uint64_t precomputed_hash = 0);
+    size_t finish_error(std::string_view flight_key,
+                        uint64_t flight_id,
+                        uint64_t expected_leader_gen = 0,
+                        uint64_t precomputed_hash = 0);
 
     // Called when the leader's client disconnects while upstream fetch is in flight.
     // Returns true if waiters remain (caller should continue as orphan fetch),
     // or false if no waiters existed (flight removed cleanly).
-    [[nodiscard]] bool detach_leader(std::string_view flight_key, uint64_t flight_id);
+    [[nodiscard]] bool detach_leader(std::string_view flight_key,
+                                     uint64_t flight_id,
+                                     uint64_t expected_leader_gen = 0,
+                                     uint64_t precomputed_hash = 0);
 
     // Called if a leader/orphan aborts before getting an upstream response:
     // promotes waiters[0] to leader while keeping remaining waiters attached.
-    void leader_abort(std::string_view flight_key, uint64_t flight_id);
+    void leader_abort(std::string_view flight_key,
+                      uint64_t flight_id,
+                      uint64_t expected_leader_gen = 0,
+                      uint64_t precomputed_hash = 0);
 
     // Remove a single waiter that disconnected or timed out.
-    void cancel_waiter(std::string_view flight_key, uint64_t flight_id, uint64_t waiter_id);
+    void cancel_waiter(std::string_view flight_key,
+                       uint64_t flight_id,
+                       uint64_t waiter_id,
+                       uint64_t precomputed_hash = 0);
 
     [[nodiscard]] size_t active_flight_count() const noexcept;
 
 private:
+    struct PrehashedFlightKey {
+        std::string raw;
+        uint64_t hash{0};
+    };
+    struct PrehashedFlightKeyView {
+        std::string_view raw;
+        uint64_t hash{0};
+    };
+    struct FlightKeyHash {
+        using is_transparent = void;
+        [[nodiscard]] size_t operator()(const PrehashedFlightKey& k) const noexcept {
+            return static_cast<size_t>(k.hash);
+        }
+        [[nodiscard]] size_t operator()(const PrehashedFlightKeyView& k) const noexcept {
+            return static_cast<size_t>(k.hash);
+        }
+    };
+    struct FlightKeyEqual {
+        using is_transparent = void;
+        [[nodiscard]] bool operator()(const PrehashedFlightKey& a,
+                                      const PrehashedFlightKey& b) const noexcept {
+            return a.hash == b.hash && a.raw == b.raw;
+        }
+        [[nodiscard]] bool operator()(const PrehashedFlightKey& a,
+                                      const PrehashedFlightKeyView& b) const noexcept {
+            return a.hash == b.hash && a.raw == b.raw;
+        }
+        [[nodiscard]] bool operator()(const PrehashedFlightKeyView& a,
+                                      const PrehashedFlightKey& b) const noexcept {
+            return a.hash == b.hash && a.raw == b.raw;
+        }
+    };
+
     struct WaiterRef {
         uint16_t reactor_id{0};
         uint64_t conn_id{0};
@@ -96,6 +155,7 @@ private:
 
     struct Flight {
         uint64_t flight_id{0};
+        uint64_t leader_gen{1};       // Incremented on every leader promotion (SEC2-CRIT-03)
         uint16_t leader_reactor_id{0};
         uint64_t leader_conn_id{0};   // 0 when detached as orphan
         uint64_t leader_waiter_id{0}; // Non-zero if current leader was promoted from a waiter
@@ -106,24 +166,35 @@ private:
         mutable std::mutex mu;
         uint64_t next_flight_id{1};
         uint64_t next_waiter_id{1};
-        std::unordered_map<std::string, std::unique_ptr<Flight>,
-                           TransparentStringHash, TransparentStringEqual>
-            flights;
+        std::unordered_map<PrehashedFlightKey, Flight, FlightKeyHash, FlightKeyEqual> flights;
     };
+
+    [[nodiscard]] static uint64_t resolve_hash(std::string_view key, uint64_t pre) noexcept {
+        return pre != 0 ? pre : hash64(key);
+    }
+
+    [[nodiscard]] static bool gen_matches(uint64_t actual, uint64_t expected) noexcept {
+        return expected == 0 || actual == expected;
+    }
 
     size_t finish_with_outcome(std::string_view flight_key,
                                uint64_t flight_id,
                                CoalesceOutcome outcome,
-                               std::shared_ptr<const StoredResponse> resp);
+                               std::shared_ptr<const StoredResponse> resp,
+                               uint64_t expected_leader_gen,
+                               uint64_t precomputed_hash);
 
-    [[nodiscard]] Shard& shard_for(std::string_view key) noexcept {
-        return shards_[hash64(key) & (kNumShards - 1)];
+    [[nodiscard]] const CoalesceWakeupFn* load_wakeup() const noexcept {
+        return wakeup_ptr_.load(std::memory_order_acquire);
     }
 
     std::array<Shard, kNumShards> shards_;
     std::atomic<uint32_t> max_waiters_{1024};
+
+    // PERF2-14: Lock-free read of immutable wakeup function (append-only storage for lifetime).
     std::mutex cb_mu_;
-    CoalesceWakeupFn wakeup_fn_;
+    std::vector<std::unique_ptr<CoalesceWakeupFn>> wakeup_storage_;
+    std::atomic<const CoalesceWakeupFn*> wakeup_ptr_{nullptr};
 };
 
 } // namespace httpccache::cache

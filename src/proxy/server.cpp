@@ -12,8 +12,13 @@
 
 namespace httpccache::proxy {
 
-Server::Server(std::shared_ptr<const config::Config> initial_cfg, std::string config_path)
-    : config_path_(std::move(config_path)) {
+Server::Server(std::shared_ptr<const config::Config> initial_cfg,
+               std::string config_path,
+               std::optional<LogLevel> cli_log_level_override,
+               std::optional<LogLevel> initial_file_log_level)
+    : config_path_(std::move(config_path)),
+      cli_log_level_override_(cli_log_level_override),
+      last_file_log_level_(initial_file_log_level) {
     auto snap = std::make_shared<RuntimeSnapshot>();
     snap->cfg = std::move(initial_cfg);
     active_snapshot_ = std::move(snap);
@@ -146,14 +151,127 @@ VoidResult Server::run_signal_loop() {
     net::Reactor main_reactor;
     if (auto r = main_reactor.init(); !r) return r;
 
-    auto tok = main_reactor.add_fd(watcher.fd(), EPOLLIN, [this, &watcher, &main_reactor](uint32_t) {
+    // SEC2-MED-08: Run SIGHUP config parse + blocking DNS resolution on a dedicated worker thread
+    // so slow/unreachable DNS never blocks SIGTERM / SIGINT / SIGUSR1 on the signal loop!
+    struct PendingReloadResult {
+        std::shared_ptr<const RuntimeSnapshot> new_snap;
+        std::vector<std::string> restart_required;
+        size_t live_changes{0};
+        std::optional<LogLevel> new_file_log_level;
+        bool clear_cli_override{false};
+        std::optional<Error> error;
+    };
+    std::mutex reload_mu;
+    std::optional<PendingReloadResult> reload_result;
+    bool reload_in_flight = false;
+    bool reload_queued_again = false;
+    std::thread reload_thread;
+
+    auto launch_reload = [&]() {
+        if (config_path_.empty()) {
+            log_warn("server", "received SIGHUP but no config path set");
+            return;
+        }
+        if (reload_in_flight) {
+            reload_queued_again = true;
+            return;
+        }
+        if (reload_thread.joinable()) {
+            reload_thread.join();
+        }
+        reload_in_flight = true;
+        const std::string path_copy = config_path_;
+        auto base_snap = active_snapshot_;
+        const auto cli_ovr = cli_log_level_override_;
+        const auto last_file_lvl = last_file_log_level_;
+        reload_thread = std::thread([path_copy, base_snap, cli_ovr, last_file_lvl, &reload_mu,
+                                     &reload_result, &main_reactor]() {
+            PendingReloadResult out;
+            auto parsed = config::load_config_file(path_copy);
+            if (!parsed) {
+                out.error = parsed.error();
+            } else {
+                config::Config adjusted = *parsed;
+                out.new_file_log_level = parsed->server.log_level;
+                if (cli_ovr.has_value()) {
+                    if (last_file_lvl.has_value() && parsed->server.log_level != *last_file_lvl) {
+                        out.clear_cli_override = true;
+                    } else {
+                        adjusted.server.log_level = *cli_ovr;
+                    }
+                }
+                auto plan = config::merge_for_hot_reload(*base_snap->cfg, adjusted);
+                if (!plan) {
+                    out.error = plan.error();
+                } else {
+                    auto built = build_runtime_snapshot(plan->effective, base_snap.get());
+                    if (!built) {
+                        out.error = built.error();
+                    } else {
+                        out.new_snap = std::move(*built);
+                        out.restart_required = std::move(plan->diff.restart_required);
+                        out.live_changes = plan->diff.live_changes.size();
+                    }
+                }
+            }
+            {
+                std::scoped_lock lk(reload_mu);
+                reload_result = std::move(out);
+            }
+            main_reactor.notify_wakeup();
+        });
+    };
+
+    main_reactor.set_wakeup_handler([&]() {
+        std::optional<PendingReloadResult> res;
+        {
+            std::scoped_lock lk(reload_mu);
+            res.swap(reload_result);
+        }
+        if (!res) return;
+        if (reload_thread.joinable()) {
+            reload_thread.join();
+        }
+        reload_in_flight = false;
+
+        if (res->error) {
+            log_error("server", "SIGHUP reload rejected: {}", res->error->format());
+        } else if (res->new_snap) {
+            if (res->clear_cli_override) cli_log_level_override_.reset();
+            if (res->new_file_log_level) last_file_log_level_ = res->new_file_log_level;
+            for (const auto& field : res->restart_required) {
+                log_warn("reload", "field={} requires restart; keeping active value", field);
+            }
+            Logger::instance().set_level(res->new_snap->cfg->server.log_level);
+            cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
+            if (health_checker_) {
+                health_checker_->update_targets(build_probe_targets(*res->new_snap));
+            }
+            active_snapshot_ = std::move(res->new_snap);
+            for (auto& w : workers_) {
+                w->post(EvReloadSnapshot{.snapshot = active_snapshot_});
+            }
+            log_info("reload", "applied live_changes={} restart_ignored={} log_level={}",
+                     res->live_changes, res->restart_required.size(),
+                     to_string(active_snapshot_->cfg->server.log_level));
+            if (debug_log_enabled()) {
+                for (const auto& rt : active_snapshot_->cfg->routes) {
+                    log_debug("server", "route host={} prefix={} upstream={} cache={} strip_prefix={}",
+                              rt.host, rt.prefix, rt.upstream, rt.cache_enabled ? "on" : "off",
+                              rt.strip_prefix ? "on" : "off");
+                }
+            }
+        }
+        if (reload_queued_again) {
+            reload_queued_again = false;
+            launch_reload();
+        }
+    });
+
+    auto tok = main_reactor.add_fd(watcher.fd(), EPOLLIN, [this, &watcher, &main_reactor, &launch_reload](uint32_t) {
         while (const auto sig = watcher.read_signal()) {
             if (*sig == SIGHUP) {
-                if (config_path_.empty()) {
-                    log_warn("server", "received SIGHUP but no config path set");
-                } else if (auto r = reload_from_file(config_path_); !r) {
-                    log_error("server", "SIGHUP reload rejected: {}", r.error().format());
-                }
+                launch_reload();
             } else if (*sig == SIGUSR1) {
                 log_stats_summary();
             } else if (*sig == SIGTERM || *sig == SIGINT) {
@@ -166,6 +284,9 @@ VoidResult Server::run_signal_loop() {
     if (!tok) return std::unexpected(tok.error());
 
     main_reactor.run();
+    if (reload_thread.joinable()) {
+        reload_thread.join();
+    }
     shutdown_gracefully();
     return {};
 }
@@ -177,7 +298,22 @@ VoidResult Server::reload_from_file(std::string_view path) {
 }
 
 VoidResult Server::reload_from_config(const config::Config& candidate) {
-    auto plan = config::merge_for_hot_reload(*active_snapshot_->cfg, candidate);
+    // SEC2-MED-08: Preserve CLI --log-level override across SIGHUP unless the operator
+    // explicitly edited server.log_level in the config file.
+    config::Config adjusted = candidate;
+    if (cli_log_level_override_.has_value()) {
+        if (last_file_log_level_.has_value() &&
+            candidate.server.log_level != *last_file_log_level_) {
+            cli_log_level_override_.reset();
+            last_file_log_level_ = candidate.server.log_level;
+        } else {
+            adjusted.server.log_level = *cli_log_level_override_;
+        }
+    } else {
+        last_file_log_level_ = candidate.server.log_level;
+    }
+
+    auto plan = config::merge_for_hot_reload(*active_snapshot_->cfg, adjusted);
     if (!plan) return std::unexpected(plan.error());
 
     for (const auto& field : plan->diff.restart_required) {
@@ -243,6 +379,7 @@ void Server::shutdown_gracefully() {
     workers_.clear();
 
     log_stats_summary();
+    Logger::instance().flush();
 }
 
 StatsSnapshot Server::stats_snapshot() const noexcept {

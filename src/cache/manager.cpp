@@ -59,10 +59,12 @@ std::unique_ptr<L0HotCache> CacheManager::create_l0_cache() const {
 bool CacheManager::store(const PrimaryKey& key,
                          std::shared_ptr<const StoredResponse> resp,
                          std::optional<uint64_t> expected_epoch,
-                         WorkerStats* stats) {
+                         WorkerStats* stats,
+                         MonotonicNs now_mono_ns) {
     std::vector<L1DemoteCandidate> demotes;
     L1EvictionCounters evicts{};
-    const bool stored = l1_.put(key, std::move(resp), expected_epoch, clock_.now_mono_ns(),
+    const MonotonicNs ts = now_mono_ns > 0 ? now_mono_ns : clock_.now_mono_ns();
+    const bool stored = l1_.put(key, std::move(resp), expected_epoch, ts,
                                 l2_ ? &demotes : nullptr, stats ? &evicts : nullptr);
     if (stats) {
         if (evicts.small_evictions > 0) WorkerStats::inc(stats->l1_evictions_small, evicts.small_evictions);
@@ -86,7 +88,7 @@ void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats
     for (const auto& k : keys) {
         l1_.invalidate(k);
         if (l2_) {
-            l2_->invalidate(k.hash);
+            l2_->invalidate(k);
         }
         if (stats) {
             WorkerStats::inc(stats->invalidations);
@@ -113,7 +115,7 @@ bool CacheManager::try_reserve_inflight_bytes(size_t bytes) noexcept {
     const uint64_t limit = max_inflight_fetch_bytes_.load(std::memory_order_relaxed);
     uint64_t cur = inflight_fetch_bytes_.load(std::memory_order_relaxed);
     while (true) {
-        if (cur + bytes > limit) {
+        if (bytes > limit || cur > limit - bytes) {
             return false;
         }
         if (inflight_fetch_bytes_.compare_exchange_weak(

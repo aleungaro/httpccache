@@ -1,6 +1,6 @@
 # Multi-stage production build for httpccache (C++23, zero external deps)
-# Build: docker build -t httpccache:latest .
-# Run:   docker run --rm -p 8080:8080 -v "$PWD/config/httpccache.example.toml:/etc/httpccache/httpccache.toml:ro" httpccache:latest
+# Build runtime image: docker build -t httpccache:latest .
+# Build tools image:   docker build --target tools -t httpccache:tools .
 
 FROM debian:trixie-slim AS builder
 
@@ -23,6 +23,14 @@ RUN cmake -S . -B /build \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
     && cmake --build /build -j"$(nproc)" --target httpccache bench_origin loadgen
 
+# Optional benchmark/loadgen tools stage (omitted from minimal runtime image)
+FROM debian:trixie-slim AS tools
+
+COPY --from=builder /build/bench_origin /usr/local/bin/bench_origin
+COPY --from=builder /build/loadgen /usr/local/bin/loadgen
+USER 65532:65532
+
+# Minimal hardened production runtime image (httpccache binary only, non-root uid=10001)
 FROM debian:trixie-slim AS runtime
 
 RUN groupadd --gid 10001 --system httpccache \
@@ -32,13 +40,14 @@ RUN groupadd --gid 10001 --system httpccache \
     && chmod 0700 /var/cache/httpccache
 
 COPY --from=builder /build/httpccache /usr/local/bin/httpccache
-COPY --from=builder /build/bench_origin /usr/local/bin/bench_origin
-COPY --from=builder /build/loadgen /usr/local/bin/loadgen
 COPY config/httpccache.example.toml /etc/httpccache/httpccache.toml
 
 USER 10001:10001
 EXPOSE 8080
 VOLUME ["/var/cache/httpccache"]
+
+HEALTHCHECK --interval=10s --timeout=2s --retries=3 \
+    CMD ["/usr/local/bin/httpccache", "--version"]
 
 ENTRYPOINT ["/usr/local/bin/httpccache"]
 CMD ["--config", "/etc/httpccache/httpccache.toml"]

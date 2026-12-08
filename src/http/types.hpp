@@ -129,6 +129,8 @@ enum HeaderFlag : uint16_t {
     kHdrIfUnmodifiedSince = 1u << 10,
     kHdrConnection        = 1u << 11,
     kHdrExpect            = 1u << 12,
+    kHdrLocation          = 1u << 13,
+    kHdrContentLocation   = 1u << 14,
 };
 
 struct ParsedHead {
@@ -159,7 +161,11 @@ struct ParsedHead {
     bool keep_alive{true};
     bool connection_close{false};
     bool connection_keep_alive{false};
+    bool has_connection_nominated{false};
     bool expect_100_continue{false};
+    bool target_has_pct{false};
+    bool target_has_dot{false};
+    bool target_has_double_slash{false};
     Slice host; // Validated single Host header value (requests)
     std::string normalized_host; // Cached normalized host from finalize_headers()
     std::string_view normalized_host_scheme; // Scheme used when normalizing host
@@ -186,7 +192,11 @@ struct ParsedHead {
         keep_alive = true;
         connection_close = false;
         connection_keep_alive = false;
+        has_connection_nominated = false;
         expect_100_continue = false;
+        target_has_pct = false;
+        target_has_dot = false;
+        target_has_double_slash = false;
         host = {};
         normalized_host.clear(); // Retain string capacity!
         normalized_host_scheme = {};

@@ -23,6 +23,7 @@
 namespace httpccache::proxy {
 
 class ClientConn;
+struct UpstreamTxn;
 
 struct EvReloadSnapshot {
     std::shared_ptr<const RuntimeSnapshot> snapshot;
@@ -94,6 +95,10 @@ public:
     void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
 
+    // PERF2-02: Per-worker freelist for cold upstream/singleflight transaction state.
+    [[nodiscard]] std::unique_ptr<UpstreamTxn> acquire_upstream_txn();
+    void release_upstream_txn(std::unique_ptr<UpstreamTxn> txn) noexcept;
+
 private:
     void run_thread();
     void drain_inbox();
@@ -119,6 +124,8 @@ private:
 
     std::mutex inbox_mu_;
     std::vector<WorkerEvent> inbox_;
+    std::vector<WorkerEvent> inbox_drain_buf_; // PERF2-13: retain heap capacity across drains
+    std::vector<std::unique_ptr<UpstreamTxn>> txn_freelist_;
 
     uint64_t next_conn_id_{1};
     std::unordered_map<uint64_t, std::unique_ptr<ClientConn>> conns_;

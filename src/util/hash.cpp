@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
+#include <mutex>
 #include <sys/random.h>
 #include <unistd.h>
 
@@ -12,37 +14,55 @@ namespace httpccache {
 
 namespace {
 
-struct ProcessKeyState {
-    std::atomic<uint64_t> k0{0};
-    std::atomic<uint64_t> k1{0};
-
-    ProcessKeyState() noexcept {
-        uint64_t raw[2]{0, 0};
-        auto* bytes = reinterpret_cast<std::byte*>(raw);
-        size_t filled = 0;
-        while (filled < sizeof(raw)) {
-            const ssize_t n = ::getrandom(bytes + filled, sizeof(raw) - filled, 0);
-            if (n > 0) {
-                filled += static_cast<size_t>(n);
-            } else if (n < 0 && errno == EINTR) {
-                continue;
-            } else {
-                const auto now = static_cast<uint64_t>(
-                    std::chrono::steady_clock::now().time_since_epoch().count());
-                const auto pid = static_cast<uint64_t>(::getpid());
-                const auto addr = reinterpret_cast<uintptr_t>(this);
-                raw[0] = mix64(now, pid);
-                raw[1] = mix64(addr, now ^ 0x9e3779b97f4a7c15ULL);
-                break;
-            }
+bool fill_from_urandom(std::byte* out, size_t len) noexcept {
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t n = ::read(fd, out + got, len - got);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
         }
-        k0.store(raw[0], std::memory_order_relaxed);
-        k1.store(raw[1], std::memory_order_relaxed);
     }
-};
+    ::close(fd);
+    return got == len;
+}
 
-// Initialized once before main() — zero std::call_once overhead on every hash64() call.
-ProcessKeyState g_key_state;
+void seed_process_key_locked() noexcept {
+    if (detail::g_inline_hash_key.initialized.load(std::memory_order_relaxed)) {
+        return;
+    }
+    uint64_t raw[2]{0, 0};
+    auto* bytes = reinterpret_cast<std::byte*>(raw);
+    size_t filled = 0;
+    while (filled < sizeof(raw)) {
+        const ssize_t n = ::getrandom(bytes + filled, sizeof(raw) - filled, 0);
+        if (n > 0) {
+            filled += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (filled < sizeof(raw) && !fill_from_urandom(bytes, sizeof(raw))) {
+        const auto now = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto pid = static_cast<uint64_t>(::getpid());
+        const auto addr = reinterpret_cast<uintptr_t>(&raw);
+        raw[0] = mix64(now, pid);
+        raw[1] = mix64(addr, now ^ 0x9e3779b97f4a7c15ULL);
+    }
+    detail::g_inline_hash_key.k0.store(raw[0], std::memory_order_relaxed);
+    detail::g_inline_hash_key.k1.store(raw[1], std::memory_order_relaxed);
+    detail::g_inline_hash_key.initialized.store(true, std::memory_order_release);
+}
+
+std::once_flag g_key_init_once;
 
 [[nodiscard]] uint32_t crc32c_update_sw(uint32_t crc,
                                         std::span<const std::byte> data) noexcept {
@@ -86,16 +106,17 @@ const bool g_has_sse42 = []() noexcept -> bool {
 
 } // namespace
 
-SipHashKey process_hash_key() noexcept {
-    return SipHashKey{
-        .k0 = g_key_state.k0.load(std::memory_order_relaxed),
-        .k1 = g_key_state.k1.load(std::memory_order_relaxed),
-    };
+namespace detail {
+void init_process_hash_key_once() noexcept {
+    std::call_once(g_key_init_once, seed_process_key_locked);
 }
+} // namespace detail
 
 void set_process_hash_key_for_test(SipHashKey key) noexcept {
-    g_key_state.k0.store(key.k0, std::memory_order_relaxed);
-    g_key_state.k1.store(key.k1, std::memory_order_relaxed);
+    detail::init_process_hash_key_once();
+    detail::g_inline_hash_key.k0.store(key.k0, std::memory_order_relaxed);
+    detail::g_inline_hash_key.k1.store(key.k1, std::memory_order_relaxed);
+    detail::g_inline_hash_key.initialized.store(true, std::memory_order_release);
 }
 
 uint32_t crc32c_update(uint32_t crc, std::span<const std::byte> data) noexcept {

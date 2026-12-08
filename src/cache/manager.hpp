@@ -42,7 +42,8 @@ public:
     bool store(const PrimaryKey& key,
                std::shared_ptr<const StoredResponse> resp,
                std::optional<uint64_t> expected_epoch,
-               WorkerStats* stats = nullptr);
+               WorkerStats* stats = nullptr,
+               MonotonicNs now_mono_ns = 0);
 
     // Invalidate all GET/HEAD PrimaryKeys across L1, L0 (via epoch bump), and L2 index.
     void invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats = nullptr);
@@ -66,7 +67,7 @@ private:
     std::unique_ptr<L2DiskCache> l2_;
 
     std::atomic<uint64_t> max_inflight_fetch_bytes_;
-    std::atomic<uint64_t> inflight_fetch_bytes_{0};
+    alignas(64) std::atomic<uint64_t> inflight_fetch_bytes_{0};
 };
 
 } // namespace httpccache::cache

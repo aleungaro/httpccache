@@ -71,10 +71,16 @@ public:
         return cached_mono_ns_ > 0 ? cached_mono_ns_ : clock_.now_mono_ns();
     }
     [[nodiscard]] int64_t now_wall_epoch_s() const noexcept { return clock_.now_wall_epoch_s(); }
+    [[nodiscard]] int64_t cached_wall_epoch_s() const noexcept {
+        return cached_wall_epoch_s_ > 0 ? cached_wall_epoch_s_ : clock_.now_wall_epoch_s();
+    }
     [[nodiscard]] IClock& clock() noexcept { return clock_; }
 
     void run();
-    void stop() noexcept { running_ = false; }
+    void stop() noexcept {
+        stop_requested_ = true;
+        running_ = false;
+    }
 
 private:
     struct FdSlot {
@@ -99,11 +105,16 @@ private:
     std::deque<FdSlot> slots_;
     std::vector<uint32_t> free_slots_;
     std::vector<DeferredCallback> deferred_;
+    std::vector<DeferredCallback> deferred_drain_;
 
     std::atomic<bool> wakeup_pending_{false};
+    std::atomic<bool> in_epoll_wait_{false};
     std::move_only_function<void()> wakeup_fn_;
     MonotonicNs cached_mono_ns_{0};
+    MonotonicNs last_wall_refresh_mono_ns_{0};
+    int64_t cached_wall_epoch_s_{0};
     bool running_{false};
+    bool stop_requested_{false};
 };
 
 } // namespace httpccache::net

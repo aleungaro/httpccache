@@ -16,7 +16,7 @@ via_pseudonym = "httpccache"
 max_via_hops = 16
 default_scheme = "http"
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
-allowed_hosts = []
+allowed_hosts = ["localhost:8080", "127.0.0.1:8080", "static.local", "static.local:8080"]
 log_level = "info"               # Override via --log-level debug or SIGHUP
 
 [limits]
@@ -60,7 +60,7 @@ shards = 16
 
 [cache.l2]
 enabled = false                  # Set to true to test disk persistence across restarts
-dir = "/tmp/httpccache-l2"
+dir = "./.httpccache-l2"
 max_bytes = "128MiB"
 segment_size = "16MiB"
 min_ttl = "10s"

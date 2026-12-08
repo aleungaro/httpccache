@@ -16,7 +16,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -30,16 +32,26 @@ struct L2ReadResult {
 
 using L2ReadCallback = std::function<void(L2ReadResult)>;
 
+// PERF2-05: Zero-allocation trivial callback target for Worker -> L2 read completion.
+struct L2ReadTarget {
+    void (*fn)(void* ctx, uint64_t conn_id, uint64_t flight_id, L2ReadResult res){nullptr};
+    void* ctx{nullptr};
+    uint64_t conn_id{0};
+    uint64_t flight_id{0};
+};
+
 // Optional NVMe/Disk L2 Tier: fixed-size segmented append-only ring log with CRC32C
-// integrity, compact 64-shard in-memory L2Index, non-blocking DiskIoPool (1 sequential
-// writer + K readers, overload shedding), and race-free segment wrap via std::atomic::wait.
+// integrity, on-disk invalidation tombstones, compact 64-shard in-memory L2Index,
+// non-blocking DiskIoPool (1 batched sequential writer + K sharded readers with thread-local
+// scratch buffers and overload shedding), and race-free segment wrap via std::atomic::wait.
 class L2DiskCache {
 public:
     static constexpr size_t kNumIndexShards = 64;
     static constexpr size_t kMaxSlotsPerKey = 8;
-    static constexpr uint32_t kSegmentMagic = 0x48434332u; // "HCC2"
-    static constexpr uint32_t kRecordMagic = 0x52454331u;  // "REC1"
-    static constexpr uint32_t kFormatVersion = 1u;
+    static constexpr uint32_t kSegmentMagic = 0x48434332u;   // "HCC2"
+    static constexpr uint32_t kRecordMagic = 0x52454331u;    // "REC1"
+    static constexpr uint32_t kTombstoneMagic = 0x544F4D42u; // "TOMB" (SEC2-HIGH-07)
+    static constexpr uint32_t kFormatVersion = 2u;           // v2: wire_content_length + tombstones
     static constexpr uint32_t kDataStartOffset = 4096u;
 
     explicit L2DiskCache(config::CacheL2Config cfg,
@@ -50,10 +62,11 @@ public:
     L2DiskCache(const L2DiskCache&) = delete;
     L2DiskCache& operator=(const L2DiskCache&) = delete;
 
-    // Open/pre-allocate segment files, scan/recover valid entries into L2Index, and launch I/O threads.
+    // Open/pre-allocate segment files (with O_NOFOLLOW/uid/mode verification), recover valid
+    // entries & tombstones into L2Index, and launch I/O threads.
     [[nodiscard]] VoidResult open();
 
-    // Drain pending writes cleanly (or stop immediately on force) and join all I/O threads.
+    // Drain pending writes/tombstones cleanly and join all I/O threads.
     void shutdown();
 
     // Fast ~50ns in-memory check whether primary_key has at least one non-expired L2 slot.
@@ -64,15 +77,25 @@ public:
                            std::shared_ptr<const StoredResponse> resp,
                            std::optional<uint64_t> expected_epoch = std::nullopt);
 
-    // Non-blocking read enqueue (returns false & sheds if read queue is full or key absent).
+    // Non-blocking read enqueue (legacy API used by unit tests).
     bool try_enqueue_read(PrimaryKey key,
                           std::vector<http::OwnedHeader> req_headers_for_vary,
                           L2ReadCallback cb);
 
-    // Tombstone all L2Index slots for primary_key (called on RFC 9111 §4.4 invalidation).
+    // PERF2-05: Fused lookup + read enqueue (1 shard lock, zero req_headers copy for non-Vary
+    // keys, inline candidates array, zero-allocation L2ReadTarget callback).
+    bool try_enqueue_read_fused(const PrimaryKey& key,
+                                const http::ParsedHead& req,
+                                std::string_view req_base,
+                                int64_t now_wall_s,
+                                L2ReadTarget target);
+
+    // Evict all L2Index slots for primary_key and append an on-disk tombstone record so
+    // restarts never resurrect invalidated responses (SEC2-HIGH-07).
+    void invalidate(const PrimaryKey& key);
     void invalidate(uint64_t primary_hash);
 
-    // Wait for all currently queued writes to hit disk (useful for tests & clean shutdown).
+    // Wait for all currently queued writes & tombstones to hit disk.
     void flush_writes_for_test();
 
     [[nodiscard]] uint64_t writes_completed() const noexcept {
@@ -122,6 +145,7 @@ private:
         uint32_t segment_id{0};
         std::atomic<uint64_t> generation{0};
         std::atomic<uint32_t> active_readers{0};
+        std::atomic<bool> writer_waiting{false}; // PERF2-05: avoid notify_one() in steady state
     };
 
     struct L2Slot {
@@ -144,6 +168,7 @@ private:
     };
 
     struct WriteJob {
+        bool is_tombstone{false};
         PrimaryKey key;
         std::shared_ptr<const StoredResponse> resp;
         size_t est_bytes{0};
@@ -153,18 +178,35 @@ private:
     struct ReadJob {
         PrimaryKey key;
         std::vector<http::OwnedHeader> req_headers;
-        std::vector<L2Slot> candidates;
+        std::array<L2Slot, kMaxSlotsPerKey> candidates{};
+        uint8_t candidate_count{0};
+        L2ReadTarget target{};
         L2ReadCallback cb;
     };
 
+    // PERF2-05: Per-reader sharded queue eliminates global read_mu_ contention.
+    struct alignas(64) ReaderQueue {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<ReadJob> queue;
+        bool stopping{false};
+        bool sleeping{false};
+    };
+
     void writer_loop(std::stop_token st);
-    void reader_loop(std::stop_token st);
-    void process_write(const WriteJob& job);
-    L2ReadResult process_read(const ReadJob& job);
+    void reader_loop(std::stop_token st, size_t reader_idx);
+    void process_write_batch(const std::vector<WriteJob>& batch);
+    L2ReadResult process_read(const ReadJob& job,
+                              std::unique_ptr<std::byte[]>& scratch,
+                              size_t& scratch_cap);
     bool advance_writer_segment();
-    void upsert_index(uint64_t primary_hash, const L2Slot& slot);
+    bool upsert_index(uint64_t primary_hash,
+                      const L2Slot& slot,
+                      std::optional<uint64_t> expected_epoch = std::nullopt);
+    void erase_from_index(uint64_t primary_hash, std::optional<uint64_t> max_gen = std::nullopt);
     void prune_index_on_wrap(uint32_t wrapped_seg_id, uint64_t new_gen, int64_t now_wall_s);
     void scan_segment(SegmentState& seg, int64_t now_wall_s);
+    bool enqueue_read_job(ReadJob job);
 
     config::CacheL2Config cfg_;
     IClock& clock_;
@@ -191,13 +233,11 @@ private:
     bool write_stopping_{false};
     bool opened_{false};
 
-    // Bounded read queue
-    std::mutex read_mu_;
-    std::condition_variable read_cv_;
-    std::deque<ReadJob> read_queue_;
-    bool read_stopping_{false};
+    // Sharded bounded read queues (1 per reader thread)
+    std::vector<std::unique_ptr<ReaderQueue>> reader_queues_;
+    std::atomic<uint32_t> read_rr_{0};
     static constexpr size_t kMaxWriteJobs = 512;
-    static constexpr size_t kMaxReadJobs = 1024;
+    static constexpr size_t kMaxReadJobsTotal = 1024;
 
     std::jthread writer_thread_;
     std::vector<std::jthread> reader_threads_;

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -15,7 +16,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace httpccache::cache {
@@ -151,6 +151,10 @@ public:
 
     [[nodiscard]] size_t total_bytes_used() const noexcept;
     [[nodiscard]] size_t total_entries() const noexcept;
+    // PERF2-15: Fast check whether any HEAD entry has ever been stored (avoids wasted HEAD invalidation).
+    [[nodiscard]] bool has_seen_head_entries() const noexcept {
+        return seen_head_entries_.load(std::memory_order_relaxed);
+    }
 
 private:
     enum class QueueTag : uint8_t { None = 0, Small, Main };
@@ -191,18 +195,50 @@ private:
         [[nodiscard]] bool empty() const noexcept { return head == nullptr; }
     };
 
+    // Stack-buffered deferred deletion list (0 heap allocs for <=16 drops inside shard.mu_).
+    struct SmallDropBuf {
+        std::array<CacheEntry*, 16> inline_buf{};
+        size_t inline_count{0};
+        std::vector<CacheEntry*> overflow;
+
+        void push(CacheEntry* e) {
+            if (inline_count < inline_buf.size()) {
+                inline_buf[inline_count++] = e;
+            } else {
+                overflow.push_back(e);
+            }
+        }
+        ~SmallDropBuf() {
+            for (size_t i = 0; i < inline_count; ++i) {
+                delete inline_buf[i];
+            }
+            for (CacheEntry* e : overflow) {
+                delete e;
+            }
+        }
+    };
+
+    // PERF2-04: Zero-allocation fixed-capacity open-addressed GhostQueue (0 mallocs under shard.mu_).
     class GhostQueue {
     public:
         explicit GhostQueue(size_t cap);
-        bool erase_if_present(uint64_t fp);
-        void push(uint64_t fp);
+        bool erase_if_present(uint64_t fp) noexcept;
+        void push(uint64_t fp) noexcept;
 
     private:
+        [[nodiscard]] static uint64_t encode(uint64_t fp) noexcept {
+            return fp < 2ULL ? (fp + 2ULL) : fp;
+        }
+        void remove_from_table(uint64_t encoded) noexcept;
+        void insert_into_table(uint64_t encoded) noexcept;
+        void rehash_table() noexcept;
+
         std::vector<uint64_t> ring_;
+        std::vector<uint64_t> table_; // 0 = empty, 1 = tombstone, >=2 = encoded fp
         size_t head_{0};
         size_t size_{0};
         size_t cap_{0};
-        std::unordered_set<uint64_t> index_;
+        size_t tombstones_{0};
     };
 
     struct alignas(64) Shard {
@@ -226,21 +262,22 @@ private:
     static void unlink_from_bucket(Shard& shard, CacheEntry* entry) noexcept;
     void evict_until_within_budget(Shard& shard,
                                    MonotonicNs now_mono_ns,
-                                   std::vector<std::unique_ptr<CacheEntry>>& deferred_drops,
+                                   SmallDropBuf& deferred_drops,
                                    std::vector<L1DemoteCandidate>* demote_out,
                                    L1EvictionCounters* evict_out);
     void evict_from_small(Shard& shard,
-                          std::vector<std::unique_ptr<CacheEntry>>& deferred_drops,
+                          SmallDropBuf& deferred_drops,
                           L1EvictionCounters* evict_out);
     void evict_from_main(Shard& shard,
                          MonotonicNs now_mono_ns,
-                         std::vector<std::unique_ptr<CacheEntry>>& deferred_drops,
+                         SmallDropBuf& deferred_drops,
                          std::vector<L1DemoteCandidate>* demote_out,
                          L1EvictionCounters* evict_out);
 
     L1Options opts_;
     std::atomic<uint32_t> live_max_variants_{8};
     std::atomic<uint64_t> live_max_object_bytes_{2ULL * 1024 * 1024};
+    std::atomic<bool> seen_head_entries_{false};
     InvalEpochTable& inval_epochs_;
     uint64_t shard_mask_{0};
     std::vector<std::unique_ptr<Shard>> shards_;

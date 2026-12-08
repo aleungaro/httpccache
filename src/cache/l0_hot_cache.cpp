@@ -1,13 +1,21 @@
 #include "cache/l0_hot_cache.hpp"
 
 #include <algorithm>
+#include <bit>
 
 namespace httpccache::cache {
+
+namespace {
+constexpr size_t kMinL0TableCap = 64;
+} // namespace
 
 L0HotCache::L0HotCache(L0Options opts, const InvalEpochTable& inval_epochs)
     : opts_(opts), inval_epochs_(inval_epochs) {
     opts_.max_variants_per_key =
         std::clamp<uint32_t>(opts_.max_variants_per_key, 1, kHardMaxL0Variants);
+    if (opts_.enabled) {
+        table_.resize(kMinL0TableCap);
+    }
 }
 
 L0HotCache::~L0HotCache() {
@@ -20,9 +28,100 @@ void L0HotCache::clear() noexcept {
         unlink_from_ring(cur);
         delete cur;
     }
-    index_.clear();
+    for (auto& s : table_) {
+        s.first = nullptr;
+        s.extra.reset();
+        s.tag = 0;
+        s.hash = 0;
+    }
+    occupied_slots_ = 0;
+    tombstone_slots_ = 0;
     used_bytes_ = 0;
     entry_count_ = 0;
+}
+
+void L0HotCache::rehash(size_t new_cap) {
+    new_cap = std::max(kMinL0TableCap, std::bit_ceil(new_cap));
+    std::vector<FlatSlot> next(new_cap);
+    const size_t mask = new_cap - 1;
+    size_t new_occ = 0;
+
+    for (auto& old : table_) {
+        if (!old.is_occupied() || !old.first) continue;
+        size_t idx = static_cast<size_t>(old.hash) & mask;
+        while (next[idx].is_occupied()) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = std::move(old);
+        ++new_occ;
+    }
+    table_ = std::move(next);
+    occupied_slots_ = new_occ;
+    tombstone_slots_ = 0;
+}
+
+void L0HotCache::maybe_grow() {
+    if (table_.empty()) {
+        table_.resize(kMinL0TableCap);
+        return;
+    }
+    // Keep load factor (occupied + tombstones) <= 0.70 for O(1) linear probing.
+    if ((occupied_slots_ + tombstone_slots_ + 1) * 10 >= table_.size() * 7) {
+        const size_t target = (occupied_slots_ * 10 >= table_.size() * 5) ? (table_.size() * 2)
+                                                                          : table_.size();
+        rehash(target);
+    }
+}
+
+L0HotCache::FlatSlot* L0HotCache::find_slot(std::string_view key, uint64_t hash) noexcept {
+    if (table_.empty()) return nullptr;
+    const size_t mask = table_.size() - 1;
+    const uint8_t tag = make_tag(hash);
+    size_t idx = static_cast<size_t>(hash) & mask;
+    for (size_t probe = 0; probe < table_.size(); ++probe) {
+        auto& s = table_[idx];
+        if (s.is_empty()) {
+            return nullptr;
+        }
+        if (s.tag == tag && s.hash == hash && s.first && s.first->primary_key == key) {
+            return &s;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
+L0HotCache::FlatSlot* L0HotCache::find_or_insert_slot(std::string_view key, uint64_t hash) {
+    maybe_grow();
+    const size_t mask = table_.size() - 1;
+    const uint8_t tag = make_tag(hash);
+    size_t idx = static_cast<size_t>(hash) & mask;
+    FlatSlot* first_tomb = nullptr;
+
+    for (size_t probe = 0; probe < table_.size(); ++probe) {
+        auto& s = table_[idx];
+        if (s.is_empty()) {
+            FlatSlot* dst = first_tomb ? first_tomb : &s;
+            if (dst->is_tombstone()) {
+                --tombstone_slots_;
+            }
+            dst->hash = hash;
+            dst->tag = tag;
+            dst->first = nullptr;
+            dst->extra.reset();
+            ++occupied_slots_;
+            return dst;
+        }
+        if (s.is_tombstone()) {
+            if (!first_tomb) first_tomb = &s;
+        } else if (s.tag == tag && s.hash == hash && s.first && s.first->primary_key == key) {
+            return &s;
+        }
+        idx = (idx + 1) & mask;
+    }
+    // Unreachable due to maybe_grow(), fallback safely.
+    rehash(table_.size() * 2);
+    return find_or_insert_slot(key, hash);
 }
 
 void L0HotCache::link_before_hand(L0Entry* e) noexcept {
@@ -55,21 +154,44 @@ void L0HotCache::unlink_from_ring(L0Entry* e) noexcept {
     --entry_count_;
 }
 
-void L0HotCache::evict_entry(L0Entry* e) noexcept {
-    const auto it = index_.find(PrehashedKeyView{e->primary_key, e->primary_hash});
-    if (it != index_.end()) {
-        auto& bucket = it->second;
-        for (uint8_t i = 0; i < bucket.count; ++i) {
-            if (bucket.variants[i] == e) {
-                bucket.variants[i] = bucket.variants[bucket.count - 1];
-                bucket.variants[bucket.count - 1] = nullptr;
-                --bucket.count;
-                break;
+void L0HotCache::remove_from_slot(FlatSlot& slot, L0Entry* e) noexcept {
+    if (slot.first == e) {
+        if (slot.extra && slot.extra->count > 0) {
+            slot.first = slot.extra->variants[slot.extra->count - 1];
+            slot.extra->variants[slot.extra->count - 1] = nullptr;
+            --slot.extra->count;
+            if (slot.extra->count == 0) {
+                slot.extra.reset();
+            }
+        } else {
+            slot.first = nullptr;
+            slot.extra.reset();
+            slot.tag = 1; // Tombstone
+            slot.hash = 0;
+            --occupied_slots_;
+            ++tombstone_slots_;
+        }
+        return;
+    }
+    if (slot.extra) {
+        auto& ov = *slot.extra;
+        for (uint8_t i = 0; i < ov.count; ++i) {
+            if (ov.variants[i] == e) {
+                ov.variants[i] = ov.variants[ov.count - 1];
+                ov.variants[ov.count - 1] = nullptr;
+                --ov.count;
+                if (ov.count == 0) {
+                    slot.extra.reset();
+                }
+                return;
             }
         }
-        if (bucket.count == 0) {
-            index_.erase(it);
-        }
+    }
+}
+
+void L0HotCache::evict_entry(L0Entry* e) noexcept {
+    if (FlatSlot* s = find_slot(e->primary_key, e->primary_hash)) {
+        remove_from_slot(*s, e);
     }
     unlink_from_ring(e);
     used_bytes_ -= e->charge_bytes;
@@ -91,12 +213,12 @@ LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
                                     const http::ParsedHead& req,
                                     std::string_view req_base,
                                     MonotonicNs now_mono_ns) noexcept {
-    if (!opts_.enabled) {
+    if (!opts_.enabled || table_.empty()) {
         return {};
     }
 
-    const auto it = index_.find(PrehashedKeyView{key.raw, key.hash});
-    if (it == index_.end()) {
+    FlatSlot* slot = find_slot(key.raw, key.hash);
+    if (!slot) {
         return {};
     }
 
@@ -104,24 +226,46 @@ LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
     // Single read-only MESI S-state atomic load (0 interconnect writes).
     const uint64_t cur_epoch = inval_epochs_[e_idx].epoch.load(std::memory_order_acquire);
 
-    // Note: evict_entry() may erase the bucket from index_ when count reaches 0, so
-    // snapshot raw pointers carefully or iterate using index lookup safely.
-    auto& bucket = it->second;
-    for (uint8_t i = 0; i < bucket.count;) {
-        L0Entry* e = bucket.variants[i];
+    // Fast path: check inline primary variant (99.9% of requests have no Vary overflow!).
+    while (slot->is_occupied() && slot->first) {
+        L0Entry* e = slot->first;
         if (e->observed_epoch != cur_epoch || !e->resp->is_fresh(now_mono_ns)) {
-            const bool last_in_bucket = (bucket.count == 1);
-            evict_entry(e);
-            if (last_in_bucket) {
-                return {}; // Bucket was erased cleanly
-            }
-            continue; // Swap-with-last shifted next variant into slot i
+            remove_from_slot(*slot, e);
+            unlink_from_ring(e);
+            used_bytes_ -= e->charge_bytes;
+            delete e;
+            continue;
         }
         if (e->resp->vary.matches(req, req_base)) {
             e->referenced = 1;
             return e->resp; // Non-atomic refcount increment!
         }
-        ++i;
+        break;
+    }
+
+    // Slow path: check additional Vary variants if present.
+    if (slot->is_occupied() && slot->extra) {
+        auto& ov = *slot->extra;
+        for (uint8_t i = 0; i < ov.count;) {
+            L0Entry* e = ov.variants[i];
+            if (e->observed_epoch != cur_epoch || !e->resp->is_fresh(now_mono_ns)) {
+                ov.variants[i] = ov.variants[ov.count - 1];
+                ov.variants[ov.count - 1] = nullptr;
+                --ov.count;
+                unlink_from_ring(e);
+                used_bytes_ -= e->charge_bytes;
+                delete e;
+                continue;
+            }
+            if (e->resp->vary.matches(req, req_base)) {
+                e->referenced = 1;
+                return e->resp;
+            }
+            ++i;
+        }
+        if (ov.count == 0) {
+            slot->extra.reset();
+        }
     }
 
     return {};
@@ -130,8 +274,6 @@ LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
 void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const StoredResponse& src) {
     if (!opts_.enabled) return;
     if (src.requires_revalidation) return;
-    // PERF-01: compare body_len against max_object_bytes (with 8 KiB static header headroom)
-    // so 64 KiB payloads promote cleanly into L0!
     if (src.body_len > opts_.max_object_bytes || src.static_hdr_len > 8192) return;
 
     const uint16_t e_idx = static_cast<uint16_t>(key.hash & (kNumEpochSlots - 1));
@@ -150,34 +292,73 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
         return;
     }
 
-    auto it = index_.find(PrehashedKeyView{key.raw, key.hash});
-    if (it == index_.end()) {
-        it = index_.emplace(PrehashedKey{.raw = key.raw, .hash = key.hash}, L0Bucket{}).first;
-    }
-    auto& bucket = it->second;
-    // Replace existing identical variant if present.
-    for (uint8_t i = 0; i < bucket.count; ++i) {
-        if (bucket.variants[i]->resp->vary == src.vary) {
-            L0Entry* old = bucket.variants[i];
-            bucket.variants[i] = bucket.variants[bucket.count - 1];
-            bucket.variants[bucket.count - 1] = nullptr;
-            --bucket.count;
-            unlink_from_ring(old);
-            used_bytes_ -= old->charge_bytes;
-            delete old;
-            break;
+    FlatSlot* slot = find_or_insert_slot(key.raw, key.hash);
+
+    // SEC2-MED-02: Evict any existing variant that either matches src.vary OR has a different
+    // Vary header schema (preventing an older un-varied entry from shadowing new variants!).
+    auto should_evict_existing = [&](const L0Entry* existing) {
+        return existing->resp->vary == src.vary ||
+               existing->resp->vary.header_names != src.vary.header_names;
+    };
+
+    if (slot->extra) {
+        auto& ov = *slot->extra;
+        for (uint8_t i = 0; i < ov.count;) {
+            if (should_evict_existing(ov.variants[i])) {
+                L0Entry* old = ov.variants[i];
+                ov.variants[i] = ov.variants[ov.count - 1];
+                ov.variants[ov.count - 1] = nullptr;
+                --ov.count;
+                unlink_from_ring(old);
+                used_bytes_ -= old->charge_bytes;
+                delete old;
+                continue;
+            }
+            ++i;
         }
+        if (ov.count == 0) {
+            slot->extra.reset();
+        }
+    }
+    if (slot->first && should_evict_existing(slot->first)) {
+        L0Entry* old = slot->first;
+        if (slot->extra && slot->extra->count > 0) {
+            slot->first = slot->extra->variants[slot->extra->count - 1];
+            slot->extra->variants[slot->extra->count - 1] = nullptr;
+            --slot->extra->count;
+            if (slot->extra->count == 0) {
+                slot->extra.reset();
+            }
+        } else {
+            slot->first = nullptr;
+        }
+        unlink_from_ring(old);
+        used_bytes_ -= old->charge_bytes;
+        delete old;
     }
 
     // Enforce per-key L0 variant cap.
-    while (bucket.count >= opts_.max_variants_per_key) {
-        L0Entry* victim = bucket.variants[0];
-        bucket.variants[0] = bucket.variants[bucket.count - 1];
-        bucket.variants[bucket.count - 1] = nullptr;
-        --bucket.count;
-        unlink_from_ring(victim);
-        used_bytes_ -= victim->charge_bytes;
-        delete victim;
+    auto total_variants = [&]() -> uint32_t {
+        return (slot->first ? 1u : 0u) + (slot->extra ? static_cast<uint32_t>(slot->extra->count) : 0u);
+    };
+    while (total_variants() >= opts_.max_variants_per_key) {
+        L0Entry* victim = slot->first;
+        if (slot->extra && slot->extra->count > 0) {
+            slot->first = slot->extra->variants[0];
+            slot->extra->variants[0] = slot->extra->variants[slot->extra->count - 1];
+            slot->extra->variants[slot->extra->count - 1] = nullptr;
+            --slot->extra->count;
+            if (slot->extra->count == 0) {
+                slot->extra.reset();
+            }
+        } else {
+            slot->first = nullptr;
+        }
+        if (victim) {
+            unlink_from_ring(victim);
+            used_bytes_ -= victim->charge_bytes;
+            delete victim;
+        }
     }
 
     auto* entry = new L0Entry();
@@ -189,7 +370,14 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
     entry->charge_bytes = charge;
     entry->resp = std::move(local_resp);
 
-    bucket.variants[bucket.count++] = entry;
+    if (!slot->first) {
+        slot->first = entry;
+    } else {
+        if (!slot->extra) {
+            slot->extra = std::make_unique<L0Overflow>();
+        }
+        slot->extra->variants[slot->extra->count++] = entry;
+    }
     link_before_hand(entry);
     used_bytes_ += charge;
 

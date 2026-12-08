@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 
@@ -36,8 +38,12 @@ struct SipHashKey {
 
     auto load_le64 = [](const std::byte* p) noexcept -> uint64_t {
         uint64_t v = 0;
-        for (size_t i = 0; i < 8; ++i) {
-            v |= static_cast<uint64_t>(std::to_integer<uint8_t>(p[i])) << (i * 8);
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(&v, p, sizeof(v));
+        } else {
+            for (size_t i = 0; i < 8; ++i) {
+                v |= static_cast<uint64_t>(std::to_integer<uint8_t>(p[i])) << (i * 8);
+            }
         }
         return v;
     };
@@ -84,8 +90,27 @@ struct SipHashKey {
     return siphash24(std::as_bytes(std::span<const char>{sv.data(), sv.size()}), key);
 }
 
+namespace detail {
+struct alignas(64) InlineProcessKey {
+    std::atomic<uint64_t> k0{0};
+    std::atomic<uint64_t> k1{0};
+    std::atomic<bool> initialized{false};
+};
+inline InlineProcessKey g_inline_hash_key{};
+void init_process_hash_key_once() noexcept;
+} // namespace detail
+
 // Per-process CSPRNG-seeded SipHash key (initialized via Linux getrandom(2)).
-[[nodiscard]] SipHashKey process_hash_key() noexcept;
+// Fast path: 1 relaxed bool load + 2 relaxed u64 loads inline (0 out-of-line calls, 0 SIOF).
+[[nodiscard]] inline SipHashKey process_hash_key() noexcept {
+    if (!detail::g_inline_hash_key.initialized.load(std::memory_order_acquire)) [[unlikely]] {
+        detail::init_process_hash_key_once();
+    }
+    return SipHashKey{
+        .k0 = detail::g_inline_hash_key.k0.load(std::memory_order_relaxed),
+        .k1 = detail::g_inline_hash_key.k1.load(std::memory_order_relaxed),
+    };
+}
 void set_process_hash_key_for_test(SipHashKey key) noexcept;
 
 [[nodiscard]] inline uint64_t hash64(std::span<const std::byte> data) noexcept {

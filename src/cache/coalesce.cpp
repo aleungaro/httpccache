@@ -2,7 +2,7 @@
 
 #include "http/cache_control.hpp"
 
-#include <format>
+#include <charconv>
 
 namespace httpccache::cache {
 
@@ -15,10 +15,19 @@ std::string make_flight_key(const PrimaryKey& primary_key,
         return primary_key.raw;
     }
 
-    std::string out = primary_key.raw;
+    std::string out;
+    out.reserve(primary_key.raw.size() + 32);
+    out.append(primary_key.raw);
     out.push_back('\x1f');
     if (reval_vary_sig_hash != 0) {
-        out += std::format("r:{:016x}", reval_vary_sig_hash);
+        out.append("r:");
+        char hex[20];
+        const auto [ptr, ec] = std::to_chars(hex, hex + sizeof(hex), reval_vary_sig_hash, 16);
+        if (ec == std::errc{}) {
+            const size_t n = static_cast<size_t>(ptr - hex);
+            if (n < 16) out.append(16 - n, '0');
+            out.append(hex, n);
+        }
         return out;
     }
 
@@ -37,11 +46,20 @@ std::string make_flight_key(const PrimaryKey& primary_key,
 }
 
 CoalesceTable::CoalesceTable(uint32_t max_waiters_per_flight, CoalesceWakeupFn wakeup_fn)
-    : max_waiters_(max_waiters_per_flight), wakeup_fn_(std::move(wakeup_fn)) {}
+    : max_waiters_(max_waiters_per_flight) {
+    if (wakeup_fn) {
+        set_wakeup_fn(std::move(wakeup_fn));
+    }
+}
 
 void CoalesceTable::set_wakeup_fn(CoalesceWakeupFn fn) {
     std::scoped_lock lk(cb_mu_);
-    wakeup_fn_ = std::move(fn);
+    if (!fn) {
+        wakeup_ptr_.store(nullptr, std::memory_order_release);
+        return;
+    }
+    wakeup_storage_.push_back(std::make_unique<CoalesceWakeupFn>(std::move(fn)));
+    wakeup_ptr_.store(wakeup_storage_.back().get(), std::memory_order_release);
 }
 
 void CoalesceTable::set_max_waiters(uint32_t max_waiters) noexcept {
@@ -50,24 +68,38 @@ void CoalesceTable::set_max_waiters(uint32_t max_waiters) noexcept {
 
 JoinResult CoalesceTable::join_or_lead(std::string_view flight_key,
                                        uint16_t reactor_id,
-                                       uint64_t conn_id) {
-    auto& shard = shard_for(flight_key);
+                                       uint64_t conn_id,
+                                       uint64_t precomputed_hash) {
+    const uint64_t h = resolve_hash(flight_key, precomputed_hash);
+    auto& shard = shards_[h & (kNumShards - 1)];
     std::scoped_lock lk(shard.mu);
 
-    const auto it = shard.flights.find(flight_key);
+    const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
     if (it == shard.flights.end()) {
-        auto f = std::make_unique<Flight>();
-        f->flight_id = shard.next_flight_id++;
-        f->leader_reactor_id = reactor_id;
-        f->leader_conn_id = conn_id;
-        const uint64_t fid = f->flight_id;
-        shard.flights.emplace(std::string(flight_key), std::move(f));
-        return JoinResult{.role = JoinResult::Role::Leader, .flight_id = fid, .waiter_id = 0};
+        Flight f;
+        f.flight_id = shard.next_flight_id++;
+        f.leader_gen = 1;
+        f.leader_reactor_id = reactor_id;
+        f.leader_conn_id = conn_id;
+        const uint64_t fid = f.flight_id;
+        shard.flights.emplace(
+            PrehashedFlightKey{.raw = std::string(flight_key), .hash = h}, std::move(f));
+        return JoinResult{
+            .role = JoinResult::Role::Leader,
+            .flight_id = fid,
+            .leader_gen = 1,
+            .waiter_id = 0,
+        };
     }
 
-    auto& f = *it->second;
+    auto& f = it->second;
     if (f.waiters.size() >= max_waiters_.load(std::memory_order_relaxed)) {
-        return JoinResult{.role = JoinResult::Role::BypassFull, .flight_id = f.flight_id, .waiter_id = 0};
+        return JoinResult{
+            .role = JoinResult::Role::BypassFull,
+            .flight_id = f.flight_id,
+            .leader_gen = 0,
+            .waiter_id = 0,
+        };
     }
 
     const uint64_t wid = shard.next_waiter_id++;
@@ -76,22 +108,31 @@ JoinResult CoalesceTable::join_or_lead(std::string_view flight_key,
         .conn_id = conn_id,
         .waiter_id = wid,
     });
-    return JoinResult{.role = JoinResult::Role::Waiter, .flight_id = f.flight_id, .waiter_id = wid};
+    return JoinResult{
+        .role = JoinResult::Role::Waiter,
+        .flight_id = f.flight_id,
+        .leader_gen = 0,
+        .waiter_id = wid,
+    };
 }
 
 size_t CoalesceTable::finish_with_outcome(std::string_view flight_key,
                                           uint64_t flight_id,
                                           CoalesceOutcome outcome,
-                                          std::shared_ptr<const StoredResponse> resp) {
+                                          std::shared_ptr<const StoredResponse> resp,
+                                          uint64_t expected_leader_gen,
+                                          uint64_t precomputed_hash) {
+    const uint64_t h = resolve_hash(flight_key, precomputed_hash);
     std::vector<WaiterRef> waiters_to_wake;
     {
-        auto& shard = shard_for(flight_key);
+        auto& shard = shards_[h & (kNumShards - 1)];
         std::scoped_lock lk(shard.mu);
-        const auto it = shard.flights.find(flight_key);
-        if (it == shard.flights.end() || it->second->flight_id != flight_id) {
+        const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
+        if (it == shard.flights.end() || it->second.flight_id != flight_id ||
+            !gen_matches(it->second.leader_gen, expected_leader_gen)) {
             return 0;
         }
-        waiters_to_wake.swap(it->second->waiters);
+        waiters_to_wake.swap(it->second.waiters);
         shard.flights.erase(it);
     }
 
@@ -99,20 +140,17 @@ size_t CoalesceTable::finish_with_outcome(std::string_view flight_key,
         return 0;
     }
 
-    CoalesceWakeupFn cb;
-    {
-        std::scoped_lock lk(cb_mu_);
-        cb = wakeup_fn_;
-    }
-    if (cb) {
+    if (const auto* cb = load_wakeup()) {
         for (const auto& w : waiters_to_wake) {
-            cb(w.reactor_id, CoalesceNotification{
-                                 .conn_id = w.conn_id,
-                                 .flight_id = flight_id,
-                                 .outcome = outcome,
-                                 .flight_key = {},
-                                 .response = resp,
-                             });
+            (*cb)(w.reactor_id, CoalesceNotification{
+                                    .conn_id = w.conn_id,
+                                    .flight_id = flight_id,
+                                    .leader_gen = 0,
+                                    .outcome = outcome,
+                                    .flight_key = {},
+                                    .flight_hash = h,
+                                    .response = resp,
+                                });
         }
     }
     return waiters_to_wake.size();
@@ -120,88 +158,114 @@ size_t CoalesceTable::finish_with_outcome(std::string_view flight_key,
 
 size_t CoalesceTable::finish_cached(std::string_view flight_key,
                                     uint64_t flight_id,
-                                    std::shared_ptr<const StoredResponse> resp) {
-    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::CachedHit, std::move(resp));
+                                    std::shared_ptr<const StoredResponse> resp,
+                                    uint64_t expected_leader_gen,
+                                    uint64_t precomputed_hash) {
+    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::CachedHit, std::move(resp),
+                               expected_leader_gen, precomputed_hash);
 }
 
-size_t CoalesceTable::finish_pass(std::string_view flight_key, uint64_t flight_id) {
-    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::BypassToUpstream, nullptr);
+size_t CoalesceTable::finish_pass(std::string_view flight_key,
+                                  uint64_t flight_id,
+                                  uint64_t expected_leader_gen,
+                                  uint64_t precomputed_hash) {
+    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::BypassToUpstream, nullptr,
+                               expected_leader_gen, precomputed_hash);
 }
 
-size_t CoalesceTable::finish_error(std::string_view flight_key, uint64_t flight_id) {
-    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::UpstreamError, nullptr);
+size_t CoalesceTable::finish_error(std::string_view flight_key,
+                                   uint64_t flight_id,
+                                   uint64_t expected_leader_gen,
+                                   uint64_t precomputed_hash) {
+    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::UpstreamError, nullptr,
+                               expected_leader_gen, precomputed_hash);
 }
 
-bool CoalesceTable::detach_leader(std::string_view flight_key, uint64_t flight_id) {
-    auto& shard = shard_for(flight_key);
+bool CoalesceTable::detach_leader(std::string_view flight_key,
+                                  uint64_t flight_id,
+                                  uint64_t expected_leader_gen,
+                                  uint64_t precomputed_hash) {
+    const uint64_t h = resolve_hash(flight_key, precomputed_hash);
+    auto& shard = shards_[h & (kNumShards - 1)];
     std::scoped_lock lk(shard.mu);
-    const auto it = shard.flights.find(flight_key);
-    if (it == shard.flights.end() || it->second->flight_id != flight_id) {
+    const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
+    if (it == shard.flights.end() || it->second.flight_id != flight_id ||
+        !gen_matches(it->second.leader_gen, expected_leader_gen)) {
         return false;
     }
-    if (it->second->waiters.empty()) {
+    if (it->second.waiters.empty()) {
         shard.flights.erase(it);
         return false;
     }
-    it->second->leader_conn_id = 0; // Detached orphan
+    it->second.leader_conn_id = 0; // Detached orphan
     return true;
 }
 
-void CoalesceTable::leader_abort(std::string_view flight_key, uint64_t flight_id) {
+void CoalesceTable::leader_abort(std::string_view flight_key,
+                                 uint64_t flight_id,
+                                 uint64_t expected_leader_gen,
+                                 uint64_t precomputed_hash) {
+    const uint64_t h = resolve_hash(flight_key, precomputed_hash);
     std::optional<WaiterRef> promoted;
+    uint64_t promoted_gen = 0;
     {
-        auto& shard = shard_for(flight_key);
+        auto& shard = shards_[h & (kNumShards - 1)];
         std::scoped_lock lk(shard.mu);
-        const auto it = shard.flights.find(flight_key);
-        if (it == shard.flights.end() || it->second->flight_id != flight_id) {
+        const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
+        if (it == shard.flights.end() || it->second.flight_id != flight_id ||
+            !gen_matches(it->second.leader_gen, expected_leader_gen)) {
             return;
         }
-        auto& f = *it->second;
+        auto& f = it->second;
         if (f.waiters.empty()) {
             shard.flights.erase(it);
             return;
         }
         promoted = f.waiters.front();
         f.waiters.erase(f.waiters.begin());
+        // SEC2-CRIT-03: Bump leader_gen on every promotion so stale aborts cannot kill new leader.
+        ++f.leader_gen;
+        promoted_gen = f.leader_gen;
         f.leader_reactor_id = promoted->reactor_id;
         f.leader_conn_id = promoted->conn_id;
         f.leader_waiter_id = promoted->waiter_id;
     }
 
     if (promoted) {
-        CoalesceWakeupFn cb;
-        {
-            std::scoped_lock lk(cb_mu_);
-            cb = wakeup_fn_;
-        }
-        if (cb) {
-            cb(promoted->reactor_id, CoalesceNotification{
-                                         .conn_id = promoted->conn_id,
-                                         .flight_id = flight_id,
-                                         .outcome = CoalesceOutcome::PromotedToLeader,
-                                         .flight_key = std::string(flight_key),
-                                         .response = nullptr,
-                                     });
+        if (const auto* cb = load_wakeup()) {
+            (*cb)(promoted->reactor_id, CoalesceNotification{
+                                            .conn_id = promoted->conn_id,
+                                            .flight_id = flight_id,
+                                            .leader_gen = promoted_gen,
+                                            .outcome = CoalesceOutcome::PromotedToLeader,
+                                            .flight_key = std::string(flight_key),
+                                            .flight_hash = h,
+                                            .response = nullptr,
+                                        });
         }
     }
 }
 
 void CoalesceTable::cancel_waiter(std::string_view flight_key,
                                   uint64_t flight_id,
-                                  uint64_t waiter_id) {
+                                  uint64_t waiter_id,
+                                  uint64_t precomputed_hash) {
+    const uint64_t h = resolve_hash(flight_key, precomputed_hash);
     bool was_promoted_leader = false;
+    uint64_t promoted_gen = 0;
     {
-        auto& shard = shard_for(flight_key);
+        auto& shard = shards_[h & (kNumShards - 1)];
         std::scoped_lock lk(shard.mu);
-        const auto it = shard.flights.find(flight_key);
-        if (it == shard.flights.end() || it->second->flight_id != flight_id) {
+        const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
+        if (it == shard.flights.end() || it->second.flight_id != flight_id) {
             return;
         }
-        auto& f = *it->second;
-        // SEC-04: if this waiter was already promoted to leader concurrently before
-        // cancelling/disconnecting, trigger leader_abort so the flight never blackholes!
+        auto& f = it->second;
+        // SEC-04 + SEC2-CRIT-03: if this waiter was already promoted to leader concurrently before
+        // cancelling/disconnecting, trigger leader_abort with its exact leader_gen!
         if (waiter_id != 0 && f.leader_waiter_id == waiter_id) {
             was_promoted_leader = true;
+            promoted_gen = f.leader_gen;
         } else {
             auto& waiters = f.waiters;
             for (size_t i = 0; i < waiters.size(); ++i) {
@@ -214,7 +278,7 @@ void CoalesceTable::cancel_waiter(std::string_view flight_key,
         }
     }
     if (was_promoted_leader) {
-        leader_abort(flight_key, flight_id);
+        leader_abort(flight_key, flight_id, promoted_gen, h);
     }
 }
 

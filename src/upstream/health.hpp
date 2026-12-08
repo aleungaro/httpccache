@@ -25,6 +25,7 @@ struct alignas(64) SharedBackendHealth {
 };
 
 struct BackendInfo {
+    uint32_t backend_id{0}; // Dense index across RuntimeSnapshot (PERF2-07)
     config::EndpointAddr endpoint;
     net::ResolvedAddr resolved;
     std::string endpoint_key; // Canonical "host:port"
@@ -109,6 +110,17 @@ public:
                               MonotonicNs now_ns,
                               std::optional<size_t> exclude_idx = std::nullopt);
 
+    // Fast dense-ID overloads (0 SipHash lookups on hot path, PERF2-07).
+    void sync_backends(const std::vector<ClusterInfo>& clusters,
+                       const std::vector<std::string>& reset_endpoints = {});
+    void on_request_start(uint32_t backend_id, const std::string& endpoint_key);
+    void on_request_done(uint32_t backend_id,
+                         const std::string& endpoint_key,
+                         bool transport_or_5xx_failure,
+                         double rtt_us,
+                         const config::UpstreamConfig& cfg,
+                         MonotonicNs now_ns);
+
     void on_request_start(const std::string& endpoint_key);
     void on_request_done(const std::string& endpoint_key,
                          bool transport_or_5xx_failure,
@@ -127,11 +139,16 @@ private:
         bool half_open_in_flight{false};
     };
 
+    [[nodiscard]] PassiveState& state_for(const BackendInfo& b);
+    [[nodiscard]] PassiveState& state_for(uint32_t backend_id, const std::string& endpoint_key);
+
     [[nodiscard]] bool is_healthy(const BackendInfo& b,
                                   PassiveState& ps,
                                   MonotonicNs now_ns,
                                   bool& claim_half_open) const noexcept;
 
+    std::vector<PassiveState> dense_states_;
+    std::vector<std::string> dense_keys_;
     std::unordered_map<std::string, PassiveState, TransparentStringHash, TransparentStringEqual>
         states_;
     uint64_t rr_counter_{0};

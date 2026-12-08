@@ -60,6 +60,8 @@ Result<UniqueFd> create_listen_socket(const config::EndpointAddr& ep,
         const int zero = 0;
         (void)::setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
     }
+    // Inherit TCP_NODELAY onto accepted sockets on Linux (saves 1 setsockopt per accept).
+    (void)::setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
     if (::bind(fd.get(), reinterpret_cast<const struct sockaddr*>(&resolved->addr),
                resolved->len) != 0) {
@@ -95,9 +97,6 @@ Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
         const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len,
                                   SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
-            const int one = 1;
-            (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
             char ip_buf[INET6_ADDRSTRLEN]{};
             if (ss.ss_family == AF_INET) {
                 const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
@@ -106,7 +105,14 @@ Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
                 }
             } else if (ss.ss_family == AF_INET6) {
                 const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-                if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+                // SEC2-HIGH-09: Unwrap IPv4-mapped IPv6 peers (::ffff:a.b.c.d) to canonical IPv4.
+                if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+                    struct in_addr v4{};
+                    std::memcpy(&v4.s_addr, &sin6->sin6_addr.s6_addr[12], 4);
+                    if (::inet_ntop(AF_INET, &v4, ip_buf, sizeof(ip_buf))) {
+                        peer_ip_out = ip_buf;
+                    }
+                } else if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
                     peer_ip_out = ip_buf;
                 }
             }
