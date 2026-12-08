@@ -1,0 +1,54 @@
+services:
+  api-1:
+    image: python:3.12-slim
+    command: ["python3", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9001", "--name", "api-1"]
+    volumes:
+      - ./demo_backend.py:/app/demo_backend.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/healthz')"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+  api-2:
+    image: python:3.12-slim
+    command: ["python3", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9002", "--name", "api-2"]
+    volumes:
+      - ./demo_backend.py:/app/demo_backend.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9002/healthz')"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+  static-app:
+    image: python:3.12-slim
+    command: ["python3", "/app/demo_backend.py", "--host", "0.0.0.0", "--port", "9003", "--name", "static-app"]
+    volumes:
+      - ./demo_backend.py:/app/demo_backend.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9003/healthz')"]
+      interval: 2s
+      timeout: 1s
+      retries: 5
+
+  httpccache:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./httpccache.docker.toml:/etc/httpccache/httpccache.toml:ro
+      - l2-cache:/var/cache/httpccache
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+      static-app:
+        condition: service_healthy
+    command: ["--config", "/etc/httpccache/httpccache.toml", "--log-level", "debug"]
+
+volumes:
+  l2-cache:

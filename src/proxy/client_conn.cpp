@@ -4,6 +4,7 @@
 #include "http/serializer.hpp"
 #include "net/socket.hpp"
 #include "proxy/worker.hpp"
+#include "util/logger.hpp"
 #include "util/string_util.hpp"
 
 #include <algorithm>
@@ -544,6 +545,10 @@ void ClientConn::try_serve_from_l0_or_l1() {
             WorkerStats::inc(worker_.stats().l1_hits);
             if (res.eligible_for_l0) {
                 worker_.l0().promote(key, res.observed_epoch, entry);
+                if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+                    log_debug("cache", "worker={} event=l0_promote host={} uri={}",
+                              worker_.id(), target_.normalized_authority, target_.target_uri);
+                }
             }
             // PERF-08: move shared_ptr instead of copying (saves 2 atomic refcount RMWs).
             serve_cached_hit(std::move(res.response), false, false, {}, std::nullopt, false);
@@ -839,6 +844,39 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
 
     // Evaluate client conditional headers (O(1) bitmask skip when no conditionals present)
     const auto cond = cache::evaluate_client_conditionals(req, req_base, status_code, etag, lm_s);
+    if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+        const bool is_l0 = std::holds_alternative<cache::LocalResponsePtr>(handle);
+        std::string_view tier = "l1_hit";
+        if (fwd_reason == "stale" && fwd_status == 304) {
+            tier = "reval_304";
+        } else if (collapsed_waiter) {
+            tier = "coalesced";
+        } else if (!fwd_reason.empty()) {
+            tier = stored_flag ? "miss_stored" : "miss";
+        } else if (is_l2_hit) {
+            tier = "l2_hit";
+        } else if (is_l0) {
+            tier = "l0_hit";
+        }
+        const uint16_t eff_status =
+            (cond == cache::ClientConditionalAction::Return412)
+                ? 412u
+                : (cond == cache::ClientConditionalAction::Return304 ? 304u : status_code);
+        const auto& clusters = active_snap().clusters;
+        const std::string_view up_name =
+            (cluster_idx_ < clusters.size()) ? std::string_view(clusters[cluster_idx_].cfg.name)
+                                             : std::string_view("-");
+        const std::string_view ep =
+            backend_endpoint_key_.empty() ? std::string_view("-") : std::string_view(backend_endpoint_key_);
+        const int64_t dur_us =
+            std::max<int64_t>(0, (now_ns - req_start_mono_ns_) / 1000LL);
+        log_debug("access",
+                  "worker={} peer={} method={} host={} uri={} status={} cache={} upstream={} "
+                  "backend={} age_s={} ttl_s={} dur_us={}",
+                  worker_.id(), peer_ip_, http::to_string(req.method),
+                  target_.normalized_authority, target_.target_uri, eff_status, tier,
+                  up_name, ep, age_s, ttl_s, dur_us);
+    }
     if (cond != cache::ClientConditionalAction::ServeFull) {
         cs_scratch_.clear();
         if (cfg.cache.cache_status_header) {
@@ -954,6 +992,22 @@ void ClientConn::send_local_error(uint16_t status,
     if (orphaned_) {
         destroy_self();
         return;
+    }
+    if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+        const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+        const int64_t dur_us = req_start_mono_ns_ > 0
+                                   ? std::max<int64_t>(0, (now_ns - req_start_mono_ns_) / 1000LL)
+                                   : 0;
+        const std::string_view host_sv =
+            target_.normalized_authority.empty() ? std::string_view("-")
+                                                 : std::string_view(target_.normalized_authority);
+        const std::string_view uri_sv =
+            target_.target_uri.empty() ? std::string_view("-")
+                                       : std::string_view(target_.target_uri);
+        log_debug("access",
+                  "worker={} peer={} method={} host={} uri={} status={} cache=local_error dur_us={}",
+                  worker_.id(), peer_ip_, http::to_string(req_parser_.head().method),
+                  host_sv, uri_sv, status, dur_us);
     }
     keep_alive_client_ = keep_alive;
     const std::string raw = http::format_local_response(status, body, keep_alive, cache_status);
@@ -1136,6 +1190,12 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     } else {
         state_ = State::ConnectingUpstream;
         arm_timer(TimerKind::UpstreamConnect, cluster.cfg.connect_timeout);
+    }
+    if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+        log_debug("upstream",
+                  "worker={} event=fetch upstream={} backend={} reused={} retry={} uri={}",
+                  worker_.id(), cluster.cfg.name, backend_endpoint_key_,
+                  upstream_reused_ ? 1 : 0, is_retry ? 1 : 0, upstream_target_uri_);
     }
     update_client_interest();
 }
@@ -1411,6 +1471,11 @@ void ClientConn::handle_upstream_headers() {
         const auto keys = cache::collect_invalidation_keys(
             req.method, resp.status_code, target_, resp, resp_base);
         worker_.cache_mgr().invalidate_keys(keys, &worker_.stats());
+        if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+            log_debug("cache", "worker={} event=invalidate method={} status={} host={} uri={} keys={}",
+                      worker_.id(), http::to_string(req.method), resp.status_code,
+                      target_.normalized_authority, target_.target_uri, keys.size());
+        }
     }
 
     // Handle 304 Not Modified on conditional revalidation
@@ -1729,6 +1794,19 @@ void ClientConn::finish_upstream_response() {
         return;
     }
 
+    if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+        const std::string_view cache_label =
+            (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "bypass" : "miss";
+        const int64_t dur_us =
+            std::max<int64_t>(0, (resp_mono - req_start_mono_ns_) / 1000LL);
+        log_debug("access",
+                  "worker={} peer={} method={} host={} uri={} status={} cache={} upstream={} "
+                  "backend={} dur_us={}",
+                  worker_.id(), peer_ip_, http::to_string(req.method),
+                  target_.normalized_authority, target_.target_uri, resp.status_code,
+                  cache_label, snap.clusters[cluster_idx_].cfg.name, backend_endpoint_key_, dur_us);
+    }
+
     if (stream_chunked_to_client_) {
         if (!pending_body_buf_.empty() || !client_write_buf_.append(http::kFinalChunk)) {
             pending_final_chunk_ = true;
@@ -1769,11 +1847,21 @@ void ClientConn::handle_upstream_io_error(bool during_connect) {
         (http::is_idempotent_method(req_parser_.head().method) || !upstream_req_bytes_written_);
 
     if (can_retry_stale || can_failover) {
+        if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+            log_debug("upstream",
+                      "worker={} event=retry backend={} during_connect={} stale_reused={}",
+                      worker_.id(), backend_endpoint_key_, during_connect ? 1 : 0,
+                      upstream_reused_ ? 1 : 0);
+        }
         upstream_retried_ = true;
         start_upstream_fetch(/*is_retry=*/true);
         return;
     }
 
+    if (Logger::instance().should_log(LogLevel::Debug)) [[unlikely]] {
+        log_debug("upstream", "worker={} event=error backend={} during_connect={}",
+                  worker_.id(), backend_endpoint_key_, during_connect ? 1 : 0);
+    }
     WorkerStats::inc(worker_.stats().upstream_errors);
     free_cache_body_buf();
     free_pending_body_buf();

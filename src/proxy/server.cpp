@@ -121,11 +121,21 @@ VoidResult Server::start() {
 
     started_ = true;
     stopped_ = false;
-    log_info("server", "started listen={}:{} workers={} l0={} l1_mib={} l2={}",
+    log_info("server",
+             "started listen={}:{} workers={} routes={} upstreams={} l0={} l1_mib={} l2={} log_level={}",
              initial_cfg->server.listen.host, bound_port_, num_workers,
+             initial_cfg->routes.size(), initial_cfg->upstreams.size(),
              initial_cfg->cache.l0.enabled ? "on" : "off",
              initial_cfg->cache.l1.max_bytes / (1024 * 1024),
-             initial_cfg->cache.l2.enabled ? "on" : "off");
+             initial_cfg->cache.l2.enabled ? "on" : "off",
+             to_string(initial_cfg->server.log_level));
+    if (Logger::instance().should_log(LogLevel::Debug)) {
+        for (const auto& rt : initial_cfg->routes) {
+            log_debug("server", "route host={} prefix={} upstream={} cache={} strip_prefix={}",
+                      rt.host, rt.prefix, rt.upstream, rt.cache_enabled ? "on" : "off",
+                      rt.strip_prefix ? "on" : "off");
+        }
+    }
     return {};
 }
 
@@ -188,8 +198,16 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
         w->post(EvReloadSnapshot{.snapshot = active_snapshot_});
     }
 
-    log_info("reload", "applied live_changes={} restart_ignored={}",
-             plan->diff.live_changes.size(), plan->diff.restart_required.size());
+    log_info("reload", "applied live_changes={} restart_ignored={} log_level={}",
+             plan->diff.live_changes.size(), plan->diff.restart_required.size(),
+             to_string(plan->effective->server.log_level));
+    if (Logger::instance().should_log(LogLevel::Debug)) {
+        for (const auto& rt : plan->effective->routes) {
+            log_debug("server", "route host={} prefix={} upstream={} cache={} strip_prefix={}",
+                      rt.host, rt.prefix, rt.upstream, rt.cache_enabled ? "on" : "off",
+                      rt.strip_prefix ? "on" : "off");
+        }
+    }
     return {};
 }
 

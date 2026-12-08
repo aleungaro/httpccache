@@ -1,0 +1,7 @@
+.git
+build/
+__pycache__/
+*.pyc
+bench/results*.json
+*.swp
+.DS_Store

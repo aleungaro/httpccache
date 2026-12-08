@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -15,6 +16,7 @@ void print_usage() {
                  "Usage: httpccache [options]\n"
                  "  -c, --config <path>         Path to TOML configuration file\n"
                  "      --check-config <path>   Validate configuration file and exit\n"
+                 "      --log-level <level>     Override log level (debug|info|warn|error)\n"
                  "      --version               Print version and exit\n"
                  "  -h, --help                  Show this help\n");
 }
@@ -24,6 +26,7 @@ void print_usage() {
 int main(int argc, char** argv) {
     std::string config_path;
     bool check_only = false;
+    std::optional<httpccache::LogLevel> log_level_override;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -40,6 +43,15 @@ int main(int argc, char** argv) {
         } else if (arg == "--check-config" && i + 1 < argc) {
             config_path = argv[++i];
             check_only = true;
+        } else if (arg == "--log-level" && i + 1 < argc) {
+            const std::string_view lvl_sv(argv[++i]);
+            auto parsed = httpccache::parse_log_level(lvl_sv);
+            if (!parsed) {
+                std::fprintf(stderr, "Invalid --log-level '%s' (expected debug|info|warn|error)\n",
+                             argv[i]);
+                return 2;
+            }
+            log_level_override = *parsed;
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             print_usage();
@@ -57,6 +69,10 @@ int main(int argc, char** argv) {
     if (!cfg_res) {
         std::fprintf(stderr, "Configuration error: %s\n", cfg_res.error().format().c_str());
         return 1;
+    }
+
+    if (log_level_override) {
+        cfg_res->server.log_level = *log_level_override;
     }
 
     if (check_only) {

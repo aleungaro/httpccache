@@ -98,8 +98,11 @@ python3 bench/run_bench.py --build-dir build/release --duration-s 3 --detailed
 
 - Linux kernel `>= 5.10` (`epoll`, `SO_REUSEPORT`, `timerfd`, `eventfd`, `signalfd`, `getrandom`)
 - C++23 compiler (`g++ >= 13` or `clang++ >= 17`)
-- `cmake >= 3.28` and `make`
-- Python 3 (stdlib only, optional — for black-box conformance and benchmark scripts)
+- `cmake >= 3.30` and `make`
+- Python 3 (stdlib only, optional — for demo backend, black-box conformance, and benchmark scripts)
+- Docker & Docker Compose (optional — for the multi-endpoint container stack in [`docker/`](docker/))
+
+> **Full Step-by-Step Guide**: See [`docs/HOWTO.md`](docs/HOWTO.md) for complete local, multi-endpoint, L2 disk-persistence, Docker Compose, debug-logging, and failover walkthroughs.
 
 ### Build
 
@@ -119,8 +122,12 @@ cmake --build --preset release
 # Validate configuration before starting or reloading
 ./build/release/httpccache --check-config config/httpccache.example.toml
 
-# Run proxy
+# Run proxy (add --log-level debug to trace every request, cache hit/miss, promotion, invalidation & failover)
 ./build/release/httpccache --config config/httpccache.example.toml
+./build/release/httpccache --config config/httpccache.local-multi.toml --log-level debug
+
+# Or launch the multi-endpoint Docker Compose stack (httpccache + api-1 + api-2 + static-app)
+docker compose -f docker/docker-compose.yml up --build
 ```
 
 ### Operational Signals
@@ -177,8 +184,16 @@ Exercises real sockets against a programmable mock origin across freshness (`s-m
 ```text
 ├── CMakeLists.txt
 ├── CMakePresets.json
+├── Dockerfile            # Multi-stage Debian Trixie C++23 hardened image
 ├── config/
-│   └── httpccache.example.toml
+│   ├── httpccache.example.toml
+│   └── httpccache.local-multi.toml
+├── docker/
+│   ├── docker-compose.yml
+│   ├── httpccache.docker.toml
+│   └── demo_backend.py   # Zero-dep multi-endpoint demo origin
+├── docs/
+│   └── HOWTO.md          # Step-by-step local, multi-endpoint, Docker & debug guide
 ├── src/
 │   ├── main.cpp
 │   ├── util/       # Layer 0: Error, UniqueFd, Clock, SipHash, Buffer, Logger, WorkerStats
@@ -197,7 +212,7 @@ Exercises real sockets against a programmable mock origin across freshness (`s-m
     ├── test_framework.hpp
     ├── unit/
     ├── integration/
-    └── conformance/      # 39-case black-box RFC 9111 + security + ops runner
+    └── conformance/      # 44-case black-box RFC 9111 + security + ops runner
 ```
 
 ---

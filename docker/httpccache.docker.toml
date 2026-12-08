@@ -1,0 +1,142 @@
+# httpccache multi-endpoint Docker Compose configuration
+# Validate locally: ./build/release/httpccache --check-config docker/httpccache.docker.toml
+
+[server]
+listen = "0.0.0.0:8080"
+workers = 2
+reuseport = true
+backlog = 2048
+shutdown_grace = "10s"
+via_pseudonym = "httpccache"
+max_via_hops = 16
+default_scheme = "http"
+trusted_proxies = []
+allowed_hosts = []
+log_level = "debug"              # Set to "info" for production hot-path throughput
+
+[limits]
+max_request_line_bytes = "8KiB"
+max_header_bytes = "32KiB"
+max_headers_count = 100
+max_request_body_bytes = "10MiB"
+max_connections_per_worker = 2048
+max_requests_per_connection = 1000
+client_header_timeout = "10s"
+client_body_timeout = "30s"
+client_write_timeout = "30s"
+client_idle_timeout = "60s"
+
+[cache]
+enabled = true
+max_object_bytes = "1MiB"        # Must be <= (l1.max_bytes / l1.shards) / 4
+heuristic_freshness_enabled = false
+heuristic_max_ttl = "24h"
+set_cookie_policy = "no_store"
+respect_client_cache_control = true
+cache_5xx = false
+reject_dot_segments = true
+cache_status_header = true
+max_vary_fields = 8
+max_variants_per_key = 8
+singleflight_wait_timeout = "15s"
+orphan_fetch_timeout = "5s"
+max_waiters_per_flight = 1024
+max_inflight_fetch_bytes = "64MiB"
+
+[cache.l0]
+enabled = true
+max_bytes_per_worker = "4MiB"
+max_object_bytes = "64KiB"
+max_variants_per_key = 4
+
+[cache.l1]
+max_bytes = "64MiB"
+shards = 16                      # 64MiB / 16 = 4MiB/shard -> max_object_bytes <= 1MiB
+
+[cache.l2]
+enabled = true                   # Persistent disk ring-log backed by Docker volume
+dir = "/var/cache/httpccache"
+max_bytes = "128MiB"
+segment_size = "16MiB"
+min_ttl = "10s"
+reader_threads = 2
+max_pending_write_bytes = "16MiB"
+max_index_entries = 100_000
+
+# --- Upstream Pools ---
+
+[[upstreams]]
+name = "api_pool"
+servers = ["api-1:9001", "api-2:9002"]
+balancer = "p2c_ewma"
+connect_timeout = "2s"
+header_timeout = "10s"
+body_timeout = "30s"
+pool_max_idle_per_worker = 32
+pool_idle_timeout = "60s"
+health_check_path = "/healthz"
+health_check_interval = "2s"
+health_check_timeout = "1s"
+health_fall = 2
+health_rise = 1
+passive_fail_threshold = 2
+passive_eject_duration = "5s"
+
+[[upstreams]]
+name = "static_pool"
+servers = ["static-app:9003"]
+balancer = "round_robin"
+connect_timeout = "2s"
+header_timeout = "10s"
+body_timeout = "30s"
+pool_max_idle_per_worker = 32
+pool_idle_timeout = "60s"
+health_check_path = "/healthz"
+health_check_interval = "3s"
+health_check_timeout = "1s"
+health_fall = 2
+health_rise = 1
+passive_fail_threshold = 2
+passive_eject_duration = "5s"
+
+# --- Multi-Host & Multi-Prefix Routes ---
+
+# 1. Exact host match: Host: static.local -> static_pool
+[[routes]]
+host = "static.local"
+prefix = "/"
+upstream = "static_pool"
+strip_prefix = false
+cache_enabled = true
+
+# 2. Uncached admin path (always bypasses cache even if origin sends max-age)
+[[routes]]
+host = "*"
+prefix = "/admin"
+upstream = "api_pool"
+strip_prefix = false
+cache_enabled = false
+
+# 3. Static asset prefix routed to dedicated static_pool
+[[routes]]
+host = "*"
+prefix = "/static"
+upstream = "static_pool"
+strip_prefix = false
+cache_enabled = true
+
+# 4. API prefix load-balanced across api-1 and api-2
+[[routes]]
+host = "*"
+prefix = "/api"
+upstream = "api_pool"
+strip_prefix = false
+cache_enabled = true
+
+# 5. Catch-all fallback
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "api_pool"
+strip_prefix = false
+cache_enabled = true
