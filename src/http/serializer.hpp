@@ -89,10 +89,12 @@ void format_dynamic_response_prefix_into(std::string& out, const DynamicPrefixOp
 [[nodiscard]] std::string format_dynamic_response_prefix(const DynamicPrefixOptions& opts);
 
 // Format a complete local HTTP/1.1 response (e.g., 400, 405, 412, 414, 431, 502, 504, 508).
+// SEC4-HIGH-02: When `head_only` is true, emit Content-Length but omit body bytes per RFC 9112 §6.3.
 [[nodiscard]] std::string format_local_response(uint16_t status_code,
                                                 std::string_view body,
                                                 bool keep_alive = false,
-                                                std::string_view cache_status = {});
+                                                std::string_view cache_status = {},
+                                                bool head_only = false);
 
 [[nodiscard]] std::string_view default_reason_phrase(uint16_t status_code) noexcept;
 

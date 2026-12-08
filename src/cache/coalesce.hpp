@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace httpccache::cache {
@@ -117,39 +116,6 @@ public:
     [[nodiscard]] size_t active_flight_count() const noexcept;
 
 private:
-    struct PrehashedFlightKey {
-        std::string raw;
-        uint64_t hash{0};
-    };
-    struct PrehashedFlightKeyView {
-        std::string_view raw;
-        uint64_t hash{0};
-    };
-    struct FlightKeyHash {
-        using is_transparent = void;
-        [[nodiscard]] size_t operator()(const PrehashedFlightKey& k) const noexcept {
-            return static_cast<size_t>(k.hash);
-        }
-        [[nodiscard]] size_t operator()(const PrehashedFlightKeyView& k) const noexcept {
-            return static_cast<size_t>(k.hash);
-        }
-    };
-    struct FlightKeyEqual {
-        using is_transparent = void;
-        [[nodiscard]] bool operator()(const PrehashedFlightKey& a,
-                                      const PrehashedFlightKey& b) const noexcept {
-            return a.hash == b.hash && a.raw == b.raw;
-        }
-        [[nodiscard]] bool operator()(const PrehashedFlightKey& a,
-                                      const PrehashedFlightKeyView& b) const noexcept {
-            return a.hash == b.hash && a.raw == b.raw;
-        }
-        [[nodiscard]] bool operator()(const PrehashedFlightKeyView& a,
-                                      const PrehashedFlightKey& b) const noexcept {
-            return a.hash == b.hash && a.raw == b.raw;
-        }
-    };
-
     struct WaiterRef {
         uint16_t reactor_id{0};
         uint64_t conn_id{0};
@@ -165,11 +131,34 @@ private:
         std::vector<WaiterRef> waiters;
     };
 
+    // PERF4-M2: Flat open-addressed power-of-2 table per shard (0 hash-node malloc/free under mu).
+    struct FlightSlot {
+        uint64_t hash{0};
+        std::string key;
+        Flight flight;
+        uint8_t tag{0}; // 0 = Empty, 1 = Tombstone, 2..255 = H2 tag (Occupied)
+
+        [[nodiscard]] bool is_empty() const noexcept { return tag == 0; }
+        [[nodiscard]] bool is_tombstone() const noexcept { return tag == 1; }
+        [[nodiscard]] bool is_occupied() const noexcept { return tag >= 2; }
+    };
+
     struct alignas(64) Shard {
         mutable std::mutex mu;
         uint64_t next_flight_id{1};
         uint64_t next_waiter_id{1};
-        std::unordered_map<PrehashedFlightKey, Flight, FlightKeyHash, FlightKeyEqual> flights;
+        std::vector<FlightSlot> table;
+        size_t occupied{0};
+        size_t tombstones{0};
+
+        [[nodiscard]] static uint8_t make_tag(uint64_t h) noexcept {
+            const uint8_t t = static_cast<uint8_t>((h >> 56) & 0xFFu);
+            return t < 2u ? static_cast<uint8_t>(t + 2u) : t;
+        }
+        [[nodiscard]] FlightSlot* find(std::string_view key, uint64_t h) noexcept;
+        [[nodiscard]] FlightSlot* find_or_insert(std::string_view key, uint64_t h, bool& inserted);
+        void erase_slot(FlightSlot& slot) noexcept;
+        void rehash(size_t new_cap);
     };
 
     [[nodiscard]] static uint64_t resolve_hash(std::string_view key, uint64_t pre) noexcept {

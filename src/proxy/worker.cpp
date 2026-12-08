@@ -91,6 +91,34 @@ void Worker::post_batch(std::vector<WorkerEvent>& batch) {
     reactor_.notify_wakeup();
 }
 
+void Worker::post_disk_read_batch(std::span<cache::L2ReadCompletion> items) {
+    if (items.empty()) return;
+    {
+        std::scoped_lock lk(inbox_mu_);
+        inbox_.reserve(inbox_.size() + items.size());
+        for (auto& it : items) {
+            inbox_.emplace_back(EvDiskReadDone{
+                .conn_id = it.conn_id,
+                .flight_id = it.flight_id,
+                .result = std::move(it.result),
+            });
+        }
+    }
+    reactor_.notify_wakeup();
+}
+
+void Worker::post_coalesce_batch(std::span<cache::CoalesceNotification> items) {
+    if (items.empty()) return;
+    {
+        std::scoped_lock lk(inbox_mu_);
+        inbox_.reserve(inbox_.size() + items.size());
+        for (auto& n : items) {
+            inbox_.emplace_back(EvCoalesceDone{.notif = std::move(n)});
+        }
+    }
+    reactor_.notify_wakeup();
+}
+
 void Worker::run_thread() {
     if (pin_cpu_ >= 0 && pin_cpu_ < CPU_SETSIZE) {
         cpu_set_t mask;
@@ -129,7 +157,11 @@ void Worker::release_upstream_txn(std::unique_ptr<UpstreamTxn> txn) noexcept {
     if (!txn) return;
     if (txn_freelist_.size() < 64) {
         txn_freelist_.push_back(std::move(txn));
+        return;
     }
+    // SEC4-CRIT-01 defense-in-depth: never destroy UpstreamTxn synchronously beneath a
+    // resp_parser.consume_body() call stack; defer deletion to end of current reactor tick.
+    reactor_.defer([dead = std::move(txn)]() {});
 }
 
 void Worker::drain_inbox() {

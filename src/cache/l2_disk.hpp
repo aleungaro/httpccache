@@ -59,8 +59,14 @@ public:
     static constexpr uint32_t kSegmentMagic = 0x48434332u;   // "HCC2"
     static constexpr uint32_t kRecordMagic = 0x52454331u;    // "REC1"
     static constexpr uint32_t kTombstoneMagic = 0x544F4D42u; // "TOMB" (SEC2-HIGH-07)
-    static constexpr uint32_t kFormatVersion = 2u;           // v2: wire_content_length + tombstones
+    static constexpr uint32_t kFormatVersion = 3u;           // v3: drop redundant headers vector
     static constexpr uint32_t kDataStartOffset = 4096u;
+
+    enum class WriteStatus : uint8_t {
+        Enqueued = 0,
+        SkippedResident,
+        Dropped,
+    };
 
     explicit L2DiskCache(config::CacheL2Config cfg,
                          IClock& clock,
@@ -84,6 +90,10 @@ public:
     bool try_enqueue_write(PrimaryKey key,
                            std::shared_ptr<const StoredResponse> resp,
                            std::optional<uint64_t> expected_epoch = std::nullopt);
+    // PERF4-H1: Status-returning overload distinguishing dedup skips from backpressure drops.
+    WriteStatus try_enqueue_write_status(PrimaryKey key,
+                                         std::shared_ptr<const StoredResponse> resp,
+                                         std::optional<uint64_t> expected_epoch = std::nullopt);
 
     // Non-blocking read enqueue (legacy API used by unit tests).
     bool try_enqueue_read(PrimaryKey key,
@@ -108,6 +118,9 @@ public:
 
     [[nodiscard]] uint64_t writes_completed() const noexcept {
         return writes_completed_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t writes_deduped() const noexcept {
+        return writes_deduped_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] uint64_t write_drops() const noexcept {
         return write_drops_.load(std::memory_order_relaxed);
@@ -220,6 +233,11 @@ private:
                               MonotonicNs now_mono_ns,
                               std::unique_ptr<std::byte[]>& scratch,
                               size_t& scratch_cap);
+    bool is_safely_resident_in_index(uint64_t primary_hash,
+                                     uint64_t vary_sig_hash,
+                                     uint32_t seg_id,
+                                     uint64_t gen,
+                                     int64_t now_wall_s) const noexcept;
     bool advance_writer_segment();
     bool upsert_index(uint64_t primary_hash,
                       const L2Slot& slot,
@@ -238,6 +256,7 @@ private:
     // Writer state (owned exclusively by writer_thread_ after open())
     uint32_t active_seg_idx_{0};
     uint64_t active_generation_{1};
+    std::atomic<uint64_t> published_active_gen_{1}; // PERF4-H1: read by workers for wrap-distance check
     uint32_t write_offset_{kDataStartOffset};
     std::vector<std::byte> writer_scratch_;
 
@@ -265,6 +284,7 @@ private:
     std::vector<std::jthread> reader_threads_;
 
     std::atomic<uint64_t> writes_completed_{0};
+    std::atomic<uint64_t> writes_deduped_{0};
     std::atomic<uint64_t> write_drops_{0};
     std::atomic<uint64_t> read_sheds_{0};
 };

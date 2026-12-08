@@ -108,7 +108,6 @@ struct VaryRule {
 struct alignas(64) StoredResponse {
     uint16_t status_code{200};
     std::string reason_phrase;
-    std::vector<http::OwnedHeader> headers; // Cleaned non-hop-by-hop headers (for 304 merge & conditionals)
     std::string etag;
     std::string last_modified;
     std::optional<int64_t> last_modified_epoch_s;
@@ -125,6 +124,10 @@ struct alignas(64) StoredResponse {
     bool requires_revalidation{false}; // Response had Cache-Control: no-cache
     bool forbid_stale{false};          // must-revalidate | proxy-revalidate | s-maxage | no-cache
     uint64_t wire_content_length{0};   // Original Content-Length (preserved for HEAD 304)
+    // PERF4-H1: Non-zero when this exact object was read from L2 at (l2_seg_id, l2_generation),
+    // allowing L1 eviction to skip redundant re-writes while the on-disk slot is safely resident.
+    uint64_t l2_generation{0};
+    uint32_t l2_seg_id{0};
 
     // Single exact-sized allocation for 2-iovec writev delivery:
     //   [0 .. static_hdr_len)                : pre-formatted static HTTP headers + "\r\n"
@@ -179,15 +182,10 @@ struct alignas(64) StoredResponse {
     }
 
     [[nodiscard]] size_t total_charge_bytes() const noexcept {
-        size_t total = sizeof(StoredResponse) + 64 + static_hdr_len + body_len +
-                       reason_phrase.capacity() + etag.capacity() +
-                       last_modified.capacity() + upstream_via.capacity() +
-                       vary.approx_bytes();
-        total += headers.capacity() * sizeof(http::OwnedHeader);
-        for (const auto& h : headers) {
-            total += h.name.capacity() + h.value.capacity();
-        }
-        return total;
+        return sizeof(StoredResponse) + 64 + static_hdr_len + body_len +
+               reason_phrase.capacity() + etag.capacity() +
+               last_modified.capacity() + upstream_via.capacity() +
+               vary.approx_bytes();
     }
 
     void pack_storage(std::string_view static_headers, std::span<const std::byte> body) {
@@ -215,10 +213,6 @@ struct LocalResponse {
     uint16_t status_code{200};
     bool forbid_stale{false};
     mutable uint16_t cached_prefix_len{0};     // Bytes written right-aligned before kInlinePrefixHeadroom
-    // PERF3-H1: Count of in-flight connections still reading [0..kInlinePrefixHeadroom).
-    // Suspended connections detach mid-prefix state into dynamic_prefix_, so this is 0 on entry to
-    // serve_cached_hit(), letting 64 KiB hits refresh the inline prefix even while refcount > 2!
-    mutable uint16_t inline_prefix_readers{0};
 
     int64_t freshness_lifetime_s{0};
     int64_t corrected_initial_age_s{0};
@@ -242,7 +236,6 @@ struct LocalResponse {
     std::string upstream_via;
     std::string etag;
     std::optional<int64_t> last_modified_epoch_s;
-    std::vector<http::OwnedHeader> headers; // Only 304-relevant headers (<=7)
     VaryRule vary;
 
     [[nodiscard]] std::span<const std::byte> static_headers_and_body() const noexcept {
@@ -298,14 +291,9 @@ struct LocalResponse {
     }
 
     [[nodiscard]] size_t total_charge_bytes() const noexcept {
-        size_t total = sizeof(LocalResponse) + kInlinePrefixHeadroom + static_hdr_len + body_len +
-                       reason_phrase.capacity() + upstream_via.capacity() +
-                       etag.capacity() + vary.approx_bytes();
-        total += headers.capacity() * sizeof(http::OwnedHeader);
-        for (const auto& h : headers) {
-            total += h.name.capacity() + h.value.capacity();
-        }
-        return total;
+        return sizeof(LocalResponse) + kInlinePrefixHeadroom + static_hdr_len + body_len +
+               reason_phrase.capacity() + upstream_via.capacity() +
+               etag.capacity() + vary.approx_bytes();
     }
 
     [[nodiscard]] static bool is_304_relevant_header(std::string_view name) noexcept {
@@ -330,14 +318,6 @@ struct LocalResponse {
         lr->etag = src.etag;
         lr->last_modified_epoch_s = src.last_modified_epoch_s;
         lr->vary = src.vary;
-
-        // PERF2-04: Copy only the <=7 headers needed for cache-served 304 responses.
-        lr->headers.reserve(std::min<size_t>(src.headers.size(), 7));
-        for (const auto& h : src.headers) {
-            if (is_304_relevant_header(h.name)) {
-                lr->headers.push_back(h);
-            }
-        }
 
         const size_t payload_total = src.static_hdr_len + src.body_len;
         lr->storage = std::make_unique_for_overwrite<std::byte[]>(kInlinePrefixHeadroom + payload_total);

@@ -160,9 +160,32 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         return out;
     }
 
-    // PERF3-M4: Single-pass header extraction over req.headers and resp.headers instead of
-    // 10+ separate linear scans and heap std::vector<string_view> allocations.
-    std::vector<std::string_view> req_cc_vals;
+    // PERF3-M4 + PERF4-M3: Single-pass stack-backed header extraction (0 heap allocs for <=4
+    // values per header family on cacheable misses).
+    struct SmallSvVec {
+        std::array<std::string_view, 4> inline_buf{};
+        size_t inline_n{0};
+        std::vector<std::string_view> overflow;
+
+        void push_back(std::string_view sv) {
+            if (overflow.empty()) {
+                if (inline_n < inline_buf.size()) {
+                    inline_buf[inline_n++] = sv;
+                    return;
+                }
+                overflow.reserve(8);
+                overflow.insert(overflow.end(), inline_buf.begin(), inline_buf.end());
+            }
+            overflow.push_back(sv);
+        }
+        [[nodiscard]] bool empty() const noexcept { return inline_n == 0 && overflow.empty(); }
+        [[nodiscard]] std::span<const std::string_view> span() const noexcept {
+            if (!overflow.empty()) return overflow;
+            return {inline_buf.data(), inline_n};
+        }
+    };
+
+    SmallSvVec req_cc_vals;
     bool req_has_auth = false;
     bool req_has_cookie = false;
     if (req.has_flag(http::kHdrCacheControl) || req.has_flag(http::kHdrAuthorization) ||
@@ -185,9 +208,9 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         req_has_cookie = req.has_header(req_base, "Cookie");
     }
 
-    std::vector<std::string_view> resp_cc_vals;
-    std::vector<std::string_view> resp_vary_vals;
-    std::vector<std::string_view> expires_vals;
+    SmallSvVec resp_cc_vals;
+    SmallSvVec resp_vary_vals;
+    SmallSvVec expires_vals;
     std::optional<std::string_view> date_hdr;
     std::optional<std::string_view> lm_hdr;
     bool has_set_cookie = false;
@@ -215,8 +238,8 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         }
     }
 
-    const auto req_cc = http::parse_cache_control(req_cc_vals);
-    const auto resp_cc = http::parse_cache_control(resp_cc_vals);
+    const auto req_cc = http::parse_cache_control(req_cc_vals.span());
+    const auto resp_cc = http::parse_cache_control(resp_cc_vals.span());
 
     // 5 & 6. Request or Response no-store
     if (req_cc.no_store || resp_cc.no_store) {
@@ -230,7 +253,7 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     }
 
     // 8. Vary: * or too many Vary fields (or Vary field stripped by client Connection header!)
-    const auto parsed_vary = http::parse_vary_header(resp_vary_vals);
+    const auto parsed_vary = http::parse_vary_header(resp_vary_vals.span());
     if (parsed_vary.is_star || parsed_vary.fields.size() > cfg.max_vary_fields) {
         out.should_mark_hit_for_miss = true;
         return out;
@@ -290,7 +313,7 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     } else if (!expires_vals.empty()) {
         // SEC2-LOW-03: Fail-closed across duplicate Expires headers (take minimum freshness).
         int64_t min_exp_s = http::kMaxDeltaSeconds;
-        for (const auto ev : expires_vals) {
+        for (const auto ev : expires_vals.span()) {
             if (const auto exp_s = http::parse_http_date(ev)) {
                 const int64_t cand = (*exp_s > date_ref) ? (*exp_s - date_ref) : 0;
                 min_exp_s = std::min(min_exp_s, cand);
@@ -356,39 +379,23 @@ std::shared_ptr<const StoredResponse> build_stored_response(const http::ParsedHe
             ? std::string(http::default_reason_phrase(resp.status_code))
             : std::string(resp.reason.view(resp_base));
 
-    const auto nominated = http::collect_connection_nominated(resp, resp_base);
-    auto is_nominated = [&](std::string_view name) {
-        for (const auto& n : nominated) {
-            if (ascii_iequals(n, name)) return true;
-        }
-        return false;
-    };
-
-    entry->headers.reserve(resp.headers.size());
+    // PERF4-H3: Extract only validator/Via metadata without copying every header into a heap vector;
+    // serialize_static_response_headers() builds the canonical wire header block in one pass.
     for (const auto& h : resp.headers) {
         const std::string_view name = h.name.view(resp_base);
         const std::string_view val = h.value.view(resp_base);
-        if (http::is_fixed_hop_by_hop(name) || is_nominated(name) ||
-            ascii_iequals(name, "Age")) {
-            continue;
-        }
-        if (decision.strip_set_cookie && ascii_iequals(name, "Set-Cookie")) {
-            continue;
-        }
-        if (ascii_iequals(name, "Via")) {
+        if (name.size() == 3 && ascii_iequals(name, "Via")) {
             if (!val.empty()) {
                 if (!entry->upstream_via.empty()) entry->upstream_via += ", ";
                 entry->upstream_via.append(val);
             }
-            continue;
-        }
-        if (ascii_iequals(name, "ETag") && entry->etag.empty()) {
+        } else if (name.size() == 4 && ascii_iequals(name, "ETag") && entry->etag.empty()) {
             entry->etag = std::string(val);
-        } else if (ascii_iequals(name, "Last-Modified") && entry->last_modified.empty()) {
+        } else if (name.size() == 13 && ascii_iequals(name, "Last-Modified") &&
+                   entry->last_modified.empty()) {
             entry->last_modified = std::string(val);
             entry->last_modified_epoch_s = http::parse_http_date(val);
         }
-        entry->headers.push_back(http::OwnedHeader{.name = std::string(name), .value = std::string(val)});
     }
 
     entry->vary = decision.vary;
@@ -410,7 +417,7 @@ std::shared_ptr<const StoredResponse> build_stored_response(const http::ParsedHe
         (body.empty() && resp.has_content_length) ? resp.content_length : body.size();
     entry->wire_content_length = cl_for_wire;
     const std::string static_hdrs = http::serialize_static_response_headers(
-        entry->headers, cl_for_wire, decision.strip_set_cookie, resp.status_code);
+        resp, resp_base, cl_for_wire, decision.strip_set_cookie, resp.status_code);
     entry->pack_storage(static_hdrs, body);
     return entry;
 }
@@ -612,6 +619,42 @@ std::string format_cached_304_response(std::span<const http::OwnedHeader> stored
     return out;
 }
 
+std::string format_cached_304_response(std::span<const std::byte> static_headers_wire,
+                                       int64_t current_age_s,
+                                       std::string_view via_value,
+                                       std::string_view cache_status_value,
+                                       bool keep_alive,
+                                       uint8_t client_minor_version) {
+    std::string out =
+        (client_minor_version == 0) ? "HTTP/1.0 304 Not Modified\r\n" : "HTTP/1.1 304 Not Modified\r\n";
+    out += std::format("Age: {}\r\n", current_age_s);
+    if (!via_value.empty()) {
+        out += std::format("Via: {}\r\n", via_value);
+    }
+    if (!cache_status_value.empty()) {
+        out += std::format("Cache-Status: {}\r\n", cache_status_value);
+    }
+    const std::string_view wire(reinterpret_cast<const char*>(static_headers_wire.data()),
+                                static_headers_wire.size());
+    size_t pos = 0;
+    while (pos < wire.size()) {
+        const size_t eol = wire.find("\r\n", pos);
+        if (eol == std::string_view::npos) break;
+        const std::string_view line = wire.substr(pos, eol - pos);
+        pos = eol + 2;
+        if (line.empty()) break;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) continue;
+        const std::string_view name = line.substr(0, colon);
+        if (is_304_preserved_header(name)) {
+            out.append(line);
+            out.append("\r\n");
+        }
+    }
+    out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+    return out;
+}
+
 Merge304Result merge_304_response(const StoredResponse& existing,
                                   const http::ParsedHead& req,
                                   std::string_view req_base,
@@ -668,13 +711,28 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         return false;
     };
 
-    // Merge: keep old headers not replaced by 304, then append all incoming 304 headers.
+    // PERF4-H3: Parse existing static_headers_only() wire block on demand during cold 304 merge,
+    // keeping old headers not replaced by 304 (skipping Content-Length which is re-emitted below).
     std::vector<http::OwnedHeader> merged;
-    merged.reserve(existing.headers.size() + incoming.size());
-    for (const auto& h : existing.headers) {
-        if (!present_in_incoming(h.name)) {
-            merged.push_back(h);
+    merged.reserve(16 + incoming.size());
+    const auto existing_wire_bytes = existing.static_headers_only();
+    const std::string_view existing_wire(
+        reinterpret_cast<const char*>(existing_wire_bytes.data()), existing_wire_bytes.size());
+    size_t wire_pos = 0;
+    while (wire_pos < existing_wire.size()) {
+        const size_t eol = existing_wire.find("\r\n", wire_pos);
+        if (eol == std::string_view::npos) break;
+        const std::string_view line = existing_wire.substr(wire_pos, eol - wire_pos);
+        wire_pos = eol + 2;
+        if (line.empty()) break;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos) continue;
+        const std::string_view name = line.substr(0, colon);
+        if (ascii_iequals(name, "Content-Length") || present_in_incoming(name)) {
+            continue;
         }
+        const std::string_view val = trim_ows(line.substr(colon + 1));
+        merged.push_back(http::OwnedHeader{.name = std::string(name), .value = std::string(val)});
     }
     for (const auto& h : incoming) {
         merged.push_back(h);
@@ -767,7 +825,6 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     auto updated = std::make_shared<StoredResponse>();
     updated->status_code = existing.status_code;
     updated->reason_phrase = existing.reason_phrase;
-    updated->headers = std::move(merged);
     updated->etag = etag_val.empty() ? existing.etag : etag_val;
     if (lm_val) {
         updated->last_modified = std::string(*lm_val);
@@ -803,7 +860,7 @@ Merge304Result merge_304_response(const StoredResponse& existing,
             : existing.body_len;
     updated->wire_content_length = cl_for_wire;
     const std::string static_hdrs = http::serialize_static_response_headers(
-        updated->headers, cl_for_wire, strip_sc, existing.status_code);
+        merged, cl_for_wire, strip_sc, existing.status_code);
     updated->pack_storage(static_hdrs, existing.body_bytes());
 
     res.updated = std::move(updated);

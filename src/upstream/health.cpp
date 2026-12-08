@@ -342,6 +342,12 @@ void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
             key_to_dense_id_[b.endpoint_key] = b.backend_id;
             if (const auto it = states_.find(b.endpoint_key); it != states_.end()) {
                 dense_states_[b.backend_id] = it->second;
+            } else if (snap_generation > 0 &&
+                       std::find(reset_endpoints.begin(), reset_endpoints.end(), b.endpoint_key) !=
+                           reset_endpoints.end()) {
+                // SEC4-MED-02: Stamp reset generation so in-flight old-IP completions cannot
+                // decrement inflight or trip the circuit breaker for the newly resolved IP.
+                dense_states_[b.backend_id].reset_snap_gen = snap_generation;
             }
         }
     }
@@ -429,12 +435,18 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     return chosen;
 }
 
-void WorkerBalancer::on_request_start(uint32_t backend_id, const std::string& endpoint_key) {
-    ++state_for(backend_id, endpoint_key).inflight;
+void WorkerBalancer::on_request_start(uint32_t backend_id,
+                                      const std::string& endpoint_key,
+                                      uint64_t req_snap_gen) {
+    auto& ps = state_for(backend_id, endpoint_key);
+    if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
+        return;
+    }
+    ++ps.inflight;
 }
 
-void WorkerBalancer::on_request_start(const std::string& endpoint_key) {
-    ++state_for(std::numeric_limits<uint32_t>::max(), endpoint_key).inflight;
+void WorkerBalancer::on_request_start(const std::string& endpoint_key, uint64_t req_snap_gen) {
+    on_request_start(std::numeric_limits<uint32_t>::max(), endpoint_key, req_snap_gen);
 }
 
 void WorkerBalancer::on_request_done(uint32_t backend_id,
@@ -442,8 +454,14 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
                                      bool transport_or_5xx_failure,
                                      double rtt_us,
                                      const config::UpstreamConfig& cfg,
-                                     MonotonicNs now_ns) {
+                                     MonotonicNs now_ns,
+                                     uint64_t req_snap_gen) {
     auto& ps = state_for(backend_id, endpoint_key);
+    // SEC4-MED-02: Drop completions from pre-DNS-reset snapshots so old-IP failures never
+    // corrupt the newly resolved endpoint's inflight count or passive circuit breaker.
+    if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
+        return;
+    }
     if (ps.inflight > 0) --ps.inflight;
     ps.half_open_in_flight = false;
 
@@ -473,9 +491,10 @@ void WorkerBalancer::on_request_done(const std::string& endpoint_key,
                                      bool transport_or_5xx_failure,
                                      double rtt_us,
                                      const config::UpstreamConfig& cfg,
-                                     MonotonicNs now_ns) {
+                                     MonotonicNs now_ns,
+                                     uint64_t req_snap_gen) {
     on_request_done(std::numeric_limits<uint32_t>::max(), endpoint_key, transport_or_5xx_failure,
-                    rtt_us, cfg, now_ns);
+                    rtt_us, cfg, now_ns, req_snap_gen);
 }
 
 void WorkerBalancer::prune_except(const std::unordered_set<std::string>& active_endpoints) {

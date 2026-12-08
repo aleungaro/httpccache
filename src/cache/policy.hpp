@@ -96,6 +96,15 @@ enum class ClientConditionalAction : uint8_t {
     bool keep_alive,
     uint8_t client_minor_version = 1);
 
+// PERF4-H3: Zero-allocation overload scanning pre-serialized static_headers_only() wire bytes.
+[[nodiscard]] std::string format_cached_304_response(
+    std::span<const std::byte> static_headers_wire,
+    int64_t current_age_s,
+    std::string_view via_value,
+    std::string_view cache_status_value,
+    bool keep_alive,
+    uint8_t client_minor_version = 1);
+
 struct Merge304Result {
     bool etag_mismatch{false};
     bool should_evict{false}; // True if 304 added no-store/private/Vary:*/Set-Cookie

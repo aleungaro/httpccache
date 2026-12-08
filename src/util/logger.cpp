@@ -26,10 +26,15 @@ Logger::~Logger() {
 }
 
 void Logger::set_sink_for_test(std::FILE* sink) noexcept {
+    // SEC4-LOW-05: Flip custom_sink_ under async_mu_ BEFORE flush() so no concurrent log_debug()
+    // can enqueue a new async line after flush() drains.
+    {
+        std::scoped_lock lk(async_mu_);
+        custom_sink_.store(sink != nullptr, std::memory_order_release);
+    }
     flush();
     std::scoped_lock lk(mu_);
     sink_ = sink ? sink : stderr;
-    custom_sink_.store(sink != nullptr, std::memory_order_release);
 }
 
 void Logger::ensure_async_thread_locked() {
@@ -208,24 +213,30 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         format_logfmt_value(component),
         format_logfmt_value(message));
 
-    // PERF2-09 + SEC3-MED-05: Route Debug lines through bounded async queue (when writing to stderr)
-    // without locking blocking mu_, so slow stderr/Docker log drivers never stall epoll workers.
+    // PERF2-09 + SEC3-MED-05 + SEC4-LOW-05: Route Debug lines through bounded async queue (when
+    // writing to stderr) without locking blocking mu_, re-checking custom_sink_ under async_mu_.
     if (lvl == LogLevel::Debug && !custom_sink_.load(std::memory_order_acquire)) {
         bool notify = false;
+        bool routed_async = false;
         {
             std::scoped_lock lk(async_mu_);
-            ensure_async_thread_locked();
-            if (async_queue_.size() < kMaxAsyncLines) {
-                notify = async_queue_.empty();
-                async_queue_.push_back(std::move(line));
-            } else {
-                ++async_dropped_;
+            if (!custom_sink_.load(std::memory_order_acquire)) {
+                routed_async = true;
+                ensure_async_thread_locked();
+                if (async_queue_.size() < kMaxAsyncLines) {
+                    notify = async_queue_.empty();
+                    async_queue_.push_back(std::move(line));
+                } else {
+                    ++async_dropped_;
+                }
             }
         }
-        if (notify) {
-            async_cv_.notify_one();
+        if (routed_async) {
+            if (notify) {
+                async_cv_.notify_one();
+            }
+            return;
         }
-        return;
     }
 
     std::scoped_lock lk(mu_);

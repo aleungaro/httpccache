@@ -38,6 +38,7 @@ void L0HotCache::clear() noexcept {
     tombstone_slots_ = 0;
     used_bytes_ = 0;
     entry_count_ = 0;
+    admit_tags_.fill(0);
 }
 
 void L0HotCache::rehash(size_t new_cap) {
@@ -200,7 +201,10 @@ void L0HotCache::evict_entry(L0Entry* e) noexcept {
 
 void L0HotCache::evict_one_clock() noexcept {
     while (clock_hand_) {
-        if (clock_hand_->referenced == 0) {
+        // PERF4-H2: Immediately reap invalidated entries before sparing them on Clock sweeps.
+        const uint64_t cur_ep =
+            inval_epochs_[clock_hand_->epoch_idx].epoch.load(std::memory_order_acquire);
+        if (clock_hand_->observed_epoch != cur_ep || clock_hand_->referenced == 0) {
             evict_entry(clock_hand_);
             return;
         }

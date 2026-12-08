@@ -126,13 +126,6 @@ void serialize_meta_into(std::vector<std::byte>& out, const StoredResponse& resp
             append_str(out, *resp.vary.header_values[i]);
         }
     }
-
-    // Owned headers
-    append_u32(out, static_cast<uint32_t>(resp.headers.size()));
-    for (const auto& h : resp.headers) {
-        append_str(out, h.name);
-        append_str(out, h.value);
-    }
 }
 
 bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
@@ -164,15 +157,6 @@ bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
         }
     }
     resp.vary.recompute_hash();
-
-    uint32_t hdr_cnt = 0;
-    if (!read_u32(blob, hdr_cnt) || hdr_cnt > 256) return false;
-    resp.headers.reserve(hdr_cnt);
-    for (uint32_t i = 0; i < hdr_cnt; ++i) {
-        http::OwnedHeader h;
-        if (!read_str(blob, h.name) || !read_str(blob, h.value)) return false;
-        resp.headers.push_back(std::move(h));
-    }
     return blob.empty();
 }
 
@@ -343,6 +327,7 @@ VoidResult L2DiskCache::open() {
         active_seg_idx_ = (valid_segs.back().id + 1u) % num_segments_;
         active_generation_ = valid_segs.back().gen + 1u;
     }
+    published_active_gen_.store(active_generation_, std::memory_order_release);
 
     // Initialize initial active segment header + zeroed first record header cleanly.
     auto& active_seg = *segments_[active_seg_idx_];
@@ -635,13 +620,50 @@ void L2DiskCache::invalidate(const PrimaryKey& key) {
     }
 }
 
-bool L2DiskCache::try_enqueue_write(PrimaryKey key,
-                                    std::shared_ptr<const StoredResponse> resp,
-                                    std::optional<uint64_t> expected_epoch) {
-    if (!opened_ || !resp) return false;
+bool L2DiskCache::is_safely_resident_in_index(uint64_t primary_hash,
+                                              uint64_t vary_sig_hash,
+                                              uint32_t seg_id,
+                                              uint64_t gen,
+                                              int64_t now_wall_s) const noexcept {
+    if (gen == 0 || seg_id >= segments_.size()) return false;
+    // PERF4-H1: Only skip re-writing when the exact on-disk (seg_id, gen) slot is still live
+    // AND safely ahead of the next ring-wrap boundary (hot entries near wrap get rescued!).
+    const uint64_t cur_gen = published_active_gen_.load(std::memory_order_acquire);
+    const uint64_t max_safe_age = (num_segments_ <= 2u) ? 0u : static_cast<uint64_t>(num_segments_ - 2u);
+    if (cur_gen < gen || (cur_gen - gen) > max_safe_age) {
+        return false;
+    }
+    const auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
+    std::scoped_lock lk(shard.mu);
+    const auto it = shard.map.find(primary_hash);
+    if (it == shard.map.end()) return false;
+    for (uint8_t i = 0; i < it->second.count; ++i) {
+        const auto& sl = it->second.slots[i];
+        if (sl.vary_sig_hash == vary_sig_hash && sl.seg_id == seg_id && sl.generation == gen &&
+            sl.expires_at_wall_s > now_wall_s) {
+            return true;
+        }
+    }
+    return false;
+}
+
+L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
+    PrimaryKey key,
+    std::shared_ptr<const StoredResponse> resp,
+    std::optional<uint64_t> expected_epoch) {
+    if (!opened_ || !resp) return WriteStatus::Dropped;
+    // PERF4-H1: Skip redundant re-write of an L2-promoted entry whose exact on-disk record is
+    // still live and safely away from segment wrap (eliminates ~215x L1<->L2 write amplification).
+    if (resp->l2_generation != 0 &&
+        is_safely_resident_in_index(key.hash, resp->vary.vary_sig_hash, resp->l2_seg_id,
+                                    resp->l2_generation, clock_.now_wall_epoch_s())) {
+        writes_deduped_.fetch_add(1, std::memory_order_relaxed);
+        return WriteStatus::SkippedResident;
+    }
+
     const size_t est = key.raw.size() + resp->static_hdr_len + resp->body_len + 512;
     if (est + sizeof(RecordHeader) + kDataStartOffset > cfg_.segment_size) {
-        return false;
+        return WriteStatus::Dropped;
     }
 
     bool notify = false;
@@ -650,7 +672,7 @@ bool L2DiskCache::try_enqueue_write(PrimaryKey key,
         if (write_stopping_ || write_queue_.size() >= kMaxWriteJobs ||
             pending_write_bytes_ + est > cfg_.max_pending_write_bytes) {
             write_drops_.fetch_add(1, std::memory_order_relaxed);
-            return false;
+            return WriteStatus::Dropped;
         }
         notify = write_queue_.empty();
         pending_write_bytes_ += est;
@@ -665,7 +687,14 @@ bool L2DiskCache::try_enqueue_write(PrimaryKey key,
     if (notify) {
         write_cv_.notify_one();
     }
-    return true;
+    return WriteStatus::Enqueued;
+}
+
+bool L2DiskCache::try_enqueue_write(PrimaryKey key,
+                                    std::shared_ptr<const StoredResponse> resp,
+                                    std::optional<uint64_t> expected_epoch) {
+    return try_enqueue_write_status(std::move(key), std::move(resp), expected_epoch) !=
+           WriteStatus::Dropped;
 }
 
 bool L2DiskCache::enqueue_read_job(ReadJob job) {
@@ -855,6 +884,7 @@ bool L2DiskCache::advance_writer_segment() {
 
     active_seg_idx_ = next_seg_idx;
     active_generation_ = next_gen;
+    published_active_gen_.store(active_generation_, std::memory_order_release);
     write_offset_ = kDataStartOffset;
     prune_index_on_wrap(active_seg_idx_, active_generation_, clock_.now_wall_epoch_s());
     return true;
@@ -911,10 +941,12 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
 
     for (const auto& job : batch) {
         if (job.is_tombstone) {
-            // SEC3-LOW-04: Cancel any earlier Write for the same key staged in this batch.
+            // SEC3-LOW-04 + SEC4-LOW-03: Cancel any earlier Write staged in this batch AND
+            // evict any already-committed index slots for this primary hash.
             std::erase_if(pending_idx, [&](const PendingIndexEntry& pe) {
                 return pe.primary_hash == job.key.hash;
             });
+            erase_from_index(job.key.hash, std::nullopt);
             const uint32_t key_len = static_cast<uint32_t>(job.key.raw.size());
             const uint32_t total_len =
                 align8(static_cast<uint32_t>(sizeof(RecordHeader) + key_len));
@@ -1185,6 +1217,8 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
         resp->stored_at_wall_s = rec.stored_at_wall_s;
         resp->expires_at_wall_s = rec.expires_at_wall_s;
         resp->freshness_lifetime_s = rec.freshness_lifetime_s;
+        resp->l2_generation = slot.generation;
+        resp->l2_seg_id = slot.seg_id;
         const int64_t elapsed_s =
             now_wall_s > rec.stored_at_wall_s ? (now_wall_s - rec.stored_at_wall_s) : 0;
         resp->corrected_initial_age_s = std::clamp<int64_t>(

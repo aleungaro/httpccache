@@ -64,12 +64,13 @@ def assert_ready(proc, port, name):
 
 def write_proxy_cfg(path, listen_port, origin_port, workers=8, l1_bytes="256MiB",
                     shards=64, l0_enabled=True, l2_enabled=False, l2_dir="/tmp/unused_l2",
-                    max_obj="1MiB"):
+                    max_obj="1MiB", cpu_affinity=True):
     toml = f"""
 [server]
 listen = "127.0.0.1:{listen_port}"
 workers = {workers}
 reuseport = true
+cpu_affinity = {"true" if cpu_affinity else "false"}
 shutdown_grace = "3s"
 log_level = "info"
 
@@ -120,8 +121,43 @@ upstream = "origin"
         f.write(toml)
 
 
-def run_loadgen(loadgen_bin, port, threads, conns, duration_s, warmup_s, mode, keys=1000, herd_rounds=5):
-    cmd = [
+def discover_disjoint_cpus(proxy_workers):
+    """Return a taskset CPU list for loadgen disjoint from proxy's physical-first workers."""
+    total = os.cpu_count() or 1
+    if total < 2:
+        return None
+    primaries = []
+    siblings = []
+    seen = set()
+    for cpu in range(total):
+        rep = cpu
+        p = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                tok = re.split(r"[,\-\s]+", f.read().strip())[0]
+                if tok.isdigit():
+                    rep = int(tok)
+        except OSError:
+            pass
+        if rep not in seen:
+            seen.add(rep)
+            primaries.append(cpu)
+        else:
+            siblings.append(cpu)
+    ordered = primaries + siblings
+    # Proxy pins workers to ordered[:proxy_workers]; give loadgen the remaining CPUs.
+    remaining = ordered[proxy_workers:]
+    if not remaining:
+        remaining = siblings if siblings else ordered[total // 2 :]
+    return ",".join(str(c) for c in remaining) if remaining else None
+
+
+def run_loadgen(loadgen_bin, port, threads, conns, duration_s, warmup_s, mode,
+                keys=1000, herd_rounds=5, taskset_cpus=None):
+    cmd = []
+    if taskset_cpus and shutil.which("taskset"):
+        cmd = ["taskset", "-c", taskset_cpus]
+    cmd += [
         loadgen_bin,
         "--host", "127.0.0.1",
         "--port", str(port),
@@ -143,8 +179,16 @@ def main():
     parser.add_argument("--duration-s", type=int, default=4)
     parser.add_argument("--detailed", action="store_true",
                         help="Also run payload-size, concurrency, and worker scaling sweeps")
+    parser.add_argument("--pin-disjoint", action="store_true",
+                        help="Pin loadgen to CPUs disjoint from httpccache workers via taskset")
+    parser.add_argument("--no-proxy-affinity", action="store_true",
+                        help="Disable proxy server.cpu_affinity in generated benchmark configs")
     parser.add_argument("--out", default="bench/results.json")
     args = parser.parse_args()
+    proxy_affinity = not args.no_proxy_affinity
+
+    def lg_cpus(proxy_workers):
+        return discover_disjoint_cpus(proxy_workers) if args.pin_disjoint else None
 
     proxy_bin = os.path.join(args.build_dir, "httpccache")
     origin_bin = os.path.join(args.build_dir, "bench_origin")
@@ -190,7 +234,7 @@ def main():
             oport = pick_free_port()
             pport = pick_free_port()
             cfg = os.path.join(tmpdir, f"hot_{payload}.toml")
-            write_proxy_cfg(cfg, pport, oport, workers=6)
+            write_proxy_cfg(cfg, pport, oport, workers=6, cpu_affinity=proxy_affinity)
             orig = subprocess.Popen(
                 [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", str(payload)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -200,7 +244,8 @@ def main():
             assert_ready(orig, oport, f"{label} origin")
             assert_ready(proxy, pport, f"{label} proxy")
             res = run_loadgen(loadgen_bin, pport, threads=6, conns=96,
-                              duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                              duration_s=args.duration_s, warmup_s=1, mode="fixed",
+                              taskset_cpus=lg_cpus(6))
             rss, stats = stop_proxy(proxy)
             orig_reqs = stop_origin(orig)
             scenarios.append({
@@ -213,7 +258,7 @@ def main():
         l2_dir = os.path.join(tmpdir, "l2_bench")
         cfg = os.path.join(tmpdir, "l2.toml")
         write_proxy_cfg(cfg, pport, oport, workers=4, l1_bytes="2MiB", shards=16, l0_enabled=False,
-                        l2_enabled=True, l2_dir=l2_dir, max_obj="16KiB")
+                        l2_enabled=True, l2_dir=l2_dir, max_obj="16KiB", cpu_affinity=proxy_affinity)
         orig = subprocess.Popen(
             [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", "8192"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -222,11 +267,13 @@ def main():
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert_ready(orig, oport, "L2 origin")
         assert_ready(proxy, pport, "L2 proxy")
-        # Warm 800 keys x 8 KiB (~6.4 MiB > 4 MiB L1) so hot Main keys spill into L2
-        run_loadgen(loadgen_bin, pport, threads=4, conns=32, duration_s=2, warmup_s=0, mode="zipf", keys=800)
+        # Warm 800 keys x 8 KiB (~6.4 MiB > 2 MiB L1) so hot Main keys spill into L2
+        run_loadgen(loadgen_bin, pport, threads=4, conns=32, duration_s=2, warmup_s=0,
+                    mode="zipf", keys=800, taskset_cpus=lg_cpus(4))
         time.sleep(0.2)
         res = run_loadgen(loadgen_bin, pport, threads=4, conns=48,
-                          duration_s=args.duration_s, warmup_s=1, mode="zipf", keys=800)
+                          duration_s=args.duration_s, warmup_s=1, mode="zipf", keys=800,
+                          taskset_cpus=lg_cpus(4))
         rss, stats = stop_proxy(proxy)
         orig_reqs = stop_origin(orig)
         scenarios.append({
@@ -260,7 +307,7 @@ def main():
         oport = pick_free_port()
         pport = pick_free_port()
         cfg = os.path.join(tmpdir, "mixed.toml")
-        write_proxy_cfg(cfg, pport, oport, workers=6)
+        write_proxy_cfg(cfg, pport, oport, workers=6, cpu_affinity=proxy_affinity)
         orig = subprocess.Popen(
             [origin_bin, "--port", str(oport), "--workers", "4", "--payload-bytes", "1024"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -270,7 +317,8 @@ def main():
         assert_ready(orig, oport, "Mixed origin")
         assert_ready(proxy, pport, "Mixed proxy")
         res = run_loadgen(loadgen_bin, pport, threads=6, conns=96,
-                          duration_s=args.duration_s, warmup_s=1, mode="mixed", keys=2000)
+                          duration_s=args.duration_s, warmup_s=1, mode="mixed", keys=2000,
+                          taskset_cpus=lg_cpus(6))
         rss, stats = stop_proxy(proxy)
         orig_reqs = stop_origin(orig)
         scenarios.append({
@@ -337,7 +385,7 @@ def main():
                 oport = pick_free_port()
                 pport = pick_free_port()
                 cfg = os.path.join(tmpdir, f"sweep_w_{workers}.toml")
-                write_proxy_cfg(cfg, pport, oport, workers=workers)
+                write_proxy_cfg(cfg, pport, oport, workers=workers, cpu_affinity=proxy_affinity)
                 orig = subprocess.Popen(
                     [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", "1024"],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -347,7 +395,8 @@ def main():
                 assert_ready(orig, oport, f"{label} origin")
                 assert_ready(proxy, pport, f"{label} proxy")
                 res = run_loadgen(loadgen_bin, pport, threads=6, conns=96,
-                                  duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                                  duration_s=args.duration_s, warmup_s=1, mode="fixed",
+                                  taskset_cpus=lg_cpus(workers))
                 rss, stats = stop_proxy(proxy)
                 orig_reqs = stop_origin(orig)
                 scenarios.append({

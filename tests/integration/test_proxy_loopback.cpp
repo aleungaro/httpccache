@@ -571,3 +571,50 @@ TEST(ProxyLoopback, EndToEndCachingVaryRevalSingleflightInvalidationAndReload) {
     origin_a.stop();
     origin_b.stop();
 }
+
+TEST(WorkerBalancer, IgnoresPreDnsResetCompletions) {
+    // SEC4-MED-02: After SIGHUP resolves an endpoint to a new IP (reset_endpoints at gen 2),
+    // completions from old-IP gen-1 requests must not decrement new IP's inflight or eject it!
+    upstream::WorkerBalancer bal;
+    config::UpstreamConfig ucfg;
+    ucfg.name = "api";
+    ucfg.balancer = config::BalancerPolicy::RoundRobin;
+    ucfg.passive_fail_threshold = 2;
+    ucfg.passive_eject_duration = std::chrono::milliseconds(10000);
+
+    upstream::ClusterInfo cl;
+    cl.cfg = ucfg;
+    upstream::BackendInfo b0;
+    b0.endpoint_key = "api:80";
+    b0.backend_id = 0;
+    b0.health = std::make_shared<upstream::SharedBackendHealth>();
+    upstream::BackendInfo b1;
+    b1.endpoint_key = "api2:80";
+    b1.backend_id = 1;
+    b1.health = std::make_shared<upstream::SharedBackendHealth>();
+    cl.backends = {b0, b1};
+
+    const std::vector<upstream::ClusterInfo> clusters{cl};
+    bal.sync_backends(clusters, {}, /*snap_generation=*/1);
+
+    // Start 2 requests on old IP (gen 1)
+    bal.on_request_start(0, "api:80", 1);
+    bal.on_request_start(0, "api:80", 1);
+
+    // SIGHUP resolves api:80 to new IP -> reset_endpoints at gen 2
+    bal.sync_backends(clusters, {"api:80"}, /*snap_generation=*/2);
+
+    // Old-IP gen-1 requests fail -> must NOT eject healthy new IP!
+    const MonotonicNs t0 = 1'000'000'000LL;
+    bal.on_request_done(0, "api:80", /*failure=*/true, 500.0, ucfg, t0, /*req_snap_gen=*/1);
+    bal.on_request_done(0, "api:80", /*failure=*/true, 500.0, ucfg, t0, /*req_snap_gen=*/1);
+
+    // Also verify new-IP gen-2 request works normally & backend 0 is still selectable
+    size_t picked_b0 = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (bal.pick(cl, t0 + 1000, std::nullopt, 2) == 0) {
+            ++picked_b0;
+        }
+    }
+    EXPECT_GT(picked_b0, 0u);
+}

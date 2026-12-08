@@ -411,10 +411,11 @@ std::string format_dynamic_response_prefix(const DynamicPrefixOptions& opts) {
 std::string format_local_response(uint16_t status_code,
                                   std::string_view body,
                                   bool keep_alive,
-                                  std::string_view cache_status) {
+                                  std::string_view cache_status,
+                                  bool head_only) {
     const std::string_view reason = default_reason_phrase(status_code);
     std::string out;
-    out.reserve(256 + body.size());
+    out.reserve(256 + (head_only ? 0 : body.size()));
     out += std::format("HTTP/1.1 {} {}\r\n", status_code, reason);
     if (!body.empty()) {
         out += "Content-Type: text/plain; charset=utf-8\r\n";
@@ -424,7 +425,9 @@ std::string format_local_response(uint16_t status_code,
         out += std::format("Cache-Status: {}\r\n", cache_status);
     }
     out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    out += body;
+    if (!head_only) {
+        out += body;
+    }
     return out;
 }
 

@@ -107,12 +107,8 @@ VoidResult Server::start() {
     cache_mgr_->coalesce().set_batch_wakeup_fn(
         [this](uint16_t reactor_id, std::vector<cache::CoalesceNotification>& batch) {
             if (reactor_id < workers_.size() && !batch.empty()) {
-                std::vector<WorkerEvent> evs;
-                evs.reserve(batch.size());
-                for (auto& n : batch) {
-                    evs.push_back(EvCoalesceDone{.notif = std::move(n)});
-                }
-                workers_[reactor_id]->post_batch(evs);
+                workers_[reactor_id]->post_coalesce_batch(batch);
+                batch.clear();
             }
         });
 

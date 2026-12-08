@@ -116,7 +116,7 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
                 self._send_bytes(400, b'{"error":"duplicate Content-Length"}\n', force_close=True)
                 return None
             raw = cl_vals[0].strip()
-            if not raw.isdigit():
+            if not (raw.isascii() and raw.isdigit()):
                 self._send_bytes(400, b'{"error":"invalid Content-Length"}\n', force_close=True)
                 return None
             length = int(raw)

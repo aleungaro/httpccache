@@ -4,6 +4,7 @@ and SIGHUP/SIGTERM lifecycle test suite for httpccache (pure Python 3 stdlib).""
 
 import argparse
 import os
+import re
 import shutil
 import signal
 import socket
@@ -907,6 +908,114 @@ def run_suite(binary_path):
         st3, h3, _, _ = raw_request(proxy_port, b"HEAD /t58 HTTP/1.1\r\nHost: a.com\r\n\r\n")
         assert st3 == 404 and "hit" in hdr(h3, "cache-status"), f"st3={st3} h3={h3}"
 
+    def recv_resp_and_rem(sock, init_buf=b"", head_only=False):
+        buf = init_buf
+        while b"\r\n\r\n" not in buf:
+            c = sock.recv(8192)
+            if not c:
+                break
+            buf += c
+        assert b"\r\n\r\n" in buf, f"incomplete response: {buf!r}"
+        idx = buf.index(b"\r\n\r\n")
+        head_raw = buf[:idx].decode("latin1")
+        rem = buf[idx + 4:]
+        lines = head_raw.split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        headers = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers.setdefault(k.strip().lower(), []).append(v.strip())
+        if head_only or status in (204, 304) or (100 <= status < 200):
+            return status, headers, b"", rem
+        cl = int(headers["content-length"][0]) if "content-length" in headers else 0
+        while len(rem) < cl:
+            c = sock.recv(8192)
+            if not c:
+                break
+            rem += c
+        return status, headers, rem[:cl], rem[cl:]
+
+    def t60_sec4_crit01_high01_oversized_conditional_304_keepalive():
+        # SEC4-CRIT-01 + SEC4-HIGH-01: Oversized (>max_object_bytes=256KiB) chunked 200 OK with
+        # matching If-None-Match triggers switch_buffered_to_passthrough() -> local 304.
+        # Must NOT UAF resp_parser/UpstreamTxn AND must NOT inject trailing 200 body bytes onto
+        # the keep-alive TCP stream!
+        big_body = b"X" * (350 * 1024)
+        state.set_route("/t60-big", {
+            "headers": [("Cache-Control", "public, max-age=60"), ("ETag", '"big60"')],
+            "body": big_body,
+            "chunked": True,
+            "chunk_size": 32768,
+        })
+        state.set_route("/t60-ok", {
+            "headers": [("Cache-Control", "no-store")],
+            "body": "clean-followup",
+        })
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0) as s:
+            s.settimeout(5.0)
+            req1 = (
+                b'GET /t60-big HTTP/1.1\r\n'
+                b'Host: a.com\r\n'
+                b'If-None-Match: "big60"\r\n'
+                b'Connection: keep-alive\r\n\r\n'
+            )
+            s.sendall(req1)
+            st1, h1, b1, rem = recv_resp_and_rem(s, b"", head_only=False)
+            assert st1 == 304 and b1 == b"", f"expected clean 304, got st1={st1} body_len={len(b1)}"
+            assert rem == b"", f"SEC4-HIGH-01 trailing 200 body injected after 304! rem={rem[:64]!r}"
+            # Follow-up request on the SAME keep-alive connection must stay 100% framed!
+            s.sendall(b"GET /t60-ok HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n")
+            st2, _, b2, _ = recv_resp_and_rem(s, rem, head_only=False)
+            assert st2 == 200 and b2 == b"clean-followup", f"keep-alive desynced: st2={st2} b2={b2!r}"
+
+    def t61_sec4_high02_head_local_error_no_body_keepalive():
+        # SEC4-HIGH-02: Keep-alive HEAD hitting send_local_error() (404 unrouted & 412 cached)
+        # must emit ZERO body bytes so the next keep-alive response is never desynchronized!
+        state.set_route("/t61-cached", {
+            "headers": [("Cache-Control", "max-age=60"), ("ETag", '"e61"')],
+            "body": "hello-61",
+        })
+        st0, _, _, _ = raw_request(proxy_port, b"GET /t61-cached HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st0 == 200
+
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5.0) as s:
+            s.settimeout(5.0)
+            # 1. HEAD with mismatched If-Match -> 412 local error (keep-alive)
+            s.sendall(
+                b'HEAD /t61-cached HTTP/1.1\r\n'
+                b'Host: a.com\r\n'
+                b'If-Match: "nope"\r\n'
+                b'Connection: keep-alive\r\n\r\n'
+            )
+            st1, _, b1, rem = recv_resp_and_rem(s, b"", head_only=True)
+            assert st1 == 412 and b1 == b"", f"HEAD 412 bad: st1={st1} b1={b1!r}"
+            assert rem == b"", f"SEC4-HIGH-02 HEAD 412 emitted body bytes! rem={rem!r}"
+            # 2. Follow-up GET on SAME keep-alive connection must cleanly receive 200 hello-61
+            s.sendall(b"GET /t61-cached HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n")
+            st2, _, b2, _ = recv_resp_and_rem(s, rem, head_only=False)
+            assert st2 == 200 and b2 == b"hello-61", f"HEAD 412 desynced keep-alive: st2={st2} b2={b2!r}"
+
+    def t62_sec4_med01_single_packet_oversized_header_immediate_431():
+        # SEC4-MED-01: Single-packet oversized header without trailing LF must immediately return
+        # 431 (<1s) instead of stalling until client_header_timeout!
+        t_start = time.monotonic()
+        req = b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Huge: " + (b"Z" * 40000)
+        st, _, _, _ = raw_request(proxy_port, req, timeout=3.0)
+        elapsed = time.monotonic() - t_start
+        assert st == 431 and elapsed < 1.5, f"expected fast 431, got st={st} elapsed={elapsed:.2f}s"
+
+    def t63_sec4_low01_get_cl0_expect_100_stripped():
+        # SEC4-LOW-01: GET with Content-Length: 0 + Expect: 100-continue strips Expect upstream.
+        state.set_route("/t63", {"headers": [("Cache-Control", "no-store")], "body": "ok63"})
+        st, _, b, _ = raw_request(
+            proxy_port,
+            b"GET /t63 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n",
+        )
+        assert st == 200 and b == b"ok63"
+        logs = state.get_log("/t63")
+        assert logs and "expect" not in logs[-1]["headers"], f"Expect leaked on CL:0 GET: {logs[-1]}"
+
     cases = [
         ("T01", "Host normalization & default :80 strip", t01),
         ("T02", "Absolute-form authority mismatch -> 400", t02),
@@ -964,6 +1073,10 @@ def run_suite(binary_path):
         ("T56", "SEC3-MED-02: Uncacheable GET honors If-Match 412 & If-None-Match 304", t56_sec3_med02_uncacheable_passthrough_client_conditionals),
         ("T57", "SEC3-MED-03: Vary: X-Forwarded-For & Vary: Connection never cached", t57_sec3_med03_vary_xff_and_hop_by_hop_uncached),
         ("T58", "SEC3-MED-01: HEAD reval returning 404 evicts stale GET 200", t58_sec3_med01_head_reval_404_invalidates_stale_get),
+        ("T60", "SEC4-CRIT-01/HIGH-01: Oversized conditional 304 zero UAF & zero body leak", t60_sec4_crit01_high01_oversized_conditional_304_keepalive),
+        ("T61", "SEC4-HIGH-02: Keep-alive HEAD local error emits 0 body bytes", t61_sec4_high02_head_local_error_no_body_keepalive),
+        ("T62", "SEC4-MED-01: Single-packet oversized header returns immediate 431", t62_sec4_med01_single_packet_oversized_header_immediate_431),
+        ("T63", "SEC4-LOW-01: GET Content-Length: 0 strips Expect: 100-continue", t63_sec4_low01_get_cl0_expect_100_stripped),
     ]
 
     for cid, name, fn in cases:
@@ -1067,6 +1180,46 @@ def run_suite(binary_path):
         results.append(("T59", "SEC3-HIGH-05: L2 HEAD invalidated by POST after restart", True, ""))
     except AssertionError as exc:
         results.append(("T59", "SEC3-HIGH-05: L2 HEAD invalidated by POST after restart", False, str(exc)))
+
+    # T64: PERF4-H1 — Repeated L1<->L2 promotion/demotion cycles deduplicate L2 writes cleanly
+    def run_t64():
+        l2_dir = os.path.join(tmpdir, "l2_dedup")
+        cfg_l2 = os.path.join(tmpdir, "l2_dedup.toml")
+        p_l2 = pick_free_port()
+        write_config(cfg_l2, p_l2, origin.port, l2_dir=l2_dir, l1_bytes="64KiB",
+                     max_obj="4KiB", l2_enabled=True)
+        pr = subprocess.Popen([binary_path, "--config", cfg_l2],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_l2)
+            state.reset()
+            # 32 keys x 2 KiB = 64 KiB (slightly > L1 effective budget so L1<->L2 thrashing happens)
+            for i in range(32):
+                u = f"/dkey/{i}"
+                state.set_route(u, {"headers": [("Cache-Control", "max-age=300")], "body": f"{i:04d}" + ("D" * 2044)})
+            # Prime each key twice to enter Main queue, then cycle 4 full passes across all 32 keys
+            for _ in range(5):
+                for i in range(32):
+                    st, _, b, _ = raw_request(p_l2, f"GET /dkey/{i} HTTP/1.1\r\nHost: a.com\r\n\r\n".encode())
+                    assert st == 200 and len(b) == 2048
+                time.sleep(0.05)
+            pr.send_signal(signal.SIGUSR1)
+            time.sleep(0.05)
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            _, err = pr.communicate(timeout=10)
+            assert pr.returncode == 0
+        m = re.findall(r"l2_writes=(\d+)", err)
+        assert m, f"missing l2_writes in stats: {err[-300:]}"
+        l2_writes = int(m[-1])
+        # Without PERF4-H1 dedup, 5 passes x 32 keys produces 90-140 writes; with dedup <= 40!
+        assert l2_writes <= 40, f"PERF4-H1 write amplification too high: l2_writes={l2_writes}"
+
+    try:
+        run_t64()
+        results.append(("T64", "PERF4-H1: L1<->L2 thrash deduplicates resident L2 writes", True, ""))
+    except AssertionError as exc:
+        results.append(("T64", "PERF4-H1: L1<->L2 thrash deduplicates resident L2 writes", False, str(exc)))
 
     origin.stop()
     origin2.stop()

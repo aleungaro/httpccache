@@ -117,8 +117,11 @@ public:
         }
 
         if (head_.framing == BodyFraming::CloseDelimited) {
+            // SEC4-CRIT-01: Capture error before calling sink() because sink() may destroy the
+            // owning UpstreamTxn/HttpParser synchronously when returning false.
+            const ParseError abort_err = mode_error();
             if (!in.empty() && !sink(in)) {
-                return fail(mode_error(), "body sink aborted");
+                return StepResult::err(abort_err, "body sink aborted");
             }
             return StepResult::need_more(in.size());
         }
@@ -126,8 +129,9 @@ public:
         if (state_ == State::BodyFixed) {
             const size_t take = static_cast<size_t>(
                 std::min<uint64_t>(in.size(), body_remaining_));
+            const ParseError abort_err = mode_error();
             if (take > 0 && !sink(in.first(take))) {
-                return fail(mode_error(), "body sink aborted");
+                return StepResult::err(abort_err, "body sink aborted");
             }
             body_remaining_ -= take;
             if (body_remaining_ == 0) {

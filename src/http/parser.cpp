@@ -279,6 +279,11 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
                     return fail(mode_error(), "bare CR without LF");
                 }
                 consumed += scan_len;
+                // SEC4-MED-01: If unread bytes remain in `in` after hitting `budget`, loop once
+                // more so budget==0 triggers immediate 414/431 instead of returning NeedMore.
+                if (consumed < in.size()) {
+                    continue;
+                }
                 break;
             }
             const size_t seg_len = static_cast<size_t>(static_cast<const char*>(lf_ptr) - cur) + 1;
@@ -319,6 +324,10 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
                 if (line_end == line_start) {
                     active_head_view_ = std::string_view(base_ptr, consumed);
                     auto r = finalize_headers(host_memo);
+                    if (r.status == StepStatus::Error) {
+                        // SEC4-LOW-02: Never retain dangling active_head_view_ into caller span.
+                        active_head_view_ = {};
+                    }
                     r.consumed = consumed;
                     return r;
                 }
@@ -1015,8 +1024,11 @@ HttpParser::StepResult HttpParser::consume_chunked(std::span<const std::byte> in
                 const size_t avail = in.size() - consumed;
                 const size_t take = static_cast<size_t>(
                     std::min<uint64_t>(avail, body_remaining_));
+                // SEC4-CRIT-01: Capture error before calling sink() because sink() may release
+                // the owning UpstreamTxn synchronously when returning false.
+                const ParseError abort_err = mode_error();
                 if (take > 0 && !sink(in.subspan(consumed, take))) {
-                    return fail(mode_error(), "body sink aborted");
+                    return StepResult::err(abort_err, "body sink aborted");
                 }
                 consumed += take;
                 body_remaining_ -= take;

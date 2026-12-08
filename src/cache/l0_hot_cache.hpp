@@ -43,6 +43,20 @@ public:
                                           std::string_view req_base,
                                           MonotonicNs now_mono_ns) noexcept;
 
+    // PERF4-H2: Per-worker 2-hit local admission filter (4 KiB direct-mapped tag sketch).
+    // Prevents cold Zipf tail keys from being cloned 6x across all workers after 1 local hit.
+    [[nodiscard]] bool should_admit(uint64_t primary_hash) noexcept {
+        if (!opts_.enabled) return false;
+        const size_t idx = static_cast<size_t>(primary_hash) & (kAdmitSlots - 1);
+        uint16_t tag = static_cast<uint16_t>((primary_hash >> 16) & 0xFFFFu);
+        if (tag == 0) tag = 1;
+        if (admit_tags_[idx] == tag) {
+            return true;
+        }
+        admit_tags_[idx] = tag;
+        return false;
+    }
+
     // Promote a fresh hot L1 entry (<= max_object_bytes) into L0 outside L1 shard lock.
     void promote(const PrimaryKey& key, uint64_t snap_epoch, const StoredResponse& src);
 
@@ -110,6 +124,9 @@ private:
     std::vector<FlatSlot> table_;
     size_t occupied_slots_{0};
     size_t tombstone_slots_{0};
+
+    static constexpr size_t kAdmitSlots = 2048; // 4 KiB per worker
+    std::array<uint16_t, kAdmitSlots> admit_tags_{};
 };
 
 } // namespace httpccache::cache

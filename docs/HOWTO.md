@@ -555,7 +555,7 @@ for preset in debug release asan-ubsan tsan; do
 done
 ```
 
-### 59-Case Black-Box RFC 9111 & Security Conformance Suite
+### 64-Case Black-Box RFC 9111 & Security Conformance Suite
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
@@ -569,8 +569,9 @@ python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
 # Core 5-scenario suite (Direct Origin, L0 1KiB, L0 64KiB, L1+L2 Hybrid, Thundering Herd, Mixed 95/5 Zipf)
 python3 bench/run_bench.py --build-dir build/release --duration-s 4
 
-# Core + payload/concurrency/worker scaling sweeps
-python3 bench/run_bench.py --build-dir build/release --duration-s 3 --detailed
+# Core + payload/concurrency/worker scaling sweeps (use --pin-disjoint on single-host loopback
+# to keep loadgen off httpccache's pinned physical cores, or --no-proxy-affinity to compare unpinned)
+python3 bench/run_bench.py --build-dir build/release --duration-s 3 --detailed --pin-disjoint
 ```
 
 You can also aim the zero-dependency `loadgen` binary directly at any running `httpccache` instance (remember to set `log_level = "info"` first!):

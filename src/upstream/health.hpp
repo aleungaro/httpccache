@@ -118,20 +118,24 @@ public:
                               MonotonicNs now_ns,
                               std::optional<size_t> exclude_idx,
                               uint64_t snap_generation);
-    void on_request_start(uint32_t backend_id, const std::string& endpoint_key);
+    void on_request_start(uint32_t backend_id,
+                          const std::string& endpoint_key,
+                          uint64_t req_snap_gen = 0);
     void on_request_done(uint32_t backend_id,
                          const std::string& endpoint_key,
                          bool transport_or_5xx_failure,
                          double rtt_us,
                          const config::UpstreamConfig& cfg,
-                         MonotonicNs now_ns);
+                         MonotonicNs now_ns,
+                         uint64_t req_snap_gen = 0);
 
-    void on_request_start(const std::string& endpoint_key);
+    void on_request_start(const std::string& endpoint_key, uint64_t req_snap_gen = 0);
     void on_request_done(const std::string& endpoint_key,
                          bool transport_or_5xx_failure,
                          double rtt_us,
                          const config::UpstreamConfig& cfg,
-                         MonotonicNs now_ns);
+                         MonotonicNs now_ns,
+                         uint64_t req_snap_gen = 0);
     void prune_except(const std::unordered_set<std::string>& active_endpoints);
 
 private:
@@ -141,6 +145,7 @@ private:
         uint32_t consec_failures{0};
         uint32_t eject_strikes{0};
         MonotonicNs ejected_until_ns{0};
+        uint64_t reset_snap_gen{0}; // SEC4-MED-02: ignore completions from pre-reset snapshots
         bool half_open_in_flight{false};
     };
 

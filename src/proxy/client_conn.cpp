@@ -86,17 +86,8 @@ void on_l2_read_trampoline(void* ctx,
 }
 
 void on_l2_read_batch_trampoline(void* ctx, std::span<cache::L2ReadCompletion> items) {
-    auto* wptr = static_cast<Worker*>(ctx);
-    std::vector<WorkerEvent> evs;
-    evs.reserve(items.size());
-    for (auto& it : items) {
-        evs.push_back(EvDiskReadDone{
-            .conn_id = it.conn_id,
-            .flight_id = it.flight_id,
-            .result = std::move(it.result),
-        });
-    }
-    wptr->post_batch(evs);
+    // PERF4-M1: Direct inbox emplacement without temporary std::vector<WorkerEvent>.
+    static_cast<Worker*>(ctx)->post_disk_read_batch(items);
 }
 
 } // namespace
@@ -798,7 +789,9 @@ void ClientConn::try_serve_from_l0_or_l1() {
 
         if (action == cache::ReuseAction::ServeFresh) {
             WorkerStats::inc(worker_.stats().l1_hits);
-            if (res.eligible_for_l0) {
+            // PERF4-H2: Require a 2nd local hit on THIS worker before cloning into private L0,
+            // preventing Zipf tail keys from being cloned 6x across all workers.
+            if (res.eligible_for_l0 && worker_.l0().should_admit(key.hash)) {
                 worker_.l0().promote(key, res.observed_epoch, entry);
                 if (debug_log_enabled()) [[unlikely]] {
                     log_debug("cache", "worker={} event=l0_promote host={} uri={}",
@@ -1105,9 +1098,10 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
             .keep_alive = true,
             .client_minor_version = 1,
         });
-        // PERF3-H1: Suspended connections already detached mid-prefix bytes into dynamic_prefix_,
-        // so lr.inline_prefix_readers == 0 even while multiple 64 KiB hits are mid-flush!
-        if (lr.inline_prefix_readers == 0 && lr.write_inline_prefix(dynamic_prefix_)) {
+        // PERF3-H1 + SEC4-INFO-01: Single-threaded detach invariant — any suspended connection
+        // already detached mid-prefix bytes into dynamic_prefix_ before yielding to epoll, so
+        // mutating lr's inline prefix headroom here is always safe even while refcount > 2.
+        if (lr.write_inline_prefix(dynamic_prefix_)) {
             const int64_t resident_s =
                 now_ns > lr.response_mono_ns ? ((now_ns - lr.response_mono_ns) / 1'000'000'000LL)
                                              : 0;
@@ -1200,7 +1194,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     std::string_view etag;
     std::optional<int64_t> lm_s;
     std::string_view upstream_via;
-    std::span<const http::OwnedHeader> stored_hdrs;
+    std::span<const std::byte> stored_hdrs_wire;
     int64_t age_s = 0;
     int64_t ttl_s = 0;
     size_t sh_len = 0;
@@ -1215,7 +1209,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                 etag = ptr->etag;
                 lm_s = ptr->last_modified_epoch_s;
                 upstream_via = ptr->upstream_via;
-                stored_hdrs = ptr->headers;
+                stored_hdrs_wire = ptr->static_headers_only();
                 if (precomputed_age_s && precomputed_ttl_s) {
                     age_s = *precomputed_age_s;
                     ttl_s = *precomputed_ttl_s;
@@ -1289,7 +1283,8 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
         }
         build_via_header_into(via_scratch_, upstream_via, cfg.server.via_pseudonym);
         const std::string raw304 = cache::format_cached_304_response(
-            stored_hdrs, age_s, via_scratch_, cs_scratch_, keep_alive_client_, req.minor_version);
+            stored_hdrs_wire, age_s, via_scratch_, cs_scratch_, keep_alive_client_,
+            req.minor_version);
         // SEC3-HIGH-02: Preserve any buffered interim 100 Continue bytes by appending rather than clearing!
         if (!client_write_buf_.append(raw304)) {
             destroy_self();
@@ -1352,9 +1347,9 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                 .client_minor_version = 1,
             });
 
-            // PERF3-H1: Suspended connections already detached mid-prefix bytes into dynamic_prefix_,
-            // so inline_prefix_readers == 0 even when multiple 64 KiB flushes hold lr concurrently!
-            if (lr.inline_prefix_readers == 0 && lr.write_inline_prefix(dynamic_prefix_)) {
+            // PERF3-H1 + SEC4-INFO-01: Single-threaded detach invariant guarantees no suspended
+            // connection holds a live pointer into lr's inline prefix headroom on re-entry.
+            if (lr.write_inline_prefix(dynamic_prefix_)) {
                 const int64_t resident_s =
                     now_ns > lr.response_mono_ns ? ((now_ns - lr.response_mono_ns) / 1'000'000'000LL)
                                                  : 0;
@@ -1458,7 +1453,10 @@ void ClientConn::send_local_error(uint16_t status,
                   status, dur_us);
     }
     keep_alive_client_ = keep_alive;
-    const std::string raw = http::format_local_response(status, body, keep_alive, cache_status);
+    // SEC4-HIGH-02: Omit local error body bytes on HEAD responses per RFC 9112 §6.3 Rule 1.
+    const bool head_only = (req_parser_.head().method == http::Method::Head);
+    const std::string raw =
+        http::format_local_response(status, body, keep_alive, cache_status, head_only);
     // SEC3-HIGH-02: Never discard buffered partial 100 Continue bytes; append cleanly or close.
     if (!client_write_buf_.append(raw)) {
         destroy_self();
@@ -1519,9 +1517,10 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     uopts.peer_is_trusted = target_.peer_is_trusted;
     uopts.via_pseudonym = cfg.server.via_pseudonym;
     uopts.keep_alive = true;
-    // SEC3-HIGH-02: Also strip Expect: 100-continue on bodyless requests (GET/HEAD).
+    // SEC3-HIGH-02 + SEC4-LOW-01: Strip Expect: 100-continue on bodyless requests (including
+    // explicit Content-Length: 0 where upstream_req_body_done is already true).
     uopts.strip_expect = req.expect_100_continue &&
-                         (req.framing == http::BodyFraming::None || !client_read_buf_.empty());
+                         (up.upstream_req_body_done || !client_read_buf_.empty());
     // SEC2-MED-01 + SEC3-MED-02: Strip client conditionals on cacheable misses/revalidations
     // (evaluated locally in serve_cached_hit or passthrough), but NOT on HitForMiss bypasses.
     const bool is_hit_for_miss = (up.bypass_coalesce && !up.stale_entry);
@@ -1602,7 +1601,7 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     up.backend_idx = bidx;
     up.backend_id = backend.backend_id;
     up.backend_endpoint_key = backend.endpoint_key;
-    worker_.balancer().on_request_start(up.backend_id, up.backend_endpoint_key);
+    worker_.balancer().on_request_start(up.backend_id, up.backend_endpoint_key, snap.generation);
     up.upstream_started_in_balancer = true;
 
     // PERF2-06 + PERF3-M4 + SEC3-MED-04: Dense backend_id pool acquire + capture purge_epoch.
@@ -1779,7 +1778,14 @@ void ClientConn::read_from_upstream() {
     size_t read_total = 0;
 
     while (read_total < max_read_this_tick && up_->upstream_read_buf.remaining_capacity() > 0) {
-        const size_t want = std::min<size_t>(16 * 1024, max_read_this_tick - read_total);
+        // PERF4-H2: Start upstream_read_buf at 4 KiB on first read (matches client_read_buf_)
+        // so small responses do not allocate 16 KiB per pooled UpstreamTxn; grow to 16 KiB on
+        // subsequent reads if more data is immediately available.
+        const size_t step = (read_total == 0 && up_->upstream_read_buf.empty() &&
+                             state_ != State::StreamingUpstreamBody)
+                                ? size_t{4096}
+                                : size_t{16 * 1024};
+        const size_t want = std::min<size_t>(step, max_read_this_tick - read_total);
         auto dst = up_->upstream_read_buf.prepare_write(want);
         if (dst.empty()) break;
 
@@ -1827,9 +1833,12 @@ void ClientConn::read_from_upstream() {
                 up_->upstream_read_buf.readable(),
                 [this](std::span<const std::byte> chunk) -> bool {
                     handle_upstream_body_chunk(chunk);
-                    return state_ != State::Closed && up_ != nullptr;
+                    // SEC4-HIGH-01: Abort body consumption immediately if switch_buffered_to_passthrough()
+                    // transitioned to FlushingClient (304/412) or tore down upstream!
+                    return state_ == State::StreamingUpstreamBody && up_ != nullptr &&
+                           up_->upstream_tok.valid();
                 });
-            if (state_ == State::Closed || !up_) return;
+            if (state_ != State::StreamingUpstreamBody || !up_ || !up_->upstream_tok.valid()) return;
             up_->upstream_read_buf.consume(res.consumed);
             if (res.status == http::HttpParser::StepStatus::Error) {
                 handle_upstream_io_error(false);
@@ -2072,17 +2081,37 @@ void ClientConn::handle_upstream_headers() {
     // RFC 9111 §4.4: unsafe method returning 2xx/3xx invalidates target + Location/Content-Location.
     if (!http::is_safe_method(req.method) && resp.status_code >= 200 && resp.status_code <= 399) {
         const bool include_head = worker_.cache_mgr().l1().has_seen_head_entries();
-        const std::string_view stripped_pfx =
-            route_strip_prefix_ ? std::string_view(up.route_matched_prefix) : std::string_view{};
-        const auto keys = cache::collect_invalidation_keys(
-            req.method, resp.status_code, target_, resp, resp_base, include_head, stripped_pfx);
-        worker_.cache_mgr().invalidate_keys(keys, &worker_.stats());
+        size_t invalidated_count = 0;
+        // PERF4-M4: Zero-allocation fast path when Location and Content-Location are absent
+        // (reuses ClientConn::primary_key_ / get_key_ capacity directly, 0 vector/string allocs).
+        if (!resp.has_header(resp_base, "Location") &&
+            !resp.has_header(resp_base, "Content-Location")) [[likely]] {
+            cache::build_primary_key_into(primary_key_, http::Method::Get, target_.scheme,
+                                          target_.normalized_authority, target_.target_uri);
+            worker_.cache_mgr().invalidate_keys(
+                std::span<const cache::PrimaryKey>{&primary_key_, 1}, &worker_.stats());
+            invalidated_count = 1;
+            if (include_head) {
+                cache::build_primary_key_into(get_key_, http::Method::Head, target_.scheme,
+                                              target_.normalized_authority, target_.target_uri);
+                worker_.cache_mgr().invalidate_keys(
+                    std::span<const cache::PrimaryKey>{&get_key_, 1}, &worker_.stats());
+                invalidated_count = 2;
+            }
+        } else {
+            const std::string_view stripped_pfx =
+                route_strip_prefix_ ? std::string_view(up.route_matched_prefix) : std::string_view{};
+            const auto keys = cache::collect_invalidation_keys(
+                req.method, resp.status_code, target_, resp, resp_base, include_head, stripped_pfx);
+            worker_.cache_mgr().invalidate_keys(keys, &worker_.stats());
+            invalidated_count = keys.size();
+        }
         if (debug_log_enabled()) [[unlikely]] {
             log_debug("cache",
                       "worker={} event=invalidate method={} status={} host={} uri={} keys={}",
                       worker_.id(), http::to_string(req.method), resp.status_code,
                       format_logfmt_value(target_.normalized_authority),
-                      format_safe_log_uri(target_.target_uri), keys.size());
+                      format_safe_log_uri(target_.target_uri), invalidated_count);
         }
     }
 
@@ -2261,7 +2290,9 @@ void ClientConn::handle_upstream_body_chunk(std::span<const std::byte> data) {
         }
     }
 
-    if (state_ == State::Closed || !up_) return;
+    // SEC4-HIGH-01: Bail out if switch_buffered_to_passthrough() already responded (304/412 ->
+    // FlushingClient) or tore down upstream, so raw 200 body bytes are never appended after 304/412!
+    if (state_ != State::StreamingUpstreamBody || !up_ || !up_->upstream_tok.valid()) return;
 
     if (orphaned_) {
         teardown_upstream(false);
@@ -2407,7 +2438,7 @@ void ClientConn::finish_upstream_response() {
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, is_5xx, rtt_us,
-            snap.clusters[cluster_idx_].cfg, resp_mono);
+            snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation);
         up.upstream_started_in_balancer = false;
     }
     teardown_upstream(recycle);
@@ -2504,7 +2535,7 @@ void ClientConn::handle_upstream_io_error(bool during_connect) {
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us,
-            snap.clusters[cluster_idx_].cfg, now_ns);
+            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation);
         up.upstream_started_in_balancer = false;
     }
     teardown_upstream(/*recycle_to_pool=*/false);
@@ -2565,7 +2596,7 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, /*failure=*/false, rtt_us,
-            snap.clusters[cluster_idx_].cfg, now_ns);
+            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation);
         up.upstream_started_in_balancer = false;
     }
 

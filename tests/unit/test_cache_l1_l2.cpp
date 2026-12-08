@@ -46,7 +46,6 @@ std::shared_ptr<const StoredResponse> make_stored(std::string_view body,
     r->response_mono_ns = clk.now_mono_ns();
     r->stored_at_wall_s = clk.now_wall_epoch_s();
     r->expires_at_wall_s = clk.now_wall_epoch_s() + ttl_s;
-    r->headers.push_back(OwnedHeader{"Content-Type", "text/plain"});
     const std::string hdrs = std::format("Content-Length: {}\r\nContent-Type: text/plain\r\n\r\n",
                                          body.size());
     r->pack_storage(hdrs, as_bytes_sv(body));
@@ -467,4 +466,95 @@ TEST(CacheL1L2, L2RestartHydratesHeadSeenFlagForPostInvalidation) {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+TEST(CacheL1L2, L2WriteDeduplicationSkipsResidentEntry) {
+    // PERF4-H1: Re-demoting an L2-promoted StoredResponse whose exact (seg_id, gen) slot is still
+    // live and away from wrap must return SkippedResident (0 redundant disk writes), whereas a
+    // brand-new StoredResponse (l2_generation == 0) for the same key IS written!
+    FakeClock clk;
+    const std::string dir = temp_l2_dir("dedup");
+    std::filesystem::remove_all(dir);
+
+    config::CacheL2Config cfg;
+    cfg.enabled = true;
+    cfg.dir = dir;
+    cfg.segment_size = 64 * 1024;
+    cfg.max_bytes = 256 * 1024; // 4 segments
+    cfg.reader_threads = 1;
+
+    L2DiskCache l2(cfg, clk);
+    ASSERT_OK(l2.open());
+
+    const PrimaryKey key = build_primary_key(Method::Get, "http", "a.com", "/dedup");
+    auto first = make_stored("v1-payload", 300, clk);
+    EXPECT_EQ(l2.try_enqueue_write_status(key, first), L2DiskCache::WriteStatus::Enqueued);
+    l2.flush_writes_for_test();
+    EXPECT_EQ(l2.writes_completed(), 1ULL);
+
+    // Read it back from L2 -> stamps l2_generation / l2_seg_id
+    std::promise<L2ReadResult> prom;
+    auto fut = prom.get_future();
+    ASSERT_TRUE(l2.try_enqueue_read(key, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+    auto read_res = fut.get();
+    ASSERT_TRUE(read_res.hit && read_res.response != nullptr);
+    EXPECT_GT(read_res.response->l2_generation, 0ULL);
+
+    // Re-demoting that L2-promoted response must be skipped cleanly!
+    EXPECT_EQ(l2.try_enqueue_write_status(key, read_res.response),
+              L2DiskCache::WriteStatus::SkippedResident);
+    EXPECT_EQ(l2.writes_deduped(), 1ULL);
+    l2.flush_writes_for_test();
+    EXPECT_EQ(l2.writes_completed(), 1ULL);
+
+    // A brand-new response (l2_generation == 0) for the same key/TTL MUST still be written!
+    auto updated = make_stored("v2-payload", 300, clk);
+    EXPECT_EQ(l2.try_enqueue_write_status(key, updated), L2DiskCache::WriteStatus::Enqueued);
+    l2.flush_writes_for_test();
+    EXPECT_EQ(l2.writes_completed(), 2ULL);
+
+    l2.shutdown();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CacheL1L2, L0LocalAdmissionFilterAndEpochAwareClock) {
+    // PERF4-H2: Local 2-hit admission filter + epoch-aware Clock eviction.
+    FakeClock clk;
+    InvalEpochTable epochs{};
+    L0Options opts;
+    opts.enabled = true;
+    opts.budget_bytes = 6000; // Fits ~2 entries of ~2 KiB each
+    opts.max_object_bytes = 4096;
+    L0HotCache l0(opts, epochs);
+
+    const PrimaryKey k1 = build_primary_key(Method::Get, "http", "a.com", "/k1");
+    const PrimaryKey k2 = build_primary_key(Method::Get, "http", "a.com", "/k2");
+    const PrimaryKey k3 = build_primary_key(Method::Get, "http", "a.com", "/k3");
+
+    // 1st hit registers tag (false), 2nd hit admits (true)
+    EXPECT_FALSE(l0.should_admit(k1.hash));
+    EXPECT_TRUE(l0.should_admit(k1.hash));
+
+    auto r1 = make_stored(std::string(2048, 'A'), 300, clk);
+    auto r2 = make_stored(std::string(2048, 'B'), 300, clk);
+    auto r3 = make_stored(std::string(2048, 'C'), 300, clk);
+
+    const uint64_t ep1 = epochs[k1.hash & (kNumEpochSlots - 1)].epoch.load(std::memory_order_acquire);
+    const uint64_t ep2 = epochs[k2.hash & (kNumEpochSlots - 1)].epoch.load(std::memory_order_acquire);
+    const uint64_t ep3 = epochs[k3.hash & (kNumEpochSlots - 1)].epoch.load(std::memory_order_acquire);
+    l0.promote(k1, ep1, *r1);
+    l0.promote(k2, ep2, *r2);
+
+    // Touch both so both have referenced=1, then invalidate k1's epoch!
+    auto req1 = make_get("/k1");
+    auto req2 = make_get("/k2");
+    ASSERT_TRUE(static_cast<bool>(l0.lookup(k1, req1.head(), req1.head_buf(), clk.now_mono_ns())));
+    ASSERT_TRUE(static_cast<bool>(l0.lookup(k2, req2.head(), req2.head_buf(), clk.now_mono_ns())));
+    epochs[k1.hash & (kNumEpochSlots - 1)].epoch.fetch_add(1, std::memory_order_acq_rel);
+
+    // Promoting k3 forces Clock eviction -> must evict invalidated k1 and keep live hot k2!
+    l0.promote(k3, ep3, *r3);
+    EXPECT_TRUE(static_cast<bool>(l0.lookup(k2, req2.head(), req2.head_buf(), clk.now_mono_ns())));
+    auto req3 = make_get("/k3");
+    EXPECT_TRUE(static_cast<bool>(l0.lookup(k3, req3.head(), req3.head_buf(), clk.now_mono_ns())));
 }

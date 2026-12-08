@@ -77,6 +77,9 @@ public:
     // Thread-safe cross-thread event posting (coalesced via eventfd).
     void post(WorkerEvent ev);
     void post_batch(std::vector<WorkerEvent>& batch);
+    // PERF4-M1: Zero-allocation direct batch posting for L2 read and Singleflight completions.
+    void post_disk_read_batch(std::span<cache::L2ReadCompletion> items);
+    void post_coalesce_batch(std::span<cache::CoalesceNotification> items);
 
     // Accessors used by ClientConn on this worker's own thread only.
     [[nodiscard]] uint16_t id() const noexcept { return worker_id_; }

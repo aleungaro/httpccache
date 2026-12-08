@@ -78,10 +78,11 @@ bool CacheManager::store(const PrimaryKey& key,
 
     if (l2_) {
         for (auto& cand : demotes) {
-            if (l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response),
-                                       cand.observed_epoch)) {
+            const auto st = l2_->try_enqueue_write_status(
+                std::move(cand.key), std::move(cand.response), cand.observed_epoch);
+            if (st == L2DiskCache::WriteStatus::Enqueued) {
                 if (stats) WorkerStats::inc(stats->l2_writes);
-            } else {
+            } else if (st == L2DiskCache::WriteStatus::Dropped) {
                 if (stats) WorkerStats::inc(stats->l2_write_drops);
             }
         }

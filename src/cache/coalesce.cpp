@@ -3,6 +3,7 @@
 #include "http/cache_control.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 
 namespace httpccache::cache {
@@ -77,6 +78,104 @@ void CoalesceTable::set_max_waiters(uint32_t max_waiters) noexcept {
     max_waiters_.store(max_waiters, std::memory_order_relaxed);
 }
 
+void CoalesceTable::Shard::rehash(size_t new_cap) {
+    new_cap = std::max<size_t>(16u, std::bit_ceil(new_cap));
+    std::vector<FlightSlot> next(new_cap);
+    const size_t mask = new_cap - 1;
+    size_t new_occ = 0;
+    for (auto& old : table) {
+        if (!old.is_occupied()) continue;
+        size_t idx = static_cast<size_t>(old.hash) & mask;
+        while (next[idx].is_occupied()) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = std::move(old);
+        ++new_occ;
+    }
+    table = std::move(next);
+    occupied = new_occ;
+    tombstones = 0;
+}
+
+CoalesceTable::FlightSlot* CoalesceTable::Shard::find(std::string_view key, uint64_t h) noexcept {
+    if (table.empty()) return nullptr;
+    const size_t mask = table.size() - 1;
+    const uint8_t tag = make_tag(h);
+    size_t idx = static_cast<size_t>(h) & mask;
+    for (size_t probe = 0; probe < table.size(); ++probe) {
+        auto& s = table[idx];
+        if (s.is_empty()) return nullptr;
+        if (s.tag == tag && s.hash == h && s.key == key) {
+            return &s;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
+CoalesceTable::FlightSlot* CoalesceTable::Shard::find_or_insert(
+    std::string_view key, uint64_t h, bool& inserted) {
+    if (table.empty()) {
+        table.resize(16);
+    } else if ((occupied + tombstones + 1) * 10 >= table.size() * 7) {
+        const size_t target = (occupied * 10 >= table.size() * 5) ? (table.size() * 2) : table.size();
+        rehash(target);
+    }
+
+    const size_t mask = table.size() - 1;
+    const uint8_t tag = make_tag(h);
+    size_t idx = static_cast<size_t>(h) & mask;
+    FlightSlot* first_tomb = nullptr;
+
+    for (size_t probe = 0; probe < table.size(); ++probe) {
+        auto& s = table[idx];
+        if (s.is_empty()) {
+            FlightSlot* dst = first_tomb ? first_tomb : &s;
+            if (dst->is_tombstone()) {
+                --tombstones;
+            }
+            dst->hash = h;
+            dst->key.assign(key);
+            dst->tag = tag;
+            dst->flight.flight_id = 0;
+            dst->flight.leader_gen = 1;
+            dst->flight.leader_reactor_id = 0;
+            dst->flight.leader_conn_id = 0;
+            dst->flight.leader_waiter_id = 0;
+            dst->flight.waiters.clear();
+            ++occupied;
+            inserted = true;
+            return dst;
+        }
+        if (s.is_tombstone()) {
+            if (!first_tomb) first_tomb = &s;
+        } else if (s.tag == tag && s.hash == h && s.key == key) {
+            inserted = false;
+            return &s;
+        }
+        idx = (idx + 1) & mask;
+    }
+    rehash(table.size() * 2);
+    return find_or_insert(key, h, inserted);
+}
+
+void CoalesceTable::Shard::erase_slot(FlightSlot& slot) noexcept {
+    if (slot.key.capacity() > 128) {
+        std::string{}.swap(slot.key);
+    } else {
+        slot.key.clear();
+    }
+    if (slot.flight.waiters.capacity() > 32) {
+        std::vector<WaiterRef>{}.swap(slot.flight.waiters);
+    } else {
+        slot.flight.waiters.clear();
+    }
+    slot.hash = 0;
+    slot.tag = 1; // Tombstone
+    --occupied;
+    ++tombstones;
+}
+
 JoinResult CoalesceTable::join_or_lead(std::string_view flight_key,
                                        uint16_t reactor_id,
                                        uint64_t conn_id,
@@ -85,25 +184,23 @@ JoinResult CoalesceTable::join_or_lead(std::string_view flight_key,
     auto& shard = shards_[h & (kNumShards - 1)];
     std::scoped_lock lk(shard.mu);
 
-    const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
-    if (it == shard.flights.end()) {
-        Flight f;
+    bool inserted = false;
+    FlightSlot* slot = shard.find_or_insert(flight_key, h, inserted);
+    if (inserted) {
+        auto& f = slot->flight;
         f.flight_id = shard.next_flight_id++;
         f.leader_gen = 1;
         f.leader_reactor_id = reactor_id;
         f.leader_conn_id = conn_id;
-        const uint64_t fid = f.flight_id;
-        shard.flights.emplace(
-            PrehashedFlightKey{.raw = std::string(flight_key), .hash = h}, std::move(f));
         return JoinResult{
             .role = JoinResult::Role::Leader,
-            .flight_id = fid,
+            .flight_id = f.flight_id,
             .leader_gen = 1,
             .waiter_id = 0,
         };
     }
 
-    auto& f = it->second;
+    auto& f = slot->flight;
     if (f.waiters.size() >= max_waiters_.load(std::memory_order_relaxed)) {
         return JoinResult{
             .role = JoinResult::Role::BypassFull,
@@ -138,13 +235,13 @@ size_t CoalesceTable::finish_with_outcome(std::string_view flight_key,
     {
         auto& shard = shards_[h & (kNumShards - 1)];
         std::scoped_lock lk(shard.mu);
-        const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
-        if (it == shard.flights.end() || it->second.flight_id != flight_id ||
-            !gen_matches(it->second.leader_gen, expected_leader_gen)) {
+        FlightSlot* slot = shard.find(flight_key, h);
+        if (!slot || slot->flight.flight_id != flight_id ||
+            !gen_matches(slot->flight.leader_gen, expected_leader_gen)) {
             return 0;
         }
-        waiters_to_wake.swap(it->second.waiters);
-        shard.flights.erase(it);
+        waiters_to_wake.swap(slot->flight.waiters);
+        shard.erase_slot(*slot);
     }
 
     if (waiters_to_wake.empty()) {
@@ -225,16 +322,16 @@ bool CoalesceTable::detach_leader(std::string_view flight_key,
     const uint64_t h = resolve_hash(flight_key, precomputed_hash);
     auto& shard = shards_[h & (kNumShards - 1)];
     std::scoped_lock lk(shard.mu);
-    const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
-    if (it == shard.flights.end() || it->second.flight_id != flight_id ||
-        !gen_matches(it->second.leader_gen, expected_leader_gen)) {
+    FlightSlot* slot = shard.find(flight_key, h);
+    if (!slot || slot->flight.flight_id != flight_id ||
+        !gen_matches(slot->flight.leader_gen, expected_leader_gen)) {
         return false;
     }
-    if (it->second.waiters.empty()) {
-        shard.flights.erase(it);
+    if (slot->flight.waiters.empty()) {
+        shard.erase_slot(*slot);
         return false;
     }
-    it->second.leader_conn_id = 0; // Detached orphan
+    slot->flight.leader_conn_id = 0; // Detached orphan
     return true;
 }
 
@@ -248,14 +345,14 @@ void CoalesceTable::leader_abort(std::string_view flight_key,
     {
         auto& shard = shards_[h & (kNumShards - 1)];
         std::scoped_lock lk(shard.mu);
-        const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
-        if (it == shard.flights.end() || it->second.flight_id != flight_id ||
-            !gen_matches(it->second.leader_gen, expected_leader_gen)) {
+        FlightSlot* slot = shard.find(flight_key, h);
+        if (!slot || slot->flight.flight_id != flight_id ||
+            !gen_matches(slot->flight.leader_gen, expected_leader_gen)) {
             return;
         }
-        auto& f = it->second;
+        auto& f = slot->flight;
         if (f.waiters.empty()) {
-            shard.flights.erase(it);
+            shard.erase_slot(*slot);
             return;
         }
         promoted = f.waiters.front();
@@ -293,11 +390,11 @@ void CoalesceTable::cancel_waiter(std::string_view flight_key,
     {
         auto& shard = shards_[h & (kNumShards - 1)];
         std::scoped_lock lk(shard.mu);
-        const auto it = shard.flights.find(PrehashedFlightKeyView{flight_key, h});
-        if (it == shard.flights.end() || it->second.flight_id != flight_id) {
+        FlightSlot* slot = shard.find(flight_key, h);
+        if (!slot || slot->flight.flight_id != flight_id) {
             return;
         }
-        auto& f = it->second;
+        auto& f = slot->flight;
         // SEC-04 + SEC2-CRIT-03: if this waiter was already promoted to leader concurrently before
         // cancelling/disconnecting, trigger leader_abort with its exact leader_gen!
         if (waiter_id != 0 && f.leader_waiter_id == waiter_id) {
@@ -323,7 +420,7 @@ size_t CoalesceTable::active_flight_count() const noexcept {
     size_t total = 0;
     for (const auto& s : shards_) {
         std::scoped_lock lk(s.mu);
-        total += s.flights.size();
+        total += s.occupied;
     }
     return total;
 }

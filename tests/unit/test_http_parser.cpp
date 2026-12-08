@@ -6,6 +6,7 @@
 #include "http/serializer.hpp"
 
 #include <array>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -312,4 +313,77 @@ TEST(Serializer, HopByHopOrderingViaLoopAndDynamicPrefix) {
               "Via: 1.1 httpccache\r\n"
               "Cache-Status: httpccache; hit; ttl=48\r\n"
               "Connection: keep-alive\r\n");
+
+    // SEC4-HIGH-02: HEAD local error responses keep Content-Length but emit ZERO body bytes!
+    const std::string head_412 =
+        format_local_response(412, "Precondition Failed\n", true, "httpccache; hit", true);
+    EXPECT_TRUE(head_412.find("HTTP/1.1 412 Precondition Failed\r\n") == 0);
+    EXPECT_TRUE(head_412.find("Content-Length: 20\r\n") != std::string::npos);
+    EXPECT_TRUE(head_412.ends_with("\r\n\r\n"));
+    EXPECT_TRUE(head_412.find("\r\n\r\nPrecondition") == std::string::npos);
+}
+
+TEST(HttpParser, ConsumeBodySinkSelfDestructZeroUaf) {
+    // SEC4-CRIT-01: Returning false from consume_body() sink after destroying the owning
+    // HttpParser on the heap must NEVER touch `this` (would crash immediately under ASan!).
+    // 1. BodyFixed
+    {
+        auto p = std::make_unique<HttpParser>(HttpParser::Mode::Response);
+        constexpr std::string_view head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+        ASSERT_EQ(p->consume_head(as_bytes_sv(head)).status, HttpParser::StepStatus::HeadComplete);
+        const auto res = p->consume_body(as_bytes_sv("0123456789"), [&](std::span<const std::byte>) {
+            p.reset();
+            return false;
+        });
+        EXPECT_EQ(res.status, HttpParser::StepStatus::Error);
+        EXPECT_TRUE(p == nullptr);
+    }
+    // 2. Chunked
+    {
+        auto p = std::make_unique<HttpParser>(HttpParser::Mode::Response);
+        constexpr std::string_view head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        ASSERT_EQ(p->consume_head(as_bytes_sv(head)).status, HttpParser::StepStatus::HeadComplete);
+        const auto res = p->consume_body(as_bytes_sv("5\r\nhello\r\n0\r\n\r\n"),
+                                         [&](std::span<const std::byte>) {
+                                             p.reset();
+                                             return false;
+                                         });
+        EXPECT_EQ(res.status, HttpParser::StepStatus::Error);
+        EXPECT_TRUE(p == nullptr);
+    }
+    // 3. CloseDelimited
+    {
+        auto p = std::make_unique<HttpParser>(HttpParser::Mode::Response);
+        constexpr std::string_view head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        ASSERT_EQ(p->consume_head(as_bytes_sv(head)).status, HttpParser::StepStatus::HeadComplete);
+        const auto res = p->consume_body(as_bytes_sv("streamed"), [&](std::span<const std::byte>) {
+            p.reset();
+            return false;
+        });
+        EXPECT_EQ(res.status, HttpParser::StepStatus::Error);
+        EXPECT_TRUE(p == nullptr);
+    }
+}
+
+TEST(HttpParser, ConsumeHeadZeroCopyOversized431AndErrorViewClear) {
+    // SEC4-MED-01: Single-packet oversized header without trailing LF must fail immediately with
+    // HeaderFieldsTooLarge instead of returning NeedMore and stalling until timeout!
+    ParserLimits lim;
+    lim.max_request_line_bytes = 64;
+    lim.max_header_bytes = 128;
+    HttpParser p(HttpParser::Mode::Request, lim);
+
+    std::string oversized = "GET / HTTP/1.1\r\nHost: a.com\r\nX-Big: ";
+    oversized.append(256, 'A'); // No \r\n at end, exceeds max_request_line + max_header + 4!
+    const auto r = p.consume_head_zero_copy(as_bytes_sv(oversized));
+    EXPECT_EQ(r.status, HttpParser::StepStatus::Error);
+    EXPECT_EQ(r.error, ParseError::HeaderFieldsTooLarge);
+
+    // SEC4-LOW-02: finalize_headers() failure in consume_head_zero_copy() must clear active view.
+    p.reset(HttpParser::Mode::Request);
+    constexpr std::string_view bad =
+        "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n";
+    const auto r2 = p.consume_head_zero_copy(as_bytes_sv(bad));
+    EXPECT_EQ(r2.status, HttpParser::StepStatus::Error);
+    EXPECT_TRUE(p.head_buf().empty());
 }
