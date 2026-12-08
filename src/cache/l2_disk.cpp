@@ -802,7 +802,11 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
     bool erased_from_index = false;
     {
         auto& shard = index_shards_[key.hash & (kNumIndexShards - 1)];
-        bool need_unique = record_overwrite_fence;
+        // V164-MED-01: Also record an OverwriteFence whenever key.hash is in_active_batch (a
+        // stale demoted V1 mid-pwrite after its DemoteGuard exited) so process_write_batch()'s
+        // upsert_index() cannot insert V1 into L2Index ahead of the trailing VariantTombstone.
+        const bool record_fence = record_overwrite_fence || in_active_batch;
+        bool need_unique = record_fence;
         if (!need_unique) {
             std::shared_lock lk(shard.mu);
             if (const auto it = shard.map.find(key.hash); it != shard.map.end()) {
@@ -841,7 +845,7 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                     shard.map.erase(it);
                 }
             }
-            if (record_overwrite_fence) {
+            if (record_fence) {
                 bool updated = false;
                 for (uint8_t i = 0; i < shard.overwrite_fence_count; ++i) {
                     auto& f = shard.overwrite_fences[i];
@@ -902,7 +906,7 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
         }
         if (write_queue_.size() < kMaxWriteJobs * 4) {
             notify = write_queue_.empty();
-            pending_write_bytes_ += est;
+            // V164-LOW-02: Enqueue before bumping pending_write_bytes_ so OOM cannot drift budget.
             write_queue_.push_back(WriteJob{
                 .is_tombstone = true,
                 .is_variant_tombstone = true,
@@ -913,6 +917,7 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                 .expected_epoch = std::nullopt,
                 .put_seq = max_put_seq,
             });
+            pending_write_bytes_ += est;
         }
     }
     if (notify) {
@@ -961,7 +966,7 @@ void L2DiskCache::invalidate(const PrimaryKey& key) {
         }
         if (write_queue_.size() < kMaxWriteJobs * 4) {
             notify = write_queue_.empty();
-            pending_write_bytes_ += est;
+            // V164-LOW-02: Enqueue before bumping pending_write_bytes_ so OOM cannot drift budget.
             write_queue_.push_back(WriteJob{
                 .is_tombstone = true,
                 .is_variant_tombstone = false,
@@ -972,6 +977,7 @@ void L2DiskCache::invalidate(const PrimaryKey& key) {
                 .expected_epoch = std::nullopt,
                 .put_seq = 0,
             });
+            pending_write_bytes_ += est;
         }
     }
     if (notify) {
@@ -1038,8 +1044,7 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
             return WriteStatus::Dropped;
         }
         notify = write_queue_.empty();
-        pending_write_bytes_ += est;
-        pending_or_inflight_writes_.fetch_add(1, std::memory_order_release);
+        // V164-LOW-02: Enqueue before bumping counters so OOM cannot leak pending budget/count.
         write_queue_.push_back(WriteJob{
             .is_tombstone = false,
             .is_variant_tombstone = false,
@@ -1050,6 +1055,8 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
             .expected_epoch = expected_epoch,
             .put_seq = put_seq,
         });
+        pending_write_bytes_ += est;
+        pending_or_inflight_writes_.fetch_add(1, std::memory_order_release);
     }
     if (notify) {
         write_cv_.notify_one();

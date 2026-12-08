@@ -1983,13 +1983,13 @@ void ClientConn::send_to_upstream() {
             } else if (io.status == net::IoStatus::WouldBlock) {
                 break;
             } else {
-                // RFC 9112 §9.6 + CONF-MED-02 + V161-MED-01: On EPIPE/ECONNRESET during request
-                // upload, drain any early origin response (e.g. 401/403/413) already queued in the
-                // kernel recv buffer before failing with 502 (without clobbering keep_alive_client_
-                // before stale pooled-socket retry).
+                // RFC 9112 §9.6 + CONF-MED-02 + V161-MED-01 + V164-MED-02: On EPIPE/ECONNRESET
+                // during request upload, drain any early origin response (e.g. 401/403/413,
+                // including after 100 Continue or split-segment early headers) already queued in
+                // the kernel recv buffer before failing with 502 (without clobbering
+                // keep_alive_client_ before stale pooled-socket retry).
                 if ((io.err == EPIPE || io.err == ECONNRESET) &&
-                    state_ == State::StreamingToUpstream && !up_->upstream_resp_bytes_received &&
-                    !is_client_backpressured()) {
+                    state_ == State::StreamingToUpstream && !is_client_backpressured()) {
                     const uint64_t tok_before = up_->upstream_tok.pack();
                     up_->upstream_write_buf.clear();
                     up_->upstream_no_recycle = true;

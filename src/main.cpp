@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.6.4 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.6.5 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if (arg == "-c" || arg == "--config") {

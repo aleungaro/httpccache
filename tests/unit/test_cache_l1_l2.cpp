@@ -958,6 +958,43 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
             }
             l2_reopen.shutdown();
         }
+
+        // V164-MED-01: Concurrent in_active_batch overwrite with record_overwrite_fence=false
+        // must record an OverwriteFence so stale V1 mid-pwrite can never enter L2Index before
+        // the trailing VariantTombstone drains.
+        {
+            const std::string dir_ab = dir + "_active_batch";
+            std::filesystem::remove_all(dir_ab);
+            std::filesystem::create_directories(dir_ab);
+            config::CacheL2Config ab_cfg = l2cfg;
+            ab_cfg.dir = dir_ab;
+            L2DiskCache l2_ab(ab_cfg, clk);
+            ASSERT_OK(l2_ab.open());
+
+            const std::string big_v1(16384, 'A');
+            for (int iter = 0; iter < 32; ++iter) {
+                const PrimaryKey k_ab =
+                    build_primary_key(Method::Get, "http", "a.com", "/ab-" + std::to_string(iter));
+                auto v1_resp = make_stored(big_v1, 300, clk, vr_gzip);
+                ASSERT_EQ(l2_ab.try_enqueue_write_status(k_ab, v1_resp, std::nullopt,
+                                                         clk.now_wall_epoch_s(), /*put_seq=*/1),
+                          L2DiskCache::WriteStatus::Enqueued);
+                // Immediately overwrite with put_seq=2 and record_overwrite_fence=false while
+                // writer thread may be mid-pwrite on k_ab (in_active_batch == true).
+                l2_ab.invalidate_variant_before_seq(k_ab, vr_gzip, /*max_put_seq=*/2,
+                                                    /*record_overwrite_fence=*/false);
+                l2_ab.flush_writes_for_test();
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                if (l2_ab.try_enqueue_read(
+                        k_ab, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                        [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+                    EXPECT_FALSE(fut.get().hit);
+                }
+            }
+            l2_ab.shutdown();
+            std::filesystem::remove_all(dir_ab);
+        }
         std::filesystem::remove_all(dir_seq);
     }
 

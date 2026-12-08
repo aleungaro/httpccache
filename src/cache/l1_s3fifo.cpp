@@ -648,11 +648,17 @@ void L1S3FifoCache::evict_from_small(Shard& shard,
     } else {
         // One-hit wonder: record 64-bit fingerprint in Ghost (Response entries only, GAP-LOW-13),
         // do NOT spill to L2.
-        if (e->kind == EntryKind::Response) {
-            shard.ghost.push(e->variant_fp);
-        }
+        // V164-HIGH-01: Unlink from primary_index first (noexcept) and guard ownership with
+        // unique_ptr before ghost.push() / deferred_drops.push() so OOM cannot leave a popped
+        // entry dangling in primary_index (corrupting small list / underflowing small_bytes) or
+        // leak raw CacheEntry*.
         unlink_from_bucket(shard, e);
-        deferred_drops.push(e);
+        std::unique_ptr<CacheEntry> owned_e(e);
+        if (owned_e->kind == EntryKind::Response) {
+            shard.ghost.push(owned_e->variant_fp);
+        }
+        deferred_drops.push(owned_e.get());
+        (void)owned_e.release();
         if (evict_out) ++evict_out->small_evictions;
     }
 }

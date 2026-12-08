@@ -311,6 +311,17 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
         return;
     }
 
+    // V164-LOW-01: Allocate L0Entry + copy primary_key under unique_ptr BEFORE
+    // find_or_insert_slot() so std::bad_alloc cannot leak raw L0Entry* or leave a zombie slot.
+    auto entry = std::make_unique<L0Entry>();
+    entry->primary_key = key.raw;
+    entry->primary_hash = key.hash;
+    entry->observed_epoch = snap_epoch;
+    entry->epoch_idx = e_idx;
+    entry->referenced = 1;
+    entry->charge_bytes = charge;
+    entry->resp = std::move(local_resp);
+
     FlatSlot* slot = find_or_insert_slot(key.raw, key.hash);
 
     // SEC2-MED-02: Evict any existing variant that either matches src.vary OR has a different
@@ -380,24 +391,18 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
         }
     }
 
-    auto* entry = new L0Entry();
-    entry->primary_key = key.raw;
-    entry->primary_hash = key.hash;
-    entry->observed_epoch = snap_epoch;
-    entry->epoch_idx = e_idx;
-    entry->referenced = 1;
-    entry->charge_bytes = charge;
-    entry->resp = std::move(local_resp);
-
+    L0Entry* raw = nullptr;
     if (!slot->first) {
-        slot->first = entry;
+        raw = entry.release();
+        slot->first = raw;
     } else {
         if (!slot->extra) {
             slot->extra = std::make_unique<L0Overflow>();
         }
-        slot->extra->variants[slot->extra->count++] = entry;
+        raw = entry.release();
+        slot->extra->variants[slot->extra->count++] = raw;
     }
-    link_before_hand(entry);
+    link_before_hand(raw);
     used_bytes_ += charge;
 
     while ((used_bytes_ > opts_.budget_bytes ||

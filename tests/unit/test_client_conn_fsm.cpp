@@ -153,6 +153,27 @@ private:
 
             if (has_expect) {
                 if (!send_all(cfd.get(), "HTTP/1.1 100 Continue\r\n\r\n")) return;
+                if (path == "/expect-early-413") {
+                    reqs_.fetch_add(1, std::memory_order_release);
+                    // V164-MED-02: Wait for first body bytes after 100 Continue, then reject
+                    // mid-upload with 413 + close (RST) while unread request body remains!
+                    auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                    while (buf.empty() && std::chrono::steady_clock::now() < dl) {
+                        struct pollfd pfd{.fd = cfd.get(), .events = POLLIN, .revents = 0};
+                        if (::poll(&pfd, 1, 50) <= 0) continue;
+                        char tmp[256];
+                        const ssize_t n = ::recv(cfd.get(), tmp, sizeof(tmp), 0);
+                        if (n > 0) buf.append(tmp, static_cast<size_t>(n));
+                        else if (n == 0) return;
+                    }
+                    const std::string body(4096, 'X');
+                    const std::string r = std::format(
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Length: {}\r\n"
+                        "Connection: close\r\n\r\n{}",
+                        body.size(), body);
+                    (void)send_all(cfd.get(), r);
+                    return;
+                }
             }
 
             if (is_chunked) {
@@ -636,6 +657,39 @@ TEST(ClientConnFSM, Upload413ZeroByteChunkRetryEarly403Expect100AndHeadHuge) {
         ASSERT_TRUE(read_http_response(c.get(), rbuf, r));
         EXPECT_EQ(r.status, 413);
         EXPECT_EQ(r.body.size(), 98304u);
+    }
+
+    // 11. V164-MED-02: Expect: 100-continue followed by mid-upload early 413 + RST must drain
+    //     the origin 413 response on EPIPE/ECONNRESET instead of returning 502!
+    {
+        fi.max_read_bytes.store(0, std::memory_order_relaxed);
+        fi.max_write_bytes.store(0, std::memory_order_relaxed);
+        fi.read_wouldblock_every.store(0, std::memory_order_relaxed);
+        fi.write_wouldblock_every.store(0, std::memory_order_relaxed);
+
+        UniqueFd c = connect_blocking(srv.bound_port());
+        ASSERT_TRUE(c.valid());
+        ASSERT_TRUE(send_blocking(
+            c.get(),
+            "POST /expect-early-413 HTTP/1.1\r\nHost: a.com\r\n"
+            "Expect: 100-continue\r\nContent-Length: 4096\r\n\r\n"));
+        std::string rbuf;
+        ParsedClientResp r100;
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r100));
+        EXPECT_EQ(r100.status, 100);
+
+        // Send initial body byte so origin replies 413 + close (RST), then keep writing remaining
+        // upload bytes so send_to_upstream() hits EPIPE/ECONNRESET while upstream_resp_bytes_received
+        // is already true from 100 Continue.
+        ASSERT_TRUE(send_blocking(c.get(), "U"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const std::string rest(4095, 'U');
+        (void)send_blocking(c.get(), rest);
+
+        ParsedClientResp r413;
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r413));
+        EXPECT_EQ(r413.status, 413);
+        EXPECT_EQ(r413.body.size(), 4096u);
     }
 
     srv.shutdown_gracefully();

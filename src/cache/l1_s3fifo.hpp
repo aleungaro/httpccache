@@ -392,10 +392,12 @@ private:
     std::atomic<uint32_t> live_max_variants_{8};
     std::atomic<uint64_t> live_max_object_bytes_{2ULL * 1024 * 1024};
     std::atomic<bool> seen_head_entries_{false};
-    std::atomic<uint64_t> inflight_demotes_{0};
     InvalEpochTable& inval_epochs_;
     uint64_t shard_mask_{0};
     std::vector<std::unique_ptr<Shard>> shards_;
+    // V164-LOW-03: Isolate inflight_demotes_ onto its own cache line so L2 demotion traffic never
+    // false-shares with read-mostly lookup fields (inval_epochs_, shard_mask_, shards_).
+    alignas(64) std::atomic<uint64_t> inflight_demotes_{0};
 };
 
 } // namespace httpccache::cache
