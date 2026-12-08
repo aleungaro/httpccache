@@ -189,11 +189,10 @@ public:
     void mark_head_entries_seen() noexcept {
         seen_head_entries_.store(true, std::memory_order_seq_cst);
     }
-    // V161-MED-06: Track demote_out candidates still in caller stack vectors between shard.mu_
-    // release and L2DiskCache::try_enqueue_write_status() so concurrent fresh overwrites record
-    // a bounded overwrite fence.
-    [[nodiscard]] bool has_inflight_demotes() const noexcept {
-        return inflight_demotes_.load(std::memory_order_acquire) > 0;
+    // V161-MED-06 + V162-MED-02: Track demote_out candidates still in OTHER threads' stack
+    // vectors between shard.mu_ release and L2DiskCache::try_enqueue_write_status().
+    [[nodiscard]] bool has_other_inflight_demotes(size_t own_count) const noexcept {
+        return inflight_demotes_.load(std::memory_order_acquire) > own_count;
     }
     void finish_demote_enqueue(size_t count) noexcept {
         if (count > 0) {

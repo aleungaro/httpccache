@@ -873,7 +873,9 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
         }
     }
 
-    if (!in_active_batch && !erased_from_index) {
+    // V162-MED-03: Also persist a trailing variant tombstone whenever record_overwrite_fence is
+    // true (another thread holds stack-local demotes that could pwrite between Step 1 and Step 2).
+    if (!in_active_batch && !erased_from_index && !record_overwrite_fence) {
         return;
     }
 

@@ -686,13 +686,14 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
         if (demote_out && e->kind == EntryKind::Response && e->response &&
             !e->response->requires_revalidation &&
             e->response->remaining_ttl_s(now_mono_ns) >= opts_.min_l2_ttl_s) {
-            inflight_demotes_.fetch_add(1, std::memory_order_release);
+            // V162-LOW-01: push_back BEFORE fetch_add so bad_alloc never leaks inflight_demotes_.
             demote_out->push_back(L1DemoteCandidate{
                 .key = PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash},
                 .response = e->response,
                 .observed_epoch = observed_ep,
                 .put_seq = e->put_seq,
             });
+            inflight_demotes_.fetch_add(1, std::memory_order_release);
         }
         deferred_drops.push(e);
         if (evict_out) ++evict_out->main_evictions;

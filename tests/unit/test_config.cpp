@@ -452,8 +452,12 @@ TEST(Config, StrictAuthorityValidationAndWildcardAllowedHosts) {
         "[[routes]]\nhost = \"*.my_corp.local\"\nprefix = \"/\"\nupstream = \"app\"\n");
     ASSERT_OK(ok_wc);
 
-    // V161-LOW-02: Programmatic validate_config() rejects embedded NUL inside IPv6 brackets.
+    // V161-LOW-02 + V162-LOW-02: Programmatic embedded NUL rejected in IPv6 hosts & CIDR parsing/matching.
     Config bad_nul = *ok_wc;
     bad_nul.server.allowed_hosts.push_back(std::string("[::1\0junk]", 10));
     EXPECT_ERR(validate_config(bad_nul));
+    EXPECT_ERR(parse_cidr(std::string_view("127.0.0.1\0junk/32", 17)));
+    auto valid_cidr = parse_cidr("127.0.0.1/32");
+    ASSERT_OK(valid_cidr);
+    EXPECT_FALSE(valid_cidr->matches_ip(std::string_view("127.0.0.1\0junk", 14)));
 }

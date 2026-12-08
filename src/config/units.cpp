@@ -170,7 +170,7 @@ Result<std::chrono::milliseconds> parse_duration_ms(const TomlValue& val) {
 }
 
 bool CidrPrefix::matches_ip(std::string_view ip) const noexcept {
-    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN) {
+    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN || ip.find('\0') != std::string_view::npos) {
         return false;
     }
     char buf[INET6_ADDRSTRLEN]{};
@@ -205,7 +205,8 @@ bool CidrPrefix::matches_ip(std::string_view ip) const noexcept {
 Result<CidrPrefix> parse_cidr(std::string_view sv) {
     const size_t slash = sv.find('/');
     const std::string_view addr_sv = (slash == std::string_view::npos) ? sv : sv.substr(0, slash);
-    if (addr_sv.empty() || addr_sv.size() >= INET6_ADDRSTRLEN) {
+    if (addr_sv.empty() || addr_sv.size() >= INET6_ADDRSTRLEN ||
+        addr_sv.find('\0') != std::string_view::npos) {
         return std::unexpected(
             Error::make(ErrorCode::ConfigError, std::format("invalid CIDR address '{}'", sv)));
     }

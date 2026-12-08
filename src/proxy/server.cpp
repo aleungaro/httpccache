@@ -493,19 +493,21 @@ VoidResult Server::reload_from_file(std::string_view path) {
 }
 
 VoidResult Server::reload_from_config(const config::Config& candidate) {
-    // SEC2-MED-08: Preserve CLI --log-level override across SIGHUP unless the operator
-    // explicitly edited server.log_level in the config file.
+    // SEC2-MED-08 + V162-LOW-03: Preserve CLI --log-level override across reload unless the
+    // operator edited server.log_level, deferring state mutation until validation & snapshot succeed.
     config::Config adjusted = candidate;
+    bool clear_cli_override = false;
+    std::optional<LogLevel> next_file_log_level = last_file_log_level_;
     if (cli_log_level_override_.has_value()) {
         if (last_file_log_level_.has_value() &&
             candidate.server.log_level != *last_file_log_level_) {
-            cli_log_level_override_.reset();
-            last_file_log_level_ = candidate.server.log_level;
+            clear_cli_override = true;
+            next_file_log_level = candidate.server.log_level;
         } else {
             adjusted.server.log_level = *cli_log_level_override_;
         }
     } else {
-        last_file_log_level_ = candidate.server.log_level;
+        next_file_log_level = candidate.server.log_level;
     }
 
     auto plan = config::merge_for_hot_reload(*active_snapshot_->cfg, adjusted);
@@ -517,6 +519,11 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
 
     auto new_snap = build_runtime_snapshot(plan->effective, active_snapshot_.get());
     if (!new_snap) return std::unexpected(new_snap.error());
+
+    if (clear_cli_override) {
+        cli_log_level_override_.reset();
+    }
+    last_file_log_level_ = next_file_log_level;
 
     Logger::instance().set_level(plan->effective->server.log_level);
     cache_mgr_->apply_live_config(plan->effective->cache);

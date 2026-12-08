@@ -82,17 +82,22 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
     }
 
     if (l2_) {
-        // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06: Variant-scoped, reverse-pipeline
-        // sequence-ordered invalidation when a fresh upstream response (l2_generation == 0)
-        // overwrites L1.
+        // V162-LOW-01: Exception-safe RAII decrement of inflight_demotes_.
+        struct DemoteGuard {
+            L1S3FifoCache& l1;
+            size_t count;
+            ~DemoteGuard() { l1.finish_demote_enqueue(count); }
+        } demote_guard{l1_, demotes.size()};
+
+        // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06 + V162-MED-02: Variant-scoped,
+        // reverse-pipeline sequence-ordered invalidation when a fresh upstream response overwrites
+        // L1, excluding this thread's own demotes when checking for concurrent stack-local demoters.
         if (put_res.status == StoreStatus::Stored && src_l2_gen == 0) {
-            const bool has_inflight_demotes = l1_.has_inflight_demotes();
-            l2_->invalidate_variant_before_seq(key, resp_vary, put_res.put_seq,
-                                               has_inflight_demotes);
+            const bool has_other_demotes = l1_.has_other_inflight_demotes(demotes.size());
+            l2_->invalidate_variant_before_seq(key, resp_vary, put_res.put_seq, has_other_demotes);
         }
         const int64_t wall =
             (!demotes.empty() && now_wall_s <= 0) ? clock_.now_wall_epoch_s() : now_wall_s;
-        const size_t demote_count = demotes.size();
         for (auto& cand : demotes) {
             const auto st = l2_->try_enqueue_write_status(
                 std::move(cand.key), std::move(cand.response), cand.observed_epoch, wall,
@@ -103,7 +108,6 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
                 if (stats) WorkerStats::inc(stats->l2_write_drops);
             }
         }
-        l1_.finish_demote_enqueue(demote_count);
     }
     return put_res.status;
 }
@@ -125,13 +129,17 @@ void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
     l1_.update_live_limits(cfg.max_variants_per_key, cfg.max_object_bytes);
     l1_.set_max_bytes(cfg.l1.max_bytes, clock_.now_mono_ns(), l2_ ? &demotes : nullptr);
     if (l2_) {
+        struct DemoteGuard {
+            L1S3FifoCache& l1;
+            size_t count;
+            ~DemoteGuard() { l1.finish_demote_enqueue(count); }
+        } demote_guard{l1_, demotes.size()};
+
         const int64_t wall = !demotes.empty() ? clock_.now_wall_epoch_s() : 0;
-        const size_t demote_count = demotes.size();
         for (auto& cand : demotes) {
             (void)l2_->try_enqueue_write_status(std::move(cand.key), std::move(cand.response),
                                                 cand.observed_epoch, wall, cand.put_seq);
         }
-        l1_.finish_demote_enqueue(demote_count);
     }
     coalesce_.set_max_waiters(cfg.max_waiters_per_flight);
     max_inflight_fetch_bytes_.store(cfg.max_inflight_fetch_bytes, std::memory_order_relaxed);

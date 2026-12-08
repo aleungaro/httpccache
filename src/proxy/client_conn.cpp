@@ -1885,11 +1885,11 @@ void ClientConn::on_upstream_event(uint32_t events) {
             return;
         }
 
-        // RFC 9112 §9.6 + CONF-MED-02/03 + V161-HIGH-03 + V161-MED-01: Drain readable response
-        // bytes before failing with 502, without spinning on 0-byte reads or leaving partial
-        // early responses stuck in StreamingToUpstream.
-        if ((events & EPOLLIN) != 0u &&
-            (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+        // RFC 9112 §9.6 + CONF-MED-02/03 + V161-HIGH-03 + V161-MED-01 + V162-MED-01: Drain
+        // readable response bytes before failing with 502 (even when EPOLLIN was masked out by
+        // mask==0 during backpressure hysteresis or same-batch epoll_wait delivery), without
+        // spinning on 0-byte reads or leaving partial early responses stuck in StreamingToUpstream.
+        if ((state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
              state_ == State::StreamingUpstreamBody) &&
             !is_client_backpressured()) {
             if (state_ == State::StreamingToUpstream) {
@@ -1909,7 +1909,14 @@ void ClientConn::on_upstream_event(uint32_t events) {
                     arm_timer(TimerKind::UpstreamHeader,
                               active_snap().clusters[cluster_idx_].cfg.header_timeout);
                 }
-                update_upstream_interest();
+                if ((state_ == State::ReadingUpstreamHeaders ||
+                     state_ == State::StreamingUpstreamBody) &&
+                    is_client_backpressured()) {
+                    worker_.reactor().remove_fd(up_->upstream_tok);
+                    up_->upstream_err_deferred = true;
+                } else {
+                    update_upstream_interest();
+                }
                 update_client_interest();
                 return;
             }

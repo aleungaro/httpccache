@@ -926,20 +926,36 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
         }
 
         // Reopen L2 across restart: key MUST still recover "v2-newer" (neither tombstoned by
-        // max_put_seq=5 nor overwritten on disk by stale put_seq=2)!
+        // max_put_seq=5 nor overwritten on disk by stale put_seq=2), and k_fence MUST keep gzip_sib
+        // while keeping fenced br_old tombstoned!
         {
             L2DiskCache l2_reopen(l2cfg, clk);
             ASSERT_OK(l2_reopen.open());
-            std::promise<L2ReadResult> prom;
-            auto fut = prom.get_future();
-            ASSERT_TRUE(l2_reopen.try_enqueue_read(
-                key, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
-                [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
-            auto r = fut.get();
-            ASSERT_TRUE(r.hit && r.response != nullptr);
-            const auto body = r.response->body_bytes();
-            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
-                      "v2-newer");
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(l2_reopen.try_enqueue_read(
+                    key, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                    [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                auto r = fut.get();
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                const auto body = r.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
+                          "v2-newer");
+            }
+            {
+                const PrimaryKey k_fence = build_primary_key(Method::Get, "http", "a.com", "/fenced");
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(l2_reopen.try_enqueue_read(
+                    k_fence, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                    [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                auto r = fut.get();
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                const auto body = r.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
+                          "gzip-sib");
+            }
             l2_reopen.shutdown();
         }
         std::filesystem::remove_all(dir_seq);
