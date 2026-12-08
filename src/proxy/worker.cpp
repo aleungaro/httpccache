@@ -83,6 +83,12 @@ void Worker::post(WorkerEvent ev) {
     reactor_.notify_wakeup();
 }
 
+void Worker::request_drain(MonotonicNs deadline_ns) noexcept {
+    drain_deadline_ns_.store(deadline_ns, std::memory_order_relaxed);
+    drain_requested_.store(true, std::memory_order_release);
+    reactor_.notify_wakeup();
+}
+
 void Worker::post_batch(std::vector<WorkerEvent>& batch) {
     if (batch.empty()) return;
     {
@@ -149,6 +155,9 @@ void Worker::run_thread() {
             }
         }
         reap_pending_closes();
+        if (drain_requested_.load(std::memory_order_acquire) && !draining_) {
+            start_drain(drain_deadline_ns_.load(std::memory_order_relaxed));
+        }
         if (draining_ && conns_.empty()) {
             break;
         }
@@ -186,17 +195,21 @@ void Worker::release_upstream_txn(std::unique_ptr<UpstreamTxn> txn) noexcept {
         txn_freelist_.push_back(std::move(txn));
         return;
     }
-    // SEC4-CRIT-01 + V166-HIGH-02: Never destroy the just-released UpstreamTxn synchronously
-    // beneath resp_parser.consume_body(); defer deletion, and under OOM swap with an already-idle
-    // freelist slot (0 allocations) so noexcept never calls std::terminate().
+    // SEC4-CRIT-01 + V167-CRIT-01: Swap with an already-idle freelist slot FIRST (0 allocs) so
+    // the just-released txn stays alive across any active resp_parser.consume_body() frame and
+    // txn_freelist_.back() is NEVER null even if reactor_.defer() throws std::bad_alloc.
+    std::swap(txn_freelist_.back(), txn);
     try {
         reactor_.defer([dead = std::move(txn)]() {});
     } catch (...) {
-        std::swap(txn_freelist_.back(), txn);
+        // `dead` is an already-idle entry (not on any active call stack); safe to drop on OOM.
     }
 }
 
 void Worker::drain_inbox() {
+    if (drain_requested_.load(std::memory_order_acquire) && !draining_) {
+        start_drain(drain_deadline_ns_.load(std::memory_order_relaxed));
+    }
     inbox_drain_buf_.clear();
     {
         std::scoped_lock lk(inbox_mu_);
@@ -210,7 +223,51 @@ void Worker::drain_inbox() {
     inbox_drain_buf_.clear();
 }
 
-void Worker::handle_event(WorkerEvent& ev) {
+void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
+    if (draining_) return;
+    draining_ = true;
+    reactor_.cancel_timer(accept_backoff_timer_);
+    reactor_.remove_fd(listen_tok_);
+    listen_fd_.reset();
+    pool_.close_all();
+
+    // V166-LOW-01: Erase idle connections in-place (0 heap allocations during drain).
+    for (auto it = conns_.begin(); it != conns_.end();) {
+        it->second->mark_force_close();
+        if (it->second->is_idle()) {
+            it = conns_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (conns_.empty()) {
+        check_drain_complete();
+        return;
+    }
+
+    try {
+        drain_timer_ = reactor_.schedule_timer(deadline_ns, [this]() {
+            // Drain deadline reached: force-abort stuck connections cleanly (0 allocs).
+            for (auto& [cid, conn] : conns_) {
+                (void)cid;
+                conn->force_abort_now();
+            }
+            conns_.clear();
+            reactor_.stop();
+        });
+    } catch (...) {
+        // OOM scheduling drain timer: abort remaining conns cleanly and stop.
+        for (auto& [cid, conn] : conns_) {
+            (void)cid;
+            conn->force_abort_now();
+        }
+        conns_.clear();
+        reactor_.stop();
+    }
+}
+
+void Worker::handle_event(WorkerEvent& ev) noexcept {
     try {
         std::visit(
             [this](auto& e) {
@@ -234,47 +291,7 @@ void Worker::handle_event(WorkerEvent& ev) {
                         snapshot_->clusters, snapshot_->changed_ip_endpoints, snapshot_->generation);
                     balancer_.prune_except(snapshot_->active_endpoints);
                 } else if constexpr (std::is_same_v<T, EvStartDrain>) {
-                    if (draining_) return;
-                    draining_ = true;
-                    reactor_.cancel_timer(accept_backoff_timer_);
-                    reactor_.remove_fd(listen_tok_);
-                    listen_fd_.reset();
-                    pool_.close_all();
-
-                    // V166-LOW-01: Erase idle connections in-place (0 heap allocations during drain).
-                    for (auto it = conns_.begin(); it != conns_.end();) {
-                        it->second->mark_force_close();
-                        if (it->second->is_idle()) {
-                            it = conns_.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-
-                    if (conns_.empty()) {
-                        check_drain_complete();
-                        return;
-                    }
-
-                    try {
-                        drain_timer_ = reactor_.schedule_timer(e.deadline_ns, [this]() {
-                            // Drain deadline reached: force-abort stuck connections cleanly (0 allocs).
-                            for (auto& [cid, conn] : conns_) {
-                                (void)cid;
-                                conn->force_abort_now();
-                            }
-                            conns_.clear();
-                            reactor_.stop();
-                        });
-                    } catch (...) {
-                        // OOM scheduling drain timer: abort remaining conns cleanly and stop.
-                        for (auto& [cid, conn] : conns_) {
-                            (void)cid;
-                            conn->force_abort_now();
-                        }
-                        conns_.clear();
-                        reactor_.stop();
-                    }
+                    start_drain(e.deadline_ns);
                 } else if constexpr (std::is_same_v<T, EvPurgeBackendIdle>) {
                     pool_.purge_endpoint(e.endpoint_key);
                 } else if constexpr (std::is_same_v<T, EvCoalesceDone>) {
@@ -295,9 +312,16 @@ void Worker::handle_event(WorkerEvent& ev) {
             },
             ev);
     } catch (const std::exception& ex) {
-        log_error("worker", "worker={} event_exception={}", worker_id_, ex.what());
+        // V167-MED-01: Guard log_error so secondary OOM cannot abort remaining inbox_drain_buf_.
+        try {
+            log_error("worker", "worker={} event_exception={}", worker_id_, ex.what());
+        } catch (...) {
+        }
     } catch (...) {
-        log_error("worker", "worker={} event_exception=unknown", worker_id_);
+        try {
+            log_error("worker", "worker={} event_exception=unknown", worker_id_);
+        } catch (...) {
+        }
     }
 }
 
@@ -313,8 +337,12 @@ void Worker::on_accept_ready() {
             auto res = net::accept_nonblocking(listen_fd_.get(), peer_ip);
             if (!res) {
                 if (res.error().sys_errno == EMFILE || res.error().sys_errno == ENFILE) {
-                    log_warn("worker", "worker={} fd_exhausted pausing accept 100ms", worker_id_);
-                    reactor_.mod_fd(listen_tok_, 0);
+                    try {
+                        log_warn("worker", "worker={} fd_exhausted pausing accept 100ms", worker_id_);
+                    } catch (...) {
+                    }
+                    // V167-MED-02: Schedule backoff timer BEFORE muting listen_tok_ so OOM cannot
+                    // leave the listener permanently muted with no timer armed.
                     reactor_.cancel_timer(accept_backoff_timer_);
                     accept_backoff_timer_ = reactor_.schedule_after(
                         std::chrono::milliseconds(100), [this]() {
@@ -322,6 +350,7 @@ void Worker::on_accept_ready() {
                                 reactor_.mod_fd(listen_tok_, EPOLLIN);
                             }
                         });
+                    reactor_.mod_fd(listen_tok_, 0);
                 }
                 break;
             }
@@ -357,10 +386,16 @@ void Worker::on_accept_ready() {
                 }
             }
         } catch (const std::exception& ex) {
-            log_error("worker", "worker={} accept_exception={}", worker_id_, ex.what());
+            try {
+                log_error("worker", "worker={} accept_exception={}", worker_id_, ex.what());
+            } catch (...) {
+            }
             break;
         } catch (...) {
-            log_error("worker", "worker={} accept_exception=unknown", worker_id_);
+            try {
+                log_error("worker", "worker={} accept_exception=unknown", worker_id_);
+            } catch (...) {
+            }
             break;
         }
     }
@@ -371,7 +406,10 @@ void Worker::ensure_sweep_timer_armed() {
         try {
             schedule_timeout_sweep();
         } catch (const std::exception& ex) {
-            log_error("worker", "worker={} sweep_arm_exception={}", worker_id_, ex.what());
+            try {
+                log_error("worker", "worker={} sweep_arm_exception={}", worker_id_, ex.what());
+            } catch (...) {
+            }
         } catch (...) {
         }
     }
@@ -390,6 +428,9 @@ void Worker::schedule_timeout_sweep() {
 }
 
 void Worker::run_timeout_sweep() {
+    // V167-HIGH-04: Clear fired handle immediately so an OOM failure while re-arming never leaves
+    // sweep_timer_.valid() == true (which would permanently disable all worker timeouts).
+    sweep_timer_ = net::TimerHandle{};
     const MonotonicNs now_ns = reactor_.cached_mono_ns();
     // PERF2-07: Expire idle upstream pool connections during periodic sweep (0 TimerHeap ops/req).
     pool_.sweep_expired(now_ns);
@@ -421,11 +462,12 @@ void Worker::run_timeout_sweep() {
         try {
             schedule_timeout_sweep();
         } catch (const std::exception& ex) {
-            log_error("worker", "worker={} sweep_rearm_exception={}", worker_id_, ex.what());
+            try {
+                log_error("worker", "worker={} sweep_rearm_exception={}", worker_id_, ex.what());
+            } catch (...) {
+            }
         } catch (...) {
         }
-    } else {
-        reactor_.cancel_timer(sweep_timer_);
     }
 }
 

@@ -61,6 +61,9 @@ int run_healthcheck(std::string_view target) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // V167-HIGH-01: Top-level try/catch ensures Itanium ABI Phase-1 search finds a handler so
+    // Phase-2 stack unwinding reliably runs StartupRollbackGuard and Server::~Server().
+    try {
     std::string config_path;
     std::string healthcheck_target;
     bool has_config_flag = false;
@@ -75,7 +78,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.6.7 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.6.8 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if (arg == "-c" || arg == "--config") {
@@ -179,4 +182,11 @@ int main(int argc, char** argv) {
     }
 
     return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "Fatal error: %s\n", ex.what());
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "Fatal error: unknown exception\n");
+        return 1;
+    }
 }

@@ -12,6 +12,7 @@
 #include "util/unique_fd.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -78,6 +79,8 @@ public:
     // Thread-safe cross-thread event posting (coalesced via eventfd).
     void post(WorkerEvent ev);
     void post_batch(std::vector<WorkerEvent>& batch);
+    // V167-HIGH-02: Non-allocating noexcept drain trigger for shutdown / startup rollback under OOM.
+    void request_drain(MonotonicNs deadline_ns) noexcept;
     // PERF4-M1: Zero-allocation direct batch posting for L2 read and Singleflight completions.
     void post_disk_read_batch(std::span<cache::L2ReadCompletion> items);
     void post_coalesce_batch(std::span<cache::CoalesceNotification> items);
@@ -148,7 +151,8 @@ public:
 private:
     void run_thread();
     void drain_inbox();
-    void handle_event(WorkerEvent& ev);
+    void handle_event(WorkerEvent& ev) noexcept;
+    void start_drain(MonotonicNs deadline_ns) noexcept;
     void on_accept_ready();
     void schedule_timeout_sweep();
     void run_timeout_sweep();
@@ -183,6 +187,8 @@ private:
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 
     bool draining_{false};
+    std::atomic<bool> drain_requested_{false};
+    std::atomic<MonotonicNs> drain_deadline_ns_{0};
     net::TimerHandle drain_timer_;
     net::TimerHandle sweep_timer_;
     std::jthread thread_;

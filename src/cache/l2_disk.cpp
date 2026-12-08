@@ -209,14 +209,28 @@ L2DiskCache::~L2DiskCache() {
 VoidResult L2DiskCache::open() {
     if (opened_.load(std::memory_order_acquire)) return {};
 
-    // GAP-LOW-10: Roll back partial state cleanly if any step in open() fails.
+    // GAP-LOW-10 + V167-HIGH-08: Roll back partial state (including already-started I/O threads)
+    // cleanly if any step in open() fails.
     auto rollback = [&]() noexcept {
+        opened_.store(false, std::memory_order_release);
+        stop_and_join_threads();
         segments_.clear();
         reader_queues_.clear();
         reader_active_slots_.clear();
+        {
+            std::scoped_lock lk(write_mu_);
+            write_queue_.clear();
+            active_batch_hashes_.clear();
+            pending_write_bytes_ = 0;
+            pending_or_inflight_writes_.store(0, std::memory_order_relaxed);
+            write_stopping_ = false;
+        }
         for (auto& shard : index_shards_) {
             std::unique_lock lk(shard.mu);
             shard.map.clear();
+            shard.overwrite_fence_count = 0;
+            shard.overwrite_fence_head = 0;
+            shard.has_overwrite_fences.store(false, std::memory_order_relaxed);
         }
         total_index_entries_.store(0, std::memory_order_relaxed);
         recovered_head_entries_ = false;
@@ -381,37 +395,47 @@ VoidResult L2DiskCache::open() {
     prune_index_on_wrap(active_seg_idx_, active_generation_, now_wall_s);
     write_offset_ = kDataStartOffset;
 
-    write_stopping_ = false;
-    reader_queues_.clear();
-    reader_queues_.reserve(cfg_.reader_threads);
-    reader_active_slots_.clear();
-    reader_active_slots_.reserve(cfg_.reader_threads);
-    for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
-        reader_queues_.push_back(std::make_unique<ReaderQueue>());
-        reader_active_slots_.push_back(std::make_unique<ReaderActiveSlot>());
+    // V167-HIGH-08 + V167-HIGH-06: Pre-reserve active_batch_hashes_, spawn all threads inside
+    // try/catch with full rollback, and publish opened_ = true ONLY after all threads are live.
+    try {
+        write_stopping_ = false;
+        active_batch_hashes_.reserve(32);
+        reader_queues_.clear();
+        reader_queues_.reserve(cfg_.reader_threads);
+        reader_active_slots_.clear();
+        reader_active_slots_.reserve(cfg_.reader_threads);
+        for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
+            reader_queues_.push_back(std::make_unique<ReaderQueue>());
+            reader_active_slots_.push_back(std::make_unique<ReaderActiveSlot>());
+        }
+
+        writer_thread_ = std::jthread([this](std::stop_token st) { writer_loop(st); });
+        reader_threads_.reserve(cfg_.reader_threads);
+        for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
+            reader_threads_.emplace_back(
+                [this, i](std::stop_token st) { reader_loop(st, static_cast<size_t>(i)); });
+        }
+    } catch (const std::exception& ex) {
+        rollback();
+        return std::unexpected(
+            Error::make(ErrorCode::IoError, std::format("start L2 I/O threads: {}", ex.what())));
+    } catch (...) {
+        rollback();
+        return std::unexpected(Error::make(ErrorCode::IoError, "start L2 I/O threads failed"));
     }
+
     opened_.store(true, std::memory_order_release);
-
-    writer_thread_ = std::jthread([this](std::stop_token st) { writer_loop(st); });
-    reader_threads_.reserve(cfg_.reader_threads);
-    for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
-        reader_threads_.emplace_back(
-            [this, i](std::stop_token st) { reader_loop(st, static_cast<size_t>(i)); });
-    }
-
     return {};
 }
 
-void L2DiskCache::shutdown() {
-    // GAP-LOW-10: Clear opened_ atomically up front so new callers stop before threads/vectors tear down.
-    if (!opened_.exchange(false, std::memory_order_acq_rel)) return;
-
+void L2DiskCache::stop_and_join_threads() noexcept {
     {
         std::scoped_lock lk(write_mu_);
         write_stopping_ = true;
     }
     write_cv_.notify_all();
     for (auto& rq : reader_queues_) {
+        if (!rq) continue;
         {
             std::scoped_lock lk(rq->mu);
             rq->stopping = true;
@@ -430,7 +454,7 @@ void L2DiskCache::shutdown() {
         }
     }
     for (auto& rq : reader_queues_) {
-        rq->cv.notify_all();
+        if (rq) rq->cv.notify_all();
     }
     for (auto& rt : reader_threads_) {
         if (rt.joinable()) {
@@ -438,6 +462,13 @@ void L2DiskCache::shutdown() {
         }
     }
     reader_threads_.clear();
+}
+
+void L2DiskCache::shutdown() {
+    // GAP-LOW-10: Clear opened_ atomically up front so new callers stop before threads/vectors tear down.
+    if (!opened_.exchange(false, std::memory_order_acq_rel)) return;
+
+    stop_and_join_threads();
     reader_queues_.clear();
     reader_active_slots_.clear();
     segments_.clear();
@@ -797,10 +828,12 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
     // FIRST, then L2Index) so a write finishing upsert_index() and clearing active_batch_hashes_
     // can NEVER slip past both checks!
     bool in_active_batch = false;
+    bool queue_became_empty = false;
     if (pending_or_inflight_writes_.load(std::memory_order_acquire) > 0) {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return;
 
+        bool erased_queued = false;
         for (auto it = write_queue_.begin(); it != write_queue_.end();) {
             if (!it->is_tombstone && it->key.hash == key.hash && it->put_seq < max_put_seq &&
                 it->resp &&
@@ -809,9 +842,13 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                 pending_write_bytes_ -= it->est_bytes;
                 pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
                 it = write_queue_.erase(it);
+                erased_queued = true;
             } else {
                 ++it;
             }
+        }
+        if (erased_queued && write_queue_.empty() && pending_write_bytes_ == 0) {
+            queue_became_empty = true;
         }
 
         for (uint64_t h : active_batch_hashes_) {
@@ -820,6 +857,10 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                 break;
             }
         }
+    }
+    // V167-MED-03: Wake flush_writes_for_test() if erasing queued writes emptied the queue.
+    if (queue_became_empty) {
+        write_empty_cv_.notify_all();
     }
 
     // 2. Erase matching older slots (put_seq < max_put_seq) from L2Index, preserving sibling
@@ -1316,7 +1357,7 @@ bool L2DiskCache::advance_writer_segment() {
     return true;
 }
 
-void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
+void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
     struct PendingIndexEntry {
         uint64_t primary_hash{0};
         L2Slot slot{};
@@ -1331,19 +1372,29 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
     auto flush_staged = [&]() -> bool {
         if (writer_scratch_.empty()) return true;
         auto& seg = *segments_[active_seg_idx_];
+        const uint32_t written = static_cast<uint32_t>(writer_scratch_.size());
         const bool ok =
-            pwrite_all(seg.fd.get(), writer_scratch_.data(), writer_scratch_.size(),
+            pwrite_all(seg.fd.get(), writer_scratch_.data(), written,
                        static_cast<off_t>(batch_start_off));
         writer_scratch_.clear();
         if (!ok) {
             pending_idx.clear();
             return false;
         }
-        write_offset_ = batch_start_off + static_cast<uint32_t>(0); // updated per item below
+        // V167-HIGH-07: Advance write_offset_ IMMEDIATELY after pwrite_all() succeeds (before
+        // upsert_index()) so an OOM mid-index-loop can NEVER cause the next batch to overwrite
+        // already-indexed live records in-place on the same (seg_id, generation).
+        write_offset_ = batch_start_off + written;
+        batch_start_off = write_offset_;
         uint64_t completed = 0;
         for (const auto& pe : pending_idx) {
-            if (upsert_index(pe.primary_hash, pe.slot, pe.expected_epoch)) {
-                ++completed;
+            try {
+                if (upsert_index(pe.primary_hash, pe.slot, pe.expected_epoch)) {
+                    ++completed;
+                }
+            } catch (...) {
+                // Disk offset already advanced; skip indexing this entry under OOM without
+                // corrupting earlier indexed slots or losing completed counts.
             }
         }
         if (completed > 0) {
@@ -1355,14 +1406,8 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
 
     uint32_t staged_bytes = 0;
     auto commit_flush = [&]() -> bool {
-        const uint32_t written = staged_bytes;
         staged_bytes = 0;
-        if (!flush_staged()) {
-            return false;
-        }
-        write_offset_ = batch_start_off + written;
-        batch_start_off = write_offset_;
-        return true;
+        return flush_staged();
     };
 
     for (const auto& job : batch) {
@@ -1778,11 +1823,15 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
 }
 
 void L2DiskCache::writer_loop(std::stop_token st) {
-    std::vector<WriteJob> batch;
-    batch.reserve(32);
+    // V167-HIGH-06: Stack-allocated batch array avoids heap allocation at thread start/pop time.
+    std::array<WriteJob, 32> batch{};
+    size_t batch_len = 0;
 
     while (true) {
-        batch.clear();
+        for (size_t i = 0; i < batch_len; ++i) {
+            batch[i] = WriteJob{};
+        }
+        batch_len = 0;
         size_t batch_est_bytes = 0;
         uint64_t batch_normal_writes = 0;
         {
@@ -1791,6 +1840,9 @@ void L2DiskCache::writer_loop(std::stop_token st) {
                 return !write_queue_.empty() || write_stopping_ || st.stop_requested();
             });
             if (write_queue_.empty()) {
+                if (pending_write_bytes_ == 0) {
+                    write_empty_cv_.notify_all();
+                }
                 if (write_stopping_ || st.stop_requested()) {
                     write_empty_cv_.notify_all();
                     return;
@@ -1799,31 +1851,50 @@ void L2DiskCache::writer_loop(std::stop_token st) {
             }
             active_batch_hashes_.clear();
             // PERF2-05: Drain up to 32 jobs / 256 KiB per write_mu_ acquisition for batched pwrite.
-            while (!write_queue_.empty() && batch.size() < 32 &&
-                   (batch.empty() || batch_est_bytes + write_queue_.front().est_bytes <= 256 * 1024)) {
+            while (!write_queue_.empty() && batch_len < batch.size() &&
+                   (batch_len == 0 ||
+                    batch_est_bytes + write_queue_.front().est_bytes <= 256 * 1024)) {
                 auto& front = write_queue_.front();
-                batch_est_bytes += front.est_bytes;
-                if (!front.is_tombstone) {
+                const bool is_tomb = front.is_tombstone;
+                const size_t est = front.est_bytes;
+                if (!is_tomb) {
+                    // active_batch_hashes_ was pre-reserved to 32 in open(); update counters
+                    // strictly AFTER push_back succeeds so OOM can never underflow accounting.
+                    try {
+                        active_batch_hashes_.push_back(front.key.hash);
+                    } catch (...) {
+                        break;
+                    }
                     ++batch_normal_writes;
-                    active_batch_hashes_.push_back(front.key.hash);
                 }
-                batch.push_back(std::move(front));
+                batch_est_bytes += est;
+                batch[batch_len++] = std::move(front);
                 write_queue_.pop_front();
             }
         }
 
-        process_write_batch(batch);
-
-        {
-            std::scoped_lock lk(write_mu_);
-            active_batch_hashes_.clear();
-            if (batch_normal_writes > 0) {
-                pending_or_inflight_writes_.fetch_sub(batch_normal_writes,
-                                                      std::memory_order_release);
+        if (batch_len > 0) {
+            try {
+                process_write_batch(std::span<const WriteJob>{batch.data(), batch_len});
+            } catch (const std::exception& ex) {
+                try {
+                    log_error("l2", "writer_batch exception={}", ex.what());
+                } catch (...) {
+                }
+            } catch (...) {
             }
-            pending_write_bytes_ -= batch_est_bytes;
-            if (write_queue_.empty() && pending_write_bytes_ == 0) {
-                write_empty_cv_.notify_all();
+
+            {
+                std::scoped_lock lk(write_mu_);
+                active_batch_hashes_.clear();
+                if (batch_normal_writes > 0) {
+                    pending_or_inflight_writes_.fetch_sub(batch_normal_writes,
+                                                          std::memory_order_release);
+                }
+                pending_write_bytes_ -= batch_est_bytes;
+                if (write_queue_.empty() && pending_write_bytes_ == 0) {
+                    write_empty_cv_.notify_all();
+                }
             }
         }
     }
@@ -1833,11 +1904,16 @@ void L2DiskCache::reader_loop(std::stop_token st, size_t reader_idx) {
     auto& rq = *reader_queues_[reader_idx];
     std::unique_ptr<std::byte[]> scratch;
     size_t scratch_cap = 0;
-    std::vector<ReadJob> batch;
-    batch.reserve(8);
+    // V167-HIGH-06: Stack-allocated batch array + per-job/per-delivery try/catch isolation so
+    // OOM in process_read() or Worker::post* never escapes std::jthread into std::terminate().
+    std::array<ReadJob, 8> batch{};
+    size_t batch_len = 0;
 
     while (true) {
-        batch.clear();
+        for (size_t i = 0; i < batch_len; ++i) {
+            batch[i] = ReadJob{};
+        }
+        batch_len = 0;
         {
             std::unique_lock lk(rq.mu);
             while (rq.queue.empty() && !rq.stopping && !st.stop_requested()) {
@@ -1848,8 +1924,8 @@ void L2DiskCache::reader_loop(std::stop_token st, size_t reader_idx) {
             if (rq.stopping || st.stop_requested()) {
                 return;
             }
-            while (!rq.queue.empty() && batch.size() < 8) {
-                batch.push_back(std::move(rq.queue.front()));
+            while (!rq.queue.empty() && batch_len < batch.size()) {
+                batch[batch_len++] = std::move(rq.queue.front());
                 rq.queue.pop_front();
             }
         }
@@ -1867,9 +1943,21 @@ void L2DiskCache::reader_loop(std::stop_token st, size_t reader_idx) {
         std::array<BatchGroup, 8> groups{};
         size_t group_count = 0;
 
-        for (auto& job : batch) {
-            L2ReadResult res =
-                process_read(job, reader_idx, batch_wall_s, batch_mono_ns, scratch, scratch_cap);
+        for (size_t i = 0; i < batch_len; ++i) {
+            auto& job = batch[i];
+            L2ReadResult res{.hit = false, .response = nullptr};
+            try {
+                res = process_read(job, reader_idx, batch_wall_s, batch_mono_ns, scratch,
+                                   scratch_cap);
+            } catch (const std::exception& ex) {
+                try {
+                    log_error("l2", "reader_job exception={}", ex.what());
+                } catch (...) {
+                }
+                res = L2ReadResult{.hit = false, .response = nullptr};
+            } catch (...) {
+                res = L2ReadResult{.hit = false, .response = nullptr};
+            }
             if (job.target.batch_fn && job.target.ctx) {
                 BatchGroup* grp = nullptr;
                 for (size_t gi = 0; gi < group_count; ++gi) {
@@ -1893,17 +1981,26 @@ void L2DiskCache::reader_loop(std::stop_token st, size_t reader_idx) {
                     };
                 }
             } else if (job.target.fn) {
-                job.target.fn(job.target.ctx, job.target.conn_id, job.target.flight_id,
-                              std::move(res));
+                try {
+                    job.target.fn(job.target.ctx, job.target.conn_id, job.target.flight_id,
+                                  std::move(res));
+                } catch (...) {
+                }
             } else if (job.cb) {
-                job.cb(std::move(res));
+                try {
+                    job.cb(std::move(res));
+                } catch (...) {
+                }
             }
         }
 
         for (size_t gi = 0; gi < group_count; ++gi) {
-            groups[gi].batch_fn(
-                groups[gi].ctx,
-                std::span<L2ReadCompletion>{groups[gi].items.data(), groups[gi].count});
+            try {
+                groups[gi].batch_fn(
+                    groups[gi].ctx,
+                    std::span<L2ReadCompletion>{groups[gi].items.data(), groups[gi].count});
+            } catch (...) {
+            }
         }
     }
 }

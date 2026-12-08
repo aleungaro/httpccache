@@ -319,7 +319,8 @@ private:
 
     void writer_loop(std::stop_token st);
     void reader_loop(std::stop_token st, size_t reader_idx);
-    void process_write_batch(const std::vector<WriteJob>& batch);
+    void process_write_batch(std::span<const WriteJob> batch);
+    void stop_and_join_threads() noexcept;
     L2ReadResult process_read(const ReadJob& job,
                               size_t reader_idx,
                               int64_t now_wall_s,

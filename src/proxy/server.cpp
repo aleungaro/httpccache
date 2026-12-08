@@ -260,11 +260,9 @@ VoidResult Server::start() {
                 }
                 const MonotonicNs now_ns =
                     SystemClock::instance().now_mono().time_since_epoch().count();
+                // V167-HIGH-02: Non-allocating noexcept drain trigger cannot fail under OOM.
                 for (auto& w : srv.workers_) {
-                    try {
-                        w->post(EvStartDrain{.deadline_ns = now_ns});
-                    } catch (...) {
-                    }
+                    w->request_drain(now_ns);
                 }
                 for (auto& w : srv.workers_) {
                     w->join();
@@ -430,11 +428,19 @@ VoidResult Server::run_signal_loop() {
                 } catch (const std::exception& ex) {
                     out.new_snap.reset();
                     out.probe_targets.clear();
-                    out.error = Error::make(ErrorCode::InternalError, ex.what());
+                    try {
+                        out.error = Error::make(ErrorCode::InternalError, ex.what());
+                    } catch (...) {
+                        Error fallback{};
+                        fallback.code = ErrorCode::InternalError;
+                        out.error = std::move(fallback);
+                    }
                 } catch (...) {
                     out.new_snap.reset();
                     out.probe_targets.clear();
-                    out.error = Error::make(ErrorCode::InternalError, "unknown reload error");
+                    Error fallback{};
+                    fallback.code = ErrorCode::InternalError;
+                    out.error = std::move(fallback);
                 }
                 {
                     std::scoped_lock lk(reload_shared->mu);
@@ -446,9 +452,15 @@ VoidResult Server::run_signal_loop() {
             });
             reload_in_flight = true;
         } catch (const std::exception& ex) {
-            log_error("server", "SIGHUP reload launch failed: {}", ex.what());
+            try {
+                log_error("server", "SIGHUP reload launch failed: {}", ex.what());
+            } catch (...) {
+            }
         } catch (...) {
-            log_error("server", "SIGHUP reload launch failed: unknown error");
+            try {
+                log_error("server", "SIGHUP reload launch failed: unknown error");
+            } catch (...) {
+            }
         }
     };
 
@@ -464,33 +476,58 @@ VoidResult Server::run_signal_loop() {
         }
         reload_in_flight = false;
 
-        if (res->error) {
-            log_error("server", "SIGHUP reload rejected: {}", res->error->format());
-        } else if (res->new_snap) {
-            if (res->clear_cli_override) cli_log_level_override_.reset();
-            if (res->new_file_log_level) last_file_log_level_ = res->new_file_log_level;
-            for (const auto& field : res->restart_required) {
-                log_warn("reload", "field={} requires restart; keeping active value", field);
-            }
-            Logger::instance().set_level(res->new_snap->cfg->server.log_level);
-            cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
-            if (health_checker_) {
-                health_checker_->update_targets(std::move(res->probe_targets));
-            }
-            active_snapshot_ = std::move(res->new_snap);
-            for (auto& w : workers_) {
-                w->post(EvReloadSnapshot{.snapshot = active_snapshot_});
-            }
-            log_info("reload", "applied live_changes={} restart_ignored={} log_level={}",
-                     res->live_changes, res->restart_required.size(),
-                     to_string(active_snapshot_->cfg->server.log_level));
-            if (debug_log_enabled()) {
-                for (const auto& rt : active_snapshot_->cfg->routes) {
-                    log_debug("server", "route host={} prefix={} upstream={} cache={} strip_prefix={}",
-                              rt.host, rt.prefix, rt.upstream, rt.cache_enabled ? "on" : "off",
-                              rt.strip_prefix ? "on" : "off");
+        try {
+            if (res->error) {
+                log_error("server", "SIGHUP reload rejected: {}", res->error->format());
+            } else if (res->new_snap) {
+                if (res->clear_cli_override) cli_log_level_override_.reset();
+                if (res->new_file_log_level) last_file_log_level_ = res->new_file_log_level;
+                for (const auto& field : res->restart_required) {
+                    try {
+                        log_warn("reload", "field={} requires restart; keeping active value", field);
+                    } catch (...) {
+                    }
+                }
+                Logger::instance().set_level(res->new_snap->cfg->server.log_level);
+                cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
+                if (health_checker_) {
+                    health_checker_->update_targets(std::move(res->probe_targets));
+                }
+                active_snapshot_ = std::move(res->new_snap);
+                for (auto& w : workers_) {
+                    try {
+                        w->post(EvReloadSnapshot{.snapshot = active_snapshot_});
+                    } catch (const std::exception& ex) {
+                        try {
+                            log_error("reload", "worker={} snapshot_post_failed={}", w->id(),
+                                      ex.what());
+                        } catch (...) {
+                        }
+                    } catch (...) {
+                    }
+                }
+                try {
+                    log_info("reload", "applied live_changes={} restart_ignored={} log_level={}",
+                             res->live_changes, res->restart_required.size(),
+                             to_string(active_snapshot_->cfg->server.log_level));
+                    if (debug_log_enabled()) {
+                        for (const auto& rt : active_snapshot_->cfg->routes) {
+                            log_debug("server",
+                                      "route host={} prefix={} upstream={} cache={} strip_prefix={}",
+                                      rt.host, rt.prefix, rt.upstream,
+                                      rt.cache_enabled ? "on" : "off",
+                                      rt.strip_prefix ? "on" : "off");
+                        }
+                    }
+                } catch (...) {
                 }
             }
+        } catch (const std::exception& ex) {
+            try {
+                log_error("server", "SIGHUP apply exception: {}", ex.what());
+            } catch (...) {
+            }
+        } catch (...) {
         }
         if (reload_queued_again) {
             reload_queued_again = false;
@@ -498,22 +535,45 @@ VoidResult Server::run_signal_loop() {
         }
     });
 
-    auto tok = main_reactor.add_fd(watcher.fd(), EPOLLIN, [this, &watcher, &main_reactor, &launch_reload](uint32_t) {
-        while (const auto sig = watcher.read_signal()) {
-            if (*sig == SIGHUP) {
-                launch_reload();
-            } else if (*sig == SIGUSR1) {
-                log_stats_summary();
-            } else if (*sig == SIGTERM || *sig == SIGINT) {
-                log_info("server", "received signal={} initiating graceful drain", *sig);
-                main_reactor.stop();
-                break;
+    bool stop_requested = false;
+    auto tok = main_reactor.add_fd(
+        watcher.fd(), EPOLLIN,
+        [this, &watcher, &main_reactor, &launch_reload, &stop_requested](uint32_t) {
+            while (const auto sig = watcher.read_signal()) {
+                if (*sig == SIGHUP) {
+                    launch_reload();
+                } else if (*sig == SIGUSR1) {
+                    try {
+                        log_stats_summary();
+                    } catch (...) {
+                    }
+                } else if (*sig == SIGTERM || *sig == SIGINT) {
+                    // V167-HIGH-03: Stop reactor BEFORE logging so OOM in log_info cannot abort drain.
+                    stop_requested = true;
+                    main_reactor.stop();
+                    try {
+                        log_info("server", "received signal={} initiating graceful drain", *sig);
+                    } catch (...) {
+                    }
+                    break;
+                }
             }
-        }
-    });
+        });
     if (!tok) return std::unexpected(tok.error());
 
-    main_reactor.run();
+    // V167-HIGH-03: Keep signal loop alive across transient OOM exceptions until SIGTERM/SIGINT.
+    while (!stop_requested) {
+        try {
+            main_reactor.run();
+            break;
+        } catch (const std::exception& ex) {
+            try {
+                log_error("server", "signal_loop exception={}", ex.what());
+            } catch (...) {
+            }
+        } catch (...) {
+        }
+    }
     // SEC3-LOW-05: Mark reactor stopped under lock, then drain workers immediately without
     // blocking SIGTERM behind a potentially stalled DNS lookup in reload_thread!
     {
@@ -605,12 +665,12 @@ void Server::shutdown_gracefully() {
         health_checker_->stop();
     }
 
-    // 2. Broadcast graceful drain with configured deadline to all workers.
+    // 2. Broadcast graceful drain with configured deadline to all workers (0-alloc noexcept).
     const MonotonicNs deadline =
         SystemClock::instance().now_mono().time_since_epoch().count() +
         active_snapshot_->cfg->server.shutdown_grace.count() * 1'000'000LL;
     for (auto& w : workers_) {
-        w->post(EvStartDrain{.deadline_ns = deadline});
+        w->request_drain(deadline);
     }
 
     // 3. Join all Worker threads so no new L2 jobs are submitted.
@@ -627,7 +687,10 @@ void Server::shutdown_gracefully() {
     // 5. Destroy Worker instances now that all background threads have joined.
     workers_.clear();
 
-    log_stats_summary();
+    try {
+        log_stats_summary();
+    } catch (...) {
+    }
     Logger::instance().flush();
 }
 

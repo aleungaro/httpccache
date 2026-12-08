@@ -116,8 +116,39 @@ void HealthChecker::stop() {
 }
 
 void HealthChecker::run_loop() {
-    apply_pending_targets();
-    reactor_.run();
+    // V167-HIGH-05: Keep health-checker thread alive across transient OOM exceptions so
+    // std::bad_alloc never escapes std::jthread into std::terminate().
+    while (true) {
+        try {
+            reactor_.run();
+            break;
+        } catch (const std::exception& ex) {
+            try {
+                log_error("health", "health_loop exception={}", ex.what());
+            } catch (...) {
+            }
+        } catch (...) {
+        }
+        bool do_stop = false;
+        {
+            std::scoped_lock lk(mu_);
+            do_stop = stop_requested_;
+        }
+        if (do_stop) break;
+        for (size_t i = 0; i < probes_.size(); ++i) {
+            if (!probes_[i]->in_flight && !probes_[i]->next_timer.valid()) {
+                try {
+                    schedule_probe(i, probes_[i]->target.interval);
+                } catch (...) {
+                }
+            }
+        }
+    }
+    for (auto& p : probes_) {
+        reactor_.cancel_timer(p->next_timer);
+        cancel_probe_io(*p);
+    }
+    probes_.clear();
 }
 
 void HealthChecker::cancel_probe_io(ActiveProbe& p) {
@@ -137,56 +168,73 @@ void HealthChecker::apply_pending_targets() {
     }
     if (!next) return;
 
-    // GAP-MED-17 + CONF-MED-07: Preserve consec_fail / consec_ok across SIGHUP ONLY when the
-    // backend's SharedBackendHealth identity is unchanged (DNS IP changes create a fresh
-    // SharedBackendHealth and must start with fresh zero counters!).
-    struct SavedCounts {
-        std::shared_ptr<SharedBackendHealth> health;
-        uint32_t consec_fail{0};
-        uint32_t consec_ok{0};
-    };
-    std::unordered_map<std::string, SavedCounts> prev_counts;
-    prev_counts.reserve(probes_.size());
+    // V167-HIGH-05 + GAP-MED-17 + CONF-MED-07: Build new_probes completely into a local vector
+    // BEFORE cancelling existing probes_ so OOM leaves existing probing intact. Preserve
+    // consec_fail/consec_ok ONLY when SharedBackendHealth identity is unchanged.
+    std::vector<std::unique_ptr<ActiveProbe>> new_probes;
+    try {
+        new_probes.reserve(next->size());
+        for (size_t i = 0; i < next->size(); ++i) {
+            auto ap = std::make_unique<ActiveProbe>();
+            ap->target = (*next)[i];
+            for (const auto& old_p : probes_) {
+                if (old_p->target.health == ap->target.health &&
+                    old_p->target.endpoint_key == ap->target.endpoint_key &&
+                    old_p->target.health_check_path == ap->target.health_check_path) {
+                    ap->consec_fail = old_p->consec_fail;
+                    ap->consec_ok = old_p->consec_ok;
+                    break;
+                }
+            }
+            const bool is_ipv6 = ap->target.endpoint.host.find(':') != std::string::npos &&
+                                 ap->target.endpoint.host.front() != '[';
+            const std::string base_host = is_ipv6 ? std::format("[{}]", ap->target.endpoint.host)
+                                                  : ap->target.endpoint.host;
+            // GAP-MED-17: Emit explicit :port in Host header when port != 80 (RFC 9110 §7.2).
+            const std::string host_hdr =
+                (ap->target.endpoint.port == 80)
+                    ? base_host
+                    : std::format("{}:{}", base_host, ap->target.endpoint.port);
+            ap->send_buf = std::format(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: httpccache-health\r\nConnection: close\r\n\r\n",
+                ap->target.health_check_path, host_hdr);
+            // Pre-reserve recv_buf for < 64 + 256B status-line reads (0 allocs on probe read path).
+            ap->recv_buf.reserve(320);
+            new_probes.push_back(std::move(ap));
+        }
+    } catch (const std::exception& ex) {
+        {
+            std::scoped_lock lk(mu_);
+            if (!pending_targets_.has_value()) {
+                pending_targets_ = std::move(next);
+            }
+        }
+        try {
+            log_error("health", "apply_targets oom={}", ex.what());
+        } catch (...) {
+        }
+        return;
+    } catch (...) {
+        std::scoped_lock lk(mu_);
+        if (!pending_targets_.has_value()) {
+            pending_targets_ = std::move(next);
+        }
+        return;
+    }
+
     for (auto& p : probes_) {
-        prev_counts.emplace(
-            std::format("{}|{}", p->target.endpoint_key, p->target.health_check_path),
-            SavedCounts{
-                .health = p->target.health,
-                .consec_fail = p->consec_fail,
-                .consec_ok = p->consec_ok,
-            });
         reactor_.cancel_timer(p->next_timer);
         cancel_probe_io(*p);
     }
-    probes_.clear();
+    probes_.swap(new_probes);
 
-    probes_.reserve(next->size());
-    for (size_t i = 0; i < next->size(); ++i) {
-        auto ap = std::make_unique<ActiveProbe>();
-        ap->target = std::move((*next)[i]);
-        const std::string key =
-            std::format("{}|{}", ap->target.endpoint_key, ap->target.health_check_path);
-        if (const auto it = prev_counts.find(key);
-            it != prev_counts.end() && it->second.health == ap->target.health) {
-            ap->consec_fail = it->second.consec_fail;
-            ap->consec_ok = it->second.consec_ok;
-        }
-        const bool is_ipv6 = ap->target.endpoint.host.find(':') != std::string::npos &&
-                             ap->target.endpoint.host.front() != '[';
-        const std::string base_host = is_ipv6 ? std::format("[{}]", ap->target.endpoint.host)
-                                              : ap->target.endpoint.host;
-        // GAP-MED-17: Emit explicit :port in Host header when port != 80 (RFC 9110 §7.2).
-        const std::string host_hdr =
-            (ap->target.endpoint.port == 80)
-                ? base_host
-                : std::format("{}:{}", base_host, ap->target.endpoint.port);
-        ap->send_buf = std::format(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: httpccache-health\r\nConnection: close\r\n\r\n",
-            ap->target.health_check_path, host_hdr);
-        probes_.push_back(std::move(ap));
+    for (size_t i = 0; i < probes_.size(); ++i) {
         // Stagger initial probes slightly (50ms..250ms) so backends aren't hit simultaneously.
         const auto jitter = std::chrono::milliseconds(50 + static_cast<int64_t>((i * 37) % 200));
-        schedule_probe(i, jitter);
+        try {
+            schedule_probe(i, jitter);
+        } catch (...) {
+        }
     }
 }
 
@@ -200,94 +248,107 @@ void HealthChecker::schedule_probe(size_t idx, std::chrono::milliseconds delay) 
 void HealthChecker::start_probe(size_t idx) {
     if (idx >= probes_.size()) return;
     auto& p = *probes_[idx];
+    p.next_timer = net::TimerHandle{};
     if (p.in_flight) return;
 
-    bool connected = false;
-    auto fd = net::connect_nonblocking(p.target.resolved, connected);
-    if (!fd) {
-        finish_probe(idx, false);
-        return;
-    }
-
-    p.fd = std::move(*fd);
-    p.in_flight = true;
-    p.send_off = 0;
-    p.recv_buf.clear();
-
-    p.timeout_timer = reactor_.schedule_after(p.target.timeout, [this, idx]() {
-        finish_probe(idx, false);
-    });
-
-    auto tok = reactor_.add_fd(p.fd.get(), EPOLLOUT | EPOLLIN | EPOLLRDHUP,
-                               [this, idx](uint32_t ev) {
-        if (idx >= probes_.size()) return;
-        auto& pr = *probes_[idx];
-        if (!pr.in_flight) return;
-
-        if ((ev & EPOLLERR) != 0u) {
+    try {
+        bool connected = false;
+        auto fd = net::connect_nonblocking(p.target.resolved, connected);
+        if (!fd) {
             finish_probe(idx, false);
             return;
         }
 
-        if (pr.send_off < pr.send_buf.size() && (ev & EPOLLOUT) != 0u) {
-            if (net::check_connect_error(pr.fd.get()) != 0) {
+        p.fd = std::move(*fd);
+        p.in_flight = true;
+        p.send_off = 0;
+        p.recv_buf.clear();
+
+        p.timeout_timer = reactor_.schedule_after(p.target.timeout, [this, idx]() {
+            if (idx < probes_.size()) {
+                probes_[idx]->timeout_timer = net::TimerHandle{};
+            }
+            finish_probe(idx, false);
+        });
+
+        auto tok = reactor_.add_fd(p.fd.get(), EPOLLOUT | EPOLLIN | EPOLLRDHUP,
+                                   [this, idx](uint32_t ev) {
+            if (idx >= probes_.size()) return;
+            auto& pr = *probes_[idx];
+            if (!pr.in_flight) return;
+
+            if ((ev & EPOLLERR) != 0u) {
                 finish_probe(idx, false);
                 return;
             }
-            while (pr.send_off < pr.send_buf.size()) {
-                const ssize_t n = ::send(pr.fd.get(), pr.send_buf.data() + pr.send_off,
-                                         pr.send_buf.size() - pr.send_off, MSG_NOSIGNAL);
-                if (n > 0) {
-                    pr.send_off += static_cast<size_t>(n);
-                } else if (n < 0 && errno == EINTR) {
-                    continue;
-                } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    break;
-                } else {
+
+            if (pr.send_off < pr.send_buf.size() && (ev & EPOLLOUT) != 0u) {
+                if (net::check_connect_error(pr.fd.get()) != 0) {
                     finish_probe(idx, false);
                     return;
                 }
-            }
-            if (pr.send_off == pr.send_buf.size()) {
-                reactor_.mod_fd(pr.tok, EPOLLIN | EPOLLRDHUP);
-            }
-        }
-
-        if ((ev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
-            char buf[256];
-            while (pr.recv_buf.size() < 64) {
-                const ssize_t n = ::read(pr.fd.get(), buf, sizeof(buf));
-                if (n > 0) {
-                    pr.recv_buf.append(buf, static_cast<size_t>(n));
-                    if (pr.recv_buf.find("\r\n") != std::string::npos) {
-                        finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                while (pr.send_off < pr.send_buf.size()) {
+                    const ssize_t n = ::send(pr.fd.get(), pr.send_buf.data() + pr.send_off,
+                                             pr.send_buf.size() - pr.send_off, MSG_NOSIGNAL);
+                    if (n > 0) {
+                        pr.send_off += static_cast<size_t>(n);
+                    } else if (n < 0 && errno == EINTR) {
+                        continue;
+                    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        break;
+                    } else {
+                        finish_probe(idx, false);
                         return;
                     }
-                } else if (n == 0) {
-                    finish_probe(idx, parse_probe_2xx(pr.recv_buf));
-                    return;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else {
-                    finish_probe(idx, false);
-                    return;
+                }
+                if (pr.send_off == pr.send_buf.size()) {
+                    reactor_.mod_fd(pr.tok, EPOLLIN | EPOLLRDHUP);
                 }
             }
-            // CONF-MED-08: Only force-evaluate on the 64-byte status-line read cap, NOT on EAGAIN
-            // at 12 bytes (which would skip byte-12 delimiter validation on split TCP segments!).
-            if (pr.recv_buf.size() >= 64) {
-                finish_probe(idx, parse_probe_2xx(pr.recv_buf));
-            }
-        }
-    });
 
-    if (!tok) {
-        finish_probe(idx, false);
-        return;
+            if ((ev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
+                char buf[256];
+                while (pr.recv_buf.size() < 64) {
+                    const ssize_t n = ::read(pr.fd.get(), buf, sizeof(buf));
+                    if (n > 0) {
+                        pr.recv_buf.append(buf, static_cast<size_t>(n));
+                        if (pr.recv_buf.find("\r\n") != std::string::npos) {
+                            finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                            return;
+                        }
+                    } else if (n == 0) {
+                        finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                        return;
+                    } else if (errno == EINTR) {
+                        continue;
+                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    } else {
+                        finish_probe(idx, false);
+                        return;
+                    }
+                }
+                // CONF-MED-08: Only force-evaluate on the 64-byte status-line read cap, NOT on EAGAIN
+                // at 12 bytes (which would skip byte-12 delimiter validation on split TCP segments!).
+                if (pr.recv_buf.size() >= 64) {
+                    finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                }
+            }
+        });
+
+        if (!tok) {
+            finish_probe(idx, false);
+            return;
+        }
+        p.tok = *tok;
+    } catch (...) {
+        // V167-HIGH-05: Never leak p.fd or wedge p.in_flight on OOM; cancel IO and re-schedule.
+        cancel_probe_io(p);
+        try {
+            schedule_probe(idx, p.target.interval);
+        } catch (...) {
+        }
     }
-    p.tok = *tok;
 }
 
 void HealthChecker::finish_probe(size_t idx, bool ok) {
@@ -301,21 +362,33 @@ void HealthChecker::finish_probe(size_t idx, bool ok) {
         ++p.consec_ok;
         if (!was_healthy && p.consec_ok >= p.target.rise) {
             p.target.health->active_healthy.store(true, std::memory_order_release);
-            log_info("health", "backend={} status=healthy", p.target.endpoint_key);
+            try {
+                log_info("health", "backend={} status=healthy", p.target.endpoint_key);
+            } catch (...) {
+            }
         }
     } else {
         p.consec_ok = 0;
         ++p.consec_fail;
         if (was_healthy && p.consec_fail >= p.target.fall) {
             p.target.health->active_healthy.store(false, std::memory_order_release);
-            log_warn("health", "backend={} status=unhealthy", p.target.endpoint_key);
+            try {
+                log_warn("health", "backend={} status=unhealthy", p.target.endpoint_key);
+            } catch (...) {
+            }
             if (on_unhealthy_) {
-                on_unhealthy_(p.target.endpoint_key);
+                try {
+                    on_unhealthy_(p.target.endpoint_key);
+                } catch (...) {
+                }
             }
         }
     }
 
-    schedule_probe(idx, p.target.interval);
+    try {
+        schedule_probe(idx, p.target.interval);
+    } catch (...) {
+    }
 }
 
 bool WorkerBalancer::is_healthy(const BackendInfo& b,
