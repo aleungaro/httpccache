@@ -69,6 +69,14 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
                                          MonotonicNs now_mono_ns,
                                          int64_t now_wall_s) {
     std::vector<L1DemoteCandidate> demotes;
+    // V162-LOW-01 + V163-LOW-01: Construct DemoteGuard BEFORE l1_.put_detailed() so a std::bad_alloc
+    // mid-eviction still releases inflight_demotes_ for all already-pushed candidates.
+    struct DemoteGuard {
+        L1S3FifoCache& l1;
+        const std::vector<L1DemoteCandidate>& vec;
+        ~DemoteGuard() { l1.finish_demote_enqueue(vec.size()); }
+    } demote_guard{l1_, demotes};
+
     L1EvictionCounters evicts{};
     const uint64_t src_l2_gen = resp ? resp->l2_generation : 0;
     const VaryRule resp_vary = (l2_ && resp && src_l2_gen == 0) ? resp->vary : VaryRule{};
@@ -82,13 +90,6 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
     }
 
     if (l2_) {
-        // V162-LOW-01: Exception-safe RAII decrement of inflight_demotes_.
-        struct DemoteGuard {
-            L1S3FifoCache& l1;
-            size_t count;
-            ~DemoteGuard() { l1.finish_demote_enqueue(count); }
-        } demote_guard{l1_, demotes.size()};
-
         // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06 + V162-MED-02: Variant-scoped,
         // reverse-pipeline sequence-ordered invalidation when a fresh upstream response overwrites
         // L1, excluding this thread's own demotes when checking for concurrent stack-local demoters.
@@ -126,15 +127,15 @@ void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats
 
 void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
     std::vector<L1DemoteCandidate> demotes;
+    struct DemoteGuard {
+        L1S3FifoCache& l1;
+        const std::vector<L1DemoteCandidate>& vec;
+        ~DemoteGuard() { l1.finish_demote_enqueue(vec.size()); }
+    } demote_guard{l1_, demotes};
+
     l1_.update_live_limits(cfg.max_variants_per_key, cfg.max_object_bytes);
     l1_.set_max_bytes(cfg.l1.max_bytes, clock_.now_mono_ns(), l2_ ? &demotes : nullptr);
     if (l2_) {
-        struct DemoteGuard {
-            L1S3FifoCache& l1;
-            size_t count;
-            ~DemoteGuard() { l1.finish_demote_enqueue(count); }
-        } demote_guard{l1_, demotes.size()};
-
         const int64_t wall = !demotes.empty() ? clock_.now_wall_epoch_s() : 0;
         for (auto& cand : demotes) {
             (void)l2_->try_enqueue_write_status(std::move(cand.key), std::move(cand.response),

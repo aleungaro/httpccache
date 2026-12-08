@@ -1874,13 +1874,14 @@ void ClientConn::on_upstream_event(uint32_t events) {
         // V161-MED-02: Never recycle an upstream FD that observed EPOLLERR.
         up_->upstream_no_recycle = true;
 
-        // V161-MED-03: Linux delivers EPOLLERR even when mask==0 during client backpressure.
-        // Detach the upstream FD temporarily while backpressured so we neither spin nor truncate
-        // a valid >64 KiB RST-terminated response; update_upstream_interest() re-attaches below kLowWater.
+        // V161-MED-03 + V163-MED-01: Linux delivers EPOLLERR even when mask==0 during client
+        // backpressure. Detach upstream FD temporarily while backpressured and invoke
+        // update_upstream_interest() so TimerKind::ClientWrite is always armed cleanly.
         if ((state_ == State::ReadingUpstreamHeaders || state_ == State::StreamingUpstreamBody) &&
             is_client_backpressured()) {
             worker_.reactor().remove_fd(up_->upstream_tok);
             up_->upstream_err_deferred = true;
+            update_upstream_interest();
             update_client_interest();
             return;
         }
@@ -1914,9 +1915,8 @@ void ClientConn::on_upstream_event(uint32_t events) {
                     is_client_backpressured()) {
                     worker_.reactor().remove_fd(up_->upstream_tok);
                     up_->upstream_err_deferred = true;
-                } else {
-                    update_upstream_interest();
                 }
+                update_upstream_interest();
                 update_client_interest();
                 return;
             }
@@ -1928,6 +1928,21 @@ void ClientConn::on_upstream_event(uint32_t events) {
         }
         handle_upstream_io_error(false);
         return;
+    }
+
+    // V163-HIGH-01: Like EPOLLERR, EPOLLHUP is unmaskable even at mask==0 (e.g. after writev()
+    // returned ECONNRESET and cleared sk->sk_err in Linux tcp_sendmsg_locked). Detach while
+    // backpressured to prevent a 100% CPU spin until client_write_timeout.
+    if ((events & EPOLLHUP) != 0u) {
+        up_->upstream_no_recycle = true;
+        if ((state_ == State::ReadingUpstreamHeaders || state_ == State::StreamingUpstreamBody) &&
+            is_client_backpressured()) {
+            worker_.reactor().remove_fd(up_->upstream_tok);
+            up_->upstream_err_deferred = true;
+            update_upstream_interest();
+            update_client_interest();
+            return;
+        }
     }
 
     if ((events & EPOLLOUT) != 0u &&
@@ -1993,11 +2008,23 @@ void ClientConn::send_to_upstream() {
                             arm_timer(TimerKind::UpstreamHeader,
                                       active_snap().clusters[cluster_idx_].cfg.header_timeout);
                         }
+                        if ((state_ == State::ReadingUpstreamHeaders ||
+                             state_ == State::StreamingUpstreamBody) &&
+                            is_client_backpressured()) {
+                            worker_.reactor().remove_fd(up_->upstream_tok);
+                            up_->upstream_err_deferred = true;
+                        }
                         update_upstream_interest();
                         update_client_interest();
                         return;
                     }
                     if (ro.hit_would_block && ++up_->epollerr_zero_reads <= 2) {
+                        if ((state_ == State::ReadingUpstreamHeaders ||
+                             state_ == State::StreamingUpstreamBody) &&
+                            is_client_backpressured()) {
+                            worker_.reactor().remove_fd(up_->upstream_tok);
+                            up_->upstream_err_deferred = true;
+                        }
                         update_upstream_interest();
                         update_client_interest();
                         return;

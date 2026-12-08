@@ -613,8 +613,9 @@ TEST(ClientConnFSM, Upload413ZeroByteChunkRetryEarly403Expect100AndHeadHuge) {
         EXPECT_FALSE(read_http_response(c.get(), rbuf, r_extra));
     }
 
-    // 10. V161-MED-03: >64 KiB (96 KiB) RST-terminated early response under client backpressure
-    //     must deliver all 98,304 bytes cleanly without truncation!
+    // 10. V161-MED-03 + V163-HIGH-01: >64 KiB (96 KiB) RST-terminated early response under slow
+    //     client backpressure (pausing 100ms before reading) must NOT busy-spin on EPOLLERR/EPOLLHUP
+    //     and must deliver all 98,304 bytes cleanly without truncation!
     {
         // Temporarily lift tiny 11B/13B caps so 96 KiB triggers real >64 KiB client backpressure
         // quickly without hitting the 2s test write timeout.
@@ -628,6 +629,8 @@ TEST(ClientConnFSM, Upload413ZeroByteChunkRetryEarly403Expect100AndHeadHuge) {
         ASSERT_TRUE(send_blocking(
             c.get(),
             "POST /early-413-huge HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4096\r\n\r\npartial-upload-bytes"));
+        // Pause before draining so proxy sits in backpressured EPOLLERR/EPOLLHUP state cleanly.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::string rbuf;
         ParsedClientResp r;
         ASSERT_TRUE(read_http_response(c.get(), rbuf, r));

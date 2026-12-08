@@ -673,6 +673,8 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
     } else {
         shard.main_bytes -= e->charge_bytes;
         unlink_from_bucket(shard, e);
+        // V163-LOW-01: Guard unlinked entry against std::bad_alloc before handing to deferred_drops.
+        std::unique_ptr<CacheEntry> owned_e(e);
         const size_t slot_idx = static_cast<size_t>(e->primary_hash & (kNumEpochSlots - 1));
         const uint64_t observed_ep =
             inval_epochs_[slot_idx].epoch.load(std::memory_order_acquire);
@@ -695,7 +697,8 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
             });
             inflight_demotes_.fetch_add(1, std::memory_order_release);
         }
-        deferred_drops.push(e);
+        deferred_drops.push(owned_e.get());
+        (void)owned_e.release();
         if (evict_out) ++evict_out->main_evictions;
     }
 }
