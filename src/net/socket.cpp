@@ -130,6 +130,8 @@ Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
         const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len,
                                   SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
+            // V165-MED-03: Take RAII ownership immediately so peer_ip_out allocation cannot leak cfd.
+            UniqueFd fd(cfd);
             char ip_buf[INET6_ADDRSTRLEN]{};
             if (ss.ss_family == AF_INET) {
                 const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
@@ -149,7 +151,7 @@ Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
                     peer_ip_out = ip_buf;
                 }
             }
-            return UniqueFd(cfd);
+            return fd;
         }
         if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) {
             continue;
@@ -170,22 +172,19 @@ Result<UniqueFd> connect_nonblocking(const ResolvedAddr& addr, bool& connected_i
     const int one = 1;
     (void)::setsockopt(fd.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
-    while (true) {
-        const int rc = ::connect(
-            fd.get(), reinterpret_cast<const struct sockaddr*>(&addr.addr), addr.len);
-        if (rc == 0) {
-            connected_immediately = true;
-            return fd;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EINPROGRESS) {
-            connected_immediately = false;
-            return fd;
-        }
-        return std::unexpected(Error::from_errno(errno, "connect()"));
+    // V165-MED-03: Per POSIX/Linux connect(2), EINTR on a non-blocking socket continues the
+    // handshake asynchronously (retrying connect() fails with EALREADY); treat like EINPROGRESS.
+    const int rc = ::connect(
+        fd.get(), reinterpret_cast<const struct sockaddr*>(&addr.addr), addr.len);
+    if (rc == 0) {
+        connected_immediately = true;
+        return fd;
     }
+    if (errno == EINPROGRESS || errno == EINTR) {
+        connected_immediately = false;
+        return fd;
+    }
+    return std::unexpected(Error::from_errno(errno, "connect()"));
 }
 
 int check_connect_error(int fd) noexcept {

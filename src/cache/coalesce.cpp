@@ -131,11 +131,13 @@ CoalesceTable::FlightSlot* CoalesceTable::Shard::find_or_insert(
         auto& s = table[idx];
         if (s.is_empty()) {
             FlightSlot* dst = first_tomb ? first_tomb : &s;
+            // V165-LOW-02: Assign key BEFORE decrementing tombstones so std::bad_alloc cannot
+            // underflow tombstones while dst remains tagged Tombstone.
+            dst->key.assign(key);
             if (dst->is_tombstone()) {
                 --tombstones;
             }
             dst->hash = h;
-            dst->key.assign(key);
             dst->tag = tag;
             dst->flight.flight_id = 0;
             dst->flight.leader_gen = 1;

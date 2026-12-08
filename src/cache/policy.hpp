@@ -23,7 +23,7 @@ enum class RequestCacheMode : uint8_t {
 };
 
 [[nodiscard]] RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
-                                                           std::string_view req_base) noexcept;
+                                                           std::string_view req_base);
 
 struct StoreDecision {
     bool should_store{false};
@@ -72,7 +72,7 @@ enum class ReuseAction : uint8_t {
                                          int64_t current_age_s,
                                          bool requires_revalidation,
                                          bool forbid_stale,
-                                         const config::CacheConfig& cfg) noexcept;
+                                         const config::CacheConfig& cfg);
 
 enum class ClientConditionalAction : uint8_t {
     ServeFull = 0,
@@ -86,7 +86,7 @@ enum class ClientConditionalAction : uint8_t {
     std::string_view req_base,
     uint16_t stored_status,
     std::string_view stored_etag,
-    std::optional<int64_t> stored_last_modified_s) noexcept;
+    std::optional<int64_t> stored_last_modified_s);
 
 // Format a proxy-generated 304 Not Modified response directly from cache.
 [[nodiscard]] std::string format_cached_304_response(

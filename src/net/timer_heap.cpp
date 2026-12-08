@@ -57,6 +57,15 @@ void TimerHeap::sift_down(uint32_t idx) noexcept {
 }
 
 TimerHandle TimerHeap::schedule(MonotonicNs deadline_ns, TimerCallback cb) {
+    // V165-MED-02: Pre-reserve heap_ and free_slots_ BEFORE mutating free_slots_ / slots_ / cb
+    // so std::bad_alloc cannot leak slots, break free_slots_ capacity, or strand zombie callbacks.
+    if (heap_.size() == heap_.capacity()) {
+        heap_.reserve(std::bit_ceil(heap_.size() + 1));
+    }
+    if (free_slots_.empty() && free_slots_.capacity() < slots_.size() + 1) {
+        free_slots_.reserve(std::bit_ceil(slots_.size() + 1));
+    }
+
     uint32_t slot_idx = 0;
     if (!free_slots_.empty()) {
         slot_idx = free_slots_.back();
@@ -64,10 +73,6 @@ TimerHandle TimerHeap::schedule(MonotonicNs deadline_ns, TimerCallback cb) {
     } else {
         slot_idx = static_cast<uint32_t>(slots_.size());
         slots_.emplace_back();
-        // SEC-28 + SEC3-LOW-06: Geometric pre-reserve avoids O(N) reallocations on ramp-up.
-        if (free_slots_.capacity() < slots_.size()) {
-            free_slots_.reserve(std::bit_ceil(slots_.size()));
-        }
     }
 
     auto& s = slots_[slot_idx];

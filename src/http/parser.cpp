@@ -336,6 +336,21 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
         const size_t max_total = limits_.max_request_line_bytes + limits_.max_header_bytes;
         const char* base_ptr = reinterpret_cast<const char*>(in.data());
         active_head_view_ = std::string_view(base_ptr, in.size());
+        // V165-LOW-05: Clear active_head_view_ and transition to Error if std::bad_alloc escapes
+        // so the parser never retains a dangling view into the caller's transient span `in`.
+        struct ZeroCopyGuard {
+            HttpParser& p;
+            bool armed{true};
+            ~ZeroCopyGuard() noexcept {
+                if (armed) {
+                    p.active_head_view_ = {};
+                    if (p.state_ != State::Error) {
+                        p.state_ = State::Error;
+                        p.last_error_ = p.mode_error();
+                    }
+                }
+            }
+        } zc_guard{*this};
         size_t consumed = 0;
 
         while (consumed < in.size()) {
@@ -408,6 +423,7 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
                         // SEC4-LOW-02: Never retain dangling active_head_view_ into caller span.
                         active_head_view_ = {};
                     }
+                    zc_guard.armed = false;
                     r.consumed = consumed;
                     return r;
                 }
@@ -423,6 +439,7 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
         // Fragmented head: materialize partial prefix into owned head_buf_.
         head_buf_.assign(base_ptr, consumed);
         active_head_view_ = head_buf_;
+        zc_guard.armed = false;
         const size_t sl_extra = (!head_buf_.empty() && head_buf_.back() == '\r') ? 1u : 0u;
         if (state_ == State::StartLine &&
             (head_buf_.size() - scan_pos_) > limits_.max_request_line_bytes + sl_extra) {

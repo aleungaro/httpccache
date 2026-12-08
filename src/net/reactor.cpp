@@ -51,13 +51,13 @@ Result<FdToken> Reactor::add_fd(int fd, uint32_t events, FdCallback cb) {
         slot_idx = free_slots_.back();
         free_slots_.pop_back();
     } else {
+        // SEC-28 + SEC3-LOW-06 + V165-MED-02: Geometric pre-reserve BEFORE slots_.emplace_back()
+        // so std::bad_alloc cannot leak a slot or break noexcept remove_fd()'s capacity invariant.
+        if (free_slots_.capacity() < slots_.size() + 1) {
+            free_slots_.reserve(std::bit_ceil(slots_.size() + 1));
+        }
         slot_idx = static_cast<uint32_t>(slots_.size());
         slots_.emplace_back();
-        // SEC-28 + SEC3-LOW-06: Geometric pre-reserve so noexcept remove_fd() never allocates
-        // and high-water growth stays O(log N) allocations instead of O(N).
-        if (free_slots_.capacity() < slots_.size()) {
-            free_slots_.reserve(std::bit_ceil(slots_.size()));
-        }
     }
 
     auto& s = slots_[slot_idx];

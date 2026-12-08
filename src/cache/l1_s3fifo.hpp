@@ -271,20 +271,23 @@ private:
             static const std::vector<std::string> kEmpty;
             return extra ? extra->known_vary_names : kEmpty;
         }
-        void set_known_vary(const std::vector<std::string>& names) {
-            if (names.empty()) {
+        // V165-LOW-01: Accepts pre-allocated BucketOverflow (built outside shard.mu_) so setting
+        // known Vary names is strictly noexcept and never leaks an empty PrimaryBucket on OOM.
+        void set_known_vary_noexcept(std::unique_ptr<BucketOverflow>& prealloc) noexcept {
+            if (!prealloc) {
                 if (extra) extra->known_vary_names.clear();
                 return;
             }
             if (!extra) {
-                extra = std::make_unique<BucketOverflow>();
                 if (first) {
-                    extra->variants[0] = first;
-                    extra->count = 1;
+                    prealloc->variants[0] = first;
+                    prealloc->count = 1;
                     first = nullptr;
                 }
+                extra = std::move(prealloc);
+            } else {
+                extra->known_vary_names.swap(prealloc->known_vary_names);
             }
-            extra->known_vary_names = names;
         }
     };
 

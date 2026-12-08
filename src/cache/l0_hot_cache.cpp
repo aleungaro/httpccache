@@ -231,7 +231,7 @@ void L0HotCache::reap_stale_epochs(size_t max_steps) noexcept {
 LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
                                     const http::ParsedHead& req,
                                     std::string_view req_base,
-                                    MonotonicNs now_mono_ns) noexcept {
+                                    MonotonicNs now_mono_ns) {
     if (!opts_.enabled || table_.empty()) {
         return {};
     }

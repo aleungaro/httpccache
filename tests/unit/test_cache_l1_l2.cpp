@@ -995,6 +995,79 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
             l2_ab.shutdown();
             std::filesystem::remove_all(dir_ab);
         }
+
+        // V165-MED-01: When V0 (long TTL=3600s) on disk is overwritten by V1 (short TTL=60s)
+        // and the VariantTombstone is elided (because V1 is already in L2Index), restarting after
+        // V1 expires (t=+120s) MUST NOT resurrect stale V0, while preserving sibling br variant!
+        {
+            const std::string dir_exp = dir + "_expired_overwrite";
+            std::filesystem::remove_all(dir_exp);
+            std::filesystem::create_directories(dir_exp);
+            config::CacheL2Config exp_cfg = l2cfg;
+            exp_cfg.dir = dir_exp;
+            const PrimaryKey k_exp = build_primary_key(Method::Get, "http", "a.com", "/exp-ow");
+
+            {
+                L2DiskCache l2_w(exp_cfg, clk);
+                ASSERT_OK(l2_w.open());
+                auto v0_gzip = make_stored("v0-stale-long-ttl", 3600, clk, vr_gzip);
+                auto sib_br = make_stored("br-long-ttl", 3600, clk, vr_br);
+                ASSERT_EQ(l2_w.try_enqueue_write_status(k_exp, v0_gzip, std::nullopt,
+                                                        clk.now_wall_epoch_s(), /*put_seq=*/1),
+                          L2DiskCache::WriteStatus::Enqueued);
+                ASSERT_EQ(l2_w.try_enqueue_write_status(k_exp, sib_br, std::nullopt,
+                                                        clk.now_wall_epoch_s(), /*put_seq=*/2),
+                          L2DiskCache::WriteStatus::Enqueued);
+                l2_w.flush_writes_for_test();
+
+                // Overwrite gzip with shorter-TTL V1 (put_seq=5), then invoke
+                // invalidate_variant_before_seq(max_put_seq=5) whose VariantTombstone is elided
+                // by has_newer_variant_in_index() because V1 is already in L2Index.
+                auto v1_gzip = make_stored("v1-short-ttl", 60, clk, vr_gzip);
+                ASSERT_EQ(l2_w.try_enqueue_write_status(k_exp, v1_gzip, std::nullopt,
+                                                        clk.now_wall_epoch_s(), /*put_seq=*/5),
+                          L2DiskCache::WriteStatus::Enqueued);
+                l2_w.flush_writes_for_test();
+                l2_w.invalidate_variant_before_seq(k_exp, vr_gzip, /*max_put_seq=*/5,
+                                                   /*record_overwrite_fence=*/false);
+                l2_w.flush_writes_for_test();
+                l2_w.shutdown();
+            }
+
+            // Advance past V1's 60s TTL (while V0's 3600s TTL is still unexpired) and reopen L2!
+            clk.advance(std::chrono::seconds(120));
+            {
+                L2DiskCache l2_r(exp_cfg, clk);
+                ASSERT_OK(l2_r.open());
+
+                // gzip MUST be a miss (expired V1 superseded V0; V0 must NOT resurrect!)
+                {
+                    std::promise<L2ReadResult> prom;
+                    auto fut = prom.get_future();
+                    if (l2_r.try_enqueue_read(
+                            k_exp, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                            [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+                        EXPECT_FALSE(fut.get().hit);
+                    }
+                }
+                // Sibling br variant MUST still be intact!
+                {
+                    std::promise<L2ReadResult> prom;
+                    auto fut = prom.get_future();
+                    ASSERT_TRUE(l2_r.try_enqueue_read(
+                        k_exp, {OwnedHeader{.name = "Accept-Encoding", .value = "br"}},
+                        [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                    auto r = fut.get();
+                    ASSERT_TRUE(r.hit && r.response != nullptr);
+                    const auto body = r.response->body_bytes();
+                    EXPECT_EQ(
+                        std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
+                        "br-long-ttl");
+                }
+                l2_r.shutdown();
+            }
+            std::filesystem::remove_all(dir_exp);
+        }
         std::filesystem::remove_all(dir_seq);
     }
 

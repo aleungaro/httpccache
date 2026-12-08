@@ -1921,6 +1921,13 @@ void ClientConn::on_upstream_event(uint32_t events) {
                 return;
             }
             if (ro.hit_would_block && ++up_->epollerr_zero_reads <= 2) {
+                // V165-LOW-07: upstream_write_buf was cleared; transition out of StreamingToUpstream
+                // so TimerKind::UpstreamHeader (not ClientBody 408) governs the pending early reply.
+                if (state_ == State::StreamingToUpstream) {
+                    state_ = State::ReadingUpstreamHeaders;
+                    arm_timer(TimerKind::UpstreamHeader,
+                              active_snap().clusters[cluster_idx_].cfg.header_timeout);
+                }
                 update_upstream_interest();
                 update_client_interest();
                 return;
@@ -2019,11 +2026,13 @@ void ClientConn::send_to_upstream() {
                         return;
                     }
                     if (ro.hit_would_block && ++up_->epollerr_zero_reads <= 2) {
-                        if ((state_ == State::ReadingUpstreamHeaders ||
-                             state_ == State::StreamingUpstreamBody) &&
-                            is_client_backpressured()) {
-                            worker_.reactor().remove_fd(up_->upstream_tok);
-                            up_->upstream_err_deferred = true;
+                        // V165-LOW-07: upstream_write_buf was cleared; switch to
+                        // ReadingUpstreamHeaders + TimerKind::UpstreamHeader so we do not stall
+                        // in StreamingToUpstream under ClientBody 408.
+                        if (state_ == State::StreamingToUpstream) {
+                            state_ = State::ReadingUpstreamHeaders;
+                            arm_timer(TimerKind::UpstreamHeader,
+                                      active_snap().clusters[cluster_idx_].cfg.header_timeout);
                         }
                         update_upstream_interest();
                         update_client_interest();

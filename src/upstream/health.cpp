@@ -87,8 +87,8 @@ VoidResult HealthChecker::start(std::vector<ProbeTarget> initial_targets) {
         apply_pending_targets();
     });
 
-    started_ = true;
     thread_ = std::jthread([this]() { run_loop(); });
+    started_ = true;
     reactor_.notify_wakeup();
     return {};
 }
@@ -382,30 +382,40 @@ void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
             max_id = std::max(max_id, b.backend_id);
         }
     }
-    dense_states_.clear();
-    dense_keys_.clear();
-    key_to_dense_id_.clear();
-    synced_snap_gen_ = snap_generation;
-    if (!has_any) return;
+    if (!has_any) {
+        dense_states_.clear();
+        dense_keys_.clear();
+        key_to_dense_id_.clear();
+        synced_snap_gen_ = snap_generation;
+        return;
+    }
 
-    dense_states_.resize(static_cast<size_t>(max_id) + 1);
-    dense_keys_.resize(static_cast<size_t>(max_id) + 1);
-    key_to_dense_id_.reserve(static_cast<size_t>(max_id) + 1);
+    // V165-HIGH-01: Build new dense tables into locals first and commit via noexcept swap() so
+    // std::bad_alloc can never leave dense_states_.size() > dense_keys_.size() or corrupt state.
+    const size_t n_slots = static_cast<size_t>(max_id) + 1;
+    std::vector<PassiveState> new_dense_states(n_slots);
+    std::vector<std::string> new_dense_keys(n_slots);
+    decltype(key_to_dense_id_) new_key_to_dense_id;
+    new_key_to_dense_id.reserve(n_slots);
     for (const auto& cl : clusters) {
         for (const auto& b : cl.backends) {
-            dense_keys_[b.backend_id] = b.endpoint_key;
-            key_to_dense_id_[b.endpoint_key] = b.backend_id;
+            new_dense_keys[b.backend_id] = b.endpoint_key;
+            new_key_to_dense_id[b.endpoint_key] = b.backend_id;
             if (const auto it = states_.find(b.endpoint_key); it != states_.end()) {
-                dense_states_[b.backend_id] = it->second;
+                new_dense_states[b.backend_id] = it->second;
             } else if (snap_generation > 0 &&
                        std::find(reset_endpoints.begin(), reset_endpoints.end(), b.endpoint_key) !=
                            reset_endpoints.end()) {
                 // SEC4-MED-02: Stamp reset generation so in-flight old-IP completions cannot
                 // decrement inflight or trip the circuit breaker for the newly resolved IP.
-                dense_states_[b.backend_id].reset_snap_gen = snap_generation;
+                new_dense_states[b.backend_id].reset_snap_gen = snap_generation;
             }
         }
     }
+    dense_states_.swap(new_dense_states);
+    dense_keys_.swap(new_dense_keys);
+    key_to_dense_id_.swap(new_key_to_dense_id);
+    synced_snap_gen_ = snap_generation;
 }
 
 size_t WorkerBalancer::pick(const ClusterInfo& cluster,

@@ -527,6 +527,33 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
                                        std::nullopt);
                 }
             }
+        } else if (total_index_entries_.load(std::memory_order_relaxed) > 0) {
+            // V165-MED-01: Expired newer record supersedes any older still-unexpired record for
+            // the same variant (e.g., when a VariantTombstone was elided because the newer record
+            // was already on disk). Check index first so cold expired records cost zero meta I/O.
+            std::string key_str(rec.key_len, '\0');
+            const off_t key_off = static_cast<off_t>(off + sizeof(RecordHeader));
+            if (pread_all(seg.fd.get(), key_str.data(), rec.key_len, key_off)) {
+                const uint64_t p_hash = hash64(key_str);
+                bool has_older = false;
+                {
+                    const auto& shard = index_shards_[p_hash & (kNumIndexShards - 1)];
+                    std::shared_lock lk(shard.mu);
+                    has_older = shard.map.contains(p_hash);
+                }
+                if (has_older) {
+                    std::vector<std::byte> meta_buf(rec.meta_len);
+                    const off_t meta_off = key_off + static_cast<off_t>(rec.key_len);
+                    if (pread_all(seg.fd.get(), meta_buf.data(), rec.meta_len, meta_off)) {
+                        StoredResponse tmp;
+                        if (deserialize_meta(meta_buf, tmp)) {
+                            erase_variant_from_index(p_hash, tmp.vary.vary_sig_hash,
+                                                     tmp.vary.vary_names_hash, seg_gen,
+                                                     std::nullopt);
+                        }
+                    }
+                }
+            }
         }
 
         off += total_rec_u64;

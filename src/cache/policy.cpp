@@ -125,7 +125,7 @@ bool is_understood_cacheable_status(uint16_t status, bool cache_5xx) noexcept {
 } // namespace
 
 RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
-                                             std::string_view req_base) noexcept {
+                                             std::string_view req_base) {
     if (!http::is_cacheable_method(req.method)) {
         return RequestCacheMode::Bypass;
     }
@@ -462,7 +462,7 @@ ReuseAction evaluate_reuse(const http::ParsedHead& req,
                            int64_t current_age_s,
                            bool requires_revalidation,
                            bool forbid_stale,
-                           const config::CacheConfig& cfg) noexcept {
+                           const config::CacheConfig& cfg) {
     // Fast path: when request carries neither Cache-Control nor Pragma (99% of requests).
     if (!req.has_flag(http::kHdrCacheControl | http::kHdrPragma)) {
         if (requires_revalidation) {
@@ -563,7 +563,7 @@ ClientConditionalAction evaluate_client_conditionals(
     std::string_view req_base,
     uint16_t stored_status,
     std::string_view stored_etag,
-    std::optional<int64_t> stored_last_modified_s) noexcept {
+    std::optional<int64_t> stored_last_modified_s) {
     // Only evaluate client preconditions against a stored 200 representation.
     if (stored_status != 200) {
         return ClientConditionalAction::ServeFull;

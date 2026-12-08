@@ -44,7 +44,7 @@ public:
     [[nodiscard]] LocalResponsePtr lookup(const PrimaryKey& key,
                                           const http::ParsedHead& req,
                                           std::string_view req_base,
-                                          MonotonicNs now_mono_ns) noexcept;
+                                          MonotonicNs now_mono_ns);
 
     // PERF4-H2: Per-worker 2-hit local admission filter (4 KiB direct-mapped tag sketch).
     // Prevents cold Zipf tail keys from being cloned 6x across all workers after 1 local hit.

@@ -39,8 +39,11 @@ void Logger::set_sink_for_test(std::FILE* sink) noexcept {
 
 void Logger::ensure_async_thread_locked() {
     if (!async_started_ && !async_stop_) {
+        // V165-HIGH-02: Start std::thread BEFORE setting async_started_ = true so thread-creation
+        // failure (e.g. container pids_limit / ENOMEM) cannot deadlock Logger::flush() on shutdown.
+        std::thread t([this]() { async_writer_loop(); });
+        async_thread_ = std::move(t);
         async_started_ = true;
-        async_thread_ = std::thread([this]() { async_writer_loop(); });
     }
 }
 
@@ -71,7 +74,7 @@ void Logger::flush() noexcept {
 
 void Logger::async_writer_loop() {
     std::vector<std::string> batch;
-    batch.reserve(64);
+    batch.reserve(128);
     std::string combined;
     combined.reserve(16384);
 
@@ -95,30 +98,49 @@ void Logger::async_writer_loop() {
             async_in_flight_ = !batch.empty() || dropped > 0;
         }
 
-        combined.clear();
-        for (const auto& s : batch) {
-            combined.append(s);
-        }
-        if (dropped > 0) {
-            const auto now = std::chrono::system_clock::now();
-            const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
-            const auto ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - secs).count();
-            const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
-            std::tm utc{};
-            ::gmtime_r(&tt, &utc);
-            char ts_buf[80]{};
-            (void)std::snprintf(ts_buf, sizeof(ts_buf), "%04d-%02d-%02dT%02d:%02d:%02d",
-                                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                                utc.tm_hour, utc.tm_min, utc.tm_sec);
-            combined.append(std::format(
-                "ts={}.{:03d}Z level=warn comp=logger msg=\"dropped_debug_lines={}\"\n",
-                ts_buf, ms, dropped));
-        }
+        // V165-HIGH-02: Guard batch concatenation/formatting against std::bad_alloc so OOM never
+        // terminates the async writer thread or leaves async_in_flight_ stuck true.
+        try {
+            combined.clear();
+            for (const auto& s : batch) {
+                combined.append(s);
+            }
+            if (dropped > 0) {
+                const auto now = std::chrono::system_clock::now();
+                const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+                const auto ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - secs).count();
+                const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
+                std::tm utc{};
+                ::gmtime_r(&tt, &utc);
+                char drop_buf[160]{};
+                const int n = std::snprintf(
+                    drop_buf, sizeof(drop_buf),
+                    "ts=%04d-%02d-%02dT%02d:%02d:%02d.%03lldZ level=warn comp=logger "
+                    "msg=\"dropped_debug_lines=%llu\"\n",
+                    utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                    utc.tm_sec, static_cast<long long>(ms),
+                    static_cast<unsigned long long>(dropped));
+                if (n > 0) {
+                    const size_t len =
+                        std::min(static_cast<size_t>(n), sizeof(drop_buf) - 1);
+                    combined.append(drop_buf, len);
+                }
+            }
 
-        if (!combined.empty()) {
+            if (!combined.empty()) {
+                std::scoped_lock lk(mu_);
+                (void)std::fwrite(combined.data(), 1, combined.size(), sink_);
+                (void)std::fflush(sink_);
+            }
+        } catch (...) {
+            // Zero-allocation fallback under OOM: flush already-owned strings directly.
             std::scoped_lock lk(mu_);
-            (void)std::fwrite(combined.data(), 1, combined.size(), sink_);
+            for (const auto& s : batch) {
+                if (!s.empty()) {
+                    (void)std::fwrite(s.data(), 1, s.size(), sink_);
+                }
+            }
             (void)std::fflush(sink_);
         }
 

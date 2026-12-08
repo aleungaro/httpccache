@@ -31,7 +31,7 @@ struct VaryRule {
 
     [[nodiscard]] bool empty() const noexcept { return header_names.empty(); }
 
-    void recompute_hash() noexcept {
+    void recompute_hash() {
         if (header_names.empty()) {
             vary_sig_hash = 0;
             vary_names_hash = 0;

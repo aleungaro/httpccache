@@ -3,6 +3,7 @@
 #include "upstream/health.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <limits>
 #include <sys/epoll.h>
@@ -12,6 +13,17 @@ namespace httpccache::upstream {
 
 namespace {
 constexpr uint32_t kInvalidBucket = std::numeric_limits<uint32_t>::max();
+
+struct TokenRollbackGuard {
+    net::Reactor& reactor;
+    net::FdToken tok{};
+    void dismiss() noexcept { tok = {}; }
+    ~TokenRollbackGuard() noexcept {
+        if (tok.valid()) {
+            reactor.remove_fd(tok);
+        }
+    }
+};
 } // namespace
 
 void UpstreamPool::teardown_entry(IdleEntry& e) {
@@ -23,20 +35,35 @@ uint32_t UpstreamPool::get_or_create_bucket(const std::string& endpoint_key) {
     if (const auto it = key_to_bucket_.find(endpoint_key); it != key_to_bucket_.end()) {
         return it->second;
     }
+    // V165-HIGH-03: Commit map + bucket mutations atomically on OOM and pre-reserve free_buckets_
+    // so prune_except() never throws while reclaiming dead bucket slots.
     if (!free_buckets_.empty()) {
         const uint32_t id = free_buckets_.back();
-        free_buckets_.pop_back();
         auto& b = buckets_[id];
-        b.endpoint_key = endpoint_key;
+        try {
+            b.endpoint_key = endpoint_key;
+            key_to_bucket_.emplace(endpoint_key, id);
+        } catch (...) {
+            b.endpoint_key.clear();
+            throw;
+        }
+        free_buckets_.pop_back();
         b.purge_epoch = ++next_purge_epoch_;
         b.entries.clear();
-        key_to_bucket_.emplace(endpoint_key, id);
         return id;
+    }
+    if (free_buckets_.capacity() < buckets_.size() + 1) {
+        free_buckets_.reserve(std::bit_ceil(buckets_.size() + 1));
     }
     const uint32_t id = static_cast<uint32_t>(buckets_.size());
     buckets_.push_back(
         Bucket{.endpoint_key = endpoint_key, .purge_epoch = ++next_purge_epoch_, .entries = {}});
-    key_to_bucket_.emplace(endpoint_key, id);
+    try {
+        key_to_bucket_.emplace(endpoint_key, id);
+    } catch (...) {
+        buckets_.pop_back();
+        throw;
+    }
     return id;
 }
 
@@ -140,10 +167,13 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
                                      uint32_t max_idle,
                                      std::chrono::milliseconds idle_timeout,
                                      std::optional<uint64_t> expected_purge_epoch) {
+    // V165-HIGH-03: Guard tok so any exception removes reg_tok BEFORE parameter fd closes,
+    // and pre-reserve entries BEFORE registering/rebinding with reactor_.
+    TokenRollbackGuard tok_guard{reactor_, tok};
+
     auto& bucket = buckets_[bid];
     // SEC3-MED-04: Reject recycling sockets checked out before a DNS IP change or health purge!
     if (expected_purge_epoch && *expected_purge_epoch != bucket.purge_epoch) {
-        if (tok.valid()) reactor_.remove_fd(tok);
         return;
     }
 
@@ -153,6 +183,7 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
         entries.erase(entries.begin());
         --total_idle_;
     }
+    entries.reserve(entries.size() + 1);
 
     const uint64_t eid = next_id_++;
     // PERF2-07: Capture only (this, uint32_t bid, uint64_t eid) = 24B (fits SBO -> 0 mallocs!).
@@ -161,7 +192,6 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
     net::FdToken reg_tok = tok;
     if (reg_tok.valid()) {
         if (!reactor_.rebind_cb(reg_tok, EPOLLIN | EPOLLRDHUP, std::move(idle_cb))) {
-            reactor_.remove_fd(reg_tok);
             return;
         }
     } else {
@@ -170,6 +200,7 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
             return;
         }
         reg_tok = *added;
+        tok_guard.tok = reg_tok;
     }
 
     const MonotonicNs now_ns = reactor_.cached_mono_ns();
@@ -182,6 +213,7 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
         .tok = reg_tok,
         .expire_mono_ns = deadline,
     });
+    tok_guard.dismiss();
     ++total_idle_;
 }
 
@@ -212,11 +244,13 @@ void UpstreamPool::release_with_token(const std::string& endpoint_key,
                                       uint32_t max_idle,
                                       std::chrono::milliseconds idle_timeout,
                                       std::optional<uint64_t> expected_purge_epoch) {
+    // V165-HIGH-03: Ensure tok is removed from reactor_ before fd closes if get_or_create_bucket throws.
+    TokenRollbackGuard tok_guard{reactor_, tok};
     if (!fd.valid() || max_idle == 0) {
-        if (tok.valid()) reactor_.remove_fd(tok);
         return;
     }
     const uint32_t bid = get_or_create_bucket(endpoint_key);
+    tok_guard.dismiss();
     release_to_bucket(bid, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
 }
 
@@ -282,12 +316,12 @@ void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_en
             b.entries.clear();
             key_to_bucket_.erase(b.endpoint_key);
             b.endpoint_key.clear();
-            free_buckets_.push_back(bid);
             for (uint32_t& mapped : dense_bucket_ids_) {
                 if (mapped == bid) {
                     mapped = kInvalidBucket;
                 }
             }
+            free_buckets_.push_back(bid);
         }
     }
 }

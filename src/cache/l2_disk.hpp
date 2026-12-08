@@ -356,42 +356,46 @@ private:
     config::CacheL2Config cfg_;
     IClock& clock_;
     const InvalEpochTable* inval_epochs_{nullptr};
+
+    // V165-LOW-04: Read-mostly fields shared across workers/readers after open(), isolated from
+    // writer-mutated and write-queue cache lines.
     uint32_t num_segments_{0};
     std::vector<std::unique_ptr<SegmentState>> segments_;
-
-    // Writer state (owned exclusively by writer_thread_ after open())
-    uint32_t active_seg_idx_{0};
-    uint64_t active_generation_{1};
+    std::vector<std::unique_ptr<ReaderQueue>> reader_queues_;
+    std::vector<std::unique_ptr<ReaderActiveSlot>> reader_active_slots_;
+    std::atomic<bool> opened_{false};
+    bool recovered_head_entries_{false};
     std::atomic<uint64_t> published_active_gen_{1}; // PERF4-H1: read by workers for wrap-distance check
-    uint32_t write_offset_{kDataStartOffset};
-    std::vector<std::byte> writer_scratch_;
 
     // Compact sharded index
     std::array<IndexShard, kNumIndexShards> index_shards_;
-    std::atomic<uint64_t> total_index_entries_{0};
+
+    // Writer state (owned exclusively by writer_thread_ after open())
+    alignas(64) uint32_t active_seg_idx_{0};
+    uint64_t active_generation_{1};
+    uint32_t write_offset_{kDataStartOffset};
+    std::vector<std::byte> writer_scratch_;
+
+    // Atomics mutated across writer/workers, isolated from read-mostly and mutex lines
+    alignas(64) std::atomic<uint64_t> total_index_entries_{0};
+    alignas(64) std::atomic<uint64_t> pending_or_inflight_writes_{0};
 
     // Bounded write queue
-    std::mutex write_mu_;
+    alignas(64) std::mutex write_mu_;
     std::condition_variable write_cv_;
     std::condition_variable write_empty_cv_;
     std::deque<WriteJob> write_queue_;
     std::vector<uint64_t> active_batch_hashes_; // Non-tombstone hashes currently in process_write_batch()
-    std::atomic<uint64_t> pending_or_inflight_writes_{0};
     size_t pending_write_bytes_{0};
     bool write_stopping_{false};
-    std::atomic<bool> opened_{false};
-    bool recovered_head_entries_{false};
 
-    // Sharded bounded read queues (1 per reader thread) + per-reader active segment slots.
-    std::vector<std::unique_ptr<ReaderQueue>> reader_queues_;
-    std::vector<std::unique_ptr<ReaderActiveSlot>> reader_active_slots_;
     static constexpr size_t kMaxWriteJobs = 512;
     static constexpr size_t kMaxReadJobsTotal = 1024;
 
     std::jthread writer_thread_;
     std::vector<std::jthread> reader_threads_;
 
-    std::atomic<uint64_t> writes_completed_{0};
+    alignas(64) std::atomic<uint64_t> writes_completed_{0};
     std::atomic<uint64_t> writes_deduped_{0};
     std::atomic<uint64_t> write_drops_{0};
     std::atomic<uint64_t> read_sheds_{0};
