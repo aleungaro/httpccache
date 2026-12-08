@@ -117,8 +117,6 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
             out.must_revalidate = true;
         } else if (ascii_iequals(name, "proxy-revalidate")) {
             out.proxy_revalidate = true;
-        } else if (ascii_iequals(name, "must-understand")) {
-            out.must_understand = true;
         } else if (ascii_iequals(name, "only-if-cached")) {
             out.only_if_cached = true;
         } else if (ascii_iequals(name, "no-transform")) {
@@ -189,8 +187,8 @@ bool match_etag_list(std::span<const std::string_view> header_values,
             saw_non_star = true;
         }
     }
-    if (saw_star && !saw_non_star) {
-        return true;
+    if (saw_star) {
+        return !saw_non_star;
     }
 
     const auto stored = parse_etag(stored_etag);

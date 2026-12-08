@@ -652,8 +652,11 @@ void ClientConn::handle_parsed_request() {
     const auto& req = req_parser_.head();
     const std::string_view req_base = req_parser_.head_buf();
 
-    // GAP-MED-05: Preserve buffered pipelined requests even when client half-closed (SHUT_WR).
-    const bool has_pipelined_after_head = (client_read_buf_.size() > pending_head_consume_);
+    // GAP-MED-05: Preserve buffered pipelined requests even when client half-closed (SHUT_WR),
+    // only counting trailing bytes as pipelined when the current request has no body.
+    const bool has_pipelined_after_head =
+        (req_parser_.state() == http::HttpParser::State::Complete) &&
+        (client_read_buf_.size() > pending_head_consume_);
     keep_alive_client_ = req.keep_alive && !force_close_after_txn_ && !worker_.is_draining() &&
                          (!client_eof_ || has_pipelined_after_head) &&
                          (requests_served_ + 1 < cfg.limits.max_requests_per_connection);
@@ -714,9 +717,12 @@ void ClientConn::handle_parsed_request() {
                           : cache::RequestCacheMode::Bypass;
 
     if (req_cache_mode_ == cache::RequestCacheMode::Bypass) {
-        // GAP-LOW-15: RFC 9111 §5.2.1.7 — Range + Cache-Control: only-if-cached on a cache-enabled
-        // route cannot be satisfied from cache without contacting origin -> return 504 locally.
+        // GAP-LOW-15 + CONF-HIGH-01: RFC 9111 §5.2.1.7 — cacheable method (GET/HEAD) with
+        // Range + Cache-Control: only-if-cached on a cache-enabled route cannot be satisfied from
+        // cache without contacting origin -> return 504 locally, closing keep-alive if a request
+        // body remains unread so framing can never desync.
         if (route_cache_enabled_ && cfg.cache.respect_client_cache_control &&
+            http::is_cacheable_method(req.method) &&
             req.has_flag(http::kHdrRange) && req.has_flag(http::kHdrCacheControl)) {
             const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
             if (req_cc.only_if_cached) {
@@ -726,7 +732,10 @@ void ClientConn::handle_parsed_request() {
                                                  .detail = "only-if-cached",
                                              })
                                            : std::string{};
-                send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
+                const bool can_keep_alive =
+                    keep_alive_client_ &&
+                    (req_parser_.state() == http::HttpParser::State::Complete);
+                send_local_error(504, "Gateway Timeout\n", can_keep_alive, cs);
                 return;
             }
         }
@@ -752,7 +761,9 @@ void ClientConn::try_serve_from_l0_or_l1() {
     const auto& cfg = *snap.cfg;
     const auto& req = req_parser_.head();
     const std::string_view req_base = req_parser_.head_buf();
-    const MonotonicNs now_ns = req_start_mono_ns_;
+    // CONF-MED-04: Always sample current reactor timestamp so RetryLookup re-entry after
+    // singleflight wait never evaluates freshness/Age against stale req_start_mono_ns_.
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
 
     // 1. Thread-local lock-free L0 hot cache (0 locks, 0 atomic writes, 0 heap allocs!).
     // PERF2-10: Check L0 BEFORE reading start_inval_epoch_ (avoids duplicate InvalEpochTable load)
@@ -798,7 +809,14 @@ void ClientConn::try_serve_from_l0_or_l1() {
     if (try_l0_key(primary_key_)) return;
 
     // Defer start_inval_epoch_ load until L0 miss (saves cross-core cache line read on L0 hits).
-    start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
+    // CONF-HIGH-02: For HEAD requests, mark HEAD seen (seq_cst) BEFORE loading start_inval_epoch_
+    // (seq_cst) so concurrent POST invalidations can never skip HEAD even on HEAD-on-stale-GET.
+    if (req.method == http::Method::Head) {
+        worker_.cache_mgr().l1().mark_head_entries_seen();
+        start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
+    } else {
+        start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
+    }
 
     // 2. Shared 64-shard S3-FIFO L1 cache.
     auto handle_l1_hit = [&](const cache::PrimaryKey& key,
@@ -1104,6 +1122,15 @@ void ClientConn::on_coalesce_done(cache::CoalesceNotification notif) {
             return;
         }
 
+        // CONF-MED-04: Clear stale revalidation context & refresh epoch before bypassing to origin.
+        up_->stale_entry.reset();
+        up_->head_revalidating_get = false;
+        if (req.method == http::Method::Head) {
+            worker_.cache_mgr().l1().mark_head_entries_seen();
+            start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
+        } else {
+            start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
+        }
         up_->bypass_coalesce = true;
         start_upstream_fetch(/*is_retry=*/false);
         return;
@@ -1120,13 +1147,19 @@ void ClientConn::on_coalesce_done(cache::CoalesceNotification notif) {
     // PERF5-H1: Post-invalidation epoch mismatch -> re-enter L0/L1/Singleflight instead of
     // thundering-herding all waiters directly onto origin!
     if (notif.outcome == cache::CoalesceOutcome::RetryLookup) {
+        up_->stale_entry.reset();
+        up_->head_revalidating_get = false;
         if (++up_->coalesce_retries_ <= 2) {
-            up_->stale_entry.reset();
-            up_->head_revalidating_get = false;
             up_->was_coalesced_waiter = false;
             up_->bypass_coalesce = false;
             try_serve_from_l0_or_l1();
             return;
+        }
+        if (req_parser_.head().method == http::Method::Head) {
+            worker_.cache_mgr().l1().mark_head_entries_seen();
+            start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
+        } else {
+            start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
         }
         up_->bypass_coalesce = true;
         start_upstream_fetch(/*is_retry=*/false);
@@ -1134,6 +1167,14 @@ void ClientConn::on_coalesce_done(cache::CoalesceNotification notif) {
     }
 
     if (notif.outcome == cache::CoalesceOutcome::BypassToUpstream) {
+        up_->stale_entry.reset();
+        up_->head_revalidating_get = false;
+        if (req_parser_.head().method == http::Method::Head) {
+            worker_.cache_mgr().l1().mark_head_entries_seen();
+            start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
+        } else {
+            start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
+        }
         up_->bypass_coalesce = true;
         start_upstream_fetch(/*is_retry=*/false);
         return;
@@ -1148,7 +1189,7 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
     const bool is_head = (req_parser_.head().method == http::Method::Head);
-    const MonotonicNs now_ns = req_start_mono_ns_;
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     const auto& lr = *l0_hit;
 
     bool valid_inline = lr.cached_prefix_len > 0 &&
@@ -1685,11 +1726,14 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
 
     // SEC2-HIGH-05: Immediately pair pick() with on_request_start() (zero early-return gap!).
     const std::optional<size_t> exclude = is_retry ? up.backend_idx : std::nullopt;
-    const size_t bidx = worker_.balancer().pick(cluster, now_ns, exclude, snap.generation);
+    bool claimed_half_open = false;
+    const size_t bidx =
+        worker_.balancer().pick(cluster, now_ns, exclude, snap.generation, &claimed_half_open);
     const auto& backend = cluster.backends[bidx];
     up.backend_idx = bidx;
     up.backend_id = backend.backend_id;
     up.backend_endpoint_key = backend.endpoint_key;
+    up.is_half_open_probe = claimed_half_open;
     worker_.balancer().on_request_start(up.backend_id, up.backend_endpoint_key, snap.generation);
     up.upstream_started_in_balancer = true;
 
@@ -1787,18 +1831,22 @@ void ClientConn::on_upstream_event(uint32_t events) {
     }
 
     if ((events & EPOLLERR) != 0u) {
-        // RFC 9112 §9.6: An origin may send an early 401/403/413 and close with RST while we are
-        // still uploading the request body; drain readable response bytes before failing with 502!
-        if ((events & EPOLLIN) != 0u && state_ == State::StreamingToUpstream &&
+        // RFC 9112 §9.6 + CONF-MED-02 + CONF-MED-03: An origin may send an early 401/403/413
+        // (or a multi-tick response) and close with RST; drain readable response bytes before
+        // failing with 502, without clobbering keep_alive_client_ prior to stale-socket retry!
+        if ((events & EPOLLIN) != 0u &&
+            (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+             state_ == State::StreamingUpstreamBody) &&
             !is_client_backpressured()) {
-            up_->upstream_write_buf.clear();
-            up_->upstream_no_recycle = true;
-            keep_alive_client_ = false;
-            read_from_upstream();
+            if (state_ == State::StreamingToUpstream) {
+                up_->upstream_write_buf.clear();
+                up_->upstream_no_recycle = true;
+            }
+            const size_t drained = read_from_upstream();
             if (state_ == State::Closed || !up_ || up_->upstream_tok.pack() != orig_tok_packed) {
                 return;
             }
-            if (up_->upstream_resp_bytes_received) {
+            if (drained > 0 || up_->upstream_resp_bytes_received) {
                 update_upstream_interest();
                 update_client_interest();
                 return;
@@ -1846,21 +1894,22 @@ void ClientConn::send_to_upstream() {
             } else if (io.status == net::IoStatus::WouldBlock) {
                 break;
             } else {
-                // RFC 9112 §9.6: On EPIPE/ECONNRESET during request upload, drain any early origin
-                // response (e.g. 401/403/413) already queued in the kernel recv buffer before 502!
+                // RFC 9112 §9.6 + CONF-MED-02: On EPIPE/ECONNRESET during request upload, drain
+                // any early origin response (e.g. 401/403/413) already queued in the kernel recv
+                // buffer before failing with 502 (without clobbering keep_alive_client_ before
+                // stale pooled-socket retry; handle_upstream_headers() forces close if body unread).
                 if ((io.err == EPIPE || io.err == ECONNRESET) &&
                     state_ == State::StreamingToUpstream && !up_->upstream_resp_bytes_received &&
                     !is_client_backpressured()) {
                     const uint64_t tok_before = up_->upstream_tok.pack();
                     up_->upstream_write_buf.clear();
                     up_->upstream_no_recycle = true;
-                    keep_alive_client_ = false;
-                    read_from_upstream();
+                    const size_t drained = read_from_upstream();
                     if (state_ == State::Closed || !up_ ||
                         up_->upstream_tok.pack() != tok_before) {
                         return;
                     }
-                    if (up_->upstream_resp_bytes_received) {
+                    if (drained > 0 || up_->upstream_resp_bytes_received) {
                         update_upstream_interest();
                         update_client_interest();
                         return;
@@ -1902,9 +1951,10 @@ void ClientConn::send_to_upstream() {
     update_client_interest();
 }
 
-void ClientConn::read_from_upstream() {
-    if (!up_) return;
+size_t ClientConn::read_from_upstream() {
+    if (!up_) return 0;
     bool upstream_eof = false;
+    bool upstream_read_err = false;
 
     const size_t max_read_this_tick =
         (!up_->buffering_for_cache && state_ == State::StreamingUpstreamBody)
@@ -1936,8 +1986,10 @@ void ClientConn::read_from_upstream() {
             upstream_eof = true;
             break;
         } else {
-            handle_upstream_io_error(false);
-            return;
+            // CONF-MED-03: Preserve already-buffered bytes (e.g. >=4096B early response followed
+            // by TCP RST) and parse them before reporting the read error!
+            upstream_read_err = true;
+            break;
         }
     }
 
@@ -1949,11 +2001,11 @@ void ClientConn::read_from_upstream() {
         up_->upstream_read_buf.consume(res.consumed);
         if (res.status == http::HttpParser::StepStatus::Error) {
             handle_upstream_io_error(false);
-            return;
+            return read_total;
         }
         if (res.status == http::HttpParser::StepStatus::HeadComplete) {
             handle_upstream_headers();
-            if (state_ == State::Closed || !up_ || !up_->upstream_tok.valid()) return;
+            if (state_ == State::Closed || !up_ || !up_->upstream_tok.valid()) return read_total;
             if (state_ != State::ReadingUpstreamHeaders && state_ != State::StreamingToUpstream) {
                 break;
             }
@@ -1973,35 +2025,42 @@ void ClientConn::read_from_upstream() {
                     return state_ == State::StreamingUpstreamBody && up_ != nullptr &&
                            up_->upstream_tok.valid();
                 });
-            if (state_ != State::StreamingUpstreamBody || !up_ || !up_->upstream_tok.valid()) return;
+            if (state_ != State::StreamingUpstreamBody || !up_ || !up_->upstream_tok.valid()) {
+                return read_total;
+            }
             up_->upstream_read_buf.consume(res.consumed);
             if (res.status == http::HttpParser::StepStatus::Error) {
                 handle_upstream_io_error(false);
-                return;
+                return read_total;
             }
             if (res.status == http::HttpParser::StepStatus::BodyComplete) {
                 finish_upstream_response();
-                return;
+                return read_total;
             }
         }
 
+        if (upstream_read_err) {
+            handle_upstream_io_error(false);
+            return read_total;
+        }
         if (upstream_eof) {
             if (up_->resp_parser.head().framing == http::BodyFraming::CloseDelimited) {
                 (void)up_->resp_parser.finish_close_delimited();
                 finish_upstream_response();
-                return;
+                return read_total;
             }
             handle_upstream_io_error(false);
-            return;
+            return read_total;
         }
-    } else if (upstream_eof) {
+    } else if (upstream_read_err || upstream_eof) {
         handle_upstream_io_error(false);
-        return;
+        return read_total;
     }
 
     if (!orphaned_ && (!client_write_buf_.empty() || (up_ && !up_->pending_body_buf.empty()))) {
         flush_to_client();
     }
+    return read_total;
 }
 
 bool ClientConn::try_handle_passthrough_client_conditionals() {
@@ -2646,7 +2705,8 @@ void ClientConn::finish_upstream_response() {
         const MonotonicNs store_mono = fast_reuse ? up.upstream_headers_mono_ns : resp_mono;
 
         auto stored_resp = cache::build_stored_response(
-            resp, resp_base, up.cache_body_buf, decision, store_mono, resp_wall);
+            resp, resp_base, up.cache_body_buf, decision, store_mono, resp_wall,
+            req.method == http::Method::Head);
 
         free_cache_body_buf();
         if (up.reserved_inflight_bytes > 0) {
@@ -2654,16 +2714,17 @@ void ClientConn::finish_upstream_response() {
             up.reserved_inflight_bytes = 0;
         }
 
-        bool stored = false;
+        cache::StoreStatus store_st = cache::StoreStatus::Rejected;
         if (decision.should_store) {
-            stored = worker_.cache_mgr().store(
+            store_st = worker_.cache_mgr().store_detailed(
                 primary_key_, stored_resp, start_inval_epoch_, &worker_.stats(), resp_mono,
                 resp_wall);
         }
+        const bool stored = (store_st == cache::StoreStatus::Stored);
 
         if (stored) {
             release_singleflight_cached_if_leader(stored_resp);
-        } else if (decision.should_store) {
+        } else if (store_st == cache::StoreStatus::EpochMismatch) {
             // PERF5-H1: Response was cacheable, but store() failed due to a concurrent invalidation
             // epoch bump — tell waiters to re-lookup/re-coalesce instead of stampeding origin!
             release_singleflight_retry_if_leader();
@@ -2780,12 +2841,13 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
     auto& up = *up_;
 
     if (up.upstream_started_in_balancer) {
-        // GAP-LOW-06: Aborted/cancelled transactions only release inflight & half_open_in_flight
-        // without falsely clearing consec_failures/ejected_until_ns on a failing backend!
+        // GAP-LOW-06: Aborted/cancelled transactions only release inflight (and half_open_in_flight
+        // strictly if THIS request claimed the probe) without clearing consec_failures/ejected_until_ns.
         const auto& snap = active_snap();
         worker_.balancer().on_request_cancelled(
-            up.backend_id, up.backend_endpoint_key, snap.generation);
+            up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe);
         up.upstream_started_in_balancer = false;
+        up.is_half_open_probe = false;
     }
 
     bool can_recycle = recycle_to_pool && up.upstream_io.fd() >= 0 && txn_snap_ != nullptr;

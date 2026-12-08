@@ -87,16 +87,15 @@ bool is_untrusted_proxy_header(std::string_view name) noexcept {
 }
 
 bool is_proxy_rewritten_header(std::string_view name, bool peer_is_trusted) noexcept {
-    // SEC3-MED-03: Always reject fixed hop-by-hop headers and X-Forwarded-For (which the proxy
-    // unconditionally appends peer_ip to, even for trusted peers, so raw client Vary matching
-    // could be spoofed by untrusted clients).
+    // SEC3-MED-03: Always reject fixed hop-by-hop headers, X-Forwarded-For, and CDN client-IP
+    // headers unconditionally so mixed trusted+untrusted deployments cannot spoof Vary on them.
     if (is_fixed_hop_by_hop(name) || is_untrusted_proxy_header(name) ||
-        ascii_iequals(name, "X-Forwarded-For") || ascii_iequals(name, "X-Real-IP") ||
-        ascii_iequals(name, "X-Forwarded-Port") || ascii_iequals(name, "Via")) {
+        is_untrusted_client_ip_header(name) || ascii_iequals(name, "X-Forwarded-For") ||
+        ascii_iequals(name, "X-Real-IP") || ascii_iequals(name, "X-Forwarded-Port") ||
+        ascii_iequals(name, "Via")) {
         return true;
     }
-    if (!peer_is_trusted &&
-        (ascii_iequals(name, "X-Forwarded-Proto") || is_untrusted_client_ip_header(name))) {
+    if (!peer_is_trusted && ascii_iequals(name, "X-Forwarded-Proto")) {
         return true;
     }
     return false;
@@ -191,6 +190,11 @@ bool check_via_loop(const ParsedHead& head,
                         break;
                     }
                 }
+            }
+            if (comment_depth != 0) {
+                // Fail closed on unclosed RFC 9110 §5.6.5 Via comments so an attacker cannot
+                // swallow appended ", 1.1 <pseudonym>" hops and defeat loop/max_via_hops detection.
+                return true;
             }
             const std::string_view entry = trim_ows(
                 comma == std::string_view::npos ? val.substr(pos) : val.substr(pos, comma - pos));
@@ -350,7 +354,7 @@ std::string serialize_upstream_request_head(const ParsedHead& req,
 
 std::string serialize_static_response_headers(const ParsedHead& resp,
                                               std::string_view resp_base,
-                                              uint64_t final_body_len,
+                                              std::optional<uint64_t> final_body_len,
                                               bool strip_set_cookie,
                                               uint16_t status_code) {
     const auto nominated = collect_connection_nominated(resp, resp_base);
@@ -359,9 +363,9 @@ std::string serialize_static_response_headers(const ParsedHead& resp,
     out.reserve(512);
     const bool suppress_cl =
         (status_code == 204 || (status_code >= 100 && status_code <= 199));
-    if (!suppress_cl) {
+    if (!suppress_cl && final_body_len.has_value()) {
         out.append("Content-Length: ");
-        append_int(out, final_body_len);
+        append_int(out, *final_body_len);
         out.append("\r\n");
     }
 
@@ -387,16 +391,16 @@ std::string serialize_static_response_headers(const ParsedHead& resp,
 }
 
 std::string serialize_static_response_headers(std::span<const OwnedHeader> headers,
-                                              uint64_t final_body_len,
+                                              std::optional<uint64_t> final_body_len,
                                               bool strip_set_cookie,
                                               uint16_t status_code) {
     std::string out;
     out.reserve(512);
     const bool suppress_cl =
         (status_code == 204 || (status_code >= 100 && status_code <= 199));
-    if (!suppress_cl) {
+    if (!suppress_cl && final_body_len.has_value()) {
         out.append("Content-Length: ");
-        append_int(out, final_body_len);
+        append_int(out, *final_body_len);
         out.append("\r\n");
     }
 

@@ -236,16 +236,32 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
         }
     }
 
-    // Security (SEC-16): exact normalized authority match prevents arbitrary port injection.
+    // Security (SEC-16 + CONF-MED-09): exact normalized authority match or explicit *.domain
+    // subdomain wildcard match (matching RouteTable::match() semantics).
     // PERF2-12: use pre-normalized RuntimeSnapshot allowlist when provided (0 per-req work).
     if (!server_cfg.allowed_hosts.empty()) {
+        auto wildcard_matches = [](std::string_view pattern,
+                                   std::string_view normalized_auth) noexcept -> bool {
+            if (!pattern.starts_with("*.") || pattern.size() <= 2) return false;
+            if (normalized_auth.empty() || normalized_auth.front() == '[') return false;
+            const size_t colon = normalized_auth.find(':');
+            const std::string_view host_only =
+                (colon != std::string_view::npos) ? normalized_auth.substr(0, colon) : normalized_auth;
+            std::string_view suffix = pattern.substr(1); // ".domain"
+            if (suffix.size() > 2 && suffix.back() == '.') {
+                suffix.remove_suffix(1);
+            }
+            return host_only.size() > suffix.size() && host_only.ends_with(suffix);
+        };
+
         bool allowed = false;
         const std::vector<std::string>* prenorm =
             (dst.scheme == "https") ? hints.prenormalized_allowed_https
                                     : hints.prenormalized_allowed_http;
         if (prenorm != nullptr) {
             for (const auto& ah : *prenorm) {
-                if (ah == dst.normalized_authority) {
+                if (ah == dst.normalized_authority ||
+                    wildcard_matches(ah, dst.normalized_authority)) {
                     allowed = true;
                     break;
                 }
@@ -253,6 +269,14 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
         } else {
             std::string norm_ah;
             for (const auto& ah : server_cfg.allowed_hosts) {
+                if (ah.starts_with("*.") && ah.size() > 2) {
+                    std::string lowered = ascii_to_lower(ah);
+                    if (wildcard_matches(lowered, dst.normalized_authority)) {
+                        allowed = true;
+                        break;
+                    }
+                    continue;
+                }
                 if (ah == dst.normalized_authority) {
                     allowed = true;
                     break;

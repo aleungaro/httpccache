@@ -28,13 +28,14 @@ uint32_t UpstreamPool::get_or_create_bucket(const std::string& endpoint_key) {
         free_buckets_.pop_back();
         auto& b = buckets_[id];
         b.endpoint_key = endpoint_key;
-        ++b.purge_epoch;
+        b.purge_epoch = ++next_purge_epoch_;
         b.entries.clear();
         key_to_bucket_.emplace(endpoint_key, id);
         return id;
     }
     const uint32_t id = static_cast<uint32_t>(buckets_.size());
-    buckets_.push_back(Bucket{.endpoint_key = endpoint_key, .purge_epoch = 1, .entries = {}});
+    buckets_.push_back(
+        Bucket{.endpoint_key = endpoint_key, .purge_epoch = ++next_purge_epoch_, .entries = {}});
     key_to_bucket_.emplace(endpoint_key, id);
     return id;
 }
@@ -69,7 +70,7 @@ uint64_t UpstreamPool::current_purge_epoch(uint32_t backend_id,
     if (const auto it = key_to_bucket_.find(endpoint_key); it != key_to_bucket_.end()) {
         return buckets_[it->second].purge_epoch;
     }
-    return 1;
+    return 0;
 }
 
 UpstreamPool::PooledConn UpstreamPool::acquire_from_bucket(uint32_t bid) {
@@ -259,7 +260,7 @@ void UpstreamPool::purge_endpoint(std::string_view endpoint_key) {
     const auto it = key_to_bucket_.find(endpoint_key);
     if (it == key_to_bucket_.end()) return;
     auto& bucket = buckets_[it->second];
-    ++bucket.purge_epoch;
+    bucket.purge_epoch = ++next_purge_epoch_;
     total_idle_ -= bucket.entries.size();
     for (auto& e : bucket.entries) {
         teardown_entry(e);
@@ -273,7 +274,7 @@ void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_en
     for (uint32_t bid = 0; bid < static_cast<uint32_t>(buckets_.size()); ++bid) {
         auto& b = buckets_[bid];
         if (!b.endpoint_key.empty() && !active_endpoints.contains(b.endpoint_key)) {
-            ++b.purge_epoch;
+            b.purge_epoch = ++next_purge_epoch_;
             total_idle_ -= b.entries.size();
             for (auto& e : b.entries) {
                 teardown_entry(e);
@@ -282,13 +283,18 @@ void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_en
             key_to_bucket_.erase(b.endpoint_key);
             b.endpoint_key.clear();
             free_buckets_.push_back(bid);
+            for (uint32_t& mapped : dense_bucket_ids_) {
+                if (mapped == bid) {
+                    mapped = kInvalidBucket;
+                }
+            }
         }
     }
 }
 
 void UpstreamPool::close_all() {
     for (auto& b : buckets_) {
-        ++b.purge_epoch;
+        b.purge_epoch = ++next_purge_epoch_;
         for (auto& e : b.entries) {
             teardown_entry(e);
         }

@@ -1384,9 +1384,124 @@ def run_suite(binary_path):
             pr.send_signal(signal.SIGTERM)
             pr.communicate(timeout=10)
 
+    def run_t75():
+        # CONF-HIGH-01 + CONF-MED-01 + CONF-MED-09 + LOW-N5:
+        # 1. POST with Range + Cache-Control: only-if-cached + body must NOT smuggle body (proxies normally).
+        # 2. Unclosed Via comment returns 508 Loop Detected.
+        # 3. allowed_hosts = ["*.wild.example"] allows sub.wild.example, rejects wild.example with 421.
+        # 4. --healthcheck "" returns non-zero exit (not silently ignored).
+        rc_empty = subprocess.run([binary_path, "--healthcheck", ""],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert rc_empty.returncode == 1, f"expected rc=1 for empty --healthcheck, got {rc_empty.returncode}"
+        rc_conflict = subprocess.run([binary_path, "--healthcheck", "", "--config", cfg_path],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert rc_conflict.returncode == 2, f"expected rc=2 for --healthcheck '' + --config, got {rc_conflict.returncode}"
+
+        cfg_75 = os.path.join(tmpdir, "t75_v161.toml")
+        p_75 = pick_free_port()
+        with open(cfg_75, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_75}"\nworkers = 1\nreuseport = false\n'
+                f'allowed_hosts = ["*.wild.example"]\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*.wild.example"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_75],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_75)
+            state.reset()
+            state.set_route("/ok", {"headers": [("Cache-Control", "no-store")], "body": "wild-ok"})
+            # Wildcard allowed_hosts allows subdomain and rejects apex with 421
+            st_ok, _, b_ok, _ = raw_request(p_75, b"GET /ok HTTP/1.1\r\nHost: sub.wild.example\r\n\r\n")
+            assert st_ok == 200 and b_ok == b"wild-ok", f"sub.wild.example failed: {st_ok}"
+            st_421, _, _, _ = raw_request(p_75, b"GET /ok HTTP/1.1\r\nHost: wild.example\r\n\r\n")
+            assert st_421 == 421, f"apex should be 421, got {st_421}"
+            # Unclosed Via comment -> 508
+            st_via, _, _, _ = raw_request(
+                p_75, b"GET /ok HTTP/1.1\r\nHost: sub.wild.example\r\nVia: 1.1 a (unclosed\r\n\r\n")
+            assert st_via == 508, f"unclosed Via comment should be 508, got {st_via}"
+            # POST + Range + only-if-cached + body -> bypasses to origin cleanly (never 504 keep-alive desync)
+            st_post, _, b_post, _ = raw_request(
+                p_75,
+                b"POST /ok HTTP/1.1\r\nHost: sub.wild.example\r\nRange: bytes=0-0\r\n"
+                b"Cache-Control: only-if-cached\r\nContent-Length: 4\r\n\r\nbody")
+            assert st_post == 200 and b_post == b"wild-ok", f"POST+Range+only-if-cached failed: {st_post}"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t76():
+        # CONF-HIGH-02: HEAD revalidating a stale GET marks seen_head_entries_ BEFORE upstream fetch,
+        # so a concurrent POST invalidates HEAD and prevents pre-POST HEAD write-back!
+        cfg_76 = os.path.join(tmpdir, "t76_head_reval.toml")
+        p_76 = pick_free_port()
+        with open(cfg_76, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_76}"\nworkers = 2\nreuseport = true\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_76],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_76)
+            state.reset()
+            # 1. Seed stale GET /doc (max-age=0 -> requires revalidation, never sent HEAD yet!)
+            state.set_route("/doc", {
+                "headers": [("Cache-Control", "max-age=0"), ("ETag", '"v1"')],
+                "body": "v1-body",
+            })
+            st1, _, b1, _ = raw_request(p_76, b"GET /doc HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"v1-body"
+
+            # 2. Slow conditional HEAD /doc (returns 200 v1 with max-age=300 after 200ms)
+            #    while concurrent POST /doc completes at 50ms and mutates origin to v2!
+            head_done = {}
+            state.set_route("/doc", {
+                "headers": [("Cache-Control", "max-age=300"), ("ETag", '"v1-stale"')],
+                "body": "v1-stale",
+                "delay_s": 0.25,
+            })
+
+            def do_head():
+                st, hdrs, _, _ = raw_request(
+                    p_76, b"HEAD /doc HTTP/1.1\r\nHost: a.com\r\n\r\n", is_head=True)
+                head_done["status"] = st
+                head_done["etag"] = hdrs.get("etag", "")
+
+            t = threading.Thread(target=do_head)
+            t.start()
+            time.sleep(0.06)
+            # Switch route immediately for POST + subsequent requests
+            state.set_route("/doc", {
+                "headers": [("Cache-Control", "max-age=300"), ("ETag", '"v2-fresh"')],
+                "body": "v2-fresh",
+            })
+            st_post, _, _, _ = raw_request(
+                p_76, b"POST /doc HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n")
+            assert st_post == 200
+            t.join(timeout=5)
+            assert head_done.get("status") == 200
+
+            # 3. Follow-up HEAD /doc MUST NOT hit cached pre-POST "v1-stale" — must get "v2-fresh"!
+            st_after, hdrs_after, _, _ = raw_request(
+                p_76, b"HEAD /doc HTTP/1.1\r\nHost: a.com\r\n\r\n", is_head=True)
+            assert st_after == 200
+            assert hdrs_after.get("etag") == ['"v2-fresh"'], (
+                f"CONF-HIGH-02 regression: pre-POST HEAD cached as {hdrs_after.get('etag')}"
+            )
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
+        ("T75", "v1.6.1: Range+only-if-cached framing, unclosed Via 508, wildcard allowed_hosts, empty --healthcheck", run_t75),
+        ("T76", "v1.6.1: CONF-HIGH-02 HEAD revalidating stale GET invalidated by concurrent POST", run_t76),
     ]:
         try:
             fn()

@@ -2,7 +2,9 @@
 
 #include "util/string_util.hpp"
 
+#include <arpa/inet.h>
 #include <bit>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <set>
@@ -423,11 +425,17 @@ bool has_ctl_or_nul(std::string_view sv) noexcept {
     return false;
 }
 
-bool is_valid_host_or_authority(std::string_view h, bool allow_wildcard) noexcept {
+bool is_valid_host_or_authority(std::string_view h,
+                                bool allow_wildcard,
+                                bool allow_bare_star = true) noexcept {
     if (h.empty() || h.size() > 255) return false;
-    if (allow_wildcard && h == "*") return true;
+    if (allow_wildcard && allow_bare_star && h == "*") return true;
     if (allow_wildcard && h.starts_with("*.")) {
-        const std::string_view suffix = h.substr(2);
+        std::string_view suffix = h.substr(2);
+        // Strip optional single trailing FQDN dot consistently with exact host validation.
+        if (suffix.size() > 1 && suffix.back() == '.') {
+            suffix.remove_suffix(1);
+        }
         if (suffix.empty() || suffix.front() == '.' || suffix.back() == '.' ||
             suffix.find("..") != std::string_view::npos) {
             return false;
@@ -443,19 +451,24 @@ bool is_valid_host_or_authority(std::string_view h, bool allow_wildcard) noexcep
     if (h.front() == '[') {
         const size_t close = h.find(']');
         if (close == std::string_view::npos || close <= 1) return false;
-        for (size_t i = 1; i < close; ++i) {
-            const char c = h[i];
-            const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
-                            (c >= 'A' && c <= 'F') || c == ':' || c == '.';
-            if (!ok) return false;
+        const std::string_view ip6_sv = h.substr(1, close - 1);
+        if (ip6_sv.size() >= INET6_ADDRSTRLEN) return false;
+        char ip6_buf[INET6_ADDRSTRLEN]{};
+        std::memcpy(ip6_buf, ip6_sv.data(), ip6_sv.size());
+        struct in6_addr addr6{};
+        // CONF-MED-09: Mirror HttpParser::validate_and_normalize_host() via inet_pton(AF_INET6).
+        if (::inet_pton(AF_INET6, ip6_buf, &addr6) != 1) {
+            return false;
         }
         const std::string_view rest = h.substr(close + 1);
         if (!rest.empty()) {
             if (rest.front() != ':' || rest.size() == 1 || rest.size() > 6) return false;
+            const std::string_view port_sv = rest.substr(1);
+            if (port_sv.size() > 1 && port_sv.front() == '0') return false;
             uint32_t port = 0;
-            for (size_t i = 1; i < rest.size(); ++i) {
-                if (rest[i] < '0' || rest[i] > '9') return false;
-                port = port * 10u + static_cast<uint32_t>(rest[i] - '0');
+            for (char c : port_sv) {
+                if (c < '0' || c > '9') return false;
+                port = port * 10u + static_cast<uint32_t>(c - '0');
             }
             if (port == 0 || port > 65535u) return false;
         }
@@ -466,6 +479,8 @@ bool is_valid_host_or_authority(std::string_view h, bool allow_wildcard) noexcep
         if (h.find(':', colon + 1) != std::string_view::npos) return false;
         const std::string_view port_sv = h.substr(colon + 1);
         if (port_sv.empty() || port_sv.size() > 5) return false;
+        // CONF-MED-09: Reject leading-zero ports to match HttpParser::validate_and_normalize_host().
+        if (port_sv.size() > 1 && port_sv.front() == '0') return false;
         uint32_t port = 0;
         for (char c : port_sv) {
             if (c < '0' || c > '9') return false;
@@ -474,8 +489,11 @@ bool is_valid_host_or_authority(std::string_view h, bool allow_wildcard) noexcep
         if (port == 0 || port > 65535u) return false;
         host_part = h.substr(0, colon);
     }
+    if (host_part.size() > 1 && host_part.back() == '.') {
+        host_part.remove_suffix(1);
+    }
     if (host_part.empty() || host_part == "." || host_part.front() == '.' ||
-        host_part.find("..") != std::string_view::npos) {
+        host_part.back() == '.' || host_part.find("..") != std::string_view::npos) {
         return false;
     }
     for (char c : host_part) {
@@ -523,9 +541,10 @@ VoidResult validate_config(const Config& cfg) {
         return err("server.workers > 1 requires server.reuseport = true");
     }
     for (const auto& ah : cfg.server.allowed_hosts) {
-        if (!is_valid_host_or_authority(ah, /*allow_wildcard=*/false)) {
-            return err(std::format("server.allowed_hosts entry '{}' is not a valid host/authority",
-                                   ah));
+        if (!is_valid_host_or_authority(ah, /*allow_wildcard=*/true, /*allow_bare_star=*/false)) {
+            return err(std::format(
+                "server.allowed_hosts entry '{}' must be a valid host/authority or '*.domain'",
+                ah));
         }
     }
 

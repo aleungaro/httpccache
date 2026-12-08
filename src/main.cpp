@@ -64,6 +64,7 @@ int main(int argc, char** argv) {
     std::string config_path;
     std::string healthcheck_target;
     bool has_config_flag = false;
+    bool has_healthcheck_flag = false;
     bool check_only = false;
     std::optional<httpccache::LogLevel> log_level_override;
 
@@ -74,7 +75,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.6.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.6.1 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if (arg == "-c" || arg == "--config") {
@@ -108,6 +109,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             healthcheck_target = argv[++i];
+            has_healthcheck_flag = true;
         } else if (arg == "--log-level") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for %s\n", argv[i]);
@@ -129,7 +131,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!healthcheck_target.empty()) {
+    if (has_healthcheck_flag) {
         if (has_config_flag || check_only) {
             std::fprintf(stderr, "Error: --healthcheck cannot be combined with --config/--check-config\n");
             return 2;

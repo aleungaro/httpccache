@@ -19,7 +19,7 @@ import urllib.parse
 
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 MAX_PATH_KEYS = 4096
-MAX_CONCURRENT_REQS = 64
+MAX_CONCURRENT_REQS = 32
 SOCKET_TIMEOUT_S = 15.0
 
 
@@ -64,6 +64,7 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         # GAP-MED-20: Enforce concurrency cap BEFORE spawning a thread to prevent thread exhaustion.
         if not self._conn_sem.acquire(blocking=False):
             try:
+                request.settimeout(1.0)
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )

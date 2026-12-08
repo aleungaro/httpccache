@@ -64,13 +64,13 @@ void serialize_upstream_request_head_into(std::string& out,
 // Set-Cookie) ending with the header-terminating "\r\n", ready to pack contiguously with body.
 [[nodiscard]] std::string serialize_static_response_headers(const ParsedHead& resp,
                                                             std::string_view resp_base,
-                                                            uint64_t final_body_len,
+                                                            std::optional<uint64_t> final_body_len,
                                                             bool strip_set_cookie,
                                                             uint16_t status_code = 200);
 
 [[nodiscard]] std::string serialize_static_response_headers(
-    std::span<const OwnedHeader> headers, uint64_t final_body_len, bool strip_set_cookie,
-    uint16_t status_code = 200);
+    std::span<const OwnedHeader> headers, std::optional<uint64_t> final_body_len,
+    bool strip_set_cookie, uint16_t status_code = 200);
 
 // Dynamic response prefix for iov[0] in our 2-iovec writev hit path:
 // "HTTP/1.1 <status> <reason>\r\n[Age: ...][Via: ...][Cache-Status: ...]Connection: ...\r\n"

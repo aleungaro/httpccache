@@ -105,8 +105,13 @@ bool validate_chunk_extensions(std::string_view ext_after_first_semi) noexcept {
         const size_t name_start = pos;
         while (pos < n && is_tchar(ext_after_first_semi[pos])) ++pos;
         if (pos == name_start) return false; // Empty or invalid chunk-ext-name
+        const size_t name_end = pos;
         while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
-        if (pos < n && ext_after_first_semi[pos] == '=') {
+        if (pos == n) {
+            // Strict RFC 9112 §7.1.1: disallow trailing OWS after chunk-ext-name before CRLF.
+            return pos == name_end;
+        }
+        if (ext_after_first_semi[pos] == '=') {
             ++pos;
             while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
             if (pos >= n) return false;
@@ -138,9 +143,13 @@ bool validate_chunk_extensions(std::string_view ext_after_first_semi) noexcept {
                 while (pos < n && is_tchar(ext_after_first_semi[pos])) ++pos;
                 if (pos == val_start) return false;
             }
+            const size_t val_end = pos;
             while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
+            if (pos == n) {
+                // Strict RFC 9112 §7.1.1: disallow trailing OWS after chunk-ext-val before CRLF.
+                return pos == val_end;
+            }
         }
-        if (pos == n) return true;
         if (ext_after_first_semi[pos] != ';') return false;
         ++pos;
     }

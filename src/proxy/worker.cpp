@@ -174,6 +174,9 @@ void Worker::drain_inbox() {
     for (auto& ev : inbox_drain_buf_) {
         handle_event(ev);
     }
+    // Release any unmoved WorkerEvent payloads (e.g. EvDiskReadDone for a closed conn) immediately
+    // while retaining the vector's backing capacity for the next drain.
+    inbox_drain_buf_.clear();
 }
 
 void Worker::handle_event(WorkerEvent& ev) {

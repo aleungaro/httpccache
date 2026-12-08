@@ -129,6 +129,16 @@ private:
                                "Cache-Control: no-store\r\nConnection: keep-alive\r\n\r\nforbidden");
                 return;
             }
+            if (path == "/early-403-big") {
+                reqs_.fetch_add(1, std::memory_order_release);
+                // CONF-MED-03: >= 4096B early 403 response followed by close() with unread body -> TCP RST!
+                const std::string body(5000, 'E');
+                const std::string r = std::format(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.size(), body);
+                (void)send_all(cfd.get(), r);
+                return;
+            }
 
             if (has_expect) {
                 if (!send_all(cfd.get(), "HTTP/1.1 100 Continue\r\n\r\n")) return;
@@ -533,6 +543,63 @@ TEST(ClientConnFSM, Upload413ZeroByteChunkRetryEarly403Expect100AndHeadHuge) {
         ASSERT_TRUE(send_blocking(c.get(), "GET /item2 HTTP/1.1\r\nHost: a.com\r\n\r\n"));
         ASSERT_TRUE(read_http_response(c.get(), rbuf, r2));
         EXPECT_EQ(r2.status, 200);
+    }
+
+    // 7. CONF-MED-02: Stale pooled-socket retry on keep-alive GET preserves Connection: keep-alive!
+    {
+        UniqueFd c = connect_blocking(srv.bound_port());
+        ASSERT_TRUE(c.valid());
+        std::string rbuf;
+        ParsedClientResp r1, r2, r3;
+        ASSERT_TRUE(send_blocking(c.get(), "GET /warm2 HTTP/1.1\r\nHost: a.com\r\n\r\n"));
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r1));
+        EXPECT_EQ(r1.status, 200);
+
+        origin.fail_next_reused_conn.store(true, std::memory_order_release);
+        ASSERT_TRUE(send_blocking(c.get(), "GET /retry-ka HTTP/1.1\r\nHost: a.com\r\n\r\n"));
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r2));
+        EXPECT_EQ(r2.status, 200);
+        EXPECT_TRUE(r2.headers.find("Connection: keep-alive") != std::string::npos);
+
+        // Same client socket must remain open for a 3rd request!
+        ASSERT_TRUE(send_blocking(c.get(), "GET /after-retry HTTP/1.1\r\nHost: a.com\r\n\r\n"));
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r3));
+        EXPECT_EQ(r3.status, 200);
+    }
+
+    // 8. CONF-MED-03: >= 4096B early 403 + immediate TCP RST delivered intact as 403 (not 502)!
+    {
+        UniqueFd c = connect_blocking(srv.bound_port());
+        ASSERT_TRUE(c.valid());
+        ASSERT_TRUE(send_blocking(
+            c.get(),
+            "POST /early-403-big HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4096\r\n\r\npartial"));
+        std::string rbuf;
+        ParsedClientResp r;
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r));
+        EXPECT_EQ(r.status, 403);
+        EXPECT_EQ(r.body.size(), 5000u);
+    }
+
+    // 9. CONF-HIGH-01: Range + Cache-Control: only-if-cached with request body must NOT desync
+    // client keep-alive framing or smuggle the body as a second HTTP request!
+    {
+        UniqueFd c = connect_blocking(srv.bound_port());
+        ASSERT_TRUE(c.valid());
+        const std::string smuggled = "GET /smuggled HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        const std::string req = std::format(
+            "GET /item2 HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-0\r\n"
+            "Cache-Control: only-if-cached\r\nContent-Length: {}\r\n\r\n{}",
+            smuggled.size(), smuggled);
+        ASSERT_TRUE(send_blocking(c.get(), req));
+        std::string rbuf;
+        ParsedClientResp r;
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r));
+        EXPECT_EQ(r.status, 504);
+        EXPECT_TRUE(r.headers.find("Connection: close") != std::string::npos);
+        // Socket must be closed (no second response for smuggled body!)
+        ParsedClientResp r_extra;
+        EXPECT_FALSE(read_http_response(c.get(), rbuf, r_extra));
     }
 
     srv.shutdown_gracefully();

@@ -39,12 +39,22 @@ public:
     [[nodiscard]] const InvalEpochTable& inval_epochs() const noexcept { return inval_epochs_; }
 
     // Store a response into L1 and asynchronously demote any evicted fresh Main entries to L2.
+    [[nodiscard]] StoreStatus store_detailed(const PrimaryKey& key,
+                                             std::shared_ptr<const StoredResponse> resp,
+                                             std::optional<uint64_t> expected_epoch,
+                                             WorkerStats* stats = nullptr,
+                                             MonotonicNs now_mono_ns = 0,
+                                             int64_t now_wall_s = 0);
+
     bool store(const PrimaryKey& key,
                std::shared_ptr<const StoredResponse> resp,
                std::optional<uint64_t> expected_epoch,
                WorkerStats* stats = nullptr,
                MonotonicNs now_mono_ns = 0,
-               int64_t now_wall_s = 0);
+               int64_t now_wall_s = 0) {
+        return store_detailed(key, std::move(resp), expected_epoch, stats, now_mono_ns,
+                              now_wall_s) == StoreStatus::Stored;
+    }
 
     // Invalidate all GET/HEAD PrimaryKeys across L1, L0 (via epoch bump), and L2 index.
     void invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats = nullptr);

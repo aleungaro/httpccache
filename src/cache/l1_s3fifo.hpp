@@ -78,6 +78,18 @@ struct L1DemoteCandidate {
     PrimaryKey key;
     std::shared_ptr<const StoredResponse> response;
     uint64_t observed_epoch{0};
+    uint64_t put_seq{0}; // Per-shard monotonic sequence for L2 overwrite ordering (CONF-MED-06)
+};
+
+enum class StoreStatus : uint8_t {
+    Stored = 0,
+    EpochMismatch,
+    Rejected,
+};
+
+struct L1PutResult {
+    StoreStatus status{StoreStatus::Rejected};
+    uint64_t put_seq{0};
 };
 
 struct L1LookupResult {
@@ -119,21 +131,38 @@ public:
             std::memory_order_acquire);
     }
 
+    // CONF-HIGH-02: Dekker-ordered epoch load paired with mark_head_entries_seen() (seq_cst)
+    // and invalidate()'s seq_cst epoch increment so HEAD requests never race past POST invalidation.
+    [[nodiscard]] uint64_t current_epoch_seq_cst(uint64_t primary_hash) const noexcept {
+        return inval_epochs_[primary_hash & (kNumEpochSlots - 1)].epoch.load(
+            std::memory_order_seq_cst);
+    }
+
     // Look up a matching variant for primary_key + request headers.
     [[nodiscard]] L1LookupResult lookup(const PrimaryKey& key,
                                         const http::ParsedHead& req,
                                         std::string_view req_base,
                                         MonotonicNs now_mono_ns);
 
-    // Insert or replace a variant in L1. If `expected_epoch` is set and the key's epoch
-    // advanced since the upstream fetch began, skips storing (returns false) to prevent
-    // pre-mutation stale write-back. Any evicted fresh Main entries are appended to `demote_out`.
+    // Insert or replace a variant in L1. Distinguishes EpochMismatch from size/budget Rejected
+    // and returns the per-shard monotonic put_seq assigned under shard.mu_.
+    [[nodiscard]] L1PutResult put_detailed(const PrimaryKey& key,
+                                           std::shared_ptr<const StoredResponse> resp,
+                                           std::optional<uint64_t> expected_epoch,
+                                           MonotonicNs now_mono_ns,
+                                           std::vector<L1DemoteCandidate>* demote_out = nullptr,
+                                           L1EvictionCounters* evict_out = nullptr);
+
     bool put(const PrimaryKey& key,
              std::shared_ptr<const StoredResponse> resp,
              std::optional<uint64_t> expected_epoch,
              MonotonicNs now_mono_ns,
              std::vector<L1DemoteCandidate>* demote_out = nullptr,
-             L1EvictionCounters* evict_out = nullptr);
+             L1EvictionCounters* evict_out = nullptr) {
+        return put_detailed(key, std::move(resp), expected_epoch, now_mono_ns, demote_out,
+                            evict_out)
+                   .status == StoreStatus::Stored;
+    }
 
     // Store a bounded HitForMiss negative marker inside S3-FIFO (prevents uncacheable storms).
     void put_hit_for_miss(const PrimaryKey& key, int64_t ttl_s, MonotonicNs now_mono_ns);
@@ -181,6 +210,7 @@ private:
 
         MonotonicNs hfm_expires_mono_ns{0};
         size_t charge_bytes{0};
+        uint64_t put_seq{0};
         std::shared_ptr<const StoredResponse> response;
     };
 
@@ -319,6 +349,7 @@ private:
         size_t small_budget_bytes{0};
         size_t small_bytes{0};
         size_t main_bytes{0};
+        uint64_t next_put_seq{1}; // Strictly monotonic per shard (all same-key ops serialize here)
 
         IntrusiveList small;
         IntrusiveList main;
@@ -344,7 +375,8 @@ private:
                          MonotonicNs now_mono_ns,
                          SmallDropBuf& deferred_drops,
                          std::vector<L1DemoteCandidate>* demote_out,
-                         L1EvictionCounters* evict_out);
+                         L1EvictionCounters* evict_out,
+                         std::vector<size_t>& bumped_epoch_slots);
 
     L1Options opts_;
     std::atomic<uint32_t> live_max_variants_{8};

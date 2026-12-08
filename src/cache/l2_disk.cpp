@@ -104,6 +104,43 @@ bool read_str(std::span<const std::byte>& src, std::string& out) {
     return true;
 }
 
+void serialize_vary_into(std::vector<std::byte>& out, const VaryRule& vary) {
+    append_u32(out, static_cast<uint32_t>(vary.header_names.size()));
+    for (size_t i = 0; i < vary.header_names.size(); ++i) {
+        append_str(out, vary.header_names[i]);
+        const bool present =
+            i < vary.header_values.size() && vary.header_values[i].has_value();
+        append_u32(out, present ? 1u : 0u);
+        if (present) {
+            append_str(out, *vary.header_values[i]);
+        }
+    }
+}
+
+bool deserialize_vary(std::span<const std::byte>& blob, VaryRule& vary) {
+    uint32_t vary_cnt = 0;
+    if (!read_u32(blob, vary_cnt) || vary_cnt > 64) return false;
+    vary.header_names.clear();
+    vary.header_values.clear();
+    vary.header_names.reserve(vary_cnt);
+    vary.header_values.reserve(vary_cnt);
+    for (uint32_t i = 0; i < vary_cnt; ++i) {
+        std::string name;
+        uint32_t present = 0;
+        if (!read_str(blob, name) || !read_u32(blob, present)) return false;
+        vary.header_names.push_back(std::move(name));
+        if (present != 0u) {
+            std::string val;
+            if (!read_str(blob, val)) return false;
+            vary.header_values.emplace_back(std::move(val));
+        } else {
+            vary.header_values.emplace_back(std::nullopt);
+        }
+    }
+    vary.recompute_hash();
+    return true;
+}
+
 // PERF2-05 + SEC2-MED-09: Serialize metadata directly into caller's scratch buffer (0 temp vector)
 // including wire_content_length (preserves HEAD Content-Length across L2 -> 304).
 void serialize_meta_into(std::vector<std::byte>& out, const StoredResponse& resp) {
@@ -115,17 +152,7 @@ void serialize_meta_into(std::vector<std::byte>& out, const StoredResponse& resp
     append_str(out, resp.upstream_via);
     append_u64(out, resp.wire_content_length);
 
-    // VaryRule
-    append_u32(out, static_cast<uint32_t>(resp.vary.header_names.size()));
-    for (size_t i = 0; i < resp.vary.header_names.size(); ++i) {
-        append_str(out, resp.vary.header_names[i]);
-        const bool present = i < resp.vary.header_values.size() &&
-                             resp.vary.header_values[i].has_value();
-        append_u32(out, present ? 1u : 0u);
-        if (present) {
-            append_str(out, *resp.vary.header_values[i]);
-        }
-    }
+    serialize_vary_into(out, resp.vary);
 }
 
 bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
@@ -139,24 +166,7 @@ bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
     if (!read_str(blob, resp.upstream_via)) return false;
     if (!read_u64(blob, resp.wire_content_length)) return false;
 
-    uint32_t vary_cnt = 0;
-    if (!read_u32(blob, vary_cnt) || vary_cnt > 64) return false;
-    resp.vary.header_names.reserve(vary_cnt);
-    resp.vary.header_values.reserve(vary_cnt);
-    for (uint32_t i = 0; i < vary_cnt; ++i) {
-        std::string name;
-        uint32_t present = 0;
-        if (!read_str(blob, name) || !read_u32(blob, present)) return false;
-        resp.vary.header_names.push_back(std::move(name));
-        if (present != 0u) {
-            std::string val;
-            if (!read_str(blob, val)) return false;
-            resp.vary.header_values.emplace_back(std::move(val));
-        } else {
-            resp.vary.header_values.emplace_back(std::nullopt);
-        }
-    }
-    resp.vary.recompute_hash();
+    if (!deserialize_vary(blob, resp.vary)) return false;
     return blob.empty();
 }
 
@@ -464,13 +474,28 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
         const uint32_t total_rec = static_cast<uint32_t>(total_rec_u64);
 
         if (rec.magic == kTombstoneMagic) {
-            // SEC2-HIGH-07: Apply persisted invalidation tombstone so restarts never resurrect!
-            std::string key_str(rec.key_len, '\0');
+            // SEC2-HIGH-07 + CONF-MED-05: Apply persisted whole-key or variant-scoped tombstone.
+            const uint64_t tomb_payload_len = static_cast<uint64_t>(rec.key_len) + rec.meta_len;
+            std::vector<std::byte> tomb_buf(static_cast<size_t>(tomb_payload_len));
             const off_t key_off = static_cast<off_t>(off + sizeof(RecordHeader));
-            if (pread_all(seg.fd.get(), key_str.data(), rec.key_len, key_off)) {
-                const uint32_t actual_pcrc = crc32c(key_str);
+            if (pread_all(seg.fd.get(), tomb_buf.data(), tomb_buf.size(), key_off)) {
+                const uint32_t actual_pcrc = crc32c(tomb_buf);
                 if (actual_pcrc == rec.payload_crc32c) {
-                    erase_from_index(hash64(key_str), seg_gen);
+                    const std::string_view key_sv(
+                        reinterpret_cast<const char*>(tomb_buf.data()), rec.key_len);
+                    const uint64_t p_hash = hash64(key_sv);
+                    if ((rec.flags & kTombstoneVariantFlag) != 0u && rec.meta_len > 0) {
+                        std::span<const std::byte> vary_blob(tomb_buf.data() + rec.key_len,
+                                                             rec.meta_len);
+                        VaryRule tv;
+                        if (deserialize_vary(vary_blob, tv) && vary_blob.empty()) {
+                            (void)erase_variant_from_index(p_hash, tv.vary_sig_hash,
+                                                           tv.vary_names_hash, seg_gen,
+                                                           std::nullopt);
+                        }
+                    } else {
+                        erase_from_index(p_hash, seg_gen);
+                    }
                 }
             }
         } else if (rec.expires_at_wall_s > now_wall_s) {
@@ -526,6 +551,11 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
     }
 
     auto slot_newer_or_eq = [](const L2Slot& a, const L2Slot& b) noexcept {
+        if (a.put_seq != 0 || b.put_seq != 0) {
+            if (a.put_seq != b.put_seq) {
+                return a.put_seq > b.put_seq;
+            }
+        }
         return a.generation > b.generation ||
                (a.generation == b.generation && a.offset >= b.offset);
     };
@@ -581,6 +611,9 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
 
     if (bucket.count < kMaxSlotsPerKey) {
         if (total_index_entries_.load(std::memory_order_relaxed) >= cfg_.max_index_entries) {
+            if (bucket.count == 0) {
+                shard.map.erase(it);
+            }
             return false;
         }
         bucket.push(slot);
@@ -625,6 +658,57 @@ void L2DiskCache::erase_from_index(uint64_t primary_hash, std::optional<uint64_t
     }
 }
 
+bool L2DiskCache::erase_variant_from_index(uint64_t primary_hash,
+                                           uint64_t vary_sig_hash,
+                                           uint64_t vary_names_hash,
+                                           std::optional<uint64_t> max_gen,
+                                           std::optional<uint64_t> max_put_seq_exclusive) {
+    auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
+    std::unique_lock lk(shard.mu);
+    const auto it = shard.map.find(primary_hash);
+    if (it == shard.map.end()) return false;
+    auto& bucket = it->second;
+    uint8_t removed = 0;
+    for (uint8_t i = 0; i < bucket.count;) {
+        const auto& sl = bucket.at(i);
+        const bool vary_match =
+            (sl.vary_sig_hash == vary_sig_hash || sl.vary_names_hash != vary_names_hash);
+        const bool gen_ok = !max_gen.has_value() || sl.generation <= *max_gen;
+        const bool seq_ok = !max_put_seq_exclusive.has_value() || sl.put_seq < *max_put_seq_exclusive;
+        if (vary_match && gen_ok && seq_ok) {
+            bucket.erase_at(i);
+            ++removed;
+        } else {
+            ++i;
+        }
+    }
+    if (removed > 0) {
+        total_index_entries_.fetch_sub(removed, std::memory_order_relaxed);
+    }
+    if (bucket.count == 0) {
+        shard.map.erase(it);
+    }
+    return removed > 0;
+}
+
+bool L2DiskCache::has_newer_variant_in_index(uint64_t primary_hash,
+                                             uint64_t vary_sig_hash,
+                                             uint64_t vary_names_hash,
+                                             uint64_t min_put_seq) const noexcept {
+    const auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
+    std::shared_lock lk(shard.mu);
+    const auto it = shard.map.find(primary_hash);
+    if (it == shard.map.end()) return false;
+    for (uint8_t i = 0; i < it->second.count; ++i) {
+        const auto& sl = it->second.at(i);
+        if (sl.put_seq >= min_put_seq &&
+            (sl.vary_sig_hash == vary_sig_hash || sl.vary_names_hash != vary_names_hash)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool L2DiskCache::may_contain(uint64_t primary_hash, int64_t now_wall_s) const noexcept {
     if (!opened_.load(std::memory_order_acquire)) return false;
     const auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
@@ -642,6 +726,109 @@ bool L2DiskCache::may_contain(uint64_t primary_hash, int64_t now_wall_s) const n
 void L2DiskCache::invalidate(uint64_t primary_hash) {
     if (!opened_.load(std::memory_order_acquire)) return;
     erase_from_index(primary_hash, std::nullopt);
+}
+
+void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
+                                                const VaryRule& vary,
+                                                uint64_t max_put_seq) {
+    if (!opened_.load(std::memory_order_acquire)) return;
+
+    // 1. Erase matching older slots (put_seq < max_put_seq) from in-memory L2Index, preserving
+    // sibling Vary variants and any newer (put_seq >= max_put_seq) demotions (CONF-MED-05/06).
+    bool needs_disk_tombstone = false;
+    {
+        bool any_older_match = false;
+        {
+            const auto& shard = index_shards_[key.hash & (kNumIndexShards - 1)];
+            std::shared_lock lk(shard.mu);
+            if (const auto it = shard.map.find(key.hash); it != shard.map.end()) {
+                for (uint8_t i = 0; i < it->second.count; ++i) {
+                    const auto& sl = it->second.at(i);
+                    if (sl.put_seq < max_put_seq &&
+                        (sl.vary_sig_hash == vary.vary_sig_hash ||
+                         sl.vary_names_hash != vary.vary_names_hash)) {
+                        any_older_match = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (any_older_match) {
+            needs_disk_tombstone = erase_variant_from_index(
+                key.hash, vary.vary_sig_hash, vary.vary_names_hash, std::nullopt, max_put_seq);
+        }
+    }
+
+    // 2. Fast lock-free skip if nothing was erased from L2Index AND no writes are queued/in-flight.
+    if (!needs_disk_tombstone &&
+        pending_or_inflight_writes_.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+
+    // 3. Cancel any queued older demotion in write_queue_ and check whether writer_thread_ is
+    // currently flushing a batch containing this primary_hash (CONF-MED-06 Trigger A).
+    bool notify = false;
+    {
+        std::scoped_lock lk(write_mu_);
+        if (write_stopping_) return;
+
+        for (auto it = write_queue_.begin(); it != write_queue_.end();) {
+            if (!it->is_tombstone && it->key.hash == key.hash && it->put_seq < max_put_seq &&
+                it->resp &&
+                (it->resp->vary.vary_sig_hash == vary.vary_sig_hash ||
+                 it->resp->vary.vary_names_hash != vary.vary_names_hash)) {
+                pending_write_bytes_ -= it->est_bytes;
+                pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                it = write_queue_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        if (!needs_disk_tombstone) {
+            for (uint64_t h : active_batch_hashes_) {
+                if (h == key.hash) {
+                    needs_disk_tombstone = true;
+                    break;
+                }
+            }
+        }
+
+        if (needs_disk_tombstone) {
+            const size_t est = key.raw.size() + vary.approx_bytes() + sizeof(RecordHeader) + 16;
+            if (est + kDataStartOffset <= cfg_.segment_size) {
+                if (write_queue_.size() >= kMaxWriteJobs * 2) {
+                    for (auto it = write_queue_.end(); it != write_queue_.begin();) {
+                        --it;
+                        if (!it->is_tombstone) {
+                            pending_write_bytes_ -= it->est_bytes;
+                            pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                            write_queue_.erase(it);
+                            write_drops_.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                }
+                if (write_queue_.size() < kMaxWriteJobs * 4) {
+                    notify = write_queue_.empty();
+                    pending_write_bytes_ += est;
+                    write_queue_.push_back(WriteJob{
+                        .is_tombstone = true,
+                        .is_variant_tombstone = true,
+                        .key = key,
+                        .resp = nullptr,
+                        .tombstone_vary = vary,
+                        .est_bytes = est,
+                        .expected_epoch = std::nullopt,
+                        .put_seq = max_put_seq,
+                    });
+                }
+            }
+        }
+    }
+    if (notify) {
+        write_cv_.notify_one();
+    }
 }
 
 void L2DiskCache::invalidate_if_present(const PrimaryKey& key) {
@@ -676,6 +863,7 @@ void L2DiskCache::invalidate(const PrimaryKey& key) {
                 --it;
                 if (!it->is_tombstone) {
                     pending_write_bytes_ -= it->est_bytes;
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
                     write_queue_.erase(it);
                     write_drops_.fetch_add(1, std::memory_order_relaxed);
                     break;
@@ -687,10 +875,13 @@ void L2DiskCache::invalidate(const PrimaryKey& key) {
             pending_write_bytes_ += est;
             write_queue_.push_back(WriteJob{
                 .is_tombstone = true,
+                .is_variant_tombstone = false,
                 .key = key,
                 .resp = nullptr,
+                .tombstone_vary = {},
                 .est_bytes = est,
                 .expected_epoch = std::nullopt,
+                .put_seq = 0,
             });
         }
     }
@@ -730,7 +921,8 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
     PrimaryKey key,
     std::shared_ptr<const StoredResponse> resp,
     std::optional<uint64_t> expected_epoch,
-    int64_t now_wall_s) {
+    int64_t now_wall_s,
+    uint64_t put_seq) {
     if (!opened_.load(std::memory_order_acquire) || !resp) return WriteStatus::Dropped;
     // PERF4-H1: Skip redundant re-write of an L2-promoted entry whose exact on-disk record is
     // still live and safely away from segment wrap (eliminates ~215x L1<->L2 write amplification).
@@ -758,12 +950,16 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
         }
         notify = write_queue_.empty();
         pending_write_bytes_ += est;
+        pending_or_inflight_writes_.fetch_add(1, std::memory_order_release);
         write_queue_.push_back(WriteJob{
             .is_tombstone = false,
+            .is_variant_tombstone = false,
             .key = std::move(key),
             .resp = std::move(resp),
+            .tombstone_vary = {},
             .est_bytes = est,
             .expected_epoch = expected_epoch,
+            .put_seq = put_seq,
         });
     }
     if (notify) {
@@ -1048,6 +1244,83 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
 
     for (const auto& job : batch) {
         if (job.is_tombstone) {
+            if (job.is_variant_tombstone) {
+                const uint64_t vsig = job.tombstone_vary.vary_sig_hash;
+                const uint64_t vnames = job.tombstone_vary.vary_names_hash;
+                bool has_newer_staged = false;
+                for (const auto& pe : pending_idx) {
+                    if (pe.primary_hash == job.key.hash && pe.slot.put_seq >= job.put_seq &&
+                        (pe.slot.vary_sig_hash == vsig || pe.slot.vary_names_hash != vnames)) {
+                        has_newer_staged = true;
+                        break;
+                    }
+                }
+                std::erase_if(pending_idx, [&](const PendingIndexEntry& pe) {
+                    return pe.primary_hash == job.key.hash && pe.slot.put_seq < job.put_seq &&
+                           (pe.slot.vary_sig_hash == vsig || pe.slot.vary_names_hash != vnames);
+                });
+                (void)erase_variant_from_index(job.key.hash, vsig, vnames, std::nullopt,
+                                               job.put_seq);
+                // CONF-MED-06 Trigger B: If a newer slot (put_seq >= job.put_seq) is already on
+                // disk or staged, do NOT write an older variant tombstone after it!
+                if (has_newer_staged ||
+                    has_newer_variant_in_index(job.key.hash, vsig, vnames, job.put_seq)) {
+                    continue;
+                }
+
+                std::vector<std::byte> vary_bytes;
+                serialize_vary_into(vary_bytes, job.tombstone_vary);
+                const uint64_t key_len_u64 = job.key.raw.size();
+                const uint64_t meta_len_u64 = vary_bytes.size();
+                const uint64_t payload_len_u64 = key_len_u64 + meta_len_u64;
+                const uint64_t total_len_u64 = align8_u64(sizeof(RecordHeader) + payload_len_u64);
+                if (key_len_u64 > UINT32_MAX || meta_len_u64 > UINT32_MAX ||
+                    payload_len_u64 > UINT32_MAX || total_len_u64 > UINT32_MAX ||
+                    static_cast<uint64_t>(kDataStartOffset) + total_len_u64 > cfg_.segment_size) {
+                    continue;
+                }
+                const uint32_t key_len = static_cast<uint32_t>(key_len_u64);
+                const uint32_t meta_len = static_cast<uint32_t>(meta_len_u64);
+                const uint32_t payload_len = static_cast<uint32_t>(payload_len_u64);
+                const uint32_t total_len = static_cast<uint32_t>(total_len_u64);
+                if (static_cast<uint64_t>(batch_start_off) + staged_bytes + total_len_u64 >
+                    cfg_.segment_size) {
+                    if (!commit_flush() || !advance_writer_segment()) {
+                        return;
+                    }
+                    batch_start_off = write_offset_;
+                }
+
+                const size_t rec_base = writer_scratch_.size();
+                writer_scratch_.resize(rec_base + total_len);
+                std::memcpy(writer_scratch_.data() + rec_base + sizeof(RecordHeader),
+                            job.key.raw.data(), key_len);
+                if (meta_len > 0) {
+                    std::memcpy(writer_scratch_.data() + rec_base + sizeof(RecordHeader) + key_len,
+                                vary_bytes.data(), meta_len);
+                }
+                const size_t pad_off = sizeof(RecordHeader) + payload_len;
+                if (pad_off < total_len) {
+                    std::memset(writer_scratch_.data() + rec_base + pad_off, 0,
+                                total_len - pad_off);
+                }
+
+                RecordHeader rec{};
+                rec.magic = kTombstoneMagic;
+                rec.flags = kTombstoneVariantFlag;
+                rec.generation = active_generation_;
+                rec.key_len = key_len;
+                rec.meta_len = meta_len;
+                rec.payload_crc32c = crc32c(std::span<const std::byte>{
+                    writer_scratch_.data() + rec_base + sizeof(RecordHeader), payload_len});
+                rec.header_crc32c = crc32c(std::span<const std::byte>{
+                    reinterpret_cast<const std::byte*>(&rec),
+                    sizeof(RecordHeader) - sizeof(uint32_t)});
+                std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+                staged_bytes += total_len;
+                continue;
+            }
+
             // SEC3-LOW-04 + SEC4-LOW-03: Cancel any earlier Write staged in this batch AND
             // evict any already-committed index slots for this primary hash.
             std::erase_if(pending_idx, [&](const PendingIndexEntry& pe) {
@@ -1180,6 +1453,7 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
                         .vary_sig_hash = resp.vary.vary_sig_hash,
                         .vary_names_hash = resp.vary.vary_names_hash,
                         .generation = active_generation_,
+                        .put_seq = job.put_seq,
                         .seg_id = active_seg_idx_,
                         .offset = batch_start_off + staged_bytes,
                         .total_record_bytes = total_len,
@@ -1365,6 +1639,7 @@ void L2DiskCache::writer_loop(std::stop_token st) {
     while (true) {
         batch.clear();
         size_t batch_est_bytes = 0;
+        uint64_t batch_normal_writes = 0;
         {
             std::unique_lock lk(write_mu_);
             write_cv_.wait(lk, [&]() {
@@ -1377,11 +1652,17 @@ void L2DiskCache::writer_loop(std::stop_token st) {
                 }
                 continue;
             }
+            active_batch_hashes_.clear();
             // PERF2-05: Drain up to 32 jobs / 256 KiB per write_mu_ acquisition for batched pwrite.
             while (!write_queue_.empty() && batch.size() < 32 &&
                    (batch.empty() || batch_est_bytes + write_queue_.front().est_bytes <= 256 * 1024)) {
-                batch_est_bytes += write_queue_.front().est_bytes;
-                batch.push_back(std::move(write_queue_.front()));
+                auto& front = write_queue_.front();
+                batch_est_bytes += front.est_bytes;
+                if (!front.is_tombstone) {
+                    ++batch_normal_writes;
+                    active_batch_hashes_.push_back(front.key.hash);
+                }
+                batch.push_back(std::move(front));
                 write_queue_.pop_front();
             }
         }
@@ -1390,6 +1671,11 @@ void L2DiskCache::writer_loop(std::stop_token st) {
 
         {
             std::scoped_lock lk(write_mu_);
+            active_batch_hashes_.clear();
+            if (batch_normal_writes > 0) {
+                pending_or_inflight_writes_.fetch_sub(batch_normal_writes,
+                                                      std::memory_order_release);
+            }
             pending_write_bytes_ -= batch_est_bytes;
             if (write_queue_.empty() && pending_write_bytes_ == 0) {
                 write_empty_cv_.notify_all();

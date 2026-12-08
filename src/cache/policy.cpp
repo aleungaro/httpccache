@@ -397,7 +397,8 @@ std::shared_ptr<const StoredResponse> build_stored_response(const http::ParsedHe
                                                             std::span<const std::byte> body,
                                                             const StoreDecision& decision,
                                                             MonotonicNs resp_mono_ns,
-                                                            int64_t resp_wall_s) {
+                                                            int64_t resp_wall_s,
+                                                            bool is_head_request) {
     auto entry = std::make_shared<StoredResponse>();
     entry->status_code = resp.status_code;
     entry->reason_phrase =
@@ -438,10 +439,17 @@ std::shared_ptr<const StoredResponse> build_stored_response(const http::ParsedHe
     entry->forbid_stale = decision.forbid_stale;
     entry->update_fresh_until();
 
-    // For HEAD stored responses without body, keep origin Content-Length if present.
-    const uint64_t cl_for_wire =
-        (body.empty() && resp.has_content_length) ? resp.content_length : body.size();
-    entry->wire_content_length = cl_for_wire;
+    // For HEAD stored responses without body: preserve origin Content-Length if present,
+    // and omit Content-Length (never synthesize Content-Length: 0) when origin sent none (RFC 9110 §9.3.2).
+    std::optional<uint64_t> cl_for_wire;
+    if (is_head_request && body.empty() && !resp.has_content_length) {
+        entry->wire_content_length = StoredResponse::kNoWireContentLength;
+    } else {
+        const uint64_t cl =
+            (body.empty() && resp.has_content_length) ? resp.content_length : body.size();
+        entry->wire_content_length = cl;
+        cl_for_wire = cl;
+    }
     const std::string static_hdrs = http::serialize_static_response_headers(
         resp, resp_base, cl_for_wire, decision.strip_set_cookie, resp.status_code);
     entry->pack_storage(static_hdrs, body);
@@ -566,20 +574,13 @@ ClientConditionalAction evaluate_client_conditionals(
         return ClientConditionalAction::ServeFull;
     }
 
-    auto has_star = [](const std::vector<std::string_view>& vals) noexcept {
-        for (std::string_view v : vals) {
-            if (trim_ows(v) == "*") return true;
-        }
-        return false;
-    };
-
-    // Step 1: If-Match (strong comparison; '*' matches any current representation even without ETag)
+    // Step 1: If-Match (strong comparison; sole '*' matches any representation even without ETag,
+    // mixed '*' + entity-tag rejected by if_match_matches() per RFC 9110 §13.1.1).
     const auto if_match = req.has_flag(http::kHdrIfMatch)
                               ? req.all_headers(req_base, "If-Match")
                               : std::vector<std::string_view>{};
     if (!if_match.empty()) {
-        if (!has_star(if_match) &&
-            (stored_etag.empty() || !http::if_match_matches(if_match, stored_etag))) {
+        if (!http::if_match_matches(if_match, stored_etag)) {
             return ClientConditionalAction::Return412;
         }
     } else if (req.has_flag(http::kHdrIfUnmodifiedSince)) {
@@ -592,13 +593,12 @@ ClientConditionalAction evaluate_client_conditionals(
         }
     }
 
-    // Step 3: If-None-Match (weak comparison; '*' matches any current representation)
+    // Step 3: If-None-Match (weak comparison; sole '*' matches any representation even without ETag)
     const auto if_none_match = req.has_flag(http::kHdrIfNoneMatch)
                                    ? req.all_headers(req_base, "If-None-Match")
                                    : std::vector<std::string_view>{};
     if (!if_none_match.empty()) {
-        if (has_star(if_none_match) ||
-            (!stored_etag.empty() && http::if_none_match_matches(if_none_match, stored_etag))) {
+        if (http::if_none_match_matches(if_none_match, stored_etag)) {
             return http::is_cacheable_method(req.method) ? ClientConditionalAction::Return304
                                                          : ClientConditionalAction::Return412;
         }
@@ -910,12 +910,18 @@ Merge304Result merge_304_response(const StoredResponse& existing,
                             merged_cc.s_maxage.has_value() || merged_cc.no_cache;
     updated->update_fresh_until();
 
-    // Preserve original stored body and original wire Content-Length (even for HEAD responses!).
-    const uint64_t cl_for_wire =
-        (existing.body_len == 0 && existing.wire_content_length > 0)
-            ? existing.wire_content_length
-            : existing.body_len;
-    updated->wire_content_length = cl_for_wire;
+    // Preserve original stored body and original wire Content-Length (including unsized HEAD!).
+    std::optional<uint64_t> cl_for_wire;
+    if (existing.body_len == 0 && existing.wire_content_length == StoredResponse::kNoWireContentLength) {
+        updated->wire_content_length = StoredResponse::kNoWireContentLength;
+    } else {
+        const uint64_t cl =
+            (existing.body_len == 0 && existing.wire_content_length > 0)
+                ? existing.wire_content_length
+                : existing.body_len;
+        updated->wire_content_length = cl;
+        cl_for_wire = cl;
+    }
     const std::string static_hdrs = http::serialize_static_response_headers(
         merged, cl_for_wire, strip_sc, existing.status_code);
     updated->pack_storage(static_hdrs, existing.body_bytes());
@@ -1000,35 +1006,6 @@ std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
     }
 
     return keys;
-}
-
-// GAP-MED-11: Explicit RFC 9111 §3 / §5.2.2.3 whitelist of understood cacheable status codes
-// (never store unimplemented status codes like 201, 205, 207, 226, 407, 426, or custom 299).
-bool is_understood_cacheable_status(uint16_t status, bool cache_5xx) noexcept {
-    switch (status) {
-        case 200:
-        case 203:
-        case 204:
-        case 300:
-        case 301:
-        case 302:
-        case 303:
-        case 307:
-        case 308:
-        case 404:
-        case 405:
-        case 410:
-        case 414:
-        case 501:
-            return true;
-        case 500:
-        case 502:
-        case 503:
-        case 504:
-            return cache_5xx;
-        default:
-            return false;
-    }
 }
 
 } // namespace httpccache::cache

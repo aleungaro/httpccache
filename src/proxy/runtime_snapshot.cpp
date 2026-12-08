@@ -44,12 +44,22 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     snap->routes = upstream::RouteTable::build(*cfg);
     snap->clusters.reserve(cfg->upstreams.size());
 
-    // PERF2-12: Pre-normalize allowed_hosts for both http and https once per snapshot.
+    // PERF2-12 + CONF-MED-09: Pre-normalize allowed_hosts (including *.domain wildcards) once.
     if (!cfg->server.allowed_hosts.empty()) {
         snap->allowed_hosts_http.reserve(cfg->server.allowed_hosts.size());
         snap->allowed_hosts_https.reserve(cfg->server.allowed_hosts.size());
         std::string norm;
         for (const auto& ah : cfg->server.allowed_hosts) {
+            if (ah.starts_with("*.") && ah.size() > 2) {
+                std::string suffix = ascii_to_lower(ah.substr(2));
+                if (suffix.size() > 1 && suffix.back() == '.') {
+                    suffix.pop_back();
+                }
+                std::string wc = "*." + suffix;
+                snap->allowed_hosts_http.push_back(wc);
+                snap->allowed_hosts_https.push_back(std::move(wc));
+                continue;
+            }
             if (http::HttpParser::validate_and_normalize_host(ah, "http", norm)) {
                 snap->allowed_hosts_http.push_back(norm);
             } else {

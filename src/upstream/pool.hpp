@@ -115,6 +115,7 @@ private:
 
     net::Reactor& reactor_;
     uint64_t next_id_{1};
+    uint64_t next_purge_epoch_{1}; // Pool-wide monotonic epoch across prune + bucket reallocation
     size_t total_idle_{0};
     std::vector<Bucket> buckets_;
     std::vector<uint32_t> free_buckets_;

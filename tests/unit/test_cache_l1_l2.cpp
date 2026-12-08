@@ -713,3 +713,147 @@ TEST(CacheL1L2, L2ConcurrentWrapReadersAndInvalidationStress) {
     l2.shutdown();
     std::filesystem::remove_all(dir);
 }
+
+TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
+    // CONF-MED-05 + CONF-MED-06 + LOW-C1 + LOW-C3:
+    // 1. Storing fresh Vary variant B (br) preserves sibling variant A (gzip) in L2 (live + restart).
+    // 2. Overwriting variant A (gzip) invalidates old gzip in L2 across restart without wiping br.
+    // 3. store_detailed() distinguishes EpochMismatch vs Rejected.
+    // 4. Batched eviction of two L0-eligible sibling Vary variants demotes BOTH cleanly to L2.
+    FakeClock clk;
+    const std::string dir = temp_l2_dir("variant_l2_coherence");
+    std::filesystem::remove_all(dir);
+
+    config::CacheConfig ccfg;
+    ccfg.l1.max_bytes = 2 * 1024 * 1024;
+    ccfg.l1.shards = 4;
+    ccfg.max_object_bytes = 4 * 1024;
+    ccfg.l2.enabled = true;
+    ccfg.l2.dir = dir;
+    ccfg.l2.segment_size = 64 * 1024;
+    ccfg.l2.max_bytes = 256 * 1024;
+    ccfg.l2.reader_threads = 2;
+
+    const PrimaryKey key = build_primary_key(Method::Get, "http", "a.com", "/app.js");
+    VaryRule vr_gzip;
+    vr_gzip.header_names = {"accept-encoding"};
+    vr_gzip.header_values = {std::string("gzip")};
+    vr_gzip.recompute_hash();
+
+    VaryRule vr_br;
+    vr_br.header_names = {"accept-encoding"};
+    vr_br.header_values = {std::string("br")};
+    vr_br.recompute_hash();
+
+    {
+        CacheManager mgr(ccfg, clk);
+        ASSERT_OK(mgr.start());
+
+        // Seed gzip v1 directly into L2 (put_seq=0, older than any fresh put_seq >= 1)
+        auto gzip_v1 = make_stored("gzip-v1", 300, clk, vr_gzip);
+        ASSERT_TRUE(mgr.l2()->try_enqueue_write(key, gzip_v1));
+        mgr.l2()->flush_writes_for_test();
+
+        // Store fresh br v1 via CacheManager::store() -> MUST NOT wipe sibling gzip_v1 in L2!
+        auto br_v1 = make_stored("br-v1", 300, clk, vr_br);
+        EXPECT_EQ(mgr.store_detailed(key, br_v1, std::nullopt), StoreStatus::Stored);
+        mgr.l2()->flush_writes_for_test();
+
+        // Verify gzip_v1 is STILL readable from L2!
+        {
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            ASSERT_TRUE(mgr.l2()->try_enqueue_read(
+                key, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+            auto r = fut.get();
+            ASSERT_TRUE(r.hit && r.response != nullptr);
+            const auto body = r.response->body_bytes();
+            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()), "gzip-v1");
+        }
+
+        // Write br_v1 into L2 too, then overwrite gzip with fresh gzip_v2 -> invalidates gzip_v1
+        // in L2 while keeping br_v1 alive both in memory and across restart!
+        ASSERT_TRUE(mgr.l2()->try_enqueue_write(key, br_v1));
+        mgr.l2()->flush_writes_for_test();
+
+        auto gzip_v2 = make_stored("gzip-v2", 300, clk, vr_gzip);
+        EXPECT_EQ(mgr.store_detailed(key, gzip_v2, std::nullopt), StoreStatus::Stored);
+        mgr.l2()->flush_writes_for_test();
+
+        // StoreStatus::EpochMismatch vs StoreStatus::Rejected
+        const uint64_t wrong_ep = mgr.l1().current_epoch(key.hash) + 99;
+        EXPECT_EQ(mgr.store_detailed(key, gzip_v2, wrong_ep), StoreStatus::EpochMismatch);
+        auto huge = make_stored(std::string(8192, 'H'), 300, clk);
+        EXPECT_EQ(mgr.store_detailed(key, huge, std::nullopt), StoreStatus::Rejected);
+
+        mgr.shutdown();
+    }
+
+    // Reopen L2 across restart: gzip_v1 must remain tombstoned while sibling br_v1 survives!
+    {
+        CacheManager mgr2(ccfg, clk);
+        ASSERT_OK(mgr2.start());
+
+        {
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            const bool enq = mgr2.l2()->try_enqueue_read(
+                key, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                [&](L2ReadResult r) { prom.set_value(std::move(r)); });
+            if (enq) {
+                EXPECT_FALSE(fut.get().hit);
+            }
+        }
+        {
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            ASSERT_TRUE(mgr2.l2()->try_enqueue_read(
+                key, {OwnedHeader{.name = "Accept-Encoding", .value = "br"}},
+                [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+            auto r = fut.get();
+            ASSERT_TRUE(r.hit && r.response != nullptr);
+            const auto body = r.response->body_bytes();
+            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()), "br-v1");
+        }
+
+        mgr2.shutdown();
+    }
+
+    // LOW-C1: Batched eviction of two L0-eligible sibling Vary variants shares one epoch bump
+    // so BOTH demote_out candidates match the current epoch and commit cleanly!
+    {
+        InvalEpochTable epochs{};
+        L1Options opts;
+        opts.shards = 1;
+        opts.max_bytes = 256 * 1024;
+        opts.max_object_bytes = 64 * 1024;
+        opts.l0_max_object_bytes = 64 * 1024;
+        opts.min_l2_ttl_s = 10;
+        L1S3FifoCache l1(opts, epochs);
+
+        auto resp_g = make_stored(std::string(1024, 'G'), 300, clk, vr_gzip);
+        auto resp_b = make_stored(std::string(1024, 'B'), 300, clk, vr_br);
+        ASSERT_TRUE(l1.put(key, resp_g, std::nullopt, clk.now_mono_ns()));
+        ASSERT_TRUE(l1.put(key, resp_b, std::nullopt, clk.now_mono_ns()));
+        // Touch both so they promote to Main when Small evicts, then force them to Main
+        HttpParser req_g(HttpParser::Mode::Request);
+        (void)req_g.consume_head(as_bytes_sv("GET /app.js HTTP/1.1\r\nHost: a.com\r\nAccept-Encoding: gzip\r\n\r\n"));
+        HttpParser req_b(HttpParser::Mode::Request);
+        (void)req_b.consume_head(as_bytes_sv("GET /app.js HTTP/1.1\r\nHost: a.com\r\nAccept-Encoding: br\r\n\r\n"));
+        ASSERT_EQ(l1.lookup(key, req_g.head(), req_g.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+        ASSERT_EQ(l1.lookup(key, req_b.head(), req_b.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+
+        // Shrink L1 budget to 0 to evict both from Small->Main->demote_out in one pass!
+        std::vector<L1DemoteCandidate> demotes;
+        l1.set_max_bytes(0, clk.now_mono_ns(), &demotes);
+        ASSERT_EQ(demotes.size(), 2u);
+        const uint64_t cur_ep = l1.current_epoch(key.hash);
+        EXPECT_EQ(demotes[0].observed_epoch, cur_ep);
+        EXPECT_EQ(demotes[1].observed_epoch, cur_ep);
+    }
+
+    std::filesystem::remove_all(dir);
+}

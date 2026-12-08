@@ -294,3 +294,56 @@ TEST(CachePolicy, UnsafeMethodInvalidationCollectsSameOriginTargets) {
     EXPECT_TRUE(collect_invalidation_keys(Method::Delete, 403, target, r403.head(), r403.head_buf())
                     .empty());
 }
+
+TEST(CachePolicy, MixedWildcardConditionalsAndUnsizedHeadContentLength) {
+    // Mixed "*" + entity-tag across duplicate If-Match / If-None-Match headers must fail closed.
+    {
+        auto r_im = parse_req(
+            "GET /doc HTTP/1.1\r\nHost: a.com\r\nIf-Match: *\r\nIf-Match: \"v1\"\r\n\r\n");
+        EXPECT_EQ(evaluate_client_conditionals(r_im.head(), r_im.head_buf(), 200, "\"v1\"",
+                                               std::nullopt),
+                  ClientConditionalAction::Return412);
+
+        auto r_inm = parse_req(
+            "GET /doc HTTP/1.1\r\nHost: a.com\r\nIf-None-Match: *\r\nIf-None-Match: \"v1\"\r\n\r\n");
+        EXPECT_EQ(evaluate_client_conditionals(r_inm.head(), r_inm.head_buf(), 200, "\"v1\"",
+                                               std::nullopt),
+                  ClientConditionalAction::ServeFull);
+
+        // Sole "*" still matches even when stored_etag is empty.
+        auto r_star = parse_req("GET /doc HTTP/1.1\r\nHost: a.com\r\nIf-None-Match: *\r\n\r\n");
+        EXPECT_EQ(evaluate_client_conditionals(r_star.head(), r_star.head_buf(), 200, "",
+                                               std::nullopt),
+                  ClientConditionalAction::Return304);
+    }
+
+    // Cached HEAD without upstream Content-Length must NOT synthesize Content-Length: 0 (RFC 9110 §9.3.2).
+    config::CacheConfig cfg;
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    auto req = parse_req("HEAD /unsized HTTP/1.1\r\nHost: a.com\r\n\r\n");
+    auto resp = parse_resp("HTTP/1.1 200 OK\r\nCache-Control: max-age=10\r\nETag: \"u1\"\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n");
+    const auto dec = evaluate_storability(req.head(), req.head_buf(), resp.head(), resp.head_buf(),
+                                          0, true, clk.now_mono_ns(), clk.now_mono_ns(),
+                                          clk.now_wall_epoch_s(), cfg);
+    ASSERT_TRUE(dec.should_store);
+    auto entry = build_stored_response(resp.head(), resp.head_buf(), {}, dec, clk.now_mono_ns(),
+                                       clk.now_wall_epoch_s(), /*is_head_request=*/true);
+    EXPECT_EQ(entry->wire_content_length, StoredResponse::kNoWireContentLength);
+    const std::string_view hdrs(reinterpret_cast<const char*>(entry->storage.get()),
+                                entry->static_hdr_len);
+    EXPECT_TRUE(hdrs.find("Content-Length:") == std::string_view::npos);
+
+    // 304 merge must also preserve absence of Content-Length on unsized HEAD!
+    clk.advance(std::chrono::seconds(20));
+    auto r304 = parse_resp(
+        "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\nETag: \"u1\"\r\n\r\n");
+    const auto merged = merge_304_response(*entry, req.head(), req.head_buf(), r304.head(),
+                                           r304.head_buf(), clk.now_mono_ns(), clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s(), cfg);
+    ASSERT_TRUE(merged.updated != nullptr);
+    EXPECT_EQ(merged.updated->wire_content_length, StoredResponse::kNoWireContentLength);
+    const std::string_view mhdrs(reinterpret_cast<const char*>(merged.updated->storage.get()),
+                                 merged.updated->static_hdr_len);
+    EXPECT_TRUE(mhdrs.find("Content-Length:") == std::string_view::npos);
+}

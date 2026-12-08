@@ -117,7 +117,8 @@ public:
     [[nodiscard]] size_t pick(const ClusterInfo& cluster,
                               MonotonicNs now_ns,
                               std::optional<size_t> exclude_idx,
-                              uint64_t snap_generation);
+                              uint64_t snap_generation,
+                              bool* claimed_half_open_out = nullptr);
     void on_request_start(uint32_t backend_id,
                           const std::string& endpoint_key,
                           uint64_t req_snap_gen = 0);
@@ -128,11 +129,13 @@ public:
                          const config::UpstreamConfig& cfg,
                          MonotonicNs now_ns,
                          uint64_t req_snap_gen = 0);
-    // GAP-LOW-06: Cancel an in-flight request (e.g., client abort/disconnect before response)
-    // without clearing consec_failures/ejected_until_ns or falsely marking a failing backend healthy.
+    // GAP-LOW-06 + LOW-N4: Cancel an in-flight request (e.g., client abort/disconnect before
+    // response) without clearing consec_failures/ejected_until_ns; only releases half_open_in_flight
+    // when THIS cancelled request was the half-open probe.
     void on_request_cancelled(uint32_t backend_id,
                               const std::string& endpoint_key,
-                              uint64_t req_snap_gen = 0);
+                              uint64_t req_snap_gen = 0,
+                              bool was_half_open_probe = true);
 
     void on_request_start(const std::string& endpoint_key, uint64_t req_snap_gen = 0);
     void on_request_done(const std::string& endpoint_key,

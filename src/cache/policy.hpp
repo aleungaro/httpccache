@@ -56,7 +56,8 @@ struct StoreDecision {
     std::span<const std::byte> body,
     const StoreDecision& decision,
     MonotonicNs resp_mono_ns,
-    int64_t resp_wall_s);
+    int64_t resp_wall_s,
+    bool is_head_request = false);
 
 enum class ReuseAction : uint8_t {
     ServeFresh = 0,   // Satisfies freshness & client Cache-Control

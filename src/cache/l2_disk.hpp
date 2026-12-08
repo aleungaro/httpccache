@@ -62,6 +62,7 @@ public:
     static constexpr uint32_t kRecordMagic = 0x52454331u;    // "REC1"
     static constexpr uint32_t kTombstoneMagic = 0x544F4D42u; // "TOMB" (SEC2-HIGH-07)
     static constexpr uint32_t kFormatVersion = 3u;           // v3: drop redundant headers vector
+    static constexpr uint16_t kTombstoneVariantFlag = 1u;    // Variant-scoped tombstone (meta = VaryRule)
     static constexpr uint32_t kDataStartOffset = 4096u;
 
     enum class WriteStatus : uint8_t {
@@ -97,7 +98,8 @@ public:
     WriteStatus try_enqueue_write_status(PrimaryKey key,
                                          std::shared_ptr<const StoredResponse> resp,
                                          std::optional<uint64_t> expected_epoch = std::nullopt,
-                                         int64_t now_wall_s = 0);
+                                         int64_t now_wall_s = 0,
+                                         uint64_t put_seq = 0);
 
     // Non-blocking read enqueue (legacy API used by unit tests).
     bool try_enqueue_read(PrimaryKey key,
@@ -116,7 +118,13 @@ public:
     // restarts never resurrect invalidated responses (SEC2-HIGH-07).
     void invalidate(const PrimaryKey& key);
     void invalidate(uint64_t primary_hash);
-    // GAP-HIGH-08: Fast shared-lock presence check before invalidating L2 on fresh L1 overwrites.
+    // GAP-HIGH-08 + CONF-MED-05 + CONF-MED-06: Variant-scoped, sequence-ordered invalidation on
+    // fresh L1 overwrites — preserves sibling Vary variants, cancels queued older demotions, and
+    // never wipes newer (put_seq >= max_put_seq) demotions from other workers.
+    void invalidate_variant_before_seq(const PrimaryKey& key,
+                                       const VaryRule& vary,
+                                       uint64_t max_put_seq);
+    // Legacy whole-key helper retained for compatibility.
     void invalidate_if_present(const PrimaryKey& key);
 
     // Wait for all currently queued writes & tombstones to hit disk.
@@ -189,6 +197,7 @@ private:
         uint64_t vary_sig_hash{0};
         uint64_t vary_names_hash{0}; // GAP-HIGH-07: Enforce single active Vary header schema per key
         uint64_t generation{0};
+        uint64_t put_seq{0}; // Per-L1-shard monotonic sequence (0 = recovered from prior run)
         uint32_t seg_id{0};
         uint32_t offset{0};
         uint32_t total_record_bytes{0};
@@ -243,10 +252,13 @@ private:
 
     struct WriteJob {
         bool is_tombstone{false};
+        bool is_variant_tombstone{false};
         PrimaryKey key;
         std::shared_ptr<const StoredResponse> resp;
+        VaryRule tombstone_vary;
         size_t est_bytes{0};
         std::optional<uint64_t> expected_epoch;
+        uint64_t put_seq{0};
     };
 
     // PERF5-M2: Inline 128-byte key buffer eliminates heap alloc per L2 read for typical URLs.
@@ -310,6 +322,15 @@ private:
                       const L2Slot& slot,
                       std::optional<uint64_t> expected_epoch = std::nullopt);
     void erase_from_index(uint64_t primary_hash, std::optional<uint64_t> max_gen = std::nullopt);
+    bool erase_variant_from_index(uint64_t primary_hash,
+                                  uint64_t vary_sig_hash,
+                                  uint64_t vary_names_hash,
+                                  std::optional<uint64_t> max_gen,
+                                  std::optional<uint64_t> max_put_seq_exclusive);
+    [[nodiscard]] bool has_newer_variant_in_index(uint64_t primary_hash,
+                                                  uint64_t vary_sig_hash,
+                                                  uint64_t vary_names_hash,
+                                                  uint64_t min_put_seq) const noexcept;
     void prune_index_on_wrap(uint32_t wrapped_seg_id, uint64_t new_gen, int64_t now_wall_s);
     void scan_segment(SegmentState& seg, int64_t now_wall_s);
     bool enqueue_read_job(ReadJob job);
@@ -336,6 +357,8 @@ private:
     std::condition_variable write_cv_;
     std::condition_variable write_empty_cv_;
     std::deque<WriteJob> write_queue_;
+    std::vector<uint64_t> active_batch_hashes_; // Non-tombstone hashes currently in process_write_batch()
+    std::atomic<uint64_t> pending_or_inflight_writes_{0};
     size_t pending_write_bytes_{0};
     bool write_stopping_{false};
     std::atomic<bool> opened_{false};

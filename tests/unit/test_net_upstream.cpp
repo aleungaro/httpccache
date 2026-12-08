@@ -377,3 +377,125 @@ TEST(UpstreamHealth, ActiveProbeFailoverAndRecovery) {
     hc.stop();
     stop_srv.store(true, std::memory_order_relaxed);
 }
+
+TEST(UpstreamHealth, Split12ByteBadStatusDnsIpResetAndHalfOpenCancel) {
+    // CONF-MED-08: A backend sending "HTTP/1.1 200" in TCP packet 1 followed by "0\r\n" in packet 2
+    // MUST be rejected (not prematurely accepted at 12 bytes!).
+    auto listen_res = create_listen_socket(config::EndpointAddr{"127.0.0.1", 0}, false, 16);
+    ASSERT_OK(listen_res);
+    UniqueFd lfd = std::move(*listen_res);
+    const uint16_t port = get_bound_port(lfd.get());
+    ASSERT_GT(port, 0u);
+
+    std::atomic<bool> stop_srv{false};
+    std::jthread srv([&]() {
+        while (!stop_srv.load(std::memory_order_relaxed)) {
+            std::string peer;
+            auto c = accept_nonblocking(lfd.get(), peer);
+            if (!c || !c->valid()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            char buf[512]{};
+            for (int tries = 0; tries < 20; ++tries) {
+                if (::recv(c->get(), buf, sizeof(buf), 0) > 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            // Send exact 12 bytes, pause to trigger EAGAIN on client, then send malformed "0\r\n"!
+            (void)::send(c->get(), "HTTP/1.1 200", 12, MSG_NOSIGNAL);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            (void)::send(c->get(), "0\r\n\r\n", 5, MSG_NOSIGNAL);
+        }
+    });
+
+    auto resolved = resolve_endpoint(config::EndpointAddr{"127.0.0.1", port});
+    ASSERT_OK(resolved);
+    auto health1 = std::make_shared<SharedBackendHealth>();
+
+    HealthChecker hc;
+    ProbeTarget pt;
+    pt.endpoint_key = "127.0.0.1:" + std::to_string(port);
+    pt.endpoint = config::EndpointAddr{"127.0.0.1", port};
+    pt.resolved = *resolved;
+    pt.health_check_path = "/healthz";
+    pt.interval = std::chrono::milliseconds(60);
+    pt.timeout = std::chrono::milliseconds(300);
+    pt.fall = 2;
+    pt.rise = 1;
+    pt.health = health1;
+
+    ASSERT_OK(hc.start({pt}));
+    for (int i = 0; i < 60 && health1->active_healthy.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_FALSE(health1->active_healthy.load(std::memory_order_acquire));
+
+    // CONF-MED-07: Replacing SharedBackendHealth (DNS IP change on SIGHUP) must reset consec_fail
+    // to 0 instead of inheriting consec_fail >= fall from the old failing IP!
+    auto health2 = std::make_shared<SharedBackendHealth>();
+    pt.health = health2;
+    pt.fall = 3;
+    pt.interval = std::chrono::milliseconds(80);
+    hc.update_targets({pt});
+    // Wait ~110ms (1 probe fails -> consec_fail should be 1 < 3, NOT 3 >= 3 immediately!)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_TRUE(health2->active_healthy.load(std::memory_order_acquire));
+
+    hc.stop();
+    stop_srv.store(true, std::memory_order_relaxed);
+
+    // LOW-N4: Cancelling a non-probe request must NOT clear half_open_in_flight while probe runs!
+    ClusterInfo cl;
+    cl.name = "c";
+    cl.cfg.balancer = config::BalancerPolicy::RoundRobin;
+    cl.cfg.passive_fail_threshold = 1;
+    cl.cfg.passive_eject_duration = std::chrono::milliseconds(500);
+    auto h0 = std::make_shared<SharedBackendHealth>();
+    auto h1 = std::make_shared<SharedBackendHealth>();
+    cl.backends.push_back(BackendInfo{.backend_id = 0, .endpoint = {"127.0.0.1", 1}, .resolved = {}, .endpoint_key = "b0", .health = h0});
+    cl.backends.push_back(BackendInfo{.backend_id = 1, .endpoint = {"127.0.0.1", 2}, .resolved = {}, .endpoint_key = "b1", .health = h1});
+
+    WorkerBalancer bal;
+    bal.sync_backends({cl}, {}, 1);
+    bal.on_request_start(0, "b0", 1); // Pre-ejection slow request R0
+    bal.on_request_start(0, "b0", 1);
+    bal.on_request_done(0, "b0", true, 100.0, cl.cfg, 1'000'000'000LL, 1); // Ejects b0 until 1.5s
+
+    // After ejection expires (2.0s), pick claims half_open_in_flight for R1 on b0
+    bool claimed_probe = false;
+    const size_t p1 = bal.pick(cl, 2'000'000'000LL, 1, 1, &claimed_probe);
+    EXPECT_EQ(p1, 0u);
+    EXPECT_TRUE(claimed_probe);
+
+    // Non-probe R0 cancels -> MUST NOT release R1's half_open_in_flight!
+    bal.on_request_cancelled(0, "b0", 1, /*was_half_open_probe=*/false);
+    // Next pick without excluding b1 must avoid b0 (still half_open_in_flight) and pick b1!
+    bool claimed2 = false;
+    EXPECT_EQ(bal.pick(cl, 2'000'000'000LL, std::nullopt, 1, &claimed2), 1u);
+    EXPECT_FALSE(claimed2);
+
+    // Now probe R1 cancels -> releases half_open_in_flight!
+    bal.on_request_cancelled(0, "b0", 1, /*was_half_open_probe=*/true);
+    EXPECT_EQ(bal.pick(cl, 2'000'000'000LL, 1, 1, &claimed2), 0u);
+    EXPECT_TRUE(claimed2);
+
+    // LOW-N3: UpstreamPool monotonic purge_epoch across prune + re-add
+    Reactor r;
+    ASSERT_OK(r.init());
+    UpstreamPool pool(r);
+    int sv1[2]{-1, -1}, sv2[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv1), 0);
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2), 0);
+    pool.sync_backends({cl});
+    const uint64_t ep_before = pool.current_purge_epoch(0, "b0");
+    pool.prune_except({"b1"});
+    pool.sync_backends({cl});
+    const uint64_t ep_after = pool.current_purge_epoch(0, "b0");
+    EXPECT_GT(ep_after, ep_before);
+    // Releasing with stale pre-prune epoch must be rejected (0 idle)!
+    pool.release_by_id(0, "b0", UniqueFd(sv1[0]), FdToken{}, 4, std::chrono::seconds(30), ep_before);
+    EXPECT_EQ(pool.total_idle(), 0u);
+    ::close(sv1[1]);
+    ::close(sv2[0]);
+    ::close(sv2[1]);
+}

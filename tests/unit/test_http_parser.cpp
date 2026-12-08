@@ -387,3 +387,46 @@ TEST(HttpParser, ConsumeHeadZeroCopyOversized431AndErrorViewClear) {
     EXPECT_EQ(r2.status, HttpParser::StepStatus::Error);
     EXPECT_TRUE(p.head_buf().empty());
 }
+
+TEST(HttpParser, ConfirmationAuditV161ViaCommentChunkExtAndClientIpVary) {
+    // CONF-MED-01: Unclosed RFC 9110 §5.6.5 Via comment must fail closed (never swallow appended hops).
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view raw =
+            "GET / HTTP/1.1\r\nHost: a.com\r\nVia: 1.1 a (unclosed\r\n\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(raw)).status, HttpParser::StepStatus::HeadComplete);
+        EXPECT_TRUE(check_via_loop(p.head(), p.head_buf(), "httpccache", 16));
+    }
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view raw =
+            "GET / HTTP/1.1\r\nHost: a.com\r\nVia: 1.1 a (ok, closed)\r\n\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(raw)).status, HttpParser::StepStatus::HeadComplete);
+        EXPECT_FALSE(check_via_loop(p.head(), p.head_buf(), "httpccache", 16));
+    }
+
+    // Strict RFC 9112 §7.1.1 chunk-ext: reject trailing OWS before CRLF, allow valid extensions.
+    for (std::string_view bad_ext : {"5;a=1  \r\nhello\r\n0\r\n\r\n", "5;foo \r\nhello\r\n0\r\n\r\n"}) {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view head =
+            "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(head)).status, HttpParser::StepStatus::HeadComplete);
+        const auto br = p.consume_body(as_bytes_sv(bad_ext), [](std::span<const std::byte>) { return true; });
+        EXPECT_EQ(br.status, HttpParser::StepStatus::Error);
+    }
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view head =
+            "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(head)).status, HttpParser::StepStatus::HeadComplete);
+        const auto br = p.consume_body(
+            as_bytes_sv("5;a=1;b=\"x\"\r\nhello\r\n0\r\n\r\n"),
+            [](std::span<const std::byte>) { return true; });
+        EXPECT_EQ(br.status, HttpParser::StepStatus::BodyComplete);
+    }
+
+    // CDN client-IP headers must be flagged unconditionally (even when peer_is_trusted == true).
+    EXPECT_TRUE(is_proxy_rewritten_header("CF-Connecting-IP", /*peer_is_trusted=*/true));
+    EXPECT_TRUE(is_proxy_rewritten_header("True-Client-IP", /*peer_is_trusted=*/true));
+    EXPECT_TRUE(is_proxy_rewritten_header("Fastly-Client-IP", /*peer_is_trusted=*/true));
+}

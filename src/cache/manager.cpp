@@ -62,35 +62,39 @@ std::unique_ptr<L0HotCache> CacheManager::create_l0_cache() const {
         inval_epochs_);
 }
 
-bool CacheManager::store(const PrimaryKey& key,
-                         std::shared_ptr<const StoredResponse> resp,
-                         std::optional<uint64_t> expected_epoch,
-                         WorkerStats* stats,
-                         MonotonicNs now_mono_ns,
-                         int64_t now_wall_s) {
+StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
+                                         std::shared_ptr<const StoredResponse> resp,
+                                         std::optional<uint64_t> expected_epoch,
+                                         WorkerStats* stats,
+                                         MonotonicNs now_mono_ns,
+                                         int64_t now_wall_s) {
     std::vector<L1DemoteCandidate> demotes;
     L1EvictionCounters evicts{};
     const uint64_t src_l2_gen = resp ? resp->l2_generation : 0;
+    const VaryRule resp_vary = (l2_ && resp && src_l2_gen == 0) ? resp->vary : VaryRule{};
     const MonotonicNs ts = now_mono_ns > 0 ? now_mono_ns : clock_.now_mono_ns();
-    const bool stored = l1_.put(key, std::move(resp), expected_epoch, ts,
-                                l2_ ? &demotes : nullptr, stats ? &evicts : nullptr);
+    const L1PutResult put_res = l1_.put_detailed(
+        key, std::move(resp), expected_epoch, ts, l2_ ? &demotes : nullptr,
+        stats ? &evicts : nullptr);
     if (stats) {
         if (evicts.small_evictions > 0) WorkerStats::inc(stats->l1_evictions_small, evicts.small_evictions);
         if (evicts.main_evictions > 0) WorkerStats::inc(stats->l1_evictions_main, evicts.main_evictions);
     }
 
     if (l2_) {
-        // GAP-HIGH-08: When a fresh upstream response (l2_generation == 0) overwrites L1,
-        // invalidate any stale older record for this key in L2 so later L1 eviction / restart
-        // cannot resurrect the stale L2 representation.
-        if (stored && src_l2_gen == 0) {
-            l2_->invalidate_if_present(key);
+        // GAP-HIGH-08 + CONF-MED-05 + CONF-MED-06: Variant-scoped, sequence-ordered invalidation
+        // when a fresh upstream response (l2_generation == 0) overwrites L1 — prevents resurrecting
+        // older V1 (in L2 index, write_queue_, or active batch) while preserving sibling Vary
+        // variants and any newer demotions (put_seq >= put_res.put_seq).
+        if (put_res.status == StoreStatus::Stored && src_l2_gen == 0) {
+            l2_->invalidate_variant_before_seq(key, resp_vary, put_res.put_seq);
         }
         const int64_t wall =
             (!demotes.empty() && now_wall_s <= 0) ? clock_.now_wall_epoch_s() : now_wall_s;
         for (auto& cand : demotes) {
             const auto st = l2_->try_enqueue_write_status(
-                std::move(cand.key), std::move(cand.response), cand.observed_epoch, wall);
+                std::move(cand.key), std::move(cand.response), cand.observed_epoch, wall,
+                cand.put_seq);
             if (st == L2DiskCache::WriteStatus::Enqueued) {
                 if (stats) WorkerStats::inc(stats->l2_writes);
             } else if (st == L2DiskCache::WriteStatus::Dropped) {
@@ -98,7 +102,7 @@ bool CacheManager::store(const PrimaryKey& key,
             }
         }
     }
-    return stored;
+    return put_res.status;
 }
 
 void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats) {
@@ -118,9 +122,10 @@ void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
     l1_.update_live_limits(cfg.max_variants_per_key, cfg.max_object_bytes);
     l1_.set_max_bytes(cfg.l1.max_bytes, clock_.now_mono_ns(), l2_ ? &demotes : nullptr);
     if (l2_) {
+        const int64_t wall = !demotes.empty() ? clock_.now_wall_epoch_s() : 0;
         for (auto& cand : demotes) {
-            (void)l2_->try_enqueue_write(std::move(cand.key), std::move(cand.response),
-                                         cand.observed_epoch);
+            (void)l2_->try_enqueue_write_status(std::move(cand.key), std::move(cand.response),
+                                                cand.observed_epoch, wall, cand.put_seq);
         }
     }
     coalesce_.set_max_waiters(cfg.max_waiters_per_flight);

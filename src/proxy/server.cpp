@@ -18,8 +18,8 @@ namespace httpccache::proxy {
 
 namespace {
 
-// GAP-MED-15: Container-aware auto worker count: min(hardware_concurrency, sched_getaffinity,
-// cgroup v2 cpu.max / cgroup v1 cfs_quota_us).
+// GAP-MED-15 + LOW-N1: Container-aware auto worker count: min(hardware_concurrency,
+// sched_getaffinity, cgroup v2 cpu.max / cgroup v1 cfs_quota_us including nested /proc/self/cgroup).
 uint32_t detect_effective_cpus() noexcept {
     uint32_t cpus = std::max<uint32_t>(1, std::thread::hardware_concurrency());
 
@@ -32,36 +32,106 @@ uint32_t detect_effective_cpus() noexcept {
         }
     }
 
-    // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
-    {
-        std::ifstream f("/sys/fs/cgroup/cpu.max");
-        std::string quota_s;
-        int64_t period = 0;
-        if (f >> quota_s >> period && quota_s != "max" && period > 0) {
-            try {
-                const int64_t quota = std::stoll(quota_s);
-                if (quota > 0) {
-                    const auto cg = static_cast<uint32_t>(
-                        std::max<int64_t>(1, (quota + period - 1) / period));
-                    cpus = std::min<uint32_t>(cpus, cg);
-                    return std::max<uint32_t>(1, cpus);
+    auto apply_quota = [&](int64_t quota, int64_t period) noexcept {
+        if (quota <= 0 || period <= 0) return;
+        // Overflow-safe ceil(quota / period), clamped against `cpus` before narrowing.
+        const int64_t q = quota / period;
+        const int64_t r = quota % period;
+        const int64_t ceil_val = (r > 0 && q < INT64_MAX) ? (q + 1) : q;
+        const int64_t clamped = std::clamp<int64_t>(ceil_val, 1, static_cast<int64_t>(cpus));
+        cpus = std::min<uint32_t>(cpus, static_cast<uint32_t>(clamped));
+    };
+
+    try {
+        std::string cg_v2_rel;
+        std::string cg_v1_rel;
+        {
+            std::ifstream cg("/proc/self/cgroup");
+            std::string line;
+            while (std::getline(cg, line)) {
+                const size_t c1 = line.find(':');
+                if (c1 == std::string::npos) continue;
+                const size_t c2 = line.find(':', c1 + 1);
+                if (c2 == std::string::npos) continue;
+                const std::string_view subsys =
+                    std::string_view(line).substr(c1 + 1, c2 - (c1 + 1));
+                const std::string_view rel = std::string_view(line).substr(c2 + 1);
+                if (subsys.empty()) {
+                    cg_v2_rel = std::string(rel);
+                } else if (subsys == "cpu" || subsys.find(",cpu,") != std::string_view::npos ||
+                           subsys.starts_with("cpu,") || subsys.ends_with(",cpu")) {
+                    cg_v1_rel = std::string(rel);
                 }
-            } catch (...) {
             }
         }
-    }
 
-    // cgroup v1 fallback: cpu.cfs_quota_us / cpu.cfs_period_us
-    {
-        std::ifstream fq("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
-        std::ifstream fp("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
-        int64_t quota = 0;
-        int64_t period = 0;
-        if (fq >> quota && fp >> period && quota > 0 && period > 0) {
-            const auto cg = static_cast<uint32_t>(
-                std::max<int64_t>(1, (quota + period - 1) / period));
-            cpus = std::min<uint32_t>(cpus, cg);
+        // cgroup v2: walk from process cgroup directory up to /sys/fs/cgroup/cpu.max
+        auto check_v2_dir = [&](const std::string& dir) -> bool {
+            std::ifstream f(dir + "/cpu.max");
+            std::string quota_s;
+            int64_t period = 0;
+            if (f >> quota_s >> period && quota_s != "max" && period > 0) {
+                const int64_t quota = std::stoll(quota_s);
+                if (quota > 0) {
+                    apply_quota(quota, period);
+                    return true;
+                }
+            }
+            return false;
+        };
+        bool found_v2 = false;
+        if (!cg_v2_rel.empty() && cg_v2_rel.front() == '/' &&
+            cg_v2_rel.find("..") == std::string::npos) {
+            std::string rel = cg_v2_rel;
+            while (true) {
+                const std::string dir =
+                    (rel == "/" || rel.empty()) ? std::string("/sys/fs/cgroup")
+                                                : ("/sys/fs/cgroup" + rel);
+                if (check_v2_dir(dir)) found_v2 = true;
+                if (rel == "/" || rel.empty()) break;
+                const size_t slash = rel.rfind('/');
+                if (slash == std::string::npos || slash == 0) {
+                    rel = "/";
+                } else {
+                    rel.resize(slash);
+                }
+            }
+        } else {
+            found_v2 = check_v2_dir("/sys/fs/cgroup");
         }
+
+        // cgroup v1 fallback: cpu.cfs_quota_us / cpu.cfs_period_us
+        if (!found_v2) {
+            auto check_v1_dir = [&](const std::string& dir) {
+                std::ifstream fq(dir + "/cpu.cfs_quota_us");
+                std::ifstream fp(dir + "/cpu.cfs_period_us");
+                int64_t quota = 0;
+                int64_t period = 0;
+                if (fq >> quota && fp >> period && quota > 0 && period > 0) {
+                    apply_quota(quota, period);
+                }
+            };
+            if (!cg_v1_rel.empty() && cg_v1_rel.front() == '/' &&
+                cg_v1_rel.find("..") == std::string::npos) {
+                std::string rel = cg_v1_rel;
+                while (true) {
+                    const std::string dir =
+                        (rel == "/" || rel.empty()) ? std::string("/sys/fs/cgroup/cpu")
+                                                    : ("/sys/fs/cgroup/cpu" + rel);
+                    check_v1_dir(dir);
+                    if (rel == "/" || rel.empty()) break;
+                    const size_t slash = rel.rfind('/');
+                    if (slash == std::string::npos || slash == 0) {
+                        rel = "/";
+                    } else {
+                        rel.resize(slash);
+                    }
+                }
+            } else {
+                check_v1_dir("/sys/fs/cgroup/cpu");
+            }
+        }
+    } catch (...) {
     }
 
     return std::max<uint32_t>(1, cpus);

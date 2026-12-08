@@ -421,3 +421,34 @@ upstream = "app"
     ASSERT_OK(aff_plan);
     EXPECT_TRUE(contains_str(aff_plan->diff.restart_required, "server.cpu_affinity"));
 }
+
+TEST(Config, StrictAuthorityValidationAndWildcardAllowedHosts) {
+    // CONF-MED-09: Reject leading-zero ports & invalid IPv6 brackets that fail parser normalization.
+    const char* bad_hosts[] = {
+        "example.com:080",
+        "[::1]:08080",
+        "[:::::]",
+        "[1.2.3.4]",
+        "[::1::2]",
+    };
+    for (const char* bh : bad_hosts) {
+        const std::string toml = std::string(
+            "[server]\nlisten = \"127.0.0.1:8080\"\nallowed_hosts = [\"") + bh +
+            "\"]\n[[upstreams]]\nname = \"app\"\nservers = [\"127.0.0.1:9000\"]\n"
+            "[[routes]]\nhost = \"*\"\nprefix = \"/\"\nupstream = \"app\"\n";
+        EXPECT_ERR(parse_config_string(toml));
+    }
+
+    // Bare "*" in allowed_hosts must still be rejected; "*.example.com" & "*.example.com." accepted.
+    EXPECT_ERR(parse_config_string(
+        "[server]\nlisten = \"127.0.0.1:8080\"\nallowed_hosts = [\"*\"]\n"
+        "[[upstreams]]\nname = \"app\"\nservers = [\"127.0.0.1:9000\"]\n"
+        "[[routes]]\nhost = \"*\"\nprefix = \"/\"\nupstream = \"app\"\n"));
+
+    auto ok_wc = parse_config_string(
+        "[server]\nlisten = \"127.0.0.1:8080\"\n"
+        "allowed_hosts = [\"*.example.com\", \"*.corp.local.\", \"[::1]:8080\"]\n"
+        "[[upstreams]]\nname = \"app\"\nservers = [\"127.0.0.1:9000\"]\n"
+        "[[routes]]\nhost = \"*.example.com\"\nprefix = \"/\"\nupstream = \"app\"\n");
+    ASSERT_OK(ok_wc);
+}

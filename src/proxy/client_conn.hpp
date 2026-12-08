@@ -79,6 +79,7 @@ struct UpstreamTxn {
     bool upstream_req_body_done{false};
     bool upstream_no_recycle{false}; // GAP-MED-06: forbid pooling after early upstream response
     bool upstream_started_in_balancer{false};
+    bool is_half_open_probe{false};
     bool buffering_for_cache{false};
     bool stream_chunked_to_client{false};
     bool client_headers_sent{false};
@@ -120,6 +121,7 @@ struct UpstreamTxn {
         upstream_req_body_done = false;
         upstream_no_recycle = false;
         upstream_started_in_balancer = false;
+        is_half_open_probe = false;
         buffering_for_cache = false;
         stream_chunked_to_client = false;
         client_headers_sent = false;
@@ -253,7 +255,7 @@ private:
     void start_upstream_fetch(bool is_retry);
     void on_upstream_event(uint32_t events);
     void send_to_upstream();
-    void read_from_upstream();
+    size_t read_from_upstream();
     void handle_upstream_headers();
     void handle_upstream_body_chunk(std::span<const std::byte> data);
     void switch_buffered_to_passthrough(bool oversized);

@@ -21,14 +21,19 @@ uint64_t xorshift64(uint64_t& s) noexcept {
 }
 
 bool parse_probe_2xx(std::string_view buf) noexcept {
-    // GAP-MED-17: Strict RFC 9112 status-line validation: "HTTP/1.[01] 2[0-9][0-9]" followed by
-    // SP, CR, LF, or end-of-line (rejects malformed status lines like "HTTP/1.x 2XX" or "2000").
-    if (buf.size() < 12) return false;
+    // GAP-MED-17 + CONF-MED-08: Strict RFC 9112 status-line validation: "HTTP/1.[01] 2[0-9][0-9]"
+    // followed by SP or CR (requiring >= 13 bytes so truncated/split "HTTP/1.1 200" + "0\r\n"
+    // cannot bypass the byte-12 delimiter check).
+    if (buf.size() < 13) return false;
     if (!buf.starts_with("HTTP/1.")) return false;
     if (buf[7] != '0' && buf[7] != '1') return false;
     if (buf[8] != ' ' || buf[9] != '2') return false;
     if (buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9') return false;
-    if (buf.size() > 12 && buf[12] != ' ' && buf[12] != '\r' && buf[12] != '\n') return false;
+    if (buf[12] != ' ' && buf[12] != '\r') return false;
+    // Require CRLF unless the 64-byte status-line read cap was reached with a valid SP delimiter.
+    if (buf.find("\r\n") == std::string_view::npos && !(buf.size() >= 64 && buf[12] == ' ')) {
+        return false;
+    }
     return true;
 }
 
@@ -119,8 +124,11 @@ void HealthChecker::apply_pending_targets() {
     }
     if (!next) return;
 
-    // GAP-MED-17: Preserve consec_fail / consec_ok across SIGHUP for unchanged targets.
+    // GAP-MED-17 + CONF-MED-07: Preserve consec_fail / consec_ok across SIGHUP ONLY when the
+    // backend's SharedBackendHealth identity is unchanged (DNS IP changes create a fresh
+    // SharedBackendHealth and must start with fresh zero counters!).
     struct SavedCounts {
+        std::shared_ptr<SharedBackendHealth> health;
         uint32_t consec_fail{0};
         uint32_t consec_ok{0};
     };
@@ -129,7 +137,11 @@ void HealthChecker::apply_pending_targets() {
     for (auto& p : probes_) {
         prev_counts.emplace(
             std::format("{}|{}", p->target.endpoint_key, p->target.health_check_path),
-            SavedCounts{.consec_fail = p->consec_fail, .consec_ok = p->consec_ok});
+            SavedCounts{
+                .health = p->target.health,
+                .consec_fail = p->consec_fail,
+                .consec_ok = p->consec_ok,
+            });
         reactor_.cancel_timer(p->next_timer);
         cancel_probe_io(*p);
     }
@@ -141,7 +153,8 @@ void HealthChecker::apply_pending_targets() {
         ap->target = std::move((*next)[i]);
         const std::string key =
             std::format("{}|{}", ap->target.endpoint_key, ap->target.health_check_path);
-        if (const auto it = prev_counts.find(key); it != prev_counts.end()) {
+        if (const auto it = prev_counts.find(key);
+            it != prev_counts.end() && it->second.health == ap->target.health) {
             ap->consec_fail = it->second.consec_fail;
             ap->consec_ok = it->second.consec_ok;
         }
@@ -249,7 +262,9 @@ void HealthChecker::start_probe(size_t idx) {
                     return;
                 }
             }
-            if (pr.recv_buf.size() >= 12) {
+            // CONF-MED-08: Only force-evaluate on the 64-byte status-line read cap, NOT on EAGAIN
+            // at 12 bytes (which would skip byte-12 delimiter validation on split TCP segments!).
+            if (pr.recv_buf.size() >= 64) {
                 finish_probe(idx, parse_probe_2xx(pr.recv_buf));
             }
         }
@@ -389,7 +404,9 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
 size_t WorkerBalancer::pick(const ClusterInfo& cluster,
                             MonotonicNs now_ns,
                             std::optional<size_t> exclude_idx,
-                            uint64_t snap_generation) {
+                            uint64_t snap_generation,
+                            bool* claimed_half_open_out) {
+    if (claimed_half_open_out) *claimed_half_open_out = false;
     const size_t n = cluster.backends.size();
     if (n <= 1) return 0;
 
@@ -458,9 +475,10 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     auto& ps = state_for(cluster.backends[chosen], snap_generation);
     // GAP-HIGH-04: Never claim half_open_in_flight for a pre-reset snapshot whose completions
     // will be dropped by on_request_done() — otherwise half_open_in_flight would wedge forever!
-    if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns &&
+    if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns && !ps.half_open_in_flight &&
         (snap_generation == 0 || snap_generation >= ps.reset_snap_gen)) {
         ps.half_open_in_flight = true;
+        if (claimed_half_open_out) *claimed_half_open_out = true;
     }
     return chosen;
 }
@@ -520,13 +538,16 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
 
 void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
                                           const std::string& endpoint_key,
-                                          uint64_t req_snap_gen) {
+                                          uint64_t req_snap_gen,
+                                          bool was_half_open_probe) {
     auto& ps = state_for(backend_id, endpoint_key);
     if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
         return;
     }
     if (ps.inflight > 0) --ps.inflight;
-    ps.half_open_in_flight = false;
+    if (was_half_open_probe) {
+        ps.half_open_in_flight = false;
+    }
 }
 
 void WorkerBalancer::on_request_done(const std::string& endpoint_key,

@@ -18,7 +18,6 @@ struct CacheControl {
     bool is_public{false};
     bool must_revalidate{false};
     bool proxy_revalidate{false};
-    bool must_understand{false}; // RFC 9111 §5.2.2.3 (GAP-MED-11)
     bool only_if_cached{false};
     bool has_max_stale{false};
     bool no_transform{false};

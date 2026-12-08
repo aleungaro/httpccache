@@ -311,16 +311,16 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
     return out;
 }
 
-bool L1S3FifoCache::put(const PrimaryKey& key,
-                        std::shared_ptr<const StoredResponse> resp,
-                        std::optional<uint64_t> expected_epoch,
-                        MonotonicNs now_mono_ns,
-                        std::vector<L1DemoteCandidate>* demote_out,
-                        L1EvictionCounters* evict_out) {
-    if (!resp) return false;
+L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
+                                        std::shared_ptr<const StoredResponse> resp,
+                                        std::optional<uint64_t> expected_epoch,
+                                        MonotonicNs now_mono_ns,
+                                        std::vector<L1DemoteCandidate>* demote_out,
+                                        L1EvictionCounters* evict_out) {
+    if (!resp) return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0};
 
     if (resp->body_len > live_max_object_bytes_.load(std::memory_order_relaxed)) {
-        return false;
+        return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0};
     }
 
     const size_t charge = sizeof(CacheEntry) + key.raw.capacity() + resp->total_charge_bytes();
@@ -341,20 +341,24 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
     }
 
     SmallDropBuf deferred_drops;
+    uint64_t assigned_seq = 0;
 
     {
         std::scoped_lock lk(shard.mu_);
         // SEC-21: check shard.budget_bytes strictly under shard.mu_ (raced with SIGHUP set_max_bytes).
         if (charge > shard.budget_bytes) {
-            return false;
+            return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0};
         }
         auto& epoch_slot = inval_epochs_[key.hash & (kNumEpochSlots - 1)];
 
         // Epoch guard: refuse stale write-back if an invalidation happened after fetch started.
         if (expected_epoch.has_value() &&
             epoch_slot.epoch.load(std::memory_order_acquire) != *expected_epoch) {
-            return false;
+            return L1PutResult{.status = StoreStatus::EpochMismatch, .put_seq = 0};
         }
+
+        assigned_seq = shard.next_put_seq++;
+        node->put_seq = assigned_seq;
 
         auto it = shard.primary_index.find(PrehashedKeyView{node->primary_key, node->primary_hash});
         if (it == shard.primary_index.end()) {
@@ -439,7 +443,7 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
         evict_until_within_budget(shard, now_mono_ns, deferred_drops, demote_out, evict_out);
     }
 
-    return true;
+    return L1PutResult{.status = StoreStatus::Stored, .put_seq = assigned_seq};
 }
 
 void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
@@ -593,15 +597,37 @@ void L1S3FifoCache::evict_until_within_budget(
     SmallDropBuf& deferred_drops,
     std::vector<L1DemoteCandidate>* demote_out,
     L1EvictionCounters* evict_out) {
+    const size_t demote_start = demote_out ? demote_out->size() : 0;
+    std::vector<size_t> bumped_slots;
     while (shard.small_bytes + shard.main_bytes > shard.budget_bytes) {
         if (shard.small_bytes > shard.small_budget_bytes && !shard.small.empty()) {
             evict_from_small(shard, deferred_drops, evict_out);
         } else if (!shard.main.empty()) {
-            evict_from_main(shard, now_mono_ns, deferred_drops, demote_out, evict_out);
+            evict_from_main(shard, now_mono_ns, deferred_drops, demote_out, evict_out, bumped_slots);
         } else if (!shard.small.empty()) {
             evict_from_small(shard, deferred_drops, evict_out);
         } else {
             break;
+        }
+    }
+
+    // Batch-bump each distinct L0-eligible evicted epoch slot ONCE after the eviction loop so
+    // sibling Vary variants (or epoch-colliding keys) evicted together don't invalidate each other's
+    // demote_out observed_epoch before L2 commits them!
+    if (!bumped_slots.empty()) {
+        std::sort(bumped_slots.begin(), bumped_slots.end());
+        bumped_slots.erase(std::unique(bumped_slots.begin(), bumped_slots.end()),
+                           bumped_slots.end());
+        for (size_t slot_idx : bumped_slots) {
+            inval_epochs_[slot_idx].epoch.fetch_add(1, std::memory_order_release);
+        }
+        if (demote_out) {
+            for (size_t i = demote_start; i < demote_out->size(); ++i) {
+                auto& cand = (*demote_out)[i];
+                const size_t slot_idx = static_cast<size_t>(cand.key.hash & (kNumEpochSlots - 1));
+                cand.observed_epoch =
+                    inval_epochs_[slot_idx].epoch.load(std::memory_order_acquire);
+            }
         }
     }
 }
@@ -635,7 +661,8 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
                                     MonotonicNs now_mono_ns,
                                     SmallDropBuf& deferred_drops,
                                     std::vector<L1DemoteCandidate>* demote_out,
-                                    L1EvictionCounters* evict_out) {
+                                    L1EvictionCounters* evict_out,
+                                    std::vector<size_t>& bumped_epoch_slots) {
     CacheEntry* e = shard.main.pop_back();
     if (!e) return;
 
@@ -646,14 +673,15 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
     } else {
         shard.main_bytes -= e->charge_bytes;
         unlink_from_bucket(shard, e);
-        auto& ep_slot = inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch;
-        uint64_t observed_ep = ep_slot.load(std::memory_order_acquire);
-        // GAP-MED-09: When evicting an L0-eligible fresh Main response (e.g. L1 shrink / eviction),
-        // bump its epoch so worker L0s drop stale clones cleanly instead of retaining them forever.
+        const size_t slot_idx = static_cast<size_t>(e->primary_hash & (kNumEpochSlots - 1));
+        const uint64_t observed_ep =
+            inval_epochs_[slot_idx].epoch.load(std::memory_order_acquire);
+        // GAP-MED-09: Record L0-eligible fresh Main evictions for batched post-loop epoch bump
+        // so worker L0s drop stale clones cleanly without clobbering sibling demote_out epochs.
         if (e->kind == EntryKind::Response && e->response && !e->response->requires_revalidation &&
             e->response->body_len <= opts_.l0_max_object_bytes &&
             e->response->static_hdr_len <= 8192 && e->response->is_fresh(now_mono_ns)) {
-            observed_ep = ep_slot.fetch_add(1, std::memory_order_release) + 1;
+            bumped_epoch_slots.push_back(slot_idx);
         }
         if (demote_out && e->kind == EntryKind::Response && e->response &&
             !e->response->requires_revalidation &&
@@ -662,6 +690,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
                 .key = PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash},
                 .response = e->response,
                 .observed_epoch = observed_ep,
+                .put_seq = e->put_seq,
             });
         }
         deferred_drops.push(e);

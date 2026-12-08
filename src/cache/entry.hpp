@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -133,7 +134,8 @@ struct alignas(64) StoredResponse {
     int64_t expires_at_wall_s{0};
     bool requires_revalidation{false}; // Response had Cache-Control: no-cache
     bool forbid_stale{false};          // must-revalidate | proxy-revalidate | s-maxage | no-cache
-    uint64_t wire_content_length{0};   // Original Content-Length (preserved for HEAD 304)
+    static constexpr uint64_t kNoWireContentLength = std::numeric_limits<uint64_t>::max();
+    uint64_t wire_content_length{0};   // Original Content-Length (kNoWireContentLength = unsized HEAD)
     // PERF4-H1: Non-zero when this exact object was read from L2 at (l2_seg_id, l2_generation),
     // allowing L1 eviction to skip redundant re-writes while the on-disk slot is safely resident.
     uint64_t l2_generation{0};
@@ -244,6 +246,7 @@ struct LocalResponse {
     //   [0 .. sizeof(LocalResponse)) : LocalResponse object
     //   [sizeof(LocalResponse) .. +kInlinePrefixHeadroom) : inline prefix headroom
     //   [+kInlinePrefixHeadroom .. +static_hdr_len + body_len) : static_hdr | body
+    std::byte* slab_{nullptr}; // Derived directly from ::operator new byte array (C++20 provenance)
     size_t static_hdr_len{0};
     size_t body_len{0};
 
@@ -253,12 +256,8 @@ struct LocalResponse {
     std::optional<int64_t> last_modified_epoch_s;
     VaryRule vary;
 
-    [[nodiscard]] std::byte* slab_bytes() noexcept {
-        return reinterpret_cast<std::byte*>(this) + sizeof(LocalResponse);
-    }
-    [[nodiscard]] const std::byte* slab_bytes() const noexcept {
-        return reinterpret_cast<const std::byte*>(this) + sizeof(LocalResponse);
-    }
+    [[nodiscard]] std::byte* slab_bytes() noexcept { return slab_; }
+    [[nodiscard]] const std::byte* slab_bytes() const noexcept { return slab_; }
 
     [[nodiscard]] std::span<const std::byte> static_headers_and_body() const noexcept {
         return {slab_bytes() + kInlinePrefixHeadroom, static_hdr_len + body_len};
@@ -327,9 +326,13 @@ struct LocalResponse {
     }
 
     [[nodiscard]] static LocalResponse* clone_from(const StoredResponse& src) {
+        static_assert(alignof(LocalResponse) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+                      "LocalResponse requires standard ::operator new alignment");
         const size_t payload_total = src.static_hdr_len + src.body_len;
         void* mem = ::operator new(sizeof(LocalResponse) + kInlinePrefixHeadroom + payload_total);
+        auto* raw_slab = static_cast<std::byte*>(mem) + sizeof(LocalResponse);
         auto* lr = new (mem) LocalResponse();
+        lr->slab_ = raw_slab;
         try {
             lr->status_code = src.status_code;
             lr->forbid_stale = src.forbid_stale;
