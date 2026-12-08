@@ -86,6 +86,7 @@ private:
     void start_probe(size_t idx);
     void finish_probe(size_t idx, bool ok);
     void cancel_probe_io(ActiveProbe& p);
+    void retry_deferred_work() noexcept;
 
     UnhealthyTransitionCallback on_unhealthy_;
     net::Reactor reactor_;
@@ -97,6 +98,9 @@ private:
     bool stop_requested_{false};
 
     std::vector<std::unique_ptr<ActiveProbe>> probes_;
+    // V168-HIGH-01 + V168-MED-01: Health-thread-local OOM retry state driven by Reactor post-tick.
+    bool needs_probe_reschedule_{false};
+    MonotonicNs pending_retry_after_ns_{0};
 };
 
 // Strictly per-worker lock-free load balancer (P2C Least-Inflight*EWMA & Round-Robin)

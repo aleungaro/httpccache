@@ -110,6 +110,7 @@ private:
     std::vector<uint32_t> free_slots_;
     std::vector<DeferredCallback> deferred_;
     std::vector<DeferredCallback> deferred_drain_;
+    size_t deferred_drain_pos_{0};
 
     // PERF3-M3: Isolate cross-thread wakeup atomics on their own cache line so notify_wakeup()
     // never invalidates the worker's hot cached_mono_ns_ cache line.

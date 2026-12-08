@@ -144,21 +144,41 @@ void Reactor::notify_wakeup() noexcept {
 }
 
 void Reactor::reap_deferred() {
+    // V168-MED-02: Track deferred_drain_pos_ and move each callback onto the stack before
+    // invoking so an exception neither drops remaining tail callbacks nor retains executed
+    // closures; RAII guard ensures post_tick_fn_() always runs on unwind.
+    struct ReapGuard {
+        Reactor& r;
+        ~ReapGuard() noexcept {
+            if (r.deferred_drain_pos_ >= r.deferred_drain_.size()) {
+                r.deferred_drain_.clear();
+                r.deferred_drain_pos_ = 0;
+            }
+            if (r.post_tick_fn_) {
+                r.post_tick_fn_();
+            }
+        }
+    } guard{*this};
+
     while (true) {
         if (post_tick_fn_) {
             post_tick_fn_();
+        }
+        if (deferred_drain_pos_ < deferred_drain_.size()) {
+            while (deferred_drain_pos_ < deferred_drain_.size()) {
+                DeferredCallback fn = std::move(deferred_drain_[deferred_drain_pos_++]);
+                if (fn) fn();
+            }
+            deferred_drain_.clear();
+            deferred_drain_pos_ = 0;
+            continue;
         }
         if (deferred_.empty()) {
             break;
         }
         deferred_drain_.clear();
+        deferred_drain_pos_ = 0;
         deferred_drain_.swap(deferred_);
-        for (auto& fn : deferred_drain_) {
-            if (fn) fn();
-        }
-        // GAP-MED-13: Destroy captured closures immediately after execution instead of
-        // retaining them in deferred_drain_ until the next tick.
-        deferred_drain_.clear();
     }
 }
 
@@ -168,6 +188,16 @@ void Reactor::run() {
         reap_deferred();
         return;
     }
+    // V168-MED-03: Ensure post_tick_fn_() always runs even if an exception escapes run().
+    struct PostTickGuard {
+        Reactor& r;
+        ~PostTickGuard() noexcept {
+            if (r.post_tick_fn_) {
+                r.post_tick_fn_();
+            }
+        }
+    } post_tick_guard{*this};
+
     running_ = true;
     constexpr int kMaxEvents = 256;
     struct epoll_event events[kMaxEvents];
@@ -177,6 +207,13 @@ void Reactor::run() {
     last_wall_refresh_mono_ns_ = cached_mono_ns_;
 
     while (running_) {
+        // V168-MED-03: Drain any leftover deferred callbacks immediately on re-entry after
+        // exception recovery instead of sleeping up to 100ms in epoll_wait first.
+        if (!deferred_.empty() || deferred_drain_pos_ < deferred_drain_.size()) {
+            reap_deferred();
+            if (!running_) break;
+        }
+
         // Drain any cross-thread wakeup posted before sleeping without needing an eventfd write.
         // PERF3-M3: Relaxed pre-check skips lock xchg on the common empty-inbox tick; the full
         // seq_cst Dekker handshake below guarantees zero lost wakeups.

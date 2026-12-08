@@ -76,6 +76,8 @@ VoidResult HealthChecker::start(std::vector<ProbeTarget> initial_targets) {
             do_stop = stop_requested_;
         }
         if (do_stop) {
+            needs_probe_reschedule_ = false;
+            pending_retry_after_ns_ = 0;
             for (auto& p : probes_) {
                 reactor_.cancel_timer(p->next_timer);
                 cancel_probe_io(*p);
@@ -86,6 +88,9 @@ VoidResult HealthChecker::start(std::vector<ProbeTarget> initial_targets) {
         }
         apply_pending_targets();
     });
+    // V168-HIGH-01 + V168-MED-01: Retry any OOM-deferred probe scheduling or pending_targets_
+    // apply on every reactor tick (including the 100ms idle epoll_wait timeout).
+    reactor_.set_post_tick_handler([this]() noexcept { retry_deferred_work(); });
 
     thread_ = std::jthread([this]() { run_loop(); });
     started_ = true;
@@ -140,15 +145,43 @@ void HealthChecker::run_loop() {
                 try {
                     schedule_probe(i, probes_[i]->target.interval);
                 } catch (...) {
+                    needs_probe_reschedule_ = true;
                 }
             }
         }
     }
+    needs_probe_reschedule_ = false;
+    pending_retry_after_ns_ = 0;
     for (auto& p : probes_) {
         reactor_.cancel_timer(p->next_timer);
         cancel_probe_io(*p);
     }
     probes_.clear();
+}
+
+void HealthChecker::retry_deferred_work() noexcept {
+    if (pending_retry_after_ns_ != 0 &&
+        reactor_.cached_mono_ns() >= pending_retry_after_ns_) {
+        pending_retry_after_ns_ = 0;
+        try {
+            apply_pending_targets();
+        } catch (...) {
+            pending_retry_after_ns_ = reactor_.cached_mono_ns() + 500'000'000LL;
+        }
+    }
+    if (needs_probe_reschedule_) {
+        bool all_armed = true;
+        for (size_t i = 0; i < probes_.size(); ++i) {
+            if (!probes_[i]->in_flight && !probes_[i]->next_timer.valid()) {
+                try {
+                    schedule_probe(i, probes_[i]->target.interval);
+                } catch (...) {
+                    all_armed = false;
+                }
+            }
+        }
+        needs_probe_reschedule_ = !all_armed;
+    }
 }
 
 void HealthChecker::cancel_probe_io(ActiveProbe& p) {
@@ -161,6 +194,7 @@ void HealthChecker::cancel_probe_io(ActiveProbe& p) {
 }
 
 void HealthChecker::apply_pending_targets() {
+    pending_retry_after_ns_ = 0;
     std::optional<std::vector<ProbeTarget>> next;
     {
         std::scoped_lock lk(mu_);
@@ -209,16 +243,20 @@ void HealthChecker::apply_pending_targets() {
                 pending_targets_ = std::move(next);
             }
         }
+        pending_retry_after_ns_ = reactor_.cached_mono_ns() + 500'000'000LL;
         try {
             log_error("health", "apply_targets oom={}", ex.what());
         } catch (...) {
         }
         return;
     } catch (...) {
-        std::scoped_lock lk(mu_);
-        if (!pending_targets_.has_value()) {
-            pending_targets_ = std::move(next);
+        {
+            std::scoped_lock lk(mu_);
+            if (!pending_targets_.has_value()) {
+                pending_targets_ = std::move(next);
+            }
         }
+        pending_retry_after_ns_ = reactor_.cached_mono_ns() + 500'000'000LL;
         return;
     }
 
@@ -227,6 +265,7 @@ void HealthChecker::apply_pending_targets() {
         cancel_probe_io(*p);
     }
     probes_.swap(new_probes);
+    needs_probe_reschedule_ = false;
 
     for (size_t i = 0; i < probes_.size(); ++i) {
         // Stagger initial probes slightly (50ms..250ms) so backends aren't hit simultaneously.
@@ -234,6 +273,7 @@ void HealthChecker::apply_pending_targets() {
         try {
             schedule_probe(i, jitter);
         } catch (...) {
+            needs_probe_reschedule_ = true;
         }
     }
 }
@@ -342,11 +382,13 @@ void HealthChecker::start_probe(size_t idx) {
         }
         p.tok = *tok;
     } catch (...) {
-        // V167-HIGH-05: Never leak p.fd or wedge p.in_flight on OOM; cancel IO and re-schedule.
+        // V167-HIGH-05 + V168-HIGH-01: Never leak p.fd or wedge p.in_flight on OOM; cancel IO and
+        // re-schedule (flagging post-tick retry if timer scheduling itself fails under OOM).
         cancel_probe_io(p);
         try {
             schedule_probe(idx, p.target.interval);
         } catch (...) {
+            needs_probe_reschedule_ = true;
         }
     }
 }
@@ -388,6 +430,7 @@ void HealthChecker::finish_probe(size_t idx, bool ok) {
     try {
         schedule_probe(idx, p.target.interval);
     } catch (...) {
+        needs_probe_reschedule_ = true;
     }
 }
 
