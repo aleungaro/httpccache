@@ -43,10 +43,16 @@ private:
         std::vector<RouteRule> rules; // Sorted by path_prefix.size() DESC
     };
 
+    struct WildcardEntry {
+        std::string suffix; // Leading dot, e.g. ".example.com" (sorted by suffix.size() DESC)
+        HostEntry entry;
+    };
+
     static std::optional<RouteMatch> match_entry(const HostEntry& entry,
                                                  std::string_view path) noexcept;
 
     std::unordered_map<std::string, HostEntry, TransparentStringHash, TransparentStringEqual> hosts_;
+    std::vector<WildcardEntry> wildcard_hosts_;
     std::optional<HostEntry> default_host_;
 };
 

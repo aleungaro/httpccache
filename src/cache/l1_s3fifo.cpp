@@ -172,7 +172,14 @@ L1S3FifoCache::L1S3FifoCache(L1Options opts, InvalEpochTable& inval_epochs)
     shard_mask_ = static_cast<uint64_t>(n - 1);
 
     const size_t per_shard_budget = static_cast<size_t>(opts_.max_bytes / n);
-    const size_t small_budget = std::max<size_t>(1, per_shard_budget / 10);
+    // PERF5-H3: Guarantee Small queue fits at least 2 objects (up to 25% of shard budget) so
+    // small L1 budgets never degrade Small to a 1-slot FIFO that drops every item before hit #2.
+    const size_t cap_obj = static_cast<size_t>(
+        std::min<uint64_t>(opts_.max_object_bytes, static_cast<uint64_t>(per_shard_budget)));
+    const size_t small_budget = std::max<size_t>(
+        1,
+        std::max<size_t>(per_shard_budget / 10,
+                         std::min<size_t>(per_shard_budget / 4, cap_obj * 2)));
     const size_t ghost_cap = std::clamp<size_t>(per_shard_budget / 4096, 64, 16384);
 
     shards_.reserve(n);
@@ -201,15 +208,14 @@ void L1S3FifoCache::unlink_from_bucket(Shard& shard, CacheEntry* entry) noexcept
         return;
     }
     auto& bucket = it->second;
-    for (uint8_t i = 0; i < bucket.count; ++i) {
-        if (bucket.variants[i] == entry) {
-            bucket.variants[i] = bucket.variants[bucket.count - 1];
-            bucket.variants[bucket.count - 1] = nullptr;
-            --bucket.count;
+    const uint8_t cnt = bucket.size();
+    for (uint8_t i = 0; i < cnt; ++i) {
+        if (bucket.at(i) == entry) {
+            bucket.erase_at(i);
             break;
         }
     }
-    if (bucket.count == 0) {
+    if (bucket.size() == 0) {
         shard.primary_index.erase(it);
     }
 }
@@ -218,6 +224,12 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
                                      const http::ParsedHead& req,
                                      std::string_view req_base,
                                      MonotonicNs now_mono_ns) {
+    // GAP-MED-10: Mark HEAD seen BEFORE reading epoch/lookup so concurrent POST invalidations
+    // cannot skip HEAD invalidation while an in-flight HEAD fetch is racing to store.
+    if (key.raw.starts_with(std::string_view("HEAD\0", 5))) {
+        seen_head_entries_.store(true, std::memory_order_seq_cst);
+    }
+
     L1LookupResult out;
     auto& shard = *shards_[shard_index(key.hash)];
     bool needs_hfm_cleanup = false;
@@ -234,8 +246,8 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
         out.observed_epoch =
             inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.load(std::memory_order_acquire);
 
-        for (int idx = static_cast<int>(bucket.count) - 1; idx >= 0; --idx) {
-            CacheEntry* e = bucket.variants[static_cast<size_t>(idx)];
+        for (int idx = static_cast<int>(bucket.size()) - 1; idx >= 0; --idx) {
+            CacheEntry* e = bucket.at(static_cast<uint8_t>(idx));
             if (e->kind == EntryKind::HitForMiss) {
                 if (now_mono_ns < e->hfm_expires_mono_ns) {
                     out.status = L1LookupResult::Status::HitForMiss;
@@ -264,8 +276,9 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
             }
         }
 
-        if (out.status == L1LookupResult::Status::Miss && !bucket.known_vary_names.empty()) {
-            out.known_vary_names = bucket.known_vary_names;
+        const auto& known_vary = bucket.known_vary();
+        if (out.status == L1LookupResult::Status::Miss && !known_vary.empty()) {
+            out.known_vary_names = known_vary;
         }
     }
 
@@ -275,8 +288,8 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
         if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
-            for (int idx = static_cast<int>(bucket.count) - 1; idx >= 0; --idx) {
-                CacheEntry* e = bucket.variants[static_cast<size_t>(idx)];
+            for (int idx = static_cast<int>(bucket.size()) - 1; idx >= 0; --idx) {
+                CacheEntry* e = bucket.at(static_cast<uint8_t>(idx));
                 if (e->kind == EntryKind::HitForMiss && now_mono_ns >= e->hfm_expires_mono_ns) {
                     if (e->queue == QueueTag::Small) {
                         shard.small.unlink(e);
@@ -285,13 +298,11 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
                         shard.main.unlink(e);
                         shard.main_bytes -= e->charge_bytes;
                     }
-                    bucket.variants[static_cast<size_t>(idx)] = bucket.variants[bucket.count - 1];
-                    bucket.variants[bucket.count - 1] = nullptr;
-                    --bucket.count;
+                    bucket.erase_at(static_cast<uint8_t>(idx));
                     deferred_drops.push(e);
                 }
             }
-            if (bucket.count == 0) {
+            if (bucket.size() == 0) {
                 shard.primary_index.erase(it);
             }
         }
@@ -326,7 +337,7 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
     node->response = std::move(resp);
 
     if (key.raw.starts_with(std::string_view("HEAD\0", 5))) {
-        seen_head_entries_.store(true, std::memory_order_release);
+        seen_head_entries_.store(true, std::memory_order_seq_cst);
     }
 
     SmallDropBuf deferred_drops;
@@ -353,13 +364,13 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
                      .first;
         }
         auto& bucket = it->second;
-        bucket.known_vary_names = node->vary.header_names;
+        bucket.set_known_vary(node->vary.header_names);
 
         // SEC2-MED-02: Evict matching variants AND any existing Response variant whose Vary
         // header schema differs from the new response (prevents un-varied entry shadowing).
         bool replaced_existing = false;
-        for (uint8_t i = 0; i < bucket.count; ++i) {
-            CacheEntry* existing = bucket.variants[i];
+        for (uint8_t i = 0; i < bucket.size();) {
+            CacheEntry* existing = bucket.at(i);
             if (existing->kind == EntryKind::HitForMiss || existing->vary == node->vary ||
                 existing->vary.header_names != node->vary.header_names) {
                 if (existing->queue == QueueTag::Small) {
@@ -369,22 +380,21 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
                     shard.main.unlink(existing);
                     shard.main_bytes -= existing->charge_bytes;
                 }
-                bucket.variants[i] = bucket.variants[bucket.count - 1];
-                bucket.variants[bucket.count - 1] = nullptr;
-                --bucket.count;
+                bucket.erase_at(i);
                 deferred_drops.push(existing);
                 replaced_existing = true;
-                --i;
+            } else {
+                ++i;
             }
         }
 
         // Enforce per-key variant cap (evict lowest-freq / Small-first variant within bucket).
         const uint32_t max_vars = live_max_variants_.load(std::memory_order_relaxed);
-        while (bucket.count >= max_vars) {
+        while (bucket.size() >= max_vars) {
             uint8_t victim_idx = 0;
-            for (uint8_t i = 1; i < bucket.count; ++i) {
-                const CacheEntry* cur = bucket.variants[i];
-                const CacheEntry* best = bucket.variants[victim_idx];
+            for (uint8_t i = 1; i < bucket.size(); ++i) {
+                const CacheEntry* cur = bucket.at(i);
+                const CacheEntry* best = bucket.at(victim_idx);
                 const uint8_t cf = cur->freq.load(std::memory_order_relaxed);
                 const uint8_t bf = best->freq.load(std::memory_order_relaxed);
                 const bool cur_worse =
@@ -395,7 +405,7 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
                     victim_idx = i;
                 }
             }
-            CacheEntry* victim = bucket.variants[victim_idx];
+            CacheEntry* victim = bucket.at(victim_idx);
             if (victim->queue == QueueTag::Small) {
                 shard.small.unlink(victim);
                 shard.small_bytes -= victim->charge_bytes;
@@ -403,15 +413,13 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
                 shard.main.unlink(victim);
                 shard.main_bytes -= victim->charge_bytes;
             }
-            bucket.variants[victim_idx] = bucket.variants[bucket.count - 1];
-            bucket.variants[bucket.count - 1] = nullptr;
-            --bucket.count;
+            bucket.erase_at(victim_idx);
             deferred_drops.push(victim);
             replaced_existing = true;
         }
 
         CacheEntry* raw = node.release();
-        bucket.variants[bucket.count++] = raw;
+        bucket.push(raw);
 
         // S3-FIFO Admission: Ghost hit -> Main; otherwise -> Small.
         if (shard.ghost.erase_if_present(raw->variant_fp)) {
@@ -440,7 +448,8 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
     if (ttl_s <= 0) return;
 
     auto& shard = *shards_[shard_index(key.hash)];
-    const size_t charge = sizeof(CacheEntry) + key.raw.capacity();
+    // GAP-LOW-13: Charge PrimaryBucket + unordered_map node overhead for HitForMiss markers.
+    const size_t charge = sizeof(CacheEntry) + sizeof(PrimaryBucket) + 64 + key.raw.capacity();
 
     auto node = std::make_unique<CacheEntry>();
     node->primary_key = key.raw;
@@ -464,20 +473,20 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
         }
         auto& bucket = it->second;
         // Do not overwrite live cached Response variants with a HitForMiss marker.
-        for (uint8_t i = 0; i < bucket.count; ++i) {
-            if (bucket.variants[i]->kind == EntryKind::Response) {
+        for (uint8_t i = 0; i < bucket.size(); ++i) {
+            if (bucket.at(i)->kind == EntryKind::Response) {
                 return;
             }
-            if (bucket.variants[i]->kind == EntryKind::HitForMiss) {
-                bucket.variants[i]->hfm_expires_mono_ns = node->hfm_expires_mono_ns;
+            if (bucket.at(i)->kind == EntryKind::HitForMiss) {
+                bucket.at(i)->hfm_expires_mono_ns = node->hfm_expires_mono_ns;
                 return;
             }
         }
-        if (bucket.count >= live_max_variants_.load(std::memory_order_relaxed)) {
+        if (bucket.size() >= live_max_variants_.load(std::memory_order_relaxed)) {
             return;
         }
         CacheEntry* raw = node.release();
-        bucket.variants[bucket.count++] = raw;
+        bucket.push(raw);
         raw->queue = QueueTag::Small;
         shard.small.push_front(raw);
         shard.small_bytes += raw->charge_bytes;
@@ -495,8 +504,8 @@ void L1S3FifoCache::invalidate(const PrimaryKey& key) {
         if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
-            for (uint8_t i = 0; i < bucket.count; ++i) {
-                CacheEntry* e = bucket.variants[i];
+            for (uint8_t i = 0; i < bucket.size(); ++i) {
+                CacheEntry* e = bucket.at(i);
                 if (e->queue == QueueTag::Small) {
                     shard.small.unlink(e);
                     shard.small_bytes -= e->charge_bytes;
@@ -510,8 +519,9 @@ void L1S3FifoCache::invalidate(const PrimaryKey& key) {
         }
         // Always bump invalidation epoch under shard.mu_ for L0 linearizability and
         // in-flight GET write-back protection (even if key wasn't currently in L1!).
+        // seq_cst pairs with seen_head_entries_ seq_cst store in lookup()/put() (GAP-MED-10).
         inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.fetch_add(
-            1, std::memory_order_release);
+            1, std::memory_order_seq_cst);
     }
 }
 
@@ -524,8 +534,8 @@ void L1S3FifoCache::invalidate_variant(const PrimaryKey& key, const VaryRule& va
         if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
-            for (uint8_t i = 0; i < bucket.count; ++i) {
-                CacheEntry* e = bucket.variants[i];
+            for (uint8_t i = 0; i < bucket.size(); ++i) {
+                CacheEntry* e = bucket.at(i);
                 if (e->kind == EntryKind::Response && e->vary == vary) {
                     if (e->queue == QueueTag::Small) {
                         shard.small.unlink(e);
@@ -534,14 +544,12 @@ void L1S3FifoCache::invalidate_variant(const PrimaryKey& key, const VaryRule& va
                         shard.main.unlink(e);
                         shard.main_bytes -= e->charge_bytes;
                     }
-                    bucket.variants[i] = bucket.variants[bucket.count - 1];
-                    bucket.variants[bucket.count - 1] = nullptr;
-                    --bucket.count;
+                    bucket.erase_at(i);
                     deferred_drops.push(e);
                     break;
                 }
             }
-            if (bucket.count == 0) {
+            if (bucket.size() == 0) {
                 shard.primary_index.erase(it);
             }
         }
@@ -554,7 +562,11 @@ void L1S3FifoCache::set_max_bytes(uint64_t new_max_bytes,
                                   MonotonicNs now_mono_ns,
                                   std::vector<L1DemoteCandidate>* demote_out) {
     const size_t per_shard = static_cast<size_t>(new_max_bytes / opts_.shards);
-    const size_t small_budget = std::max<size_t>(1, per_shard / 10);
+    const size_t cap_obj = static_cast<size_t>(std::min<uint64_t>(
+        live_max_object_bytes_.load(std::memory_order_relaxed), static_cast<uint64_t>(per_shard)));
+    const size_t small_budget = std::max<size_t>(
+        1,
+        std::max<size_t>(per_shard / 10, std::min<size_t>(per_shard / 4, cap_obj * 2)));
 
     for (auto& shard : shards_) {
         SmallDropBuf deferred_drops;
@@ -608,8 +620,11 @@ void L1S3FifoCache::evict_from_small(Shard& shard,
         shard.main.push_front(e);
         shard.main_bytes += e->charge_bytes;
     } else {
-        // One-hit wonder: record 64-bit fingerprint in Ghost, do NOT spill to L2.
-        shard.ghost.push(e->variant_fp);
+        // One-hit wonder: record 64-bit fingerprint in Ghost (Response entries only, GAP-LOW-13),
+        // do NOT spill to L2.
+        if (e->kind == EntryKind::Response) {
+            shard.ghost.push(e->variant_fp);
+        }
         unlink_from_bucket(shard, e);
         deferred_drops.push(e);
         if (evict_out) ++evict_out->small_evictions;
@@ -631,14 +646,22 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
     } else {
         shard.main_bytes -= e->charge_bytes;
         unlink_from_bucket(shard, e);
+        auto& ep_slot = inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch;
+        uint64_t observed_ep = ep_slot.load(std::memory_order_acquire);
+        // GAP-MED-09: When evicting an L0-eligible fresh Main response (e.g. L1 shrink / eviction),
+        // bump its epoch so worker L0s drop stale clones cleanly instead of retaining them forever.
+        if (e->kind == EntryKind::Response && e->response && !e->response->requires_revalidation &&
+            e->response->body_len <= opts_.l0_max_object_bytes &&
+            e->response->static_hdr_len <= 8192 && e->response->is_fresh(now_mono_ns)) {
+            observed_ep = ep_slot.fetch_add(1, std::memory_order_release) + 1;
+        }
         if (demote_out && e->kind == EntryKind::Response && e->response &&
             !e->response->requires_revalidation &&
             e->response->remaining_ttl_s(now_mono_ns) >= opts_.min_l2_ttl_s) {
             demote_out->push_back(L1DemoteCandidate{
                 .key = PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash},
                 .response = e->response,
-                .observed_epoch = inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch.load(
-                    std::memory_order_acquire),
+                .observed_epoch = observed_ep,
             });
         }
         deferred_drops.push(e);

@@ -545,22 +545,29 @@ kill -TERM "$(pidof httpccache)"
 
 ## 7. Automated Test, Conformance & Benchmark Suites
 
-### C++23 Unit & Integration Tests (All 4 Presets)
+### C++23 Unit, Fuzz, FSM & Integration Tests (All 5 Verification Presets)
 
 ```bash
-for preset in debug release asan-ubsan tsan; do
+for preset in debug release asan-ubsan tsan gcc-analyzer; do
     cmake --preset "$preset"
     cmake --build --preset "$preset" -j
     ctest --preset "$preset" --output-on-failure
 done
 ```
 
-### 64-Case Black-Box RFC 9111 & Security Conformance Suite
+### 74-Case Black-Box RFC 9111 & Security Conformance Suite
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
 python3 tests/conformance/run_conformance.py --binary build/asan-ubsan/httpccache
 python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
+```
+
+### Built-in TCP Health Check Probe
+
+```bash
+# Exits 0 if 127.0.0.1:8080 accepts a TCP connection, 1 otherwise (used by Dockerfile HEALTHCHECK)
+./build/release/httpccache --healthcheck 127.0.0.1:8080
 ```
 
 ### Performance Benchmarks (`bench_origin` + `loadgen`)

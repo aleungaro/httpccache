@@ -47,7 +47,7 @@ EXPOSE 8080
 VOLUME ["/var/cache/httpccache"]
 
 HEALTHCHECK --interval=10s --timeout=2s --retries=3 \
-    CMD ["/usr/local/bin/httpccache", "--version"]
+    CMD ["/usr/local/bin/httpccache", "--healthcheck", "127.0.0.1:8080"]
 
 ENTRYPOINT ["/usr/local/bin/httpccache"]
 CMD ["--config", "/etc/httpccache/httpccache.toml"]

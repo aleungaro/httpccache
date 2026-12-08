@@ -56,6 +56,33 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, server_address, RequestHandlerClass, max_connections: int = MAX_CONCURRENT_REQS):
+        self._conn_sem = threading.BoundedSemaphore(max_connections)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address) -> None:
+        # GAP-MED-20: Enforce concurrency cap BEFORE spawning a thread to prevent thread exhaustion.
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
 
 def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
     class DemoHandler(http.server.BaseHTTPRequestHandler):
@@ -82,8 +109,10 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
             if force_close:
                 self.close_connection = True
             self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            no_body = (status == 204 or status == 304 or 100 <= status < 200)
+            if not no_body:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("Date", email.utils.formatdate(usegmt=True))
             self.send_header("X-Backend", state.name)
             if force_close:
@@ -92,39 +121,51 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
                 for k, v in headers.items():
                     self.send_header(k, v)
             self.end_headers()
-            if not head_only and body:
+            if not no_body and not head_only and body:
                 self.wfile.write(body)
 
-        def _reject_transfer_encoding(self) -> bool:
+        def _reject_transfer_encoding(self, head_only: bool = False) -> bool:
             # SEC2-HIGH-10: Reject Transfer-Encoding cleanly + close socket to prevent TE.0 smuggling.
             if self.headers.get("Transfer-Encoding") is not None:
                 self._send_bytes(
                     411,
                     b'{"error":"Transfer-Encoding not supported by demo backend"}\n',
+                    head_only=head_only,
                     force_close=True,
                 )
                 return True
             return False
 
-        def _parse_content_length(self, allow_nonzero: bool) -> int | None:
+        def _parse_content_length(self, allow_nonzero: bool, head_only: bool = False) -> int | None:
             # SEC3-LOW-03: Validate all Content-Length headers (reject duplicates/non-numeric and
             # non-zero CL on GET/HEAD to prevent CL.0 smuggling on persistent connections).
             cl_vals = self.headers.get_all("Content-Length") or []
             if not cl_vals:
                 return 0
             if len(cl_vals) > 1:
-                self._send_bytes(400, b'{"error":"duplicate Content-Length"}\n', force_close=True)
+                self._send_bytes(
+                    400, b'{"error":"duplicate Content-Length"}\n', head_only=head_only, force_close=True
+                )
                 return None
             raw = cl_vals[0].strip()
             if not (raw.isascii() and raw.isdigit()):
-                self._send_bytes(400, b'{"error":"invalid Content-Length"}\n', force_close=True)
+                self._send_bytes(
+                    400, b'{"error":"invalid Content-Length"}\n', head_only=head_only, force_close=True
+                )
                 return None
             length = int(raw)
             if not allow_nonzero and length > 0:
-                self._send_bytes(400, b'{"error":"unexpected body on read method"}\n', force_close=True)
+                self._send_bytes(
+                    400,
+                    b'{"error":"unexpected body on read method"}\n',
+                    head_only=head_only,
+                    force_close=True,
+                )
                 return None
             if length > MAX_BODY_BYTES:
-                self._send_bytes(413, b'{"error":"payload too large"}\n', force_close=True)
+                self._send_bytes(
+                    413, b'{"error":"payload too large"}\n', head_only=head_only, force_close=True
+                )
                 return None
             return length
 
@@ -133,9 +174,9 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
                 self._send_bytes(503, b'{"error":"busy"}\n', head_only=head_only, force_close=True)
                 return
             try:
-                if self._reject_transfer_encoding():
+                if self._reject_transfer_encoding(head_only=head_only):
                     return
-                if self._parse_content_length(allow_nonzero=False) is None:
+                if self._parse_content_length(allow_nonzero=False, head_only=head_only) is None:
                     return
 
                 parsed = urllib.parse.urlsplit(self.path)

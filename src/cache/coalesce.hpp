@@ -22,6 +22,7 @@ enum class CoalesceOutcome : uint8_t {
     BypassToUpstream, // Uncacheable / oversized / Hit-for-Miss -> fetch independently
     PromotedToLeader, // Previous leader aborted -> this waiter is now the flight leader
     UpstreamError,    // Upstream failed -> return 502/504 without retry storm
+    RetryLookup,      // PERF5-H1: Leader's store raced with invalidation -> re-enter L1/Singleflight
 };
 
 struct CoalesceNotification {
@@ -87,6 +88,10 @@ public:
                        uint64_t flight_id,
                        uint64_t expected_leader_gen = 0,
                        uint64_t precomputed_hash = 0);
+    size_t finish_retry_lookup(std::string_view flight_key,
+                               uint64_t flight_id,
+                               uint64_t expected_leader_gen = 0,
+                               uint64_t precomputed_hash = 0);
     size_t finish_error(std::string_view flight_key,
                         uint64_t flight_id,
                         uint64_t expected_leader_gen = 0,

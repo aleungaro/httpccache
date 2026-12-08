@@ -1,0 +1,24 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone,
+  -bugprone-implicit-widening-of-multiplication-result,
+  clang-analyzer-*,
+  concurrency-*,
+  performance-*,
+  -performance-avoid-endl,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-emplace,
+  readability-redundant-control-flow,
+  readability-misleading-indentation
+WarningsAsErrors: ''
+HeaderFilterRegex: '^src/.*'
+FormatStyle: none
+CheckOptions:
+  - key: bugprone-suspicious-include.ImplementationFileExtensions
+    value: 'cpp;cc'
+...

@@ -155,7 +155,8 @@ std::unique_ptr<UpstreamTxn> Worker::acquire_upstream_txn() {
 
 void Worker::release_upstream_txn(std::unique_ptr<UpstreamTxn> txn) noexcept {
     if (!txn) return;
-    if (txn_freelist_.size() < 64) {
+    // PERF5-M3: Bound per-worker UpstreamTxn freelist to 16 (~100 KiB/worker vs ~400 KiB at 64).
+    if (txn_freelist_.size() < 16) {
         txn_freelist_.push_back(std::move(txn));
         return;
     }
@@ -180,6 +181,8 @@ void Worker::handle_event(WorkerEvent& ev) {
         [this](auto& e) {
             using T = std::decay_t<decltype(e)>;
             if constexpr (std::is_same_v<T, EvReloadSnapshot>) {
+                // GAP-LOW-19: Guard against duplicate/identical snapshot reload corrupting active_snap_refs_.
+                if (e.snapshot.get() == snapshot_.get()) return;
                 if (snapshot_ && active_snap_refs_ > 0) {
                     retired_snaps_.emplace_back(std::move(snapshot_), active_snap_refs_);
                     active_snap_refs_ = 0;
@@ -263,6 +266,7 @@ void Worker::on_accept_ready() {
             if (res.error().sys_errno == EMFILE || res.error().sys_errno == ENFILE) {
                 log_warn("worker", "worker={} fd_exhausted pausing accept 100ms", worker_id_);
                 reactor_.mod_fd(listen_tok_, 0);
+                reactor_.cancel_timer(accept_backoff_timer_);
                 accept_backoff_timer_ = reactor_.schedule_after(
                     std::chrono::milliseconds(100), [this]() {
                         if (!draining_ && listen_tok_.valid()) {
@@ -315,6 +319,8 @@ void Worker::run_timeout_sweep() {
     const MonotonicNs now_ns = reactor_.cached_mono_ns();
     // PERF2-07: Expire idle upstream pool connections during periodic sweep (0 TimerHeap ops/req).
     pool_.sweep_expired(now_ns);
+    // PERF5-H2: Incrementally reap invalidated L0 entries so stale clones don't linger in RSS.
+    l0_->reap_stale_epochs(64);
     std::vector<uint64_t> expired;
     for (const auto& [cid, conn] : conns_) {
         const MonotonicNs dl = conn->deadline_ns();
@@ -365,5 +371,21 @@ void Worker::check_drain_complete() {
         reactor_.stop();
     }
 }
+
+#ifdef HTTPCCACHE_FAULT_INJECTION
+bool Worker::inject_client_fd_for_test(UniqueFd client_fd, std::string peer_ip) {
+    if (!client_fd.valid() || draining_) return false;
+    const uint64_t cid = next_conn_id_++;
+    auto conn = std::make_unique<ClientConn>(*this, cid, std::move(client_fd), std::move(peer_ip));
+    if (auto started = conn->start(); started) {
+        conns_.emplace(cid, std::move(conn));
+        if (!sweep_timer_.valid()) {
+            schedule_timeout_sweep();
+        }
+        return true;
+    }
+    return false;
+}
+#endif
 
 } // namespace httpccache::proxy

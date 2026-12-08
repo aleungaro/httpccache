@@ -33,9 +33,16 @@ bool is_valid_uri_char(char c) noexcept {
     return u >= 0x21 && u <= 0x7E && c != '#' && c != '\\';
 }
 
-bool has_dot_segment(std::string_view path) noexcept {
-    // Detect both raw and percent-encoded dot-segments, encoded slashes/backslashes/NUL,
-    // and matrix-parameter traversal segments (e.g. /%2e%2e/, /..;/, /%2f, /%5c, /%00).
+enum class PathHazard : uint8_t {
+    None = 0,
+    Unconditional, // %00, %2f, %5c, /..;/, /.;/ (always rejected even when reject_dot_segments=false)
+    PlainDot,      // Plain . or .. segment (rejected when reject_dot_segments=true, else collapsed)
+};
+
+// GAP-HIGH-05: Separate unconditional traversal/smuggling hazards (%00, %2f, %5c, /..;/, /.;/)
+// from plain RFC 3986 dot-segments so reject_dot_segments=false never disables hazard checks!
+PathHazard inspect_path_hazards(std::string_view path) noexcept {
+    bool saw_plain_dot = false;
     size_t pos = 0;
     while (pos < path.size()) {
         if (path[pos] == '/') {
@@ -46,7 +53,6 @@ bool has_dot_segment(std::string_view path) noexcept {
         const std::string_view seg =
             (next == std::string_view::npos) ? path.substr(pos) : path.substr(pos, next - pos);
 
-        // Decode segment up to first ';' (matrix parameter) checking for '.', '/', '\', NUL.
         size_t dot_count = 0;
         bool all_dots = true;
         bool in_matrix = false;
@@ -59,7 +65,7 @@ bool has_dot_segment(std::string_view path) noexcept {
                     ch = static_cast<unsigned char>((*hi << 4) | *lo);
                     i += 2;
                     if (ch == 0x00 || ch == '/' || ch == '\\') {
-                        return true; // Encoded NUL/slash/backslash traversal hazard
+                        return PathHazard::Unconditional;
                     }
                 }
             }
@@ -76,7 +82,10 @@ bool has_dot_segment(std::string_view path) noexcept {
             }
         }
         if (all_dots && (dot_count == 1 || dot_count == 2)) {
-            return true;
+            if (in_matrix) {
+                return PathHazard::Unconditional; // /..;/ or /.;/ (Tomcat/Spring/Jetty bypass)
+            }
+            saw_plain_dot = true;
         }
 
         if (next == std::string_view::npos) {
@@ -84,7 +93,57 @@ bool has_dot_segment(std::string_view path) noexcept {
         }
         pos = next + 1;
     }
-    return false;
+    return saw_plain_dot ? PathHazard::PlainDot : PathHazard::None;
+}
+
+// GAP-LOW-04: Validate RFC 9112 §7.1.1 chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS ( token / quoted-string ) ] )
+bool validate_chunk_extensions(std::string_view ext_after_first_semi) noexcept {
+    size_t pos = 0;
+    const size_t n = ext_after_first_semi.size();
+    while (true) {
+        while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
+        const size_t name_start = pos;
+        while (pos < n && is_tchar(ext_after_first_semi[pos])) ++pos;
+        if (pos == name_start) return false; // Empty or invalid chunk-ext-name
+        while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
+        if (pos < n && ext_after_first_semi[pos] == '=') {
+            ++pos;
+            while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
+            if (pos >= n) return false;
+            if (ext_after_first_semi[pos] == '"') {
+                ++pos;
+                bool closed = false;
+                while (pos < n) {
+                    const char c = ext_after_first_semi[pos++];
+                    if (c == '"') {
+                        closed = true;
+                        break;
+                    }
+                    if (c == '\\') {
+                        if (pos >= n) return false;
+                        const auto ec = static_cast<unsigned char>(ext_after_first_semi[pos++]);
+                        if (!(ec == '\t' || (ec >= 0x20 && ec <= 0x7E) || ec >= 0x80)) {
+                            return false;
+                        }
+                    } else {
+                        const auto uc = static_cast<unsigned char>(c);
+                        if (!(uc == '\t' || (uc >= 0x20 && uc <= 0x7E) || uc >= 0x80)) {
+                            return false;
+                        }
+                    }
+                }
+                if (!closed) return false;
+            } else {
+                const size_t val_start = pos;
+                while (pos < n && is_tchar(ext_after_first_semi[pos])) ++pos;
+                if (pos == val_start) return false;
+            }
+            while (pos < n && is_ows(ext_after_first_semi[pos])) ++pos;
+        }
+        if (pos == n) return true;
+        if (ext_after_first_semi[pos] != ';') return false;
+        ++pos;
+    }
 }
 
 bool validate_percent_escapes(std::string_view s) noexcept {
@@ -201,6 +260,18 @@ bool HttpParser::validate_and_normalize_host(std::string_view raw,
         }
         if (host_part.empty()) {
             return false;
+        }
+        // GAP-HIGH-06: Reject leading dot, empty labels (".."), and bare "."; strip a single
+        // trailing FQDN dot (e.g. "example.com." -> "example.com") so RouteTable, PrimaryKey,
+        // invalidation, and upstream Host remain 100% consistent!
+        if (host_part.front() == '.' || host_part.find("..") != std::string_view::npos) {
+            return false;
+        }
+        if (host_part.back() == '.') {
+            host_part.remove_suffix(1);
+            if (host_part.empty()) {
+                return false;
+            }
         }
         for (char c : host_part) {
             if (!is_valid_reg_name_char(c)) {
@@ -343,7 +414,9 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
         // Fragmented head: materialize partial prefix into owned head_buf_.
         head_buf_.assign(base_ptr, consumed);
         active_head_view_ = head_buf_;
-        if (state_ == State::StartLine && (head_buf_.size() - scan_pos_) > limits_.max_request_line_bytes) {
+        const size_t sl_extra = (!head_buf_.empty() && head_buf_.back() == '\r') ? 1u : 0u;
+        if (state_ == State::StartLine &&
+            (head_buf_.size() - scan_pos_) > limits_.max_request_line_bytes + sl_extra) {
             return fail(mode_error(ParseError::UriTooLong), "start line exceeds limit");
         }
         if (state_ == State::Headers && (head_buf_.size() - header_block_start_) > limits_.max_header_bytes) {
@@ -456,7 +529,9 @@ HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
         }
     }
 
-    if (state_ == State::StartLine && (head_buf_.size() - scan_pos_) > limits_.max_request_line_bytes) {
+    const size_t sl_extra = (!head_buf_.empty() && head_buf_.back() == '\r') ? 1u : 0u;
+    if (state_ == State::StartLine &&
+        (head_buf_.size() - scan_pos_) > limits_.max_request_line_bytes + sl_extra) {
         return fail(mode_error(ParseError::UriTooLong), "start line exceeds limit");
     }
     if (state_ == State::Headers && (head_buf_.size() - header_block_start_) > limits_.max_header_bytes) {
@@ -509,7 +584,10 @@ HttpParser::StepResult HttpParser::parse_request_line(size_t line_start, size_t 
         head_.minor_version = 1;
     } else if (ver_sv == "HTTP/1.0") {
         head_.minor_version = 0;
-    } else if (ver_sv.starts_with("HTTP/")) {
+    } else if (ver_sv.size() == 8 && ver_sv.starts_with("HTTP/") &&
+               ver_sv[5] >= '0' && ver_sv[5] <= '9' && ver_sv[6] == '.' &&
+               ver_sv[7] >= '0' && ver_sv[7] <= '9') {
+        // GAP-LOW-05: Per RFC 9112 §2.3, return 505 only for valid HTTP/DIGIT.DIGIT syntax.
         return fail(ParseError::VersionNotSupported, "unsupported HTTP version");
     } else {
         return fail(ParseError::BadRequest, "invalid HTTP version token");
@@ -580,9 +658,12 @@ HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
                 static_cast<uint32_t>(sv.size() - first_q - 1),
             };
         }
-        if (limits_.reject_dot_segments && (has_dot || has_pct) &&
-            has_dot_segment(head_.path.view(active_head_view_))) {
-            return fail(ParseError::BadRequest, "dot-segments in URI path rejected");
+        if (has_dot || has_pct) {
+            const PathHazard hz = inspect_path_hazards(head_.path.view(active_head_view_));
+            if (hz == PathHazard::Unconditional ||
+                (limits_.reject_dot_segments && hz == PathHazard::PlainDot)) {
+                return fail(ParseError::BadRequest, "path traversal hazard or dot-segment rejected");
+            }
         }
         return {};
     }
@@ -637,9 +718,12 @@ HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
         };
     }
 
-    if (limits_.reject_dot_segments && !head_.path.empty() &&
-        has_dot_segment(head_.path.view(active_head_view_))) {
-        return fail(ParseError::BadRequest, "dot-segments in URI path rejected");
+    if (!head_.path.empty()) {
+        const PathHazard hz = inspect_path_hazards(head_.path.view(active_head_view_));
+        if (hz == PathHazard::Unconditional ||
+            (limits_.reject_dot_segments && hz == PathHazard::PlainDot)) {
+            return fail(ParseError::BadRequest, "path traversal hazard or dot-segment rejected");
+        }
     }
     return {};
 }
@@ -996,10 +1080,8 @@ HttpParser::StepResult HttpParser::consume_chunked(std::span<const std::byte> in
                         if (ext.size() > limits_.max_chunk_ext_bytes) {
                             return fail(mode_error(), "chunk extension exceeds limit");
                         }
-                        for (char c : ext) {
-                            if (!is_valid_field_value_byte(c)) {
-                                return fail(mode_error(), "invalid char in chunk extension");
-                            }
+                        if (!validate_chunk_extensions(ext)) {
+                            return fail(mode_error(), "invalid chunk extension syntax");
                         }
                     }
                     const auto parsed_size = parse_hex_uint64_strict(size_sv);
@@ -1106,6 +1188,7 @@ HttpParser::StepResult HttpParser::consume_chunked(std::span<const std::byte> in
             case State::BodyFixed:
             case State::Complete:
             case State::Error:
+            default:
                 return fail(mode_error(), "invalid chunked parser state");
         }
     }

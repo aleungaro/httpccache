@@ -57,6 +57,7 @@ std::unique_ptr<L0HotCache> CacheManager::create_l0_cache() const {
             .budget_bytes = cfg_.l0.max_bytes_per_worker,
             .max_object_bytes = cfg_.l0.max_object_bytes,
             .max_variants_per_key = cfg_.l0.max_variants_per_key,
+            .max_entries = cfg_.l0.max_entries_per_worker,
         },
         inval_epochs_);
 }
@@ -65,9 +66,11 @@ bool CacheManager::store(const PrimaryKey& key,
                          std::shared_ptr<const StoredResponse> resp,
                          std::optional<uint64_t> expected_epoch,
                          WorkerStats* stats,
-                         MonotonicNs now_mono_ns) {
+                         MonotonicNs now_mono_ns,
+                         int64_t now_wall_s) {
     std::vector<L1DemoteCandidate> demotes;
     L1EvictionCounters evicts{};
+    const uint64_t src_l2_gen = resp ? resp->l2_generation : 0;
     const MonotonicNs ts = now_mono_ns > 0 ? now_mono_ns : clock_.now_mono_ns();
     const bool stored = l1_.put(key, std::move(resp), expected_epoch, ts,
                                 l2_ ? &demotes : nullptr, stats ? &evicts : nullptr);
@@ -77,9 +80,17 @@ bool CacheManager::store(const PrimaryKey& key,
     }
 
     if (l2_) {
+        // GAP-HIGH-08: When a fresh upstream response (l2_generation == 0) overwrites L1,
+        // invalidate any stale older record for this key in L2 so later L1 eviction / restart
+        // cannot resurrect the stale L2 representation.
+        if (stored && src_l2_gen == 0) {
+            l2_->invalidate_if_present(key);
+        }
+        const int64_t wall =
+            (!demotes.empty() && now_wall_s <= 0) ? clock_.now_wall_epoch_s() : now_wall_s;
         for (auto& cand : demotes) {
             const auto st = l2_->try_enqueue_write_status(
-                std::move(cand.key), std::move(cand.response), cand.observed_epoch);
+                std::move(cand.key), std::move(cand.response), cand.observed_epoch, wall);
             if (st == L2DiskCache::WriteStatus::Enqueued) {
                 if (stats) WorkerStats::inc(stats->l2_writes);
             } else if (st == L2DiskCache::WriteStatus::Dropped) {

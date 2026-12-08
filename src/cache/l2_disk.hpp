@@ -12,11 +12,13 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -90,10 +92,12 @@ public:
     bool try_enqueue_write(PrimaryKey key,
                            std::shared_ptr<const StoredResponse> resp,
                            std::optional<uint64_t> expected_epoch = std::nullopt);
-    // PERF4-H1: Status-returning overload distinguishing dedup skips from backpressure drops.
+    // PERF4-H1 + PERF5-H3: Status-returning overload distinguishing dedup skips from backpressure
+    // drops; accepts optional pre-sampled now_wall_s to avoid redundant clock syscalls.
     WriteStatus try_enqueue_write_status(PrimaryKey key,
                                          std::shared_ptr<const StoredResponse> resp,
-                                         std::optional<uint64_t> expected_epoch = std::nullopt);
+                                         std::optional<uint64_t> expected_epoch = std::nullopt,
+                                         int64_t now_wall_s = 0);
 
     // Non-blocking read enqueue (legacy API used by unit tests).
     bool try_enqueue_read(PrimaryKey key,
@@ -112,6 +116,8 @@ public:
     // restarts never resurrect invalidated responses (SEC2-HIGH-07).
     void invalidate(const PrimaryKey& key);
     void invalidate(uint64_t primary_hash);
+    // GAP-HIGH-08: Fast shared-lock presence check before invalidating L2 on fresh L1 overwrites.
+    void invalidate_if_present(const PrimaryKey& key);
 
     // Wait for all currently queued writes & tombstones to hit disk.
     void flush_writes_for_test();
@@ -181,6 +187,7 @@ private:
 
     struct L2Slot {
         uint64_t vary_sig_hash{0};
+        uint64_t vary_names_hash{0}; // GAP-HIGH-07: Enforce single active Vary header schema per key
         uint64_t generation{0};
         uint32_t seg_id{0};
         uint32_t offset{0};
@@ -188,13 +195,49 @@ private:
         int64_t expires_at_wall_s{0};
     };
 
-    struct L2Bucket {
+    // PERF5-H4: Compact L2Bucket (~64 B for 1-slot keys instead of 384 B inline array).
+    struct L2BucketOverflow {
         std::array<L2Slot, kMaxSlotsPerKey> slots{};
+    };
+
+    struct L2Bucket {
+        L2Slot first{};
+        std::unique_ptr<L2BucketOverflow> extra;
         uint8_t count{0};
+
+        [[nodiscard]] const L2Slot& at(uint8_t i) const noexcept {
+            return (i == 0) ? first : extra->slots[i];
+        }
+        [[nodiscard]] L2Slot& at(uint8_t i) noexcept {
+            return (i == 0) ? first : extra->slots[i];
+        }
+        void push(const L2Slot& sl) {
+            if (count == 0) {
+                first = sl;
+                count = 1;
+                return;
+            }
+            if (!extra) {
+                extra = std::make_unique<L2BucketOverflow>();
+                extra->slots[0] = first;
+            }
+            extra->slots[count++] = sl;
+        }
+        void erase_at(uint8_t i) noexcept {
+            if (count == 0) return;
+            const uint8_t last = static_cast<uint8_t>(count - 1);
+            if (i != last) {
+                at(i) = at(last);
+            }
+            --count;
+            if (count <= 1 && extra) {
+                extra.reset();
+            }
+        }
     };
 
     struct alignas(64) IndexShard {
-        mutable std::mutex mu;
+        mutable std::shared_mutex mu; // PERF5-H3: shared_mutex enables concurrent L2 index lookups
         std::unordered_map<uint64_t, L2Bucket> map;
     };
 
@@ -206,13 +249,37 @@ private:
         std::optional<uint64_t> expected_epoch;
     };
 
+    // PERF5-M2: Inline 128-byte key buffer eliminates heap alloc per L2 read for typical URLs.
     struct ReadJob {
-        PrimaryKey key;
+        static constexpr size_t kInlineKeyBytes = 128;
+        std::array<char, kInlineKeyBytes> key_inline{};
+        uint16_t key_inline_len{0};
+        std::string key_overflow;
+        uint64_t key_hash{0};
         std::vector<http::OwnedHeader> req_headers;
         std::array<L2Slot, kMaxSlotsPerKey> candidates{};
         uint8_t candidate_count{0};
         L2ReadTarget target{};
         L2ReadCallback cb;
+
+        void set_key(const PrimaryKey& k) {
+            key_hash = k.hash;
+            if (k.raw.size() <= kInlineKeyBytes) {
+                if (!k.raw.empty()) {
+                    std::memcpy(key_inline.data(), k.raw.data(), k.raw.size());
+                }
+                key_inline_len = static_cast<uint16_t>(k.raw.size());
+                key_overflow.clear();
+            } else {
+                key_inline_len = 0;
+                key_overflow = k.raw;
+            }
+        }
+        [[nodiscard]] std::string_view key_view() const noexcept {
+            return key_overflow.empty()
+                       ? std::string_view(key_inline.data(), key_inline_len)
+                       : std::string_view(key_overflow);
+        }
     };
 
     // PERF2-05: Per-reader sharded queue eliminates global read_mu_ contention.
@@ -271,7 +338,7 @@ private:
     std::deque<WriteJob> write_queue_;
     size_t pending_write_bytes_{0};
     bool write_stopping_{false};
-    bool opened_{false};
+    std::atomic<bool> opened_{false};
     bool recovered_head_entries_{false};
 
     // Sharded bounded read queues (1 per reader thread) + per-reader active segment slots.

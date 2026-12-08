@@ -27,6 +27,26 @@ RouteTable RouteTable::build(const config::Config& cfg) {
         if (r.host == "*") {
             if (!rt.default_host_) rt.default_host_.emplace();
             rt.default_host_->rules.push_back(std::move(rule));
+        } else if (r.host.starts_with("*.") && r.host.size() > 2) {
+            // GAP-MED-18: Support "*.example.com" subdomain wildcard routing (matches a.example.com,
+            // not bare example.com), ordered longest-suffix first.
+            std::string norm_base;
+            if (!http::HttpParser::validate_and_normalize_host(
+                    r.host.substr(2), cfg.server.default_scheme, norm_base)) {
+                norm_base = ascii_to_lower(r.host.substr(2));
+            }
+            std::string suffix;
+            suffix.reserve(norm_base.size() + 1);
+            suffix.push_back('.');
+            suffix.append(norm_base);
+            auto wit = std::find_if(rt.wildcard_hosts_.begin(), rt.wildcard_hosts_.end(),
+                                    [&](const WildcardEntry& w) { return w.suffix == suffix; });
+            if (wit == rt.wildcard_hosts_.end()) {
+                rt.wildcard_hosts_.push_back(WildcardEntry{.suffix = std::move(suffix), .entry = {}});
+                rt.wildcard_hosts_.back().entry.rules.push_back(std::move(rule));
+            } else {
+                wit->entry.rules.push_back(std::move(rule));
+            }
         } else {
             // SEC-16: normalize configured route host identically to request Host authority.
             std::string norm_host;
@@ -45,6 +65,11 @@ RouteTable RouteTable::build(const config::Config& cfg) {
                          });
     };
     for (auto& [_, he] : rt.hosts_) sort_rules(he);
+    for (auto& wc : rt.wildcard_hosts_) sort_rules(wc.entry);
+    std::stable_sort(rt.wildcard_hosts_.begin(), rt.wildcard_hosts_.end(),
+                     [](const WildcardEntry& a, const WildcardEntry& b) {
+                         return a.suffix.size() > b.suffix.size();
+                     });
     if (rt.default_host_) sort_rules(*rt.default_host_);
 
     return rt;
@@ -74,20 +99,30 @@ std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
 
 std::optional<RouteMatch> RouteTable::match(std::string_view normalized_authority,
                                             std::string_view path) const noexcept {
+    const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
+                             ? normalized_authority.find("]:")
+                             : normalized_authority.find(':');
+    const std::string_view host_only =
+        (colon != std::string_view::npos)
+            ? normalized_authority.substr(0, normalized_authority.front() == '[' ? colon + 1 : colon)
+            : normalized_authority;
+
     // PERF-05: skip SipHash map probes entirely on wildcard-only route tables!
     if (!hosts_.empty()) {
         if (const auto it = hosts_.find(normalized_authority); it != hosts_.end()) {
             if (auto m = match_entry(it->second, path)) return m;
         }
-
-        const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
-                                 ? normalized_authority.find("]:")
-                                 : normalized_authority.find(':');
         if (colon != std::string_view::npos) {
-            const std::string_view host_only = normalized_authority.substr(
-                0, normalized_authority.front() == '[' ? colon + 1 : colon);
             if (const auto it = hosts_.find(host_only); it != hosts_.end()) {
                 if (auto m = match_entry(it->second, path)) return m;
+            }
+        }
+    }
+
+    if (!wildcard_hosts_.empty() && !host_only.empty() && host_only.front() != '[') {
+        for (const auto& wc : wildcard_hosts_) {
+            if (host_only.size() > wc.suffix.size() && host_only.ends_with(wc.suffix)) {
+                if (auto m = match_entry(wc.entry, path)) return m;
             }
         }
     }
@@ -115,6 +150,11 @@ std::string RouteTable::apply_strip_prefix(std::string_view target_uri,
         return std::string(target_uri);
     }
     std::string_view rest = path.substr(prefix.size());
+    // GAP-MED-18: Collapse repeated leading '/' so stripping "/api" from "/api//foo" yields "/foo",
+    // never a scheme-relative "//foo" URI.
+    while (rest.size() > 1 && rest[0] == '/' && rest[1] == '/') {
+        rest.remove_prefix(1);
+    }
     std::string out;
     if (rest.empty()) {
         out = "/";

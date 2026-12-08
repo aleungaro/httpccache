@@ -1,11 +1,14 @@
 #include "config/config.hpp"
 #include "net/signal_watcher.hpp"
+#include "net/socket.hpp"
 #include "proxy/server.hpp"
 #include "util/logger.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <memory>
 #include <optional>
+#include <poll.h>
 #include <string>
 #include <string_view>
 
@@ -16,15 +19,51 @@ void print_usage() {
                  "Usage: httpccache [options]\n"
                  "  -c, --config <path>         Path to TOML configuration file\n"
                  "      --check-config <path>   Validate configuration file and exit\n"
+                 "      --healthcheck <h:p>     TCP connect probe to <host:port> and exit (0=ok, 1=fail)\n"
                  "      --log-level <level>     Override log level (debug|info|warn|error)\n"
                  "      --version               Print version and exit\n"
                  "  -h, --help                  Show this help\n");
+}
+
+int run_healthcheck(std::string_view target) {
+    auto ep = httpccache::config::parse_endpoint(target, /*allow_zero_port=*/false);
+    if (!ep) {
+        std::fprintf(stderr, "Healthcheck invalid target '%.*s': %s\n",
+                     static_cast<int>(target.size()), target.data(), ep.error().message.c_str());
+        return 1;
+    }
+    auto resolved = httpccache::net::resolve_endpoint(*ep);
+    if (!resolved) {
+        std::fprintf(stderr, "Healthcheck resolve failed: %s\n", resolved.error().message.c_str());
+        return 1;
+    }
+    bool connected = false;
+    auto fd = httpccache::net::connect_nonblocking(*resolved, connected);
+    if (!fd) {
+        return 1;
+    }
+    if (connected) {
+        return 0;
+    }
+    struct pollfd pfd{};
+    pfd.fd = fd->get();
+    pfd.events = POLLOUT;
+    int prc = 0;
+    do {
+        prc = ::poll(&pfd, 1, 1500);
+    } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) {
+        return 1;
+    }
+    return httpccache::net::check_connect_error(fd->get()) == 0 ? 0 : 1;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     std::string config_path;
+    std::string healthcheck_target;
+    bool has_config_flag = false;
     bool check_only = false;
     std::optional<httpccache::LogLevel> log_level_override;
 
@@ -35,7 +74,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.5.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.6.0 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if (arg == "-c" || arg == "--config") {
@@ -44,15 +83,31 @@ int main(int argc, char** argv) {
                 print_usage();
                 return 2;
             }
+            if (check_only) {
+                std::fprintf(stderr, "Error: --config cannot be combined with --check-config\n");
+                return 2;
+            }
             config_path = argv[++i];
+            has_config_flag = true;
         } else if (arg == "--check-config") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for %s\n", argv[i]);
                 print_usage();
                 return 2;
             }
+            if (has_config_flag) {
+                std::fprintf(stderr, "Error: --check-config cannot be combined with --config\n");
+                return 2;
+            }
             config_path = argv[++i];
             check_only = true;
+        } else if (arg == "--healthcheck") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
+            healthcheck_target = argv[++i];
         } else if (arg == "--log-level") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for %s\n", argv[i]);
@@ -72,6 +127,14 @@ int main(int argc, char** argv) {
             print_usage();
             return 2;
         }
+    }
+
+    if (!healthcheck_target.empty()) {
+        if (has_config_flag || check_only) {
+            std::fprintf(stderr, "Error: --healthcheck cannot be combined with --config/--check-config\n");
+            return 2;
+        }
+        return run_healthcheck(healthcheck_target);
     }
 
     if (config_path.empty()) {

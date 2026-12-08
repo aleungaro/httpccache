@@ -47,7 +47,7 @@ public:
 
     [[nodiscard]] Result<FdToken> add_fd(int fd, uint32_t events, FdCallback cb);
     void mod_fd(FdToken tok, uint32_t events) noexcept;
-    void rebind_cb(FdToken tok, uint32_t events, FdCallback cb);
+    [[nodiscard]] bool rebind_cb(FdToken tok, uint32_t events, FdCallback cb);
     void remove_fd(FdToken& tok) noexcept;
 
     [[nodiscard]] TimerHandle schedule_timer(MonotonicNs deadline_ns, TimerCallback cb) {

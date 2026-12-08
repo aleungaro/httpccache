@@ -191,10 +191,13 @@ __attribute__((target("sse4.2")))
     return ~state32;
 }
 
-const bool g_has_sse42 = []() noexcept -> bool {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("sse4.2") != 0;
-}();
+[[nodiscard]] bool cpu_has_sse42() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("sse4.2") != 0;
+    }();
+    return supported;
+}
 #endif
 
 } // namespace
@@ -223,7 +226,7 @@ void set_process_hash_key_for_test(SipHashKey key) noexcept {
 
 uint32_t crc32c_update(uint32_t crc, std::span<const std::byte> data) noexcept {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (g_has_sse42) {
+    if (cpu_has_sse42()) {
         return crc32c_update_sse42(crc, data);
     }
 #endif

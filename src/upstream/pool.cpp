@@ -23,6 +23,16 @@ uint32_t UpstreamPool::get_or_create_bucket(const std::string& endpoint_key) {
     if (const auto it = key_to_bucket_.find(endpoint_key); it != key_to_bucket_.end()) {
         return it->second;
     }
+    if (!free_buckets_.empty()) {
+        const uint32_t id = free_buckets_.back();
+        free_buckets_.pop_back();
+        auto& b = buckets_[id];
+        b.endpoint_key = endpoint_key;
+        ++b.purge_epoch;
+        b.entries.clear();
+        key_to_bucket_.emplace(endpoint_key, id);
+        return id;
+    }
     const uint32_t id = static_cast<uint32_t>(buckets_.size());
     buckets_.push_back(Bucket{.endpoint_key = endpoint_key, .purge_epoch = 1, .entries = {}});
     key_to_bucket_.emplace(endpoint_key, id);
@@ -149,7 +159,10 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
 
     net::FdToken reg_tok = tok;
     if (reg_tok.valid()) {
-        reactor_.rebind_cb(reg_tok, EPOLLIN | EPOLLRDHUP, std::move(idle_cb));
+        if (!reactor_.rebind_cb(reg_tok, EPOLLIN | EPOLLRDHUP, std::move(idle_cb))) {
+            reactor_.remove_fd(reg_tok);
+            return;
+        }
     } else {
         auto added = reactor_.add_fd(fd.get(), EPOLLIN | EPOLLRDHUP, std::move(idle_cb));
         if (!added) {
@@ -255,7 +268,10 @@ void UpstreamPool::purge_endpoint(std::string_view endpoint_key) {
 }
 
 void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_endpoints) {
-    for (auto& b : buckets_) {
+    // GAP-LOW-18: Reclaim dead bucket slots after SIGHUP endpoint removal so repeated reloads
+    // never leak buckets_ or key_to_bucket_ memory while preserving live bucket indices.
+    for (uint32_t bid = 0; bid < static_cast<uint32_t>(buckets_.size()); ++bid) {
+        auto& b = buckets_[bid];
         if (!b.endpoint_key.empty() && !active_endpoints.contains(b.endpoint_key)) {
             ++b.purge_epoch;
             total_idle_ -= b.entries.size();
@@ -263,6 +279,9 @@ void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_en
                 teardown_entry(e);
             }
             b.entries.clear();
+            key_to_bucket_.erase(b.endpoint_key);
+            b.endpoint_key.clear();
+            free_buckets_.push_back(bid);
         }
     }
 }

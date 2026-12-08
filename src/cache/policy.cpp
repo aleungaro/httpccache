@@ -93,6 +93,35 @@ bool is_304_preserved_header(std::string_view name) noexcept {
            ascii_iequals(name, "Vary");
 }
 
+// GAP-MED-11: Explicit RFC 9111 §3 / §5.2.2.3 whitelist of understood cacheable status codes
+// (never store unimplemented status codes like 201, 205, 207, 226, 407, 426, or custom 299).
+bool is_understood_cacheable_status(uint16_t status, bool cache_5xx) noexcept {
+    switch (status) {
+        case 200:
+        case 203:
+        case 204:
+        case 300:
+        case 301:
+        case 302:
+        case 303:
+        case 307:
+        case 308:
+        case 404:
+        case 405:
+        case 410:
+        case 414:
+        case 501:
+            return true;
+        case 500:
+        case 502:
+        case 503:
+        case 504:
+            return cache_5xx;
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
@@ -151,12 +180,9 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         out.should_mark_hit_for_miss = (body_len > cfg.max_object_bytes);
         return out;
     }
-    // 4. Excluded status codes (1xx, 206, 304, 412, 416, optional 5xx guard)
+    // 4. Only store explicitly understood status codes (RFC 9111 §3 & §5.2.2.3 must-understand)
     const uint16_t st = resp.status_code;
-    if (st < 200 || st == 206 || st == 304 || st == 412 || st == 416 || st > 599) {
-        return out;
-    }
-    if (!cfg.cache_5xx && st >= 500) {
+    if (!is_understood_cacheable_status(st, cfg.cache_5xx)) {
         return out;
     }
 
@@ -667,9 +693,29 @@ Merge304Result merge_304_response(const StoredResponse& existing,
                                   bool peer_is_trusted) {
     Merge304Result res;
 
-    // 1. Validate ETag consistency if 304 includes an ETag
-    if (const auto new_etag = resp304.find_header(resp304_base, "ETag")) {
-        if (!existing.etag.empty() && !http::etag_weak_match(*new_etag, existing.etag)) {
+    // 1. Validate ETag consistency per RFC 9111 §4.3.4 (GAP-HIGH-10):
+    //    - Reject multiple distinct ETags on 304.
+    //    - Strong 304 ETag requires an existing strong-matching ETag (forbids weak->strong & absent->strong!).
+    //    - Weak 304 ETag requires an existing weak-matching ETag.
+    std::optional<std::string_view> resp304_etag;
+    for (const auto& h : resp304.headers) {
+        if (ascii_iequals(h.name.view(resp304_base), "ETag")) {
+            const std::string_view ev = trim_ows(h.value.view(resp304_base));
+            if (resp304_etag && *resp304_etag != ev) {
+                res.etag_mismatch = true;
+                res.should_evict = true;
+                return res;
+            }
+            resp304_etag = ev;
+        }
+    }
+    if (resp304_etag) {
+        const bool is_weak_304 = resp304_etag->starts_with("W/");
+        const bool ok =
+            !existing.etag.empty() &&
+            (is_weak_304 ? http::etag_weak_match(*resp304_etag, existing.etag)
+                         : http::etag_strong_match(*resp304_etag, existing.etag));
+        if (!ok) {
             res.etag_mismatch = true;
             res.should_evict = true;
             return res;
@@ -742,7 +788,6 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     std::vector<std::string_view> cc_vals;
     std::vector<std::string_view> vary_vals;
     std::vector<std::string_view> expires_vals;
-    std::optional<std::string_view> date_val;
     std::optional<std::string_view> lm_val;
     std::string etag_val;
     bool has_set_cookie = false;
@@ -750,10 +795,9 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     for (const auto& h : merged) {
         if (ascii_iequals(h.name, "Cache-Control")) cc_vals.push_back(h.value);
         else if (ascii_iequals(h.name, "Vary")) vary_vals.push_back(h.value);
-        else if (ascii_iequals(h.name, "Date")) date_val = h.value;
         else if (ascii_iequals(h.name, "Expires")) expires_vals.push_back(h.value);
-        else if (ascii_iequals(h.name, "Last-Modified")) lm_val = h.value;
-        else if (ascii_iequals(h.name, "ETag")) etag_val = h.value;
+        else if (ascii_iequals(h.name, "Last-Modified") && !lm_val) lm_val = h.value;
+        else if (ascii_iequals(h.name, "ETag") && etag_val.empty()) etag_val = h.value;
         else if (ascii_iequals(h.name, "Set-Cookie")) has_set_cookie = true;
     }
 
@@ -801,7 +845,10 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     }
 
     // Compute refreshed freshness lifetime
-    const auto date_s = date_val ? http::parse_http_date(*date_val) : std::nullopt;
+    // GAP-HIGH-09: Derive date_ref strictly from resp304's own Date header (or resp_wall_s),
+    // NEVER from existing's inherited stale Date header (prevents Expires freshness inflation!).
+    const auto resp304_date = resp304.find_header(resp304_base, "Date");
+    const auto date_s = resp304_date ? http::parse_http_date(*resp304_date) : std::nullopt;
     const int64_t date_ref = date_s.value_or(resp_wall_s);
     int64_t freshness_s = 0;
     if (merged_cc.s_maxage.has_value()) {
@@ -820,6 +867,16 @@ Merge304Result merge_304_response(const StoredResponse& existing,
             }
         }
         freshness_s = min_exp_s;
+    } else if (cfg.heuristic_freshness_enabled &&
+               is_heuristically_cacheable_status(existing.status_code) &&
+               !req.has_header(req_base, "Cookie") && !req.has_header(req_base, "Authorization")) {
+        // GAP-LOW-15: Preserve heuristic freshness fallback on 304 when enabled.
+        const auto lm_epoch = lm_val ? http::parse_http_date(*lm_val) : existing.last_modified_epoch_s;
+        if (lm_epoch && *lm_epoch <= date_ref) {
+            const int64_t heur = (date_ref - *lm_epoch) / 10;
+            const int64_t cap = cfg.heuristic_max_ttl.count() / 1000;
+            freshness_s = std::min(cap, heur);
+        }
     }
 
     auto updated = std::make_shared<StoredResponse>();
@@ -916,8 +973,9 @@ std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
                     prefixed.append(pfx);
                     prefixed.append(*resolved);
                     add_uri(prefixed);
-                    if (*resolved == "/" && stripped_prefix == pfx) {
-                        add_uri(pfx);
+                    if ((*resolved == "/" || resolved->starts_with("/?")) &&
+                        stripped_prefix == pfx) {
+                        add_uri(std::string(pfx) + resolved->substr(1));
                     }
                 }
             }
@@ -942,6 +1000,35 @@ std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
     }
 
     return keys;
+}
+
+// GAP-MED-11: Explicit RFC 9111 §3 / §5.2.2.3 whitelist of understood cacheable status codes
+// (never store unimplemented status codes like 201, 205, 207, 226, 407, 426, or custom 299).
+bool is_understood_cacheable_status(uint16_t status, bool cache_5xx) noexcept {
+    switch (status) {
+        case 200:
+        case 203:
+        case 204:
+        case 300:
+        case 301:
+        case 302:
+        case 303:
+        case 307:
+        case 308:
+        case 404:
+        case 405:
+        case 410:
+        case 414:
+        case 501:
+            return true;
+        case 500:
+        case 502:
+        case 503:
+        case 504:
+            return cache_5xx;
+        default:
+            return false;
+    }
 }
 
 } // namespace httpccache::cache

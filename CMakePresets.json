@@ -54,6 +54,25 @@
         "CMAKE_CXX_FLAGS": "-O1 -g -fno-omit-frame-pointer -fsanitize=thread -fno-sanitize-recover=all",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
       }
+    },
+    {
+      "name": "gcc-analyzer",
+      "inherits": "base",
+      "displayName": "GCC Static Analyzer (-fanalyzer -Werror)",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CXX_FLAGS": "-O2 -g -fanalyzer -D_GLIBCXX_ASSERTIONS"
+      }
+    },
+    {
+      "name": "coverage",
+      "inherits": "base",
+      "displayName": "Code Coverage (gcov --coverage)",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-O0 -g --coverage -D_GLIBCXX_ASSERTIONS",
+        "CMAKE_EXE_LINKER_FLAGS": "--coverage"
+      }
     }
   ],
   "buildPresets": [
@@ -75,6 +94,16 @@
     {
       "name": "tsan",
       "configurePreset": "tsan",
+      "jobs": 12
+    },
+    {
+      "name": "gcc-analyzer",
+      "configurePreset": "gcc-analyzer",
+      "jobs": 12
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
       "jobs": 12
     }
   ],
@@ -109,6 +138,18 @@
       "environment": {
         "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
       }
+    },
+    {
+      "name": "gcc-analyzer",
+      "configurePreset": "gcc-analyzer",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 }
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 }
     }
   ]
 }

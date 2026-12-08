@@ -181,14 +181,17 @@ JoinResult CoalesceTable::join_or_lead(std::string_view flight_key,
                                        uint64_t conn_id,
                                        uint64_t precomputed_hash) {
     const uint64_t h = resolve_hash(flight_key, precomputed_hash);
-    auto& shard = shards_[h & (kNumShards - 1)];
+    const size_t shard_idx = static_cast<size_t>(h & (kNumShards - 1));
+    auto& shard = shards_[shard_idx];
     std::scoped_lock lk(shard.mu);
 
     bool inserted = false;
     FlightSlot* slot = shard.find_or_insert(flight_key, h, inserted);
     if (inserted) {
         auto& f = slot->flight;
-        f.flight_id = shard.next_flight_id++;
+        // GAP-CRIT-01: Encode shard index in high byte so flight_id is globally unique across shards!
+        const uint64_t seq = shard.next_flight_id++ & ((uint64_t{1} << 56) - 1u);
+        f.flight_id = (static_cast<uint64_t>(shard_idx) << 56) | (seq == 0 ? 1u : seq);
         f.leader_gen = 1;
         f.leader_reactor_id = reactor_id;
         f.leader_conn_id = conn_id;
@@ -304,6 +307,14 @@ size_t CoalesceTable::finish_pass(std::string_view flight_key,
                                   uint64_t expected_leader_gen,
                                   uint64_t precomputed_hash) {
     return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::BypassToUpstream, nullptr,
+                               expected_leader_gen, precomputed_hash);
+}
+
+size_t CoalesceTable::finish_retry_lookup(std::string_view flight_key,
+                                          uint64_t flight_id,
+                                          uint64_t expected_leader_gen,
+                                          uint64_t precomputed_hash) {
+    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::RetryLookup, nullptr,
                                expected_leader_gen, precomputed_hash);
 }
 

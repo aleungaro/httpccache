@@ -117,6 +117,7 @@ private:
     uint64_t next_id_{1};
     size_t total_idle_{0};
     std::vector<Bucket> buckets_;
+    std::vector<uint32_t> free_buckets_;
     std::vector<uint32_t> dense_bucket_ids_; // backend_id -> bucket_id
     std::unordered_map<std::string, uint32_t, TransparentStringHash, TransparentStringEqual>
         key_to_bucket_;

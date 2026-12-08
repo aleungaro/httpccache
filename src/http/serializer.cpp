@@ -37,15 +37,28 @@ bool is_client_conditional(std::string_view name) noexcept {
 } // namespace
 
 bool is_fixed_hop_by_hop(std::string_view name) noexcept {
-    // PERF3-M4: Length-switched dispatch (1 comparison vs 9 linear scans).
+    // PERF3-M4 + GAP-MED-01: Length-switched dispatch (includes HTTP2-Settings per RFC 9113).
     switch (name.size()) {
         case 2:  return ascii_iequals(name, "TE");
         case 7:  return ascii_iequals(name, "Trailer") || ascii_iequals(name, "Upgrade");
         case 10: return ascii_iequals(name, "Connection") || ascii_iequals(name, "Keep-Alive");
+        case 14: return ascii_iequals(name, "HTTP2-Settings");
         case 16: return ascii_iequals(name, "Proxy-Connection");
         case 17: return ascii_iequals(name, "Transfer-Encoding");
         case 18: return ascii_iequals(name, "Proxy-Authenticate");
         case 19: return ascii_iequals(name, "Proxy-Authorization");
+        default: return false;
+    }
+}
+
+bool is_untrusted_client_ip_header(std::string_view name) noexcept {
+    // GAP-MED-01: CDN / reverse-proxy client-IP headers stripped when !peer_is_trusted.
+    switch (name.size()) {
+        case 9:  return ascii_iequals(name, "Client-IP");
+        case 11: return ascii_iequals(name, "X-Client-IP");
+        case 14: return ascii_iequals(name, "True-Client-IP") || ascii_iequals(name, "X-Forwarded-By");
+        case 16: return ascii_iequals(name, "CF-Connecting-IP") || ascii_iequals(name, "Fastly-Client-IP");
+        case 19: return ascii_iequals(name, "X-Cluster-Client-IP");
         default: return false;
     }
 }
@@ -82,15 +95,25 @@ bool is_proxy_rewritten_header(std::string_view name, bool peer_is_trusted) noex
         ascii_iequals(name, "X-Forwarded-Port") || ascii_iequals(name, "Via")) {
         return true;
     }
-    if (!peer_is_trusted && ascii_iequals(name, "X-Forwarded-Proto")) {
+    if (!peer_is_trusted &&
+        (ascii_iequals(name, "X-Forwarded-Proto") || is_untrusted_client_ip_header(name))) {
         return true;
     }
     return false;
 }
 
 bool is_protected_end_to_end_header(std::string_view name) noexcept {
-    // Prevent Connection-nominated stripping from erasing security, forwarding, or Vary headers.
+    // Prevent Connection-nominated stripping from erasing security, representation, forwarding,
+    // or Vary headers (GAP-LOW-03).
     return ascii_iequals(name, "Host") || ascii_iequals(name, "Content-Length") ||
+           ascii_iequals(name, "Content-Type") || ascii_iequals(name, "Content-Encoding") ||
+           ascii_iequals(name, "Content-Disposition") || ascii_iequals(name, "Content-Location") ||
+           ascii_iequals(name, "Location") || ascii_iequals(name, "Date") ||
+           ascii_iequals(name, "Content-Security-Policy") ||
+           ascii_iequals(name, "Strict-Transport-Security") ||
+           ascii_iequals(name, "X-Content-Type-Options") ||
+           ascii_iequals(name, "Access-Control-Allow-Origin") ||
+           ascii_iequals(name, "WWW-Authenticate") ||
            ascii_iequals(name, "Via") || ascii_iequals(name, "X-Forwarded-For") ||
            ascii_iequals(name, "X-Forwarded-Proto") || ascii_iequals(name, "Authorization") ||
            ascii_iequals(name, "Cookie") || ascii_iequals(name, "Set-Cookie") ||
@@ -147,7 +170,28 @@ bool check_via_loop(const ParsedHead& head,
         const std::string_view val = h.value.view(base);
         size_t pos = 0;
         while (pos < val.size()) {
-            const size_t comma = val.find(',', pos);
+            // GAP-LOW-01: Split on ',' only outside RFC 9110 §5.6.5 parenthesized comments.
+            size_t comma = std::string_view::npos;
+            int comment_depth = 0;
+            for (size_t i = pos; i < val.size(); ++i) {
+                const char c = val[i];
+                if (comment_depth > 0) {
+                    if (c == '\\' && i + 1 < val.size()) {
+                        ++i;
+                    } else if (c == '(') {
+                        ++comment_depth;
+                    } else if (c == ')') {
+                        --comment_depth;
+                    }
+                } else {
+                    if (c == '(') {
+                        ++comment_depth;
+                    } else if (c == ',') {
+                        comma = i;
+                        break;
+                    }
+                }
+            }
             const std::string_view entry = trim_ows(
                 comma == std::string_view::npos ? val.substr(pos) : val.substr(pos, comma - pos));
             if (!entry.empty()) {
@@ -205,7 +249,8 @@ void serialize_upstream_request_head_into(std::string& out,
         if (ascii_iequals(name, "Host") || ascii_iequals(name, "Content-Length") ||
             is_fixed_hop_by_hop(name) ||
             (!nominated.empty() && is_in_list_lower(nominated, name)) ||
-            is_untrusted_proxy_header(name)) {
+            is_untrusted_proxy_header(name) ||
+            (!opts.peer_is_trusted && is_untrusted_client_ip_header(name))) {
             continue;
         }
         if (opts.strip_client_conditionals && is_client_conditional(name)) {
@@ -417,15 +462,19 @@ std::string format_local_response(uint16_t status_code,
     std::string out;
     out.reserve(256 + (head_only ? 0 : body.size()));
     out += std::format("HTTP/1.1 {} {}\r\n", status_code, reason);
-    if (!body.empty()) {
+    const bool suppress_cl =
+        (status_code == 204 || (status_code >= 100 && status_code <= 199));
+    if (!body.empty() && !suppress_cl) {
         out += "Content-Type: text/plain; charset=utf-8\r\n";
     }
-    out += std::format("Content-Length: {}\r\n", body.size());
+    if (!suppress_cl) {
+        out += std::format("Content-Length: {}\r\n", body.size());
+    }
     if (!cache_status.empty()) {
         out += std::format("Cache-Status: {}\r\n", cache_status);
     }
     out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
-    if (!head_only) {
+    if (!head_only && !suppress_cl) {
         out += body;
     }
     return out;

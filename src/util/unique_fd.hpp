@@ -31,6 +31,7 @@ public:
     [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
 
     void reset(int new_fd = -1) noexcept {
+        if (fd_ == new_fd) return;
         if (fd_ >= 0) {
             // On Linux, close() always releases the file descriptor even on EINTR.
             (void)::close(fd_);

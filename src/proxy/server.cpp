@@ -18,6 +18,55 @@ namespace httpccache::proxy {
 
 namespace {
 
+// GAP-MED-15: Container-aware auto worker count: min(hardware_concurrency, sched_getaffinity,
+// cgroup v2 cpu.max / cgroup v1 cfs_quota_us).
+uint32_t detect_effective_cpus() noexcept {
+    uint32_t cpus = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (::sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int aff = CPU_COUNT(&mask);
+        if (aff > 0) {
+            cpus = std::min<uint32_t>(cpus, static_cast<uint32_t>(aff));
+        }
+    }
+
+    // cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+    {
+        std::ifstream f("/sys/fs/cgroup/cpu.max");
+        std::string quota_s;
+        int64_t period = 0;
+        if (f >> quota_s >> period && quota_s != "max" && period > 0) {
+            try {
+                const int64_t quota = std::stoll(quota_s);
+                if (quota > 0) {
+                    const auto cg = static_cast<uint32_t>(
+                        std::max<int64_t>(1, (quota + period - 1) / period));
+                    cpus = std::min<uint32_t>(cpus, cg);
+                    return std::max<uint32_t>(1, cpus);
+                }
+            } catch (...) {
+            }
+        }
+    }
+
+    // cgroup v1 fallback: cpu.cfs_quota_us / cpu.cfs_period_us
+    {
+        std::ifstream fq("/sys/fs/cgroup/cpu/cpu.cfs_quota_us");
+        std::ifstream fp("/sys/fs/cgroup/cpu/cpu.cfs_period_us");
+        int64_t quota = 0;
+        int64_t period = 0;
+        if (fq >> quota && fp >> period && quota > 0 && period > 0) {
+            const auto cg = static_cast<uint32_t>(
+                std::max<int64_t>(1, (quota + period - 1) / period));
+            cpus = std::min<uint32_t>(cpus, cg);
+        }
+    }
+
+    return std::max<uint32_t>(1, cpus);
+}
+
 // PERF3-H7: Discover allowed logical CPUs ordered with distinct physical cores FIRST
 // (preventing workers from colliding on SMT siblings of the same physical core).
 std::vector<int> discover_physical_first_cpus() {
@@ -94,7 +143,7 @@ VoidResult Server::start() {
 
     uint32_t num_workers = initial_cfg->server.workers;
     if (num_workers == 0) {
-        num_workers = std::max<uint32_t>(1, std::thread::hardware_concurrency());
+        num_workers = initial_cfg->server.reuseport ? detect_effective_cpus() : 1u;
     }
 
     // Wire Singleflight single & batched wakeup callbacks to target worker's eventfd inbox.

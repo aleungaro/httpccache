@@ -1016,6 +1016,112 @@ def run_suite(binary_path):
         logs = state.get_log("/t63")
         assert logs and "expect" not in logs[-1]["headers"], f"Expect leaked on CL:0 GET: {logs[-1]}"
 
+    def t66_gap_high06_host_dots():
+        st1, _, _, _ = raw_request(proxy_port, b"GET / HTTP/1.1\r\nHost: .a.com\r\n\r\n")
+        st2, _, _, _ = raw_request(proxy_port, b"GET / HTTP/1.1\r\nHost: a..com\r\n\r\n")
+        assert st1 == 400 and st2 == 400, f"bad hosts not rejected: {st1}, {st2}"
+        state.reset()
+        state.set_route("/fqdn", {"headers": [("Cache-Control", "public, max-age=60")], "body": "fqdn-ok"})
+        st3, _, b3, _ = raw_request(proxy_port, b"GET /fqdn HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        st4, h4, b4, _ = raw_request(proxy_port, b"GET /fqdn HTTP/1.1\r\nHost: A.COM.\r\n\r\n")
+        assert st3 == 200 and st4 == 200 and b3 == b4 == b"fqdn-ok"
+        assert "hit" in hdr(h4, "cache-status"), f"expected hit for FQDN trailing dot, got {h4}"
+        assert len(state.get_log("/fqdn")) == 1
+
+    def t67_gap_med01_untrusted_ip_and_protected_conn():
+        state.reset()
+        state.set_route("/hdrcheck", {"headers": [("Cache-Control", "no-store")], "body": "ok"})
+        st, _, _, _ = raw_request(
+            proxy_port,
+            b"GET /hdrcheck HTTP/1.1\r\nHost: a.com\r\nTrue-Client-IP: 1.2.3.4\r\n"
+            b"CF-Connecting-IP: 5.6.7.8\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n"
+            b"Connection: Content-Type\r\nContent-Type: text/plain\r\n\r\n",
+        )
+        assert st == 200
+        log_entries = state.get_log("/hdrcheck")
+        assert len(log_entries) == 1
+        last_h = {k.lower(): v for k, v in log_entries[-1]["headers"]}
+        assert "true-client-ip" not in last_h, f"True-Client-IP leaked: {last_h}"
+        assert "cf-connecting-ip" not in last_h, f"CF-Connecting-IP leaked: {last_h}"
+        assert "http2-settings" not in last_h, f"HTTP2-Settings leaked: {last_h}"
+        assert last_h.get("content-type") == "text/plain", f"Protected Content-Type stripped: {last_h}"
+
+    def t68_gap_high10_304_weak_to_strong_etag():
+        state.reset()
+        state.set_route("/etag304", {"headers": [("Cache-Control", "public, max-age=1"), ("ETag", 'W/"v1"')], "body": "weak1"})
+        st1, _, b1, _ = raw_request(proxy_port, b"GET /etag304 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200 and b1 == b"weak1"
+        time.sleep(1.2)
+        state.set_route("/etag304", {"status": 304, "reason": "Not Modified", "headers": [("Cache-Control", "public, max-age=60"), ("ETag", '"v1"')], "body": ""})
+        st2, _, _, _ = raw_request(proxy_port, b"GET /etag304 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 502, f"expected 502 on weak->strong 304 ETag upgrade, got {st2}"
+
+    def t69_gap_med05_pipelined_shut_wr():
+        state.reset()
+        state.set_route("/p1", {"headers": [("Cache-Control", "public, max-age=60")], "body": "one"})
+        state.set_route("/p2", {"headers": [("Cache-Control", "public, max-age=60")], "body": "two"})
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as s:
+            s.sendall(
+                b"GET /p1 HTTP/1.1\r\nHost: a.com\r\n\r\n"
+                b"GET /p2 HTTP/1.1\r\nHost: a.com\r\n\r\n"
+            )
+            s.shutdown(socket.SHUT_WR)
+            data = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        assert b"one" in data and b"two" in data, f"pipelined SHUT_WR dropped response: {data!r}"
+
+    def t70_gap_med07_head_huge_cl_caches():
+        state.reset()
+        state.set_route("/hugehead", {"headers": [("Cache-Control", "public, max-age=60"), ("Content-Length", "52428800")], "body": ""})
+        st1, _, _, _ = raw_request(proxy_port, b"HEAD /hugehead HTTP/1.1\r\nHost: a.com\r\n\r\n", is_head=True)
+        st2, h2, _, _ = raw_request(proxy_port, b"HEAD /hugehead HTTP/1.1\r\nHost: a.com\r\n\r\n", is_head=True)
+        assert st1 == 200 and st2 == 200
+        assert "hit" in hdr(h2, "cache-status"), f"HEAD with huge CL was not cached: {h2}"
+        assert len(state.get_log("/hugehead")) == 1
+
+    def t72_gap_low15_range_only_if_cached():
+        state.reset()
+        state.set_route("/rng", {"headers": [("Cache-Control", "public, max-age=60")], "body": "0123456789"})
+        st, _, _, _ = raw_request(
+            proxy_port,
+            b"GET /rng HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-3\r\nCache-Control: only-if-cached\r\n\r\n",
+        )
+        assert st == 504, f"expected 504 for Range + only-if-cached, got {st}"
+        assert len(state.get_log("/rng")) == 0, "Range + only-if-cached must not hit origin"
+
+    def t73_perf5_h1_post_inval_recoalesce():
+        state.reset()
+        state.set_route("/stamp", {"headers": [("Cache-Control", "public, max-age=60")], "body": "v1", "delay_ms": 150})
+        results_t = []
+        def do_get():
+            st, _, b, _ = raw_request(proxy_port, b"GET /stamp HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            results_t.append((st, b))
+        threads = [threading.Thread(target=do_get) for _ in range(12)]
+        for t in threads:
+            t.start()
+        time.sleep(0.05)
+        state.set_route("/stamp", {"headers": [("Cache-Control", "public, max-age=60")], "body": "v2", "delay_ms": 50})
+        stp, _, _, _ = raw_request(proxy_port, b"POST /stamp HTTP/1.1\r\nHost: a.com\r\nContent-Length: 1\r\n\r\nx")
+        assert stp == 200
+        for t in threads:
+            t.join(timeout=10)
+        assert len(results_t) == 12 and all(st == 200 for st, _ in results_t)
+        total_hits = len(state.get_log("/stamp"))
+        assert total_hits <= 5, f"post-invalidation stampede detected: origin hits={total_hits}"
+
+    def t74_gap_med19_healthcheck_and_cli_conflicts():
+        r_ok = subprocess.run([binary_path, "--healthcheck", f"127.0.0.1:{proxy_port}"], capture_output=True)
+        assert r_ok.returncode == 0, f"--healthcheck failed on live proxy: rc={r_ok.returncode}"
+        closed_p = pick_free_port()
+        r_fail = subprocess.run([binary_path, "--healthcheck", f"127.0.0.1:{closed_p}"], capture_output=True)
+        assert r_fail.returncode == 1, f"--healthcheck should fail on closed port: rc={r_fail.returncode}"
+        r_conf = subprocess.run([binary_path, "-c", cfg_path, "--check-config", cfg_path], capture_output=True)
+        assert r_conf.returncode == 2, f"conflicting flags should exit 2: rc={r_conf.returncode}"
+
     cases = [
         ("T01", "Host normalization & default :80 strip", t01),
         ("T02", "Absolute-form authority mismatch -> 400", t02),
@@ -1077,6 +1183,14 @@ def run_suite(binary_path):
         ("T61", "SEC4-HIGH-02: Keep-alive HEAD local error emits 0 body bytes", t61_sec4_high02_head_local_error_no_body_keepalive),
         ("T62", "SEC4-MED-01: Single-packet oversized header returns immediate 431", t62_sec4_med01_single_packet_oversized_header_immediate_431),
         ("T63", "SEC4-LOW-01: GET Content-Length: 0 strips Expect: 100-continue", t63_sec4_low01_get_cl0_expect_100_stripped),
+        ("T66", "GAP-HIGH-06: Leading/double-dot Host rejected & trailing FQDN dot canonicalized", t66_gap_high06_host_dots),
+        ("T67", "GAP-MED-01/LOW-01: Untrusted client-IP & HTTP2-Settings stripped; protected Connection rejected", t67_gap_med01_untrusted_ip_and_protected_conn),
+        ("T68", "GAP-HIGH-10: 304 weak->strong ETag upgrade rejected cleanly", t68_gap_high10_304_weak_to_strong_etag),
+        ("T69", "GAP-MED-05: Pipelined requests + SHUT_WR deliver all responses", t69_gap_med05_pipelined_shut_wr),
+        ("T70", "GAP-MED-07: HEAD with Content-Length >> max_object_bytes caches cleanly", t70_gap_med07_head_huge_cl_caches),
+        ("T72", "GAP-LOW-15: Range + only-if-cached returns 504 locally", t72_gap_low15_range_only_if_cached),
+        ("T73", "PERF5-H1: Post-invalidation Singleflight waiters re-coalesce without origin stampede", t73_perf5_h1_post_inval_recoalesce),
+        ("T74", "GAP-MED-19/LOW-21: --healthcheck live/closed probe & conflicting CLI flags", t74_gap_med19_healthcheck_and_cli_conflicts),
     ]
 
     for cid, name, fn in cases:
@@ -1220,6 +1334,65 @@ def run_suite(binary_path):
         results.append(("T64", "PERF4-H1: L1<->L2 thrash deduplicates resident L2 writes", True, ""))
     except AssertionError as exc:
         results.append(("T64", "PERF4-H1: L1<->L2 thrash deduplicates resident L2 writes", False, str(exc)))
+
+    # T65 & T71: Custom-config v1.6 Gap Remediation Conformance Cases
+    def run_t65():
+        # GAP-HIGH-05: Unconditional rejection of %00/%2f/%5c/..;/ even when reject_dot_segments=false
+        cfg_nd = os.path.join(tmpdir, "t65_nodot.toml")
+        p_nd = pick_free_port()
+        with open(cfg_nd, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_nd}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\nreject_dot_segments = false\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_nd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_nd)
+            for bad in ["/a%00b", "/a%2fb", "/a%5cb", "/static/..;/admin"]:
+                st, _, _, _ = raw_request(p_nd, f"GET {bad} HTTP/1.1\r\nHost: a.com\r\n\r\n".encode())
+                assert st == 400, f"expected 400 for {bad} with reject_dot_segments=false, got {st}"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t71():
+        # GAP-MED-18: Wildcard subdomain routing *.wild.example + strip_prefix collapsing /api//x
+        cfg_w = os.path.join(tmpdir, "t71_wild.toml")
+        p_w = pick_free_port()
+        with open(cfg_w, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_w}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[[upstreams]]\nname = "u1"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[upstreams]]\nname = "u2"\nservers = ["127.0.0.1:{origin2.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*.wild.example"\nprefix = "/api"\nupstream = "u2"\nstrip_prefix = true\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u1"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_w], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_w)
+            state2.reset()
+            state2.set_route("/hello", {"headers": [("Cache-Control", "no-store")], "body": "from-wild-u2"})
+            st, _, b, _ = raw_request(p_w, b"GET /api//hello HTTP/1.1\r\nHost: sub.wild.example\r\n\r\n")
+            assert st == 200 and b == b"from-wild-u2", f"wildcard/strip failed: st={st} b={b!r}"
+            state.reset()
+            state.set_route("/api/hello", {"headers": [("Cache-Control", "no-store")], "body": "from-u1"})
+            st2, _, b2, _ = raw_request(p_w, b"GET /api/hello HTTP/1.1\r\nHost: wild.example\r\n\r\n")
+            assert st2 == 200 and b2 == b"from-u1", f"apex unexpectedly matched wildcard: {b2!r}"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    for cid, label, fn in [
+        ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
+        ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
+    ]:
+        try:
+            fn()
+            results.append((cid, label, True, ""))
+        except AssertionError as exc:
+            results.append((cid, label, False, str(exc)))
 
     origin.stop()
     origin2.stop()

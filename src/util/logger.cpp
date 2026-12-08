@@ -100,8 +100,20 @@ void Logger::async_writer_loop() {
             combined.append(s);
         }
         if (dropped > 0) {
+            const auto now = std::chrono::system_clock::now();
+            const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - secs).count();
+            const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
+            std::tm utc{};
+            ::gmtime_r(&tt, &utc);
+            char ts_buf[80]{};
+            (void)std::snprintf(ts_buf, sizeof(ts_buf), "%04d-%02d-%02dT%02d:%02d:%02d",
+                                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                                utc.tm_hour, utc.tm_min, utc.tm_sec);
             combined.append(std::format(
-                "level=warn comp=logger msg=\"dropped_debug_lines={}\"\n", dropped));
+                "ts={}.{:03d}Z level=warn comp=logger msg=\"dropped_debug_lines={}\"\n",
+                ts_buf, ms, dropped));
         }
 
         if (!combined.empty()) {
@@ -220,7 +232,7 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         bool routed_async = false;
         {
             std::scoped_lock lk(async_mu_);
-            if (!custom_sink_.load(std::memory_order_acquire)) {
+            if (!custom_sink_.load(std::memory_order_acquire) && !async_stop_) {
                 routed_async = true;
                 ensure_async_thread_locked();
                 if (async_queue_.size() < kMaxAsyncLines) {

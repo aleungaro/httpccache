@@ -11,6 +11,7 @@
 #include "util/stats.hpp"
 #include "util/unique_fd.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -125,6 +126,25 @@ public:
     [[nodiscard]] std::unique_ptr<UpstreamTxn> acquire_upstream_txn();
     void release_upstream_txn(std::unique_ptr<UpstreamTxn> txn) noexcept;
 
+    // PERF5-H3: 4 KiB direct-mapped 2-hit tag filter — promotes an L2 hit back into L1 only on
+    // its 2nd hit on this worker so one-hit L2 reads never thrash L1 Small.
+    [[nodiscard]] bool should_promote_l2(uint64_t primary_hash) noexcept {
+        const size_t idx = static_cast<size_t>(primary_hash & (l2_promo_tags_.size() - 1));
+        uint16_t tag = static_cast<uint16_t>(primary_hash >> 16);
+        if (tag == 0) tag = 1;
+        if (l2_promo_tags_[idx] == tag) {
+            return true;
+        }
+        l2_promo_tags_[idx] = tag;
+        return false;
+    }
+
+#ifdef HTTPCCACHE_FAULT_INJECTION
+    // VER-01: Test-only injection of a pre-connected client fd (socketpair) directly into Worker.
+    [[nodiscard]] bool inject_client_fd_for_test(UniqueFd client_fd, std::string peer_ip = "127.0.0.1");
+    [[nodiscard]] size_t active_connection_count_for_test() const noexcept { return conns_.size(); }
+#endif
+
 private:
     void run_thread();
     void drain_inbox();
@@ -155,6 +175,7 @@ private:
     std::vector<WorkerEvent> inbox_;
     std::vector<WorkerEvent> inbox_drain_buf_; // PERF2-13: retain heap capacity across drains
     std::vector<std::unique_ptr<UpstreamTxn>> txn_freelist_;
+    std::array<uint16_t, 2048> l2_promo_tags_{}; // 4 KiB per-worker 2-hit L2->L1 admission filter
 
     uint64_t next_conn_id_{1};
     std::unordered_map<uint64_t, std::unique_ptr<ClientConn>> conns_;

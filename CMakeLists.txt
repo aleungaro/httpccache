@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 1.5.0
+    VERSION 1.6.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
     LANGUAGES CXX
 )
@@ -55,8 +55,8 @@ if(HTTPCCACHE_HARDENING)
     if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
         target_compile_options(httpccache_warnings INTERFACE
             -D_GLIBCXX_ASSERTIONS
-            $<$<NOT:$<CONFIG:Debug>>:-U_FORTIFY_SOURCE>
-            $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=3>
+            $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE>
+            $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-D_FORTIFY_SOURCE=3>
         )
     endif()
     target_link_options(httpccache_warnings INTERFACE
@@ -256,6 +256,73 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         SOURCES tests/integration/test_proxy_loopback.cpp
         LIBS httpccache_proxy
         LABELS integration
+        TIMEOUT 60
+    )
+
+    httpccache_add_test(
+        NAME test_net_upstream
+        SOURCES tests/unit/test_net_upstream.cpp
+        LIBS httpccache_upstream
+        LABELS unit
+        TIMEOUT 30
+    )
+
+    httpccache_add_test(
+        NAME test_fuzz_smoke
+        SOURCES
+            tests/fuzz/test_fuzz_smoke.cpp
+            tests/fuzz/fuzz_http_parser.cpp
+            tests/fuzz/fuzz_toml_config.cpp
+            tests/fuzz/fuzz_cache_policy_key.cpp
+            tests/fuzz/fuzz_l2_recovery.cpp
+        LIBS httpccache_cache httpccache_config httpccache_http
+        LABELS unit fuzz
+        TIMEOUT 60
+    )
+
+    # VER-01: Test-only fault-injecting build of net/upstream/proxy (production httpccache binary
+    # links httpccache_proxy without HTTPCCACHE_FAULT_INJECTION -> 0 bytes / 0 cycles prod overhead).
+    add_library(httpccache_net_fault STATIC
+        src/net/transport.cpp
+        src/net/socket.cpp
+        src/net/timer_heap.cpp
+        src/net/reactor.cpp
+        src/net/signal_watcher.cpp
+    )
+    target_compile_definitions(httpccache_net_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
+    target_link_libraries(httpccache_net_fault
+        PUBLIC httpccache_util httpccache_config
+        PRIVATE httpccache_warnings
+    )
+
+    add_library(httpccache_upstream_fault STATIC
+        src/upstream/router.cpp
+        src/upstream/health.cpp
+        src/upstream/pool.cpp
+    )
+    target_compile_definitions(httpccache_upstream_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
+    target_link_libraries(httpccache_upstream_fault
+        PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net_fault
+        PRIVATE httpccache_warnings
+    )
+
+    add_library(httpccache_proxy_fault STATIC
+        src/proxy/runtime_snapshot.cpp
+        src/proxy/worker.cpp
+        src/proxy/client_conn.cpp
+        src/proxy/server.cpp
+    )
+    target_compile_definitions(httpccache_proxy_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
+    target_link_libraries(httpccache_proxy_fault
+        PUBLIC httpccache_cache httpccache_upstream_fault
+        PRIVATE httpccache_warnings
+    )
+
+    httpccache_add_test(
+        NAME test_client_conn_fsm
+        SOURCES tests/unit/test_client_conn_fsm.cpp
+        LIBS httpccache_proxy_fault
+        LABELS integration fsm
         TIMEOUT 60
     )
 endif()

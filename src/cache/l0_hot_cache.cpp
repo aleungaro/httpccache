@@ -213,6 +213,21 @@ void L0HotCache::evict_one_clock() noexcept {
     }
 }
 
+void L0HotCache::reap_stale_epochs(size_t max_steps) noexcept {
+    if (!clock_hand_ || entry_count_ == 0) return;
+    const size_t steps = std::min(max_steps, entry_count_);
+    for (size_t i = 0; i < steps && clock_hand_; ++i) {
+        L0Entry* cur = clock_hand_;
+        const uint64_t cur_ep =
+            inval_epochs_[cur->epoch_idx].epoch.load(std::memory_order_acquire);
+        if (cur->observed_epoch != cur_ep) {
+            evict_entry(cur);
+        } else {
+            clock_hand_ = cur->next;
+        }
+    }
+}
+
 LocalResponsePtr L0HotCache::lookup(const PrimaryKey& key,
                                     const http::ParsedHead& req,
                                     std::string_view req_base,
@@ -385,7 +400,9 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
     link_before_hand(entry);
     used_bytes_ += charge;
 
-    while (used_bytes_ > opts_.budget_bytes && entry_count_ > 1) {
+    while ((used_bytes_ > opts_.budget_bytes ||
+            (opts_.max_entries > 0 && entry_count_ > opts_.max_entries)) &&
+           entry_count_ > 1) {
         evict_one_clock();
     }
 }

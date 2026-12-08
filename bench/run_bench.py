@@ -337,7 +337,7 @@ def main():
                 oport = pick_free_port()
                 pport = pick_free_port()
                 cfg = os.path.join(tmpdir, f"sweep_p_{payload}.toml")
-                write_proxy_cfg(cfg, pport, oport, workers=6)
+                write_proxy_cfg(cfg, pport, oport, workers=6, cpu_affinity=proxy_affinity)
                 orig = subprocess.Popen(
                     [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", str(payload)],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -347,7 +347,8 @@ def main():
                 assert_ready(orig, oport, f"{label} origin")
                 assert_ready(proxy, pport, f"{label} proxy")
                 res = run_loadgen(loadgen_bin, pport, threads=6, conns=96,
-                                  duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                                  duration_s=args.duration_s, warmup_s=1, mode="fixed",
+                                  taskset_cpus=lg_cpus(6))
                 rss, stats = stop_proxy(proxy)
                 orig_reqs = stop_origin(orig)
                 scenarios.append({
@@ -361,7 +362,7 @@ def main():
                 oport = pick_free_port()
                 pport = pick_free_port()
                 cfg = os.path.join(tmpdir, f"sweep_c_{conns}.toml")
-                write_proxy_cfg(cfg, pport, oport, workers=6)
+                write_proxy_cfg(cfg, pport, oport, workers=6, cpu_affinity=proxy_affinity)
                 orig = subprocess.Popen(
                     [origin_bin, "--port", str(oport), "--workers", "2", "--payload-bytes", "1024"],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -371,7 +372,8 @@ def main():
                 assert_ready(orig, oport, f"{label} origin")
                 assert_ready(proxy, pport, f"{label} proxy")
                 res = run_loadgen(loadgen_bin, pport, threads=6, conns=conns,
-                                  duration_s=args.duration_s, warmup_s=1, mode="fixed")
+                                  duration_s=args.duration_s, warmup_s=1, mode="fixed",
+                                  taskset_cpus=lg_cpus(6))
                 rss, stats = stop_proxy(proxy)
                 orig_reqs = stop_origin(orig)
                 scenarios.append({

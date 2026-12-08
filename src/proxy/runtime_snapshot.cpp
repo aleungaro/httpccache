@@ -65,6 +65,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
 
     struct DedupEntry {
         uint32_t backend_id{0};
+        net::ResolvedAddr resolved{};
         std::shared_ptr<upstream::SharedBackendHealth> health;
     };
     std::unordered_map<std::string, DedupEntry, TransparentStringHash, TransparentStringEqual>
@@ -78,21 +79,26 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         ci.backends.reserve(u.servers.size());
 
         for (const auto& ep : u.servers) {
-            auto resolved = net::resolve_endpoint(ep);
-            if (!resolved) {
-                return std::unexpected(resolved.error());
-            }
             std::string key = ep.to_string();
             uint32_t bid = 0;
+            net::ResolvedAddr resolved_addr{};
             std::shared_ptr<upstream::SharedBackendHealth> health_ptr;
 
+            // GAP-MED-16: Deduplicate BEFORE DNS resolution so duplicate endpoints across
+            // clusters share one consistent resolved IP instead of diverging on round-robin DNS.
             if (const auto it = dedup_backends.find(key); it != dedup_backends.end()) {
                 bid = it->second.backend_id;
+                resolved_addr = it->second.resolved;
                 health_ptr = it->second.health;
             } else {
+                auto resolved = net::resolve_endpoint(ep);
+                if (!resolved) {
+                    return std::unexpected(resolved.error());
+                }
+                resolved_addr = *resolved;
                 bid = next_backend_id++;
                 if (const auto pit = prev_backends.find(key); pit != prev_backends.end()) {
-                    if (resolved_addr_equal(pit->second.resolved, *resolved)) {
+                    if (resolved_addr_equal(pit->second.resolved, resolved_addr)) {
                         health_ptr = pit->second.health;
                     } else {
                         // SEC2-MED-08: DNS IP changed -> fresh health + purge stale idle pool!
@@ -102,14 +108,15 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 } else {
                     health_ptr = std::make_shared<upstream::SharedBackendHealth>();
                 }
-                dedup_backends.emplace(key, DedupEntry{.backend_id = bid, .health = health_ptr});
+                dedup_backends.emplace(
+                    key, DedupEntry{.backend_id = bid, .resolved = resolved_addr, .health = health_ptr});
             }
 
             snap->active_endpoints.insert(key);
             ci.backends.push_back(upstream::BackendInfo{
                 .backend_id = bid,
                 .endpoint = ep,
-                .resolved = *resolved,
+                .resolved = resolved_addr,
                 .endpoint_key = std::move(key),
                 .health = std::move(health_ptr),
             });

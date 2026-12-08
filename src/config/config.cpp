@@ -297,7 +297,8 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
     if (const auto* l0 = tbl.find_table("l0")) {
         if (auto r = check_allowed_keys(
                 *l0, "cache.l0",
-                {"enabled", "max_bytes_per_worker", "max_object_bytes", "max_variants_per_key"});
+                {"enabled", "max_bytes_per_worker", "max_object_bytes", "max_variants_per_key",
+                 "max_entries_per_worker"});
             !r) {
             return r;
         }
@@ -305,6 +306,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
         if (auto r = read_bytes(*l0, "max_bytes_per_worker", out.l0.max_bytes_per_worker); !r) return r;
         if (auto r = read_bytes(*l0, "max_object_bytes", out.l0.max_object_bytes); !r) return r;
         if (auto r = read_u32(*l0, "max_variants_per_key", out.l0.max_variants_per_key); !r) return r;
+        if (auto r = read_u32(*l0, "max_entries_per_worker", out.l0.max_entries_per_worker); !r) return r;
     }
 
     if (const auto* l1 = tbl.find_table("l1")) {
@@ -413,6 +415,78 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     return out;
 }
 
+bool has_ctl_or_nul(std::string_view sv) noexcept {
+    for (char c : sv) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc < 0x20 || uc == 0x7F) return true;
+    }
+    return false;
+}
+
+bool is_valid_host_or_authority(std::string_view h, bool allow_wildcard) noexcept {
+    if (h.empty() || h.size() > 255) return false;
+    if (allow_wildcard && h == "*") return true;
+    if (allow_wildcard && h.starts_with("*.")) {
+        const std::string_view suffix = h.substr(2);
+        if (suffix.empty() || suffix.front() == '.' || suffix.back() == '.' ||
+            suffix.find("..") != std::string_view::npos) {
+            return false;
+        }
+        for (char c : suffix) {
+            const auto uc = static_cast<unsigned char>(c);
+            const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                            (uc >= '0' && uc <= '9') || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+    if (h.front() == '[') {
+        const size_t close = h.find(']');
+        if (close == std::string_view::npos || close <= 1) return false;
+        for (size_t i = 1; i < close; ++i) {
+            const char c = h[i];
+            const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                            (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+            if (!ok) return false;
+        }
+        const std::string_view rest = h.substr(close + 1);
+        if (!rest.empty()) {
+            if (rest.front() != ':' || rest.size() == 1 || rest.size() > 6) return false;
+            uint32_t port = 0;
+            for (size_t i = 1; i < rest.size(); ++i) {
+                if (rest[i] < '0' || rest[i] > '9') return false;
+                port = port * 10u + static_cast<uint32_t>(rest[i] - '0');
+            }
+            if (port == 0 || port > 65535u) return false;
+        }
+        return true;
+    }
+    std::string_view host_part = h;
+    if (const size_t colon = h.find(':'); colon != std::string_view::npos) {
+        if (h.find(':', colon + 1) != std::string_view::npos) return false;
+        const std::string_view port_sv = h.substr(colon + 1);
+        if (port_sv.empty() || port_sv.size() > 5) return false;
+        uint32_t port = 0;
+        for (char c : port_sv) {
+            if (c < '0' || c > '9') return false;
+            port = port * 10u + static_cast<uint32_t>(c - '0');
+        }
+        if (port == 0 || port > 65535u) return false;
+        host_part = h.substr(0, colon);
+    }
+    if (host_part.empty() || host_part == "." || host_part.front() == '.' ||
+        host_part.find("..") != std::string_view::npos) {
+        return false;
+    }
+    for (char c : host_part) {
+        const auto uc = static_cast<unsigned char>(c);
+        const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+                        (uc >= '0' && uc <= '9') || c == '-' || c == '.' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 VoidResult validate_config(const Config& cfg) {
@@ -447,6 +521,12 @@ VoidResult validate_config(const Config& cfg) {
     }
     if (!cfg.server.reuseport && cfg.server.workers > 1) {
         return err("server.workers > 1 requires server.reuseport = true");
+    }
+    for (const auto& ah : cfg.server.allowed_hosts) {
+        if (!is_valid_host_or_authority(ah, /*allow_wildcard=*/false)) {
+            return err(std::format("server.allowed_hosts entry '{}' is not a valid host/authority",
+                                   ah));
+        }
     }
 
     // [limits]
@@ -501,6 +581,9 @@ VoidResult validate_config(const Config& cfg) {
         if (cfg.cache.l0.max_variants_per_key == 0 || cfg.cache.l0.max_variants_per_key > 8) {
             return err("cache.l0.max_variants_per_key must be in [1, 8]");
         }
+        if (cfg.cache.l0.max_entries_per_worker > 1'000'000) {
+            return err("cache.l0.max_entries_per_worker must be <= 1000000");
+        }
     }
 
     if (cfg.cache.enabled) {
@@ -526,8 +609,8 @@ VoidResult validate_config(const Config& cfg) {
     }
 
     if (cfg.cache.l2.enabled) {
-        if (cfg.cache.l2.dir.empty()) {
-            return err("cache.l2.dir cannot be empty when L2 is enabled");
+        if (cfg.cache.l2.dir.empty() || has_ctl_or_nul(cfg.cache.l2.dir)) {
+            return err("cache.l2.dir cannot be empty or contain control characters when L2 is enabled");
         }
         if (cfg.cache.l2.segment_size < 64 * 1024ULL ||
             cfg.cache.l2.segment_size > 1024ULL * 1024ULL * 1024ULL) {
@@ -556,8 +639,8 @@ VoidResult validate_config(const Config& cfg) {
     }
     std::set<std::string_view> upstream_names;
     for (const auto& u : cfg.upstreams) {
-        if (u.name.empty()) {
-            return err("upstream.name cannot be empty");
+        if (u.name.empty() || has_ctl_or_nul(u.name)) {
+            return err("upstream.name cannot be empty or contain control characters");
         }
         if (!upstream_names.insert(u.name).second) {
             return err(std::format("duplicate upstream name '{}'", u.name));
@@ -599,11 +682,16 @@ VoidResult validate_config(const Config& cfg) {
         return err("at least one [[routes]] entry is required");
     }
     for (const auto& rt : cfg.routes) {
-        if (rt.host.empty()) {
-            return err("route.host cannot be empty (use '*' for wildcard)");
+        if (rt.host.empty() || !is_valid_host_or_authority(rt.host, /*allow_wildcard=*/true)) {
+            return err(std::format(
+                "route.host '{}' must be '*', '*.domain', or a valid host/authority", rt.host));
         }
-        if (rt.prefix.empty() || rt.prefix.front() != '/') {
-            return err(std::format("route.prefix '{}' must start with '/'", rt.prefix));
+        if (rt.prefix.empty() || rt.prefix.front() != '/' || has_ctl_or_nul(rt.prefix) ||
+            rt.prefix.find('?') != std::string::npos || rt.prefix.find('#') != std::string::npos ||
+            rt.prefix.find("//") != std::string::npos) {
+            return err(std::format(
+                "route.prefix '{}' must start with '/' and contain no CTL, '?', '#', or '//'",
+                rt.prefix));
         }
         if (!upstream_names.contains(rt.upstream)) {
             return err(std::format("route references unknown upstream '{}'", rt.upstream));

@@ -118,7 +118,12 @@ void TimerHeap::cancel(TimerHandle& handle) noexcept {
 void TimerHeap::fire_expired(MonotonicNs now_ns) {
     if (tfd_.valid()) {
         uint64_t expirations = 0;
-        while (::read(tfd_.get(), &expirations, sizeof(expirations)) > 0) {}
+        while (true) {
+            const ssize_t n = ::read(tfd_.get(), &expirations, sizeof(expirations));
+            if (n > 0) continue;
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
     }
     armed_deadline_ns_ = 0;
 

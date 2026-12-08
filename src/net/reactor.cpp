@@ -92,12 +92,21 @@ void Reactor::mod_fd(FdToken tok, uint32_t events) noexcept {
     }
 }
 
-void Reactor::rebind_cb(FdToken tok, uint32_t events, FdCallback cb) {
-    if (!tok.valid() || tok.slot >= slots_.size()) return;
+bool Reactor::rebind_cb(FdToken tok, uint32_t events, FdCallback cb) {
+    if (!tok.valid() || tok.slot >= slots_.size()) return false;
     auto& s = slots_[tok.slot];
-    if (!s.alive || s.gen != tok.gen) return;
+    if (!s.alive || s.gen != tok.gen) return false;
+    if (s.events != events) {
+        struct epoll_event ev{};
+        ev.events = events;
+        ev.data.u64 = tok.pack();
+        if (::epoll_ctl(epfd_.get(), EPOLL_CTL_MOD, s.fd, &ev) != 0) {
+            return false;
+        }
+        s.events = events;
+    }
     s.cb = std::move(cb);
-    mod_fd(tok, events);
+    return true;
 }
 
 void Reactor::remove_fd(FdToken& tok) noexcept {
@@ -130,8 +139,7 @@ void Reactor::notify_wakeup() noexcept {
     // (not in epoll_wait), it will drain wakeup_fn_() right before sleeping without a syscall.
     if (!already && in_epoll_wait_.load(std::memory_order_seq_cst)) {
         const uint64_t one = 1;
-        const ssize_t n = ::write(efd_.get(), &one, sizeof(one));
-        (void)n;
+        while (::write(efd_.get(), &one, sizeof(one)) < 0 && errno == EINTR) {}
     }
 }
 
@@ -142,6 +150,9 @@ void Reactor::reap_deferred() {
         for (auto& fn : deferred_drain_) {
             if (fn) fn();
         }
+        // GAP-MED-13: Destroy captured closures immediately after execution instead of
+        // retaining them in deferred_drain_ until the next tick.
+        deferred_drain_.clear();
     }
 }
 

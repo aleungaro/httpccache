@@ -139,16 +139,24 @@ void build_primary_key_into(PrimaryKey& dst,
         m_sv.size() + scheme.size() + normalized_authority.size() + target_uri.size() + 3;
     // PERF3-H3: Single-pass resize_and_overwrite eliminates 7 std::string mutations.
     dst.raw.resize_and_overwrite(total, [&](char* p, size_t) noexcept -> size_t {
-        std::memcpy(p, m_sv.data(), m_sv.size());
-        p += m_sv.size();
+        if (!m_sv.empty()) {
+            std::memcpy(p, m_sv.data(), m_sv.size());
+            p += m_sv.size();
+        }
         *p++ = '\0';
-        std::memcpy(p, scheme.data(), scheme.size());
-        p += scheme.size();
+        if (!scheme.empty()) {
+            std::memcpy(p, scheme.data(), scheme.size());
+            p += scheme.size();
+        }
         *p++ = '\0';
-        std::memcpy(p, normalized_authority.data(), normalized_authority.size());
-        p += normalized_authority.size();
+        if (!normalized_authority.empty()) {
+            std::memcpy(p, normalized_authority.data(), normalized_authority.size());
+            p += normalized_authority.size();
+        }
         *p++ = '\0';
-        std::memcpy(p, target_uri.data(), target_uri.size());
+        if (!target_uri.empty()) {
+            std::memcpy(p, target_uri.data(), target_uri.size());
+        }
         return total;
     });
     dst.hash = hash64(dst.raw);
@@ -273,7 +281,8 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
             dst.target_uri.assign(raw_t);
         } else {
             const std::string_view raw_path = req.path.view(req_base);
-            if (hints.collapse_dot_segments && (req.target_has_dot || req.target_has_pct)) {
+            if (hints.collapse_dot_segments &&
+                (!req.flags_populated || req.target_has_dot || req.target_has_pct)) {
                 canonicalize_and_collapse_into(dst.target_uri, raw_path);
             } else {
                 canonicalize_path_into(dst.target_uri, raw_path);

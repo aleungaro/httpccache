@@ -128,6 +128,11 @@ public:
                          const config::UpstreamConfig& cfg,
                          MonotonicNs now_ns,
                          uint64_t req_snap_gen = 0);
+    // GAP-LOW-06: Cancel an in-flight request (e.g., client abort/disconnect before response)
+    // without clearing consec_failures/ejected_until_ns or falsely marking a failing backend healthy.
+    void on_request_cancelled(uint32_t backend_id,
+                              const std::string& endpoint_key,
+                              uint64_t req_snap_gen = 0);
 
     void on_request_start(const std::string& endpoint_key, uint64_t req_snap_gen = 0);
     void on_request_done(const std::string& endpoint_key,

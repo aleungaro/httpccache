@@ -23,6 +23,9 @@ struct L0Options {
     uint64_t budget_bytes{4ULL * 1024 * 1024};
     uint64_t max_object_bytes{64ULL * 1024};
     uint32_t max_variants_per_key{4};
+    // PERF5-H2: Cap per-worker L0 entry count (0 = unlimited) to prevent 6x full-working-set
+    // replication of cold Zipf tails across all workers.
+    uint32_t max_entries{256};
 };
 
 // Thread-local lock-free hot-object cache owned exclusively by one WorkerReactor thread.
@@ -59,6 +62,9 @@ public:
 
     // Promote a fresh hot L1 entry (<= max_object_bytes) into L0 outside L1 shard lock.
     void promote(const PrimaryKey& key, uint64_t snap_epoch, const StoredResponse& src);
+
+    // PERF5-H2: Bounded periodic sweep evicting stale-epoch zombies without touching live entries.
+    void reap_stale_epochs(size_t max_steps = 64) noexcept;
 
     void clear() noexcept;
 

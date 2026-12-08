@@ -49,6 +49,7 @@ enabled = true                   # Per-worker lock-free hot-key cache (zero cros
 max_bytes_per_worker = "4MiB"
 max_object_bytes = "64KiB"
 max_variants_per_key = 4
+max_entries_per_worker = 256     # Caps per-worker L0 clone RSS under Zipf/skewed workloads
 
 [cache.l1]
 max_bytes = "512MiB"             # Shared 64-shard S3-FIFO RAM cache

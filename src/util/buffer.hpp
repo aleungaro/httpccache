@@ -7,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <utility>
 
 namespace httpccache {
 
@@ -28,8 +29,25 @@ public:
         }
     }
 
-    IoBuffer(IoBuffer&&) noexcept = default;
-    IoBuffer& operator=(IoBuffer&&) noexcept = default;
+    // GAP-MED-14: Explicit move resets moved-from positions/capacity so moved-from IoBuffer is
+    // strictly valid & empty instead of carrying dangling offsets with buf_ == nullptr.
+    IoBuffer(IoBuffer&& other) noexcept
+        : buf_(std::move(other.buf_)),
+          cap_(std::exchange(other.cap_, 0)),
+          read_pos_(std::exchange(other.read_pos_, 0)),
+          write_pos_(std::exchange(other.write_pos_, 0)),
+          max_capacity_(other.max_capacity_) {}
+
+    IoBuffer& operator=(IoBuffer&& other) noexcept {
+        if (this != &other) {
+            buf_ = std::move(other.buf_);
+            cap_ = std::exchange(other.cap_, 0);
+            read_pos_ = std::exchange(other.read_pos_, 0);
+            write_pos_ = std::exchange(other.write_pos_, 0);
+            max_capacity_ = other.max_capacity_;
+        }
+        return *this;
+    }
     IoBuffer(const IoBuffer&) = delete;
     IoBuffer& operator=(const IoBuffer&) = delete;
 

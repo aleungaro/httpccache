@@ -43,7 +43,8 @@ public:
                std::shared_ptr<const StoredResponse> resp,
                std::optional<uint64_t> expected_epoch,
                WorkerStats* stats = nullptr,
-               MonotonicNs now_mono_ns = 0);
+               MonotonicNs now_mono_ns = 0,
+               int64_t now_wall_s = 0);
 
     // Invalidate all GET/HEAD PrimaryKeys across L1, L0 (via epoch bump), and L2 index.
     void invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats = nullptr);

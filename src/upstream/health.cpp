@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <format>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -20,10 +21,15 @@ uint64_t xorshift64(uint64_t& s) noexcept {
 }
 
 bool parse_probe_2xx(std::string_view buf) noexcept {
-    // Expect "HTTP/1.x 2XX"
+    // GAP-MED-17: Strict RFC 9112 status-line validation: "HTTP/1.[01] 2[0-9][0-9]" followed by
+    // SP, CR, LF, or end-of-line (rejects malformed status lines like "HTTP/1.x 2XX" or "2000").
     if (buf.size() < 12) return false;
     if (!buf.starts_with("HTTP/1.")) return false;
-    return buf[8] == ' ' && buf[9] == '2';
+    if (buf[7] != '0' && buf[7] != '1') return false;
+    if (buf[8] != ' ' || buf[9] != '2') return false;
+    if (buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9') return false;
+    if (buf.size() > 12 && buf[12] != ' ' && buf[12] != '\r' && buf[12] != '\n') return false;
+    return true;
 }
 
 } // namespace
@@ -113,7 +119,17 @@ void HealthChecker::apply_pending_targets() {
     }
     if (!next) return;
 
+    // GAP-MED-17: Preserve consec_fail / consec_ok across SIGHUP for unchanged targets.
+    struct SavedCounts {
+        uint32_t consec_fail{0};
+        uint32_t consec_ok{0};
+    };
+    std::unordered_map<std::string, SavedCounts> prev_counts;
+    prev_counts.reserve(probes_.size());
     for (auto& p : probes_) {
+        prev_counts.emplace(
+            std::format("{}|{}", p->target.endpoint_key, p->target.health_check_path),
+            SavedCounts{.consec_fail = p->consec_fail, .consec_ok = p->consec_ok});
         reactor_.cancel_timer(p->next_timer);
         cancel_probe_io(*p);
     }
@@ -123,10 +139,21 @@ void HealthChecker::apply_pending_targets() {
     for (size_t i = 0; i < next->size(); ++i) {
         auto ap = std::make_unique<ActiveProbe>();
         ap->target = std::move((*next)[i]);
+        const std::string key =
+            std::format("{}|{}", ap->target.endpoint_key, ap->target.health_check_path);
+        if (const auto it = prev_counts.find(key); it != prev_counts.end()) {
+            ap->consec_fail = it->second.consec_fail;
+            ap->consec_ok = it->second.consec_ok;
+        }
         const bool is_ipv6 = ap->target.endpoint.host.find(':') != std::string::npos &&
                              ap->target.endpoint.host.front() != '[';
-        const std::string host_hdr = is_ipv6 ? std::format("[{}]", ap->target.endpoint.host)
-                                             : ap->target.endpoint.host;
+        const std::string base_host = is_ipv6 ? std::format("[{}]", ap->target.endpoint.host)
+                                              : ap->target.endpoint.host;
+        // GAP-MED-17: Emit explicit :port in Host header when port != 80 (RFC 9110 §7.2).
+        const std::string host_hdr =
+            (ap->target.endpoint.port == 80)
+                ? base_host
+                : std::format("{}:{}", base_host, ap->target.endpoint.port);
         ap->send_buf = std::format(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: httpccache-health\r\nConnection: close\r\n\r\n",
             ap->target.health_check_path, host_hdr);
@@ -429,7 +456,10 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     }
 
     auto& ps = state_for(cluster.backends[chosen], snap_generation);
-    if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns) {
+    // GAP-HIGH-04: Never claim half_open_in_flight for a pre-reset snapshot whose completions
+    // will be dropped by on_request_done() — otherwise half_open_in_flight would wedge forever!
+    if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns &&
+        (snap_generation == 0 || snap_generation >= ps.reset_snap_gen)) {
         ps.half_open_in_flight = true;
     }
     return chosen;
@@ -465,7 +495,7 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
     if (ps.inflight > 0) --ps.inflight;
     ps.half_open_in_flight = false;
 
-    if (rtt_us > 1.0) {
+    if (std::isfinite(rtt_us) && rtt_us > 1.0) {
         constexpr double kAlpha = 0.2;
         ps.ewma_rtt_us = kAlpha * rtt_us + (1.0 - kAlpha) * ps.ewma_rtt_us;
     }
@@ -474,9 +504,10 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
         ++ps.consec_failures;
         if (ps.consec_failures >= cfg.passive_fail_threshold) {
             const uint32_t mult = 1u << std::min<uint32_t>(ps.eject_strikes, 3u);
+            // GAP-LOW-19: Clamp base duration before multiplying to prevent int64_t overflow.
+            const int64_t base_ms = std::clamp<int64_t>(cfg.passive_eject_duration.count(), 1, 60'000);
             const int64_t eject_ns =
-                std::min<int64_t>(60'000'000'000LL,
-                                  cfg.passive_eject_duration.count() * 1'000'000LL * mult);
+                std::min<int64_t>(60'000'000'000LL, base_ms * 1'000'000LL * mult);
             ps.ejected_until_ns = now_ns + eject_ns;
             if (ps.eject_strikes < 3u) ++ps.eject_strikes;
         }
@@ -485,6 +516,17 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
         ps.eject_strikes = 0;
         ps.ejected_until_ns = 0;
     }
+}
+
+void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
+                                          const std::string& endpoint_key,
+                                          uint64_t req_snap_gen) {
+    auto& ps = state_for(backend_id, endpoint_key);
+    if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
+        return;
+    }
+    if (ps.inflight > 0) --ps.inflight;
+    ps.half_open_in_flight = false;
 }
 
 void WorkerBalancer::on_request_done(const std::string& endpoint_key,

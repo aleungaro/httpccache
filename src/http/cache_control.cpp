@@ -10,15 +10,27 @@ namespace httpccache::http {
 
 namespace {
 
-int64_t parse_delta_seconds_fail_closed(std::string_view raw) noexcept {
-    const auto parsed = parse_uint64_strict(raw);
-    if (!parsed) {
-        return 0; // Fail closed on malformed delta-seconds
+// GAP-MED-04: Parse RFC 9111 §1.2.2 delta-seconds (1*DIGIT). Returns kMaxDeltaSeconds on
+// all-digit overflow, std::nullopt only on empty/non-digit input.
+std::optional<int64_t> parse_delta_seconds_rfc(std::string_view raw) noexcept {
+    if (raw.empty()) return std::nullopt;
+    bool all_digits = true;
+    for (char c : raw) {
+        if (c < '0' || c > '9') {
+            all_digits = false;
+            break;
+        }
     }
-    if (*parsed > static_cast<uint64_t>(kMaxDeltaSeconds)) {
+    if (!all_digits) return std::nullopt;
+    const auto parsed = parse_uint64_strict(raw);
+    if (!parsed || *parsed > static_cast<uint64_t>(kMaxDeltaSeconds)) {
         return kMaxDeltaSeconds;
     }
     return static_cast<int64_t>(*parsed);
+}
+
+int64_t parse_delta_seconds_fail_closed(std::string_view raw) noexcept {
+    return parse_delta_seconds_rfc(raw).value_or(0);
 }
 
 void merge_min(std::optional<int64_t>& dst, int64_t val) noexcept {
@@ -105,6 +117,8 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
             out.must_revalidate = true;
         } else if (ascii_iequals(name, "proxy-revalidate")) {
             out.proxy_revalidate = true;
+        } else if (ascii_iequals(name, "must-understand")) {
+            out.must_understand = true;
         } else if (ascii_iequals(name, "only-if-cached")) {
             out.only_if_cached = true;
         } else if (ascii_iequals(name, "no-transform")) {
@@ -115,25 +129,17 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
             merge_min(out.s_maxage, has_val ? parse_delta_seconds_fail_closed(val) : 0);
         } else if (ascii_iequals(name, "min-fresh")) {
             if (has_val) {
-                const auto parsed = parse_uint64_strict(val);
-                if (parsed) {
-                    const int64_t clamped = *parsed > static_cast<uint64_t>(kMaxDeltaSeconds)
-                                                ? kMaxDeltaSeconds
-                                                : static_cast<int64_t>(*parsed);
-                    if (!out.min_fresh || clamped > *out.min_fresh) {
-                        out.min_fresh = clamped;
+                if (const auto parsed = parse_delta_seconds_rfc(val)) {
+                    if (!out.min_fresh || *parsed > *out.min_fresh) {
+                        out.min_fresh = *parsed;
                     }
                 }
             }
         } else if (ascii_iequals(name, "max-stale")) {
             out.has_max_stale = true;
             if (has_val) {
-                const auto parsed = parse_uint64_strict(val);
-                if (parsed) {
-                    const int64_t clamped = *parsed > static_cast<uint64_t>(kMaxDeltaSeconds)
-                                                ? kMaxDeltaSeconds
-                                                : static_cast<int64_t>(*parsed);
-                    merge_min(out.max_stale, clamped);
+                if (const auto parsed = parse_delta_seconds_rfc(val)) {
+                    merge_min(out.max_stale, *parsed);
                 } else {
                     merge_min(out.max_stale, 0);
                 }
@@ -157,12 +163,36 @@ std::optional<ParsedETag> parse_etag(std::string_view sv) noexcept {
     if (sv.size() < 2 || sv.front() != '"' || sv.back() != '"') {
         return std::nullopt;
     }
+    // GAP-MED-03: Enforce RFC 9110 §8.8.3 etagc = %x21 / %x23-7E / obs-text inside quotes.
+    for (size_t i = 1; i + 1 < sv.size(); ++i) {
+        const auto u = static_cast<unsigned char>(sv[i]);
+        if (!(u == 0x21 || (u >= 0x23 && u <= 0x7E) || u >= 0x80)) {
+            return std::nullopt;
+        }
+    }
     return ParsedETag{.weak = weak, .opaque_tag = sv};
 }
 
 bool match_etag_list(std::span<const std::string_view> header_values,
                      std::string_view stored_etag,
                      bool strong) noexcept {
+    // GAP-MED-03: RFC 9110 §13.1.1/§13.1.2: sole "*" matches any existing representation
+    // even when stored_etag is empty (and "*" is invalid when mixed with other entity-tags).
+    bool saw_star = false;
+    bool saw_non_star = false;
+    for (std::string_view hv : header_values) {
+        const std::string_view trimmed = trim_ows(hv);
+        if (trimmed.empty()) continue;
+        if (trimmed == "*") {
+            saw_star = true;
+        } else {
+            saw_non_star = true;
+        }
+    }
+    if (saw_star && !saw_non_star) {
+        return true;
+    }
+
     const auto stored = parse_etag(stored_etag);
     if (!stored) {
         return false;
@@ -185,10 +215,13 @@ bool match_etag_list(std::span<const std::string_view> header_values,
                 }
                 ++pos;
             }
+            if (in_quotes) {
+                return false; // Unbalanced quote
+            }
 
             const std::string_view item = trim_ows(hv.substr(start, pos - start));
             if (item == "*") {
-                return true;
+                continue; // Invalid inside a comma-separated list
             }
             if (strong ? etag_strong_match(item, stored_etag)
                        : etag_weak_match(item, stored_etag)) {
@@ -265,10 +298,15 @@ bool parse_q_is_zero(std::string_view q_val, bool& valid) noexcept {
 }
 
 std::optional<std::string> try_canonicalize_accept_encoding(std::string_view joined) {
-    bool has_br = false;
-    bool has_zstd = false;
-    bool has_gzip = false;
-    bool has_deflate = false;
+    // GAP-MED-02: Track seen codings & q=0 exclusions so contradictory duplicates ("gzip, gzip;q=0")
+    // and distinct exclusions ("gzip;q=0" vs "br;q=0" vs "" vs "identity") NEVER collide!
+    bool has_br = false, seen_br = false;
+    bool has_zstd = false, seen_zstd = false;
+    bool has_gzip = false, seen_gzip = false;
+    bool has_deflate = false, seen_deflate = false;
+    bool seen_identity = false;
+    bool any_q_zero = false;
+    bool any_coding = false;
 
     size_t pos = 0;
     while (pos < joined.size()) {
@@ -277,6 +315,7 @@ std::optional<std::string> try_canonicalize_accept_encoding(std::string_view joi
             comma == std::string_view::npos ? joined.substr(pos)
                                             : joined.substr(pos, comma - pos));
         if (!part.empty()) {
+            any_coding = true;
             const size_t semi = part.find(';');
             const std::string_view coding = trim_ows(
                 semi == std::string_view::npos ? part : part.substr(0, semi));
@@ -292,19 +331,29 @@ std::optional<std::string> try_canonicalize_accept_encoding(std::string_view joi
                     return std::nullopt;
                 }
             }
+            if (q_zero) any_q_zero = true;
 
             if (coding == "*") {
                 return std::nullopt; // Wildcard -> preserve folded raw value
             }
             if (ascii_iequals(coding, "identity")) {
-                if (q_zero) return std::nullopt; // Explicit identity;q=0 -> fallback
+                if (seen_identity || q_zero) return std::nullopt;
+                seen_identity = true;
             } else if (ascii_iequals(coding, "br")) {
+                if (seen_br) return std::nullopt;
+                seen_br = true;
                 if (!q_zero) has_br = true;
             } else if (ascii_iequals(coding, "zstd")) {
+                if (seen_zstd) return std::nullopt;
+                seen_zstd = true;
                 if (!q_zero) has_zstd = true;
             } else if (ascii_iequals(coding, "gzip") || ascii_iequals(coding, "x-gzip")) {
+                if (seen_gzip) return std::nullopt;
+                seen_gzip = true;
                 if (!q_zero) has_gzip = true;
             } else if (ascii_iequals(coding, "deflate")) {
+                if (seen_deflate) return std::nullopt;
+                seen_deflate = true;
                 if (!q_zero) has_deflate = true;
             } else {
                 return std::nullopt; // Unknown coding -> preserve folded raw value
@@ -312,6 +361,10 @@ std::optional<std::string> try_canonicalize_accept_encoding(std::string_view joi
         }
         if (comma == std::string_view::npos) break;
         pos = comma + 1;
+    }
+
+    if (!any_coding) {
+        return std::string{}; // Explicit empty Accept-Encoding
     }
 
     std::string out;
@@ -323,6 +376,14 @@ std::optional<std::string> try_canonicalize_accept_encoding(std::string_view joi
     if (has_zstd) push("zstd");
     if (has_gzip) push("gzip");
     if (has_deflate) push("deflate");
+    if (out.empty()) {
+        if (any_q_zero) {
+            return std::nullopt; // Preserve distinct q=0 exclusions ("gzip;q=0" vs "br;q=0")
+        }
+        if (seen_identity) {
+            return std::string("identity"); // Distinguish "identity" from empty ""
+        }
+    }
     return out;
 }
 
@@ -383,6 +444,14 @@ ParsedVary parse_vary_header(std::span<const std::string_view> values) {
                 return out;
             }
             if (!tok.empty()) {
+                // GAP-LOW-02: Fail closed to Vary: * if any Vary field-name contains invalid tchar.
+                for (char c : tok) {
+                    if (!is_tchar(c)) {
+                        out.is_star = true;
+                        out.fields.clear();
+                        return out;
+                    }
+                }
                 out.fields.push_back(ascii_to_lower(tok));
             }
             if (comma == std::string_view::npos) break;
@@ -443,7 +512,11 @@ void format_cache_status_into(std::string& out, const CacheStatusInfo& info) {
     }
     if (!info.detail.empty()) {
         out.append("; detail=\"");
-        out.append(info.detail);
+        // GAP-LOW-05: Escape '\\' and '"' per RFC 8941 §3.3.3 sf-string.
+        for (char c : info.detail) {
+            if (c == '\\' || c == '"') out.push_back('\\');
+            out.push_back(c);
+        }
         out.push_back('"');
     }
 }

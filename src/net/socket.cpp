@@ -10,6 +10,30 @@
 namespace httpccache::net {
 
 Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
+    // GAP-LOW-16: Numeric IPv4/IPv6 fast path bypasses AI_ADDRCONFIG failure on loopback-only hosts.
+    {
+        struct in_addr v4{};
+        if (::inet_pton(AF_INET, ep.host.c_str(), &v4) == 1) {
+            ResolvedAddr out{};
+            auto* sin = reinterpret_cast<sockaddr_in*>(&out.addr);
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(ep.port);
+            sin->sin_addr = v4;
+            out.len = sizeof(sockaddr_in);
+            return out;
+        }
+        struct in6_addr v6{};
+        if (::inet_pton(AF_INET6, ep.host.c_str(), &v6) == 1) {
+            ResolvedAddr out{};
+            auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out.addr);
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(ep.port);
+            sin6->sin6_addr = v6;
+            out.len = sizeof(sockaddr_in6);
+            return out;
+        }
+    }
+
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -17,7 +41,15 @@ Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
 
     const std::string port_str = std::to_string(ep.port);
     struct addrinfo* res = nullptr;
-    const int gai = ::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res);
+    int gai = ::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res);
+    if (gai != 0 || !res) {
+        if (res) {
+            ::freeaddrinfo(res);
+            res = nullptr;
+        }
+        hints.ai_flags = 0;
+        gai = ::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res);
+    }
     if (gai != 0 || !res) {
         return std::unexpected(Error::make(
             ErrorCode::IoError,
@@ -91,9 +123,10 @@ uint16_t get_bound_port(int listen_fd) noexcept {
 }
 
 Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
-    sockaddr_storage ss{};
-    socklen_t len = sizeof(ss);
+    peer_ip_out.clear();
     while (true) {
+        sockaddr_storage ss{};
+        socklen_t len = sizeof(ss);
         const int cfd = ::accept4(listen_fd, reinterpret_cast<struct sockaddr*>(&ss), &len,
                                   SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd >= 0) {
@@ -118,7 +151,7 @@ Result<UniqueFd> accept_nonblocking(int listen_fd, std::string& peer_ip_out) {
             }
             return UniqueFd(cfd);
         }
-        if (errno == EINTR) {
+        if (errno == EINTR || errno == ECONNABORTED || errno == EPROTO) {
             continue;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {

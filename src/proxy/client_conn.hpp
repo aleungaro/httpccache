@@ -46,8 +46,8 @@ struct UpstreamTxn {
     uint64_t flight_id{0};
     uint64_t flight_leader_gen{0};
     uint64_t waiter_id{0};
+    uint64_t l2_read_id{0}; // GAP-CRIT-01: monotonic per-ClientConn L2 correlation token
 
-    std::string route_matched_prefix;
     std::string upstream_target_uri;
     std::optional<size_t> backend_idx;
     uint32_t backend_id{0};
@@ -62,6 +62,7 @@ struct UpstreamTxn {
     MonotonicNs stream_deadline_ns{0};
     uint64_t req_body_bytes_received{0};
     uint8_t interim_1xx_count{0};
+    uint8_t coalesce_retries_{0}; // PERF5-H1: bounded post-invalidation RetryLookup loop
 
     bool head_revalidating_get{false};
     bool stripped_client_conditionals{false};
@@ -76,6 +77,7 @@ struct UpstreamTxn {
     bool upstream_req_bytes_written{false};
     bool upstream_resp_bytes_received{false};
     bool upstream_req_body_done{false};
+    bool upstream_no_recycle{false}; // GAP-MED-06: forbid pooling after early upstream response
     bool upstream_started_in_balancer{false};
     bool buffering_for_cache{false};
     bool stream_chunked_to_client{false};
@@ -90,7 +92,7 @@ struct UpstreamTxn {
         flight_id = 0;
         flight_leader_gen = 0;
         waiter_id = 0;
-        route_matched_prefix.clear();
+        l2_read_id = 0;
         upstream_target_uri.clear();
         backend_idx.reset();
         backend_id = 0;
@@ -102,6 +104,7 @@ struct UpstreamTxn {
         stream_deadline_ns = 0;
         req_body_bytes_received = 0;
         interim_1xx_count = 0;
+        coalesce_retries_ = 0;
         head_revalidating_get = false;
         stripped_client_conditionals = false;
         bypass_coalesce = false;
@@ -115,6 +118,7 @@ struct UpstreamTxn {
         upstream_req_bytes_written = false;
         upstream_resp_bytes_received = false;
         upstream_req_body_done = false;
+        upstream_no_recycle = false;
         upstream_started_in_balancer = false;
         buffering_for_cache = false;
         stream_chunked_to_client = false;
@@ -240,6 +244,8 @@ private:
                                      uint64_t reval_vary_sig_hash);
     void start_l2_or_upstream();
     void release_singleflight_pass_if_leader();
+    void release_singleflight_retry_if_leader();
+    void release_singleflight_abort_if_leader();
     void release_singleflight_error_if_leader();
     void release_singleflight_cached_if_leader(std::shared_ptr<const cache::StoredResponse> resp);
 
@@ -250,7 +256,7 @@ private:
     void read_from_upstream();
     void handle_upstream_headers();
     void handle_upstream_body_chunk(std::span<const std::byte> data);
-    void switch_buffered_to_passthrough();
+    void switch_buffered_to_passthrough(bool oversized);
     void finish_upstream_response();
     void handle_upstream_io_error(bool during_connect);
     void teardown_upstream(bool recycle_to_pool);
@@ -314,10 +320,12 @@ private:
     http::HttpParser req_parser_;
     cache::NormalizedTarget target_;
     size_t cluster_idx_{0};
+    std::string_view route_matched_prefix_; // GAP-LOW-09: zero-alloc view into pinned snap.routes
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
     cache::PrimaryKey primary_key_;
     cache::PrimaryKey get_key_;
     uint64_t start_inval_epoch_{0};
+    uint64_t l2_read_seq_{0}; // GAP-CRIT-01: strictly monotonic per-connection L2 correlation ID
 
     // Cold upstream/singleflight/streaming state (nullptr on 100% of L0/L1 hits!)
     std::unique_ptr<UpstreamTxn> up_;

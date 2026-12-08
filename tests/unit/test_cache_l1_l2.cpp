@@ -557,4 +557,159 @@ TEST(CacheL1L2, L0LocalAdmissionFilterAndEpochAwareClock) {
     EXPECT_TRUE(static_cast<bool>(l0.lookup(k2, req2.head(), req2.head_buf(), clk.now_mono_ns())));
     auto req3 = make_get("/k3");
     EXPECT_TRUE(static_cast<bool>(l0.lookup(k3, req3.head(), req3.head_buf(), clk.now_mono_ns())));
+
+    // PERF5-H2: max_entries cap & reap_stale_epochs()
+    L0Options capped_opts = opts;
+    capped_opts.budget_bytes = 1024 * 1024;
+    capped_opts.max_entries = 2;
+    L0HotCache l0_cap(capped_opts, epochs);
+    l0_cap.promote(k1, epochs[k1.hash & (kNumEpochSlots - 1)].epoch.load(), *r1);
+    l0_cap.promote(k2, epochs[k2.hash & (kNumEpochSlots - 1)].epoch.load(), *r2);
+    l0_cap.promote(k3, epochs[k3.hash & (kNumEpochSlots - 1)].epoch.load(), *r3);
+    EXPECT_LE(l0_cap.entry_count(), 2u);
+    epochs[k2.hash & (kNumEpochSlots - 1)].epoch.fetch_add(1, std::memory_order_acq_rel);
+    epochs[k3.hash & (kNumEpochSlots - 1)].epoch.fetch_add(1, std::memory_order_acq_rel);
+    l0_cap.reap_stale_epochs(64);
+    EXPECT_EQ(l0_cap.entry_count(), 0u);
+    EXPECT_EQ(l0_cap.bytes_used(), 0u);
+}
+
+TEST(CacheL1L2, L2VarySchemaEvolutionAndFreshOverwriteInvalidatesL2) {
+    // GAP-HIGH-07 + GAP-HIGH-08: Changing Vary header names on a key evicts old-schema L2 slots,
+    // and storing a fresh upstream response in CacheManager invalidates stale L2 copies!
+    FakeClock clk;
+    const std::string dir = temp_l2_dir("vary_schema");
+    std::filesystem::remove_all(dir);
+
+    config::CacheConfig ccfg;
+    ccfg.l1.max_bytes = 2 * 1024 * 1024;
+    ccfg.l1.shards = 4;
+    ccfg.max_object_bytes = 64 * 1024;
+    ccfg.l2.enabled = true;
+    ccfg.l2.dir = dir;
+    ccfg.l2.segment_size = 64 * 1024;
+    ccfg.l2.max_bytes = 256 * 1024;
+    ccfg.l2.reader_threads = 2;
+
+    CacheManager mgr(ccfg, clk);
+    ASSERT_OK(mgr.start());
+
+    const PrimaryKey key = build_primary_key(Method::Get, "http", "a.com", "/schema");
+    // Write un-varied v1 directly to L2
+    auto v1_unvaried = make_stored("v1-unvaried", 300, clk);
+    ASSERT_TRUE(mgr.l2()->try_enqueue_write(key, v1_unvaried));
+    mgr.l2()->flush_writes_for_test();
+
+    // Write Vary: Accept-Encoding (gzip) v2 to L2 -> must evict un-varied v1 schema!
+    VaryRule vr_gzip;
+    vr_gzip.header_names = {"accept-encoding"};
+    vr_gzip.header_values = {std::string("gzip")};
+    vr_gzip.recompute_hash();
+    auto v2_gzip = make_stored("v2-gzip", 300, clk, std::move(vr_gzip));
+    ASSERT_TRUE(mgr.l2()->try_enqueue_write(key, v2_gzip));
+    mgr.l2()->flush_writes_for_test();
+
+    // Request with Accept-Encoding: br must MISS L2 (must NOT fall back to un-varied v1!)
+    {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        const bool enq = mgr.l2()->try_enqueue_read(
+            key, {OwnedHeader{.name = "Accept-Encoding", .value = "br"}},
+            [&](L2ReadResult r) { prom.set_value(std::move(r)); });
+        if (enq) {
+            auto r = fut.get();
+            EXPECT_FALSE(r.hit);
+        }
+    }
+
+    // Request with Accept-Encoding: gzip hits v2_gzip
+    {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        ASSERT_TRUE(mgr.l2()->try_enqueue_read(
+            key, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+            [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+        auto r = fut.get();
+        ASSERT_TRUE(r.hit && r.response != nullptr);
+        const auto body_sp = r.response->static_headers_and_body().subspan(r.response->static_hdr_len);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body_sp.data()), body_sp.size()),
+                  "v2-gzip");
+    }
+
+    // GAP-HIGH-08: Storing a fresh upstream response (l2_generation == 0) via CacheManager::store()
+    // must invalidate stale L2 copy!
+    auto v3_fresh = make_stored("v3-fresh", 300, clk);
+    ASSERT_TRUE(mgr.store(key, v3_fresh, std::nullopt));
+    mgr.l2()->flush_writes_for_test();
+    EXPECT_FALSE(mgr.l2()->may_contain(key.hash, clk.now_wall_epoch_s()));
+
+    mgr.shutdown();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CacheL1L2, L2ConcurrentWrapReadersAndInvalidationStress) {
+    // VER-03: Multi-threaded TSan stress exercising rapid 2-segment L2 wraps concurrently with
+    // parallel readers, tombstones, and Vary updates.
+    FakeClock clk;
+    const std::string dir = temp_l2_dir("tsan_wrap");
+    std::filesystem::remove_all(dir);
+
+    config::CacheL2Config cfg;
+    cfg.enabled = true;
+    cfg.dir = dir;
+    cfg.segment_size = 64 * 1024;
+    cfg.max_bytes = 128 * 1024; // Minimal 2 segments -> forces rapid wraps!
+    cfg.reader_threads = 3;
+
+    L2DiskCache l2(cfg, clk);
+    ASSERT_OK(l2.open());
+
+    std::vector<PrimaryKey> keys;
+    keys.reserve(40);
+    for (int i = 0; i < 40; ++i) {
+        keys.push_back(build_primary_key(Method::Get, "http", "a.com", "/w/" + std::to_string(i)));
+    }
+
+    std::atomic<bool> done{false};
+    std::atomic<uint64_t> reads_done{0};
+
+    std::vector<std::jthread> readers;
+    for (int t = 0; t < 3; ++t) {
+        readers.emplace_back([&, t]() {
+            uint32_t seq = static_cast<uint32_t>(t * 17);
+            while (!done.load(std::memory_order_relaxed)) {
+                const auto& k = keys[(seq++) % keys.size()];
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                if (l2.try_enqueue_read(k, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+                    auto res = fut.get();
+                    if (res.hit && res.response) {
+                        EXPECT_EQ(res.response->body_len, 4096u);
+                    }
+                    reads_done.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+    }
+
+    for (int round = 0; round < 90; ++round) {
+        const auto& k = keys[static_cast<size_t>(round) % keys.size()];
+        auto resp = make_stored(std::string(4096, static_cast<char>('A' + (round % 26))), 300, clk);
+        (void)l2.try_enqueue_write(k, resp);
+        if ((round % 9) == 0) {
+            l2.invalidate(keys[static_cast<size_t>(round + 5) % keys.size()]);
+        }
+        if ((round % 15) == 0) {
+            l2.flush_writes_for_test();
+        }
+    }
+    l2.flush_writes_for_test();
+    done.store(true, std::memory_order_relaxed);
+    readers.clear();
+
+    EXPECT_GT(l2.writes_completed(), 20u);
+    l2.shutdown();
+    std::filesystem::remove_all(dir);
 }

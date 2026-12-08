@@ -152,13 +152,13 @@ public:
 
     [[nodiscard]] size_t total_bytes_used() const noexcept;
     [[nodiscard]] size_t total_entries() const noexcept;
-    // PERF2-15 + SEC3-HIGH-05: Fast check whether any HEAD entry has ever been stored (or recovered
-    // from L2 on restart), using release/acquire ordering across shards.
+    // PERF2-15 + SEC3-HIGH-05 + GAP-MED-10: Check whether any HEAD entry has ever been looked up,
+    // stored, or recovered from L2 on restart, using seq_cst for Dekker ordering with invalidate().
     [[nodiscard]] bool has_seen_head_entries() const noexcept {
-        return seen_head_entries_.load(std::memory_order_acquire);
+        return seen_head_entries_.load(std::memory_order_seq_cst);
     }
     void mark_head_entries_seen() noexcept {
-        seen_head_entries_.store(true, std::memory_order_release);
+        seen_head_entries_.store(true, std::memory_order_seq_cst);
     }
 
 private:
@@ -184,10 +184,68 @@ private:
         std::shared_ptr<const StoredResponse> response;
     };
 
-    struct PrimaryBucket {
+    // PERF5-H4: Compact 16-byte PrimaryBucket (10x smaller than inline 16-slot array for the
+    // common 1-variant non-Vary case; spills to BucketOverflow only on multi-variant or Vary keys).
+    struct BucketOverflow {
         std::array<CacheEntry*, kHardMaxVariantsPerKey> variants{};
-        uint8_t count{0};
         std::vector<std::string> known_vary_names;
+        uint8_t count{0};
+    };
+
+    struct PrimaryBucket {
+        CacheEntry* first{nullptr};
+        std::unique_ptr<BucketOverflow> extra;
+
+        [[nodiscard]] uint8_t size() const noexcept {
+            return extra ? extra->count : (first ? 1u : 0u);
+        }
+        [[nodiscard]] CacheEntry* at(uint8_t i) const noexcept {
+            return extra ? extra->variants[i] : first;
+        }
+        void push(CacheEntry* e) {
+            if (!extra && !first) {
+                first = e;
+                return;
+            }
+            if (!extra) {
+                extra = std::make_unique<BucketOverflow>();
+                extra->variants[0] = first;
+                extra->count = 1;
+                first = nullptr;
+            }
+            extra->variants[extra->count++] = e;
+        }
+        void erase_at(uint8_t i) noexcept {
+            if (!extra) {
+                first = nullptr;
+                return;
+            }
+            extra->variants[i] = extra->variants[extra->count - 1];
+            extra->variants[extra->count - 1] = nullptr;
+            --extra->count;
+            if (extra->count == 0 && extra->known_vary_names.empty()) {
+                extra.reset();
+            }
+        }
+        [[nodiscard]] const std::vector<std::string>& known_vary() const noexcept {
+            static const std::vector<std::string> kEmpty;
+            return extra ? extra->known_vary_names : kEmpty;
+        }
+        void set_known_vary(const std::vector<std::string>& names) {
+            if (names.empty()) {
+                if (extra) extra->known_vary_names.clear();
+                return;
+            }
+            if (!extra) {
+                extra = std::make_unique<BucketOverflow>();
+                if (first) {
+                    extra->variants[0] = first;
+                    extra->count = 1;
+                    first = nullptr;
+                }
+            }
+            extra->known_vary_names = names;
+        }
     };
 
     struct IntrusiveList {

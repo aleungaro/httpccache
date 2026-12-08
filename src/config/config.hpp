@@ -62,6 +62,7 @@ struct CacheL0Config {
     uint64_t max_bytes_per_worker{4 * 1024 * 1024};
     uint64_t max_object_bytes{64 * 1024};
     uint32_t max_variants_per_key{4};
+    uint32_t max_entries_per_worker{256}; // PERF5-H2: caps per-worker L0 clone RSS under Zipf
 
     [[nodiscard]] bool operator==(const CacheL0Config&) const noexcept = default;
 };

@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,16 +26,21 @@ struct VaryRule {
     std::vector<std::string> header_names;                // lowercased, sorted, deduplicated
     std::vector<std::optional<std::string>> header_values; // 1:1 with header_names
     uint64_t vary_sig_hash{0};
+    uint64_t vary_names_hash{0}; // GAP-HIGH-07: hash of sorted header_names (0 iff empty, >=1 otherwise)
 
     [[nodiscard]] bool empty() const noexcept { return header_names.empty(); }
 
     void recompute_hash() noexcept {
         if (header_names.empty()) {
             vary_sig_hash = 0;
+            vary_names_hash = 0;
             return;
         }
+        std::string names_buf;
         std::string buf;
         for (size_t i = 0; i < header_names.size(); ++i) {
+            names_buf.append(header_names[i]);
+            names_buf.push_back('\x1f');
             buf.append(header_names[i]);
             buf.push_back('\x1e');
             if (i < header_values.size() && header_values[i].has_value()) {
@@ -45,7 +51,11 @@ struct VaryRule {
             }
             buf.push_back('\x1f');
         }
+        // GAP-LOW-12: Guarantee non-zero hashes for non-empty Vary so they never collide with 0.
         vary_sig_hash = hash64(buf);
+        if (vary_sig_hash == 0) vary_sig_hash = 1;
+        vary_names_hash = hash64(names_buf);
+        if (vary_names_hash == 0) vary_names_hash = 1;
     }
 
     [[nodiscard]] static VaryRule extract(std::span<const std::string> sorted_lower_names,
@@ -142,8 +152,11 @@ struct alignas(64) StoredResponse {
             return;
         }
         const int64_t rem_s = freshness_lifetime_s - corrected_initial_age_s;
-        constexpr int64_t kMaxSafeSec = (INT64_MAX / 2) / 1'000'000'000LL;
-        const int64_t clamped_s = rem_s > kMaxSafeSec ? kMaxSafeSec : rem_s;
+        // GAP-LOW-15: Clamp against actual remaining int64_t headroom above response_mono_ns.
+        const int64_t max_safe_s = (response_mono_ns >= 0)
+                                       ? ((INT64_MAX - response_mono_ns) / 1'000'000'000LL)
+                                       : (INT64_MAX / 1'000'000'000LL);
+        const int64_t clamped_s = rem_s > max_safe_s ? max_safe_s : rem_s;
         fresh_until_mono_ns = response_mono_ns + clamped_s * 1'000'000'000LL;
     }
 
@@ -227,8 +240,10 @@ struct LocalResponse {
     mutable int64_t cached_prefix_age_s{-1};
     mutable int64_t cached_prefix_ttl_s{0};
 
-    // Single contiguous allocation: [0..kInlinePrefixHeadroom) prefix headroom | static_hdr | body
-    std::unique_ptr<std::byte[]> storage;
+    // PERF5-H4: Single-slab contiguous layout:
+    //   [0 .. sizeof(LocalResponse)) : LocalResponse object
+    //   [sizeof(LocalResponse) .. +kInlinePrefixHeadroom) : inline prefix headroom
+    //   [+kInlinePrefixHeadroom .. +static_hdr_len + body_len) : static_hdr | body
     size_t static_hdr_len{0};
     size_t body_len{0};
 
@@ -238,24 +253,31 @@ struct LocalResponse {
     std::optional<int64_t> last_modified_epoch_s;
     VaryRule vary;
 
+    [[nodiscard]] std::byte* slab_bytes() noexcept {
+        return reinterpret_cast<std::byte*>(this) + sizeof(LocalResponse);
+    }
+    [[nodiscard]] const std::byte* slab_bytes() const noexcept {
+        return reinterpret_cast<const std::byte*>(this) + sizeof(LocalResponse);
+    }
+
     [[nodiscard]] std::span<const std::byte> static_headers_and_body() const noexcept {
-        return {storage.get() + kInlinePrefixHeadroom, static_hdr_len + body_len};
+        return {slab_bytes() + kInlinePrefixHeadroom, static_hdr_len + body_len};
     }
 
     [[nodiscard]] std::span<const std::byte> static_headers_only() const noexcept {
-        return {storage.get() + kInlinePrefixHeadroom, static_hdr_len};
+        return {slab_bytes() + kInlinePrefixHeadroom, static_hdr_len};
     }
 
     // Contiguous [cached_prefix | static_hdr | body] span for 1-syscall ::send() on L0 hits.
     [[nodiscard]] std::span<const std::byte> inline_wire_span(bool head_only) const noexcept {
         const size_t start = kInlinePrefixHeadroom - cached_prefix_len;
         const size_t len = cached_prefix_len + static_hdr_len + (head_only ? 0u : body_len);
-        return {storage.get() + start, len};
+        return {slab_bytes() + start, len};
     }
 
     [[nodiscard]] std::string_view inline_prefix_view() const noexcept {
         const size_t start = kInlinePrefixHeadroom - cached_prefix_len;
-        return {reinterpret_cast<const char*>(storage.get() + start), cached_prefix_len};
+        return {reinterpret_cast<const char*>(slab_bytes() + start), cached_prefix_len};
     }
 
     [[nodiscard]] bool write_inline_prefix(std::string_view prefix) const noexcept {
@@ -264,7 +286,8 @@ struct LocalResponse {
             return false;
         }
         const size_t start = kInlinePrefixHeadroom - prefix.size();
-        std::memcpy(storage.get() + start, prefix.data(), prefix.size());
+        auto* raw = const_cast<std::byte*>(slab_bytes());
+        std::memcpy(raw + start, prefix.data(), prefix.size());
         cached_prefix_len = static_cast<uint16_t>(prefix.size());
         return true;
     }
@@ -304,27 +327,38 @@ struct LocalResponse {
     }
 
     [[nodiscard]] static LocalResponse* clone_from(const StoredResponse& src) {
-        auto* lr = new LocalResponse();
-        lr->status_code = src.status_code;
-        lr->forbid_stale = src.forbid_stale;
-        lr->freshness_lifetime_s = src.freshness_lifetime_s;
-        lr->corrected_initial_age_s = src.corrected_initial_age_s;
-        lr->response_mono_ns = src.response_mono_ns;
-        lr->fresh_until_mono_ns = src.fresh_until_mono_ns;
-        lr->static_hdr_len = src.static_hdr_len;
-        lr->body_len = src.body_len;
-        lr->reason_phrase = src.reason_phrase;
-        lr->upstream_via = src.upstream_via;
-        lr->etag = src.etag;
-        lr->last_modified_epoch_s = src.last_modified_epoch_s;
-        lr->vary = src.vary;
-
         const size_t payload_total = src.static_hdr_len + src.body_len;
-        lr->storage = std::make_unique_for_overwrite<std::byte[]>(kInlinePrefixHeadroom + payload_total);
+        void* mem = ::operator new(sizeof(LocalResponse) + kInlinePrefixHeadroom + payload_total);
+        auto* lr = new (mem) LocalResponse();
+        try {
+            lr->status_code = src.status_code;
+            lr->forbid_stale = src.forbid_stale;
+            lr->freshness_lifetime_s = src.freshness_lifetime_s;
+            lr->corrected_initial_age_s = src.corrected_initial_age_s;
+            lr->response_mono_ns = src.response_mono_ns;
+            lr->fresh_until_mono_ns = src.fresh_until_mono_ns;
+            lr->static_hdr_len = src.static_hdr_len;
+            lr->body_len = src.body_len;
+            lr->reason_phrase = src.reason_phrase;
+            lr->upstream_via = src.upstream_via;
+            lr->etag = src.etag;
+            lr->last_modified_epoch_s = src.last_modified_epoch_s;
+            lr->vary = src.vary;
+        } catch (...) {
+            std::destroy_at(lr);
+            ::operator delete(mem);
+            throw;
+        }
         if (payload_total > 0) {
-            std::memcpy(lr->storage.get() + kInlinePrefixHeadroom, src.storage.get(), payload_total);
+            std::memcpy(lr->slab_bytes() + kInlinePrefixHeadroom, src.storage.get(), payload_total);
         }
         return lr;
+    }
+
+    static void destroy(LocalResponse* lr) noexcept {
+        if (!lr) return;
+        std::destroy_at(lr);
+        ::operator delete(static_cast<void*>(lr));
     }
 };
 
@@ -347,7 +381,7 @@ public:
 
     void reset() noexcept {
         if (ptr_ && --ptr_->refcount == 0) {
-            delete ptr_;
+            LocalResponse::destroy(ptr_);
         }
         ptr_ = nullptr;
     }

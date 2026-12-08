@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 #include "http/parser.hpp"
+#include "http/serializer.hpp"
 
 #include <span>
 #include <string>
@@ -14,7 +15,7 @@ std::span<const std::byte> as_bytes_sv(std::string_view sv) noexcept {
     return std::as_bytes(std::span<const char>{sv.data(), sv.size()});
 }
 
-ParseError parse_request_error(std::string_view raw, ParserLimits limits = {}) {
+ParseError parse_request_error_copy(std::string_view raw, ParserLimits limits = {}) {
     HttpParser p(HttpParser::Mode::Request, limits);
     const auto r = p.consume_head(as_bytes_sv(raw));
     if (r.status == HttpParser::StepStatus::Error) {
@@ -29,6 +30,34 @@ ParseError parse_request_error(std::string_view raw, ParserLimits limits = {}) {
         }
     }
     return ParseError::None;
+}
+
+ParseError parse_request_error_zc(std::string_view raw, ParserLimits limits = {}) {
+    HttpParser p(HttpParser::Mode::Request, limits);
+    const auto r = p.consume_head_zero_copy(as_bytes_sv(raw));
+    if (r.status == HttpParser::StepStatus::Error) {
+        return r.error;
+    }
+    if (r.status == HttpParser::StepStatus::HeadComplete &&
+        p.state() != HttpParser::State::Complete) {
+        const auto rb = p.consume_body(as_bytes_sv(raw.substr(r.consumed)),
+                                       [](std::span<const std::byte>) { return true; });
+        if (rb.status == HttpParser::StepStatus::Error) {
+            return rb.error;
+        }
+    }
+    return ParseError::None;
+}
+
+// VER-02: Run EVERY smuggling vector through BOTH consume_head() and consume_head_zero_copy()
+// and verify identical decisions so zero-copy hot-path parser can never diverge!
+ParseError parse_request_error(std::string_view raw, ParserLimits limits = {}) {
+    const auto e1 = parse_request_error_copy(raw, limits);
+    const auto e2 = parse_request_error_zc(raw, limits);
+    if (e1 != e2) {
+        return ParseError::BadGateway; // Request parser never returns 502; flags copy vs zero-copy divergence
+    }
+    return e1;
 }
 
 ParseError parse_response_error(std::string_view raw, ParserLimits limits = {}) {
@@ -216,4 +245,78 @@ TEST(Smuggling, AuditHardeningEncodedTraversalPortsAndFraming) {
               ParseError::BadGateway);
     EXPECT_EQ(parse_response_error("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n"),
               ParseError::BadGateway);
+}
+
+TEST(Smuggling, V16GapHardeningPathsChunksHostsAndVersion) {
+    // GAP-HIGH-05: Encoded NUL/slash/backslash and matrix dot segments rejected even when
+    // reject_dot_segments = false!
+    ParserLimits allow_dots{};
+    allow_dots.reject_dot_segments = false;
+    EXPECT_EQ(parse_request_error("GET /a%00b HTTP/1.1\r\nHost: a.com\r\n\r\n", allow_dots),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /a%2fb HTTP/1.1\r\nHost: a.com\r\n\r\n", allow_dots),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /a%5cb HTTP/1.1\r\nHost: a.com\r\n\r\n", allow_dots),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET /static/..;/admin HTTP/1.1\r\nHost: a.com\r\n\r\n", allow_dots),
+              ParseError::BadRequest);
+    // Plain dot segment IS allowed when reject_dot_segments = false (collapsed in key normalization)
+    EXPECT_EQ(parse_request_error("GET /static/../ok HTTP/1.1\r\nHost: a.com\r\n\r\n", allow_dots),
+              ParseError::None);
+
+    // GAP-HIGH-06: Leading dot, double dot, bare dot rejected; single trailing FQDN dot normalized
+    EXPECT_EQ(parse_request_error("GET / HTTP/1.1\r\nHost: .a.com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET / HTTP/1.1\r\nHost: a..com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET / HTTP/1.1\r\nHost: .\r\n\r\n"),
+              ParseError::BadRequest);
+    std::string norm_fqdn;
+    EXPECT_TRUE(HttpParser::validate_and_normalize_host("Example.COM.", "http", norm_fqdn));
+    EXPECT_EQ(norm_fqdn, "example.com");
+
+    // GAP-MED-03: Malformed chunk extensions rejected (CTL, unclosed quote, bad token)
+    EXPECT_EQ(parse_request_error(
+                  "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  "5;ext=\"unclosed\r\nhello\r\n0\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error(
+                  "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  "5;bad name=1\r\nhello\r\n0\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error(
+                  "POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  "5;ext=\"ok\\\"\";flag\r\nhello\r\n0\r\n\r\n"),
+              ParseError::None);
+
+    // GAP-LOW-03: Malformed HTTP/version gets 400; strict HTTP/DIGIT.DIGIT != 1.0/1.1 gets 505
+    EXPECT_EQ(parse_request_error("GET / HTTP/1.99\r\nHost: a.com\r\n\r\n"),
+              ParseError::BadRequest);
+    EXPECT_EQ(parse_request_error("GET / HTTP/2.0\r\nHost: a.com\r\n\r\n"),
+              ParseError::VersionNotSupported);
+
+    // GAP-LOW-01: Protected end-to-end headers nominated in Connection are NEVER stripped by serializer
+    {
+        const std::string raw =
+            "GET / HTTP/1.1\r\nHost: a.com\r\nConnection: Content-Type, Location\r\n"
+            "Content-Type: text/plain\r\nLocation: /next\r\n\r\n";
+        HttpParser p(HttpParser::Mode::Request);
+        ASSERT_EQ(p.consume_head(as_bytes_sv(raw)).status, HttpParser::StepStatus::HeadComplete);
+        const auto nominated = collect_connection_nominated(p.head(), p.head_buf());
+        EXPECT_TRUE(nominated.empty());
+    }
+
+    // GAP-LOW-02: Start-line CR/LF split at exact max_request_line_bytes boundary
+    {
+        ParserLimits lim{};
+        lim.max_request_line_bytes = 16; // "GET / HTTP/1.1\r\n" is exactly 16 bytes
+        HttpParser p(HttpParser::Mode::Request, lim);
+        const std::string req = "GET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
+        for (size_t i = 0; i < req.size(); ++i) {
+            const auto r = p.consume_head(as_bytes_sv(std::string_view(&req[i], 1)));
+            EXPECT_NE(r.status, HttpParser::StepStatus::Error);
+            if (r.status == HttpParser::StepStatus::HeadComplete) break;
+        }
+        EXPECT_EQ(p.state(), HttpParser::State::Complete);
+    }
 }
