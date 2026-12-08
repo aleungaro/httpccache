@@ -686,6 +686,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
         if (demote_out && e->kind == EntryKind::Response && e->response &&
             !e->response->requires_revalidation &&
             e->response->remaining_ttl_s(now_mono_ns) >= opts_.min_l2_ttl_s) {
+            inflight_demotes_.fetch_add(1, std::memory_order_release);
             demote_out->push_back(L1DemoteCandidate{
                 .key = PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash},
                 .response = e->response,

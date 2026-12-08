@@ -498,4 +498,53 @@ TEST(UpstreamHealth, Split12ByteBadStatusDnsIpResetAndHalfOpenCancel) {
     ::close(sv1[1]);
     ::close(sv2[0]);
     ::close(sv2[1]);
+
+    // V161-LOW-01: HealthChecker rejects bare-CR status line and LF-only >= 64B responses.
+    for (std::string_view bad_resp : {
+             std::string_view("HTTP/1.1 200\rX\r\n\r\n"),
+             std::string_view("HTTP/1.1 200 OK\nContent-Type: text/plain\nContent-Length: 2\n\nok\n\n"),
+         }) {
+        auto lres = create_listen_socket(config::EndpointAddr{"127.0.0.1", 0}, false, 16);
+        ASSERT_OK(lres);
+        UniqueFd bfd = std::move(*lres);
+        const uint16_t bport = get_bound_port(bfd.get());
+        std::atomic<bool> stop_bad{false};
+        std::jthread bsrv([&]() {
+            while (!stop_bad.load(std::memory_order_relaxed)) {
+                std::string peer;
+                auto c = accept_nonblocking(bfd.get(), peer);
+                if (!c || !c->valid()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                char rbuf[256]{};
+                for (int tries = 0; tries < 20; ++tries) {
+                    if (::recv(c->get(), rbuf, sizeof(rbuf), 0) > 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                (void)::send(c->get(), bad_resp.data(), bad_resp.size(), MSG_NOSIGNAL);
+            }
+        });
+        auto bres = resolve_endpoint(config::EndpointAddr{"127.0.0.1", bport});
+        ASSERT_OK(bres);
+        auto bhealth = std::make_shared<SharedBackendHealth>();
+        HealthChecker bhc;
+        ProbeTarget bpt;
+        bpt.endpoint_key = "127.0.0.1:" + std::to_string(bport);
+        bpt.endpoint = config::EndpointAddr{"127.0.0.1", bport};
+        bpt.resolved = *bres;
+        bpt.health_check_path = "/healthz";
+        bpt.interval = std::chrono::milliseconds(50);
+        bpt.timeout = std::chrono::milliseconds(250);
+        bpt.fall = 2;
+        bpt.rise = 1;
+        bpt.health = bhealth;
+        ASSERT_OK(bhc.start({bpt}));
+        for (int i = 0; i < 60 && bhealth->active_healthy.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        EXPECT_FALSE(bhealth->active_healthy.load(std::memory_order_acquire));
+        bhc.stop();
+        stop_bad.store(true, std::memory_order_relaxed);
+    }
 }

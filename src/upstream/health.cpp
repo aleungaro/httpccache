@@ -21,18 +21,31 @@ uint64_t xorshift64(uint64_t& s) noexcept {
 }
 
 bool parse_probe_2xx(std::string_view buf) noexcept {
-    // GAP-MED-17 + CONF-MED-08: Strict RFC 9112 status-line validation: "HTTP/1.[01] 2[0-9][0-9]"
-    // followed by SP or CR (requiring >= 13 bytes so truncated/split "HTTP/1.1 200" + "0\r\n"
-    // cannot bypass the byte-12 delimiter check).
+    // GAP-MED-17 + CONF-MED-08 + V161-LOW-01: Strict RFC 9112 status-line validation:
+    // "HTTP/1.[01] 2[0-9][0-9]" followed by either "\r\n" or SP + valid reason-phrase bytes
+    // (no bare CR/LF/CTL) terminated by "\r\n" (or reaching the 64-byte read cap).
     if (buf.size() < 13) return false;
     if (!buf.starts_with("HTTP/1.")) return false;
     if (buf[7] != '0' && buf[7] != '1') return false;
     if (buf[8] != ' ' || buf[9] != '2') return false;
     if (buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9') return false;
-    if (buf[12] != ' ' && buf[12] != '\r') return false;
-    // Require CRLF unless the 64-byte status-line read cap was reached with a valid SP delimiter.
-    if (buf.find("\r\n") == std::string_view::npos && !(buf.size() >= 64 && buf[12] == ' ')) {
+    if (buf[12] == '\r') {
+        return buf.size() >= 14 && buf[13] == '\n';
+    }
+    if (buf[12] != ' ') {
         return false;
+    }
+    const size_t crlf = buf.find("\r\n", 13);
+    if (crlf == std::string_view::npos && buf.size() < 64) {
+        return false;
+    }
+    const size_t end = (crlf != std::string_view::npos) ? crlf : buf.size();
+    for (size_t i = 13; i < end; ++i) {
+        const auto uc = static_cast<unsigned char>(buf[i]);
+        // RFC 9112 §4 reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
+        if (!(uc == '\t' || (uc >= 0x20 && uc <= 0x7E) || uc >= 0x80)) {
+            return false;
+        }
     }
     return true;
 }

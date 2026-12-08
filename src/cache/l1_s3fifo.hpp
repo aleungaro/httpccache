@@ -189,6 +189,17 @@ public:
     void mark_head_entries_seen() noexcept {
         seen_head_entries_.store(true, std::memory_order_seq_cst);
     }
+    // V161-MED-06: Track demote_out candidates still in caller stack vectors between shard.mu_
+    // release and L2DiskCache::try_enqueue_write_status() so concurrent fresh overwrites record
+    // a bounded overwrite fence.
+    [[nodiscard]] bool has_inflight_demotes() const noexcept {
+        return inflight_demotes_.load(std::memory_order_acquire) > 0;
+    }
+    void finish_demote_enqueue(size_t count) noexcept {
+        if (count > 0) {
+            inflight_demotes_.fetch_sub(count, std::memory_order_release);
+        }
+    }
 
 private:
     enum class QueueTag : uint8_t { None = 0, Small, Main };
@@ -382,6 +393,7 @@ private:
     std::atomic<uint32_t> live_max_variants_{8};
     std::atomic<uint64_t> live_max_object_bytes_{2ULL * 1024 * 1024};
     std::atomic<bool> seen_head_entries_{false};
+    std::atomic<uint64_t> inflight_demotes_{0};
     InvalEpochTable& inval_epochs_;
     uint64_t shard_mask_{0};
     std::vector<std::unique_ptr<Shard>> shards_;

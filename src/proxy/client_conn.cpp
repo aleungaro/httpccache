@@ -398,25 +398,27 @@ void ClientConn::update_client_interest() noexcept {
     worker_.reactor().mod_fd(client_tok_, mask);
 }
 
-void ClientConn::update_upstream_interest() noexcept {
-    if (!up_ || !up_->upstream_tok.valid() || state_ == State::Closed) return;
+void ClientConn::update_upstream_interest() {
+    if (!up_ || state_ == State::Closed) return;
 
-    if (state_ == State::ConnectingUpstream) {
-        worker_.reactor().mod_fd(up_->upstream_tok, EPOLLOUT | EPOLLERR | EPOLLHUP);
-        return;
-    }
-
-    uint32_t mask = 0;
-    if (!up_->upstream_write_buf.empty()) {
-        mask |= EPOLLOUT;
-    }
     const bool backpressured = is_client_backpressured();
-    // SEC2-HIGH-02: Disarm BOTH EPOLLIN and EPOLLRDHUP while client_backpressured so level-triggered
-    // EPOLLRDHUP never bypasses backpressure and overflows client_write_buf_ / pending_body_buf_!
-    if (!backpressured &&
-        (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
-         state_ == State::StreamingUpstreamBody)) {
-        mask |= EPOLLIN | EPOLLRDHUP;
+
+    // V161-MED-03: If EPOLLERR arrived while client was backpressured, upstream FD was detached
+    // to prevent EPOLLERR spinning; re-attach once client drains below kLowWater!
+    if (up_->upstream_err_deferred) {
+        if (!backpressured) {
+            up_->upstream_err_deferred = false;
+            if (up_->upstream_io.fd() >= 0) {
+                auto tok = worker_.reactor().add_fd(
+                    up_->upstream_io.fd(), EPOLLIN | EPOLLRDHUP,
+                    [this](uint32_t ev) { on_upstream_event(ev); });
+                if (!tok) {
+                    handle_upstream_io_error(false);
+                    return;
+                }
+                up_->upstream_tok = *tok;
+            }
+        }
     }
 
     // SEC-14 + SEC2-MED-07: Switch between ClientWrite and UpstreamBody timeouts on backpressure,
@@ -435,6 +437,25 @@ void ClientConn::update_upstream_interest() noexcept {
             arm_timer_deadline(TimerKind::UpstreamBody,
                                clamped_dl(snap.clusters[cluster_idx_].cfg.body_timeout));
         }
+    }
+
+    if (!up_->upstream_tok.valid()) return;
+
+    if (state_ == State::ConnectingUpstream) {
+        worker_.reactor().mod_fd(up_->upstream_tok, EPOLLOUT | EPOLLERR | EPOLLHUP);
+        return;
+    }
+
+    uint32_t mask = 0;
+    if (!up_->upstream_write_buf.empty()) {
+        mask |= EPOLLOUT;
+    }
+    // SEC2-HIGH-02: Disarm BOTH EPOLLIN and EPOLLRDHUP while client_backpressured so level-triggered
+    // EPOLLRDHUP never bypasses backpressure and overflows client_write_buf_ / pending_body_buf_!
+    if (!backpressured &&
+        (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+         state_ == State::StreamingUpstreamBody)) {
+        mask |= EPOLLIN | EPOLLRDHUP;
     }
 
     worker_.reactor().mod_fd(up_->upstream_tok, mask);
@@ -717,13 +738,12 @@ void ClientConn::handle_parsed_request() {
                           : cache::RequestCacheMode::Bypass;
 
     if (req_cache_mode_ == cache::RequestCacheMode::Bypass) {
-        // GAP-LOW-15 + CONF-HIGH-01: RFC 9111 §5.2.1.7 — cacheable method (GET/HEAD) with
-        // Range + Cache-Control: only-if-cached on a cache-enabled route cannot be satisfied from
-        // cache without contacting origin -> return 504 locally, closing keep-alive if a request
-        // body remains unread so framing can never desync.
+        // GAP-LOW-15 + CONF-HIGH-01 + V161-MED-04: RFC 9111 §5.2.1.7 — any cacheable method
+        // (GET/HEAD) with Cache-Control: only-if-cached on a cache-enabled route that bypasses
+        // cache (Range, If-Range, no-store, or request body) cannot be satisfied from cache
+        // without contacting origin -> return 504 locally, closing keep-alive if body is unread.
         if (route_cache_enabled_ && cfg.cache.respect_client_cache_control &&
-            http::is_cacheable_method(req.method) &&
-            req.has_flag(http::kHdrRange) && req.has_flag(http::kHdrCacheControl)) {
+            http::is_cacheable_method(req.method) && req.has_flag(http::kHdrCacheControl)) {
             const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
             if (req_cc.only_if_cached) {
                 const std::string cs = cfg.cache.cache_status_header
@@ -886,18 +906,13 @@ void ClientConn::try_serve_from_l0_or_l1() {
     }
 
     auto l1_res = worker_.cache_mgr().l1().lookup(primary_key_, req, req_base, now_ns);
-    if (l1_res.status == cache::L1LookupResult::Status::HitForMiss) {
-        pin_snapshot();
-        WorkerStats::inc(worker_.stats().misses);
-        ensure_up().bypass_coalesce = true;
-        start_upstream_fetch(/*is_retry=*/false);
-        return;
-    }
-    if (handle_l1_hit(primary_key_, l1_res, /*is_head_on_get=*/false)) {
+    if (l1_res.status != cache::L1LookupResult::Status::HitForMiss &&
+        handle_l1_hit(primary_key_, l1_res, /*is_head_on_get=*/false)) {
         return;
     }
 
-    // Complete L1 miss: check client only-if-cached before touching L2/origin.
+    // Complete L1 miss (including HitForMiss, V161-MED-04): check client only-if-cached before
+    // touching L2 or origin per RFC 9111 §5.2.1.7.
     if (req.has_flag(http::kHdrCacheControl)) {
         const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
         if (cfg.cache.respect_client_cache_control && req_cc.only_if_cached) {
@@ -910,6 +925,14 @@ void ClientConn::try_serve_from_l0_or_l1() {
             send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
             return;
         }
+    }
+
+    if (l1_res.status == cache::L1LookupResult::Status::HitForMiss) {
+        pin_snapshot();
+        WorkerStats::inc(worker_.stats().misses);
+        ensure_up().bypass_coalesce = true;
+        start_upstream_fetch(/*is_retry=*/false);
+        return;
     }
 
     pin_snapshot();
@@ -1140,6 +1163,21 @@ void ClientConn::on_coalesce_done(cache::CoalesceNotification notif) {
         up_->is_flight_leader = true;
         up_->flight_leader_gen = notif.leader_gen;
         up_->was_coalesced_waiter = false;
+        // V161-MED-05: Refresh epoch & drop invalidated stale_entry if a concurrent invalidation
+        // occurred while this waiter was queued in singleflight.
+        const uint64_t cur_primary_ep =
+            (req_parser_.head().method == http::Method::Head)
+                ? (worker_.cache_mgr().l1().mark_head_entries_seen(),
+                   worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash))
+                : worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
+        const bool get_invalidated =
+            up_->head_revalidating_get &&
+            (worker_.cache_mgr().l1().current_epoch(get_key_.hash) != up_->get_inval_epoch);
+        if (cur_primary_ep != start_inval_epoch_ || get_invalidated) {
+            up_->stale_entry.reset();
+            up_->head_revalidating_get = false;
+            start_inval_epoch_ = cur_primary_ep;
+        }
         start_l2_or_upstream();
         return;
     }
@@ -1600,10 +1638,12 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     up.upstream_headers_mono_ns = 0;
     up.stream_deadline_ns = 0;
     up.interim_1xx_count = 0;
+    up.epollerr_zero_reads = 0;
     up.upstream_req_bytes_written = false;
     up.upstream_resp_bytes_received = false;
     up.upstream_req_body_done = (req_parser_.state() == http::HttpParser::State::Complete);
     up.upstream_no_recycle = false;
+    up.upstream_err_deferred = false;
     up.upstream_write_buf.clear();
     up.upstream_read_buf.clear();
     free_cache_body_buf();
@@ -1831,22 +1871,49 @@ void ClientConn::on_upstream_event(uint32_t events) {
     }
 
     if ((events & EPOLLERR) != 0u) {
-        // RFC 9112 §9.6 + CONF-MED-02 + CONF-MED-03: An origin may send an early 401/403/413
-        // (or a multi-tick response) and close with RST; drain readable response bytes before
-        // failing with 502, without clobbering keep_alive_client_ prior to stale-socket retry!
+        // V161-MED-02: Never recycle an upstream FD that observed EPOLLERR.
+        up_->upstream_no_recycle = true;
+
+        // V161-MED-03: Linux delivers EPOLLERR even when mask==0 during client backpressure.
+        // Detach the upstream FD temporarily while backpressured so we neither spin nor truncate
+        // a valid >64 KiB RST-terminated response; update_upstream_interest() re-attaches below kLowWater.
+        if ((state_ == State::ReadingUpstreamHeaders || state_ == State::StreamingUpstreamBody) &&
+            is_client_backpressured()) {
+            worker_.reactor().remove_fd(up_->upstream_tok);
+            up_->upstream_err_deferred = true;
+            update_client_interest();
+            return;
+        }
+
+        // RFC 9112 §9.6 + CONF-MED-02/03 + V161-HIGH-03 + V161-MED-01: Drain readable response
+        // bytes before failing with 502, without spinning on 0-byte reads or leaving partial
+        // early responses stuck in StreamingToUpstream.
         if ((events & EPOLLIN) != 0u &&
             (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
              state_ == State::StreamingUpstreamBody) &&
             !is_client_backpressured()) {
             if (state_ == State::StreamingToUpstream) {
                 up_->upstream_write_buf.clear();
-                up_->upstream_no_recycle = true;
             }
-            const size_t drained = read_from_upstream();
+            const auto ro = read_from_upstream();
             if (state_ == State::Closed || !up_ || up_->upstream_tok.pack() != orig_tok_packed) {
                 return;
             }
-            if (drained > 0 || up_->upstream_resp_bytes_received) {
+            if (ro.bytes > 0) {
+                up_->epollerr_zero_reads = 0;
+                if (state_ == State::StreamingToUpstream) {
+                    if (!up_->upstream_req_body_done) {
+                        keep_alive_client_ = false;
+                    }
+                    state_ = State::ReadingUpstreamHeaders;
+                    arm_timer(TimerKind::UpstreamHeader,
+                              active_snap().clusters[cluster_idx_].cfg.header_timeout);
+                }
+                update_upstream_interest();
+                update_client_interest();
+                return;
+            }
+            if (ro.hit_would_block && ++up_->epollerr_zero_reads <= 2) {
                 update_upstream_interest();
                 update_client_interest();
                 return;
@@ -1894,22 +1961,36 @@ void ClientConn::send_to_upstream() {
             } else if (io.status == net::IoStatus::WouldBlock) {
                 break;
             } else {
-                // RFC 9112 §9.6 + CONF-MED-02: On EPIPE/ECONNRESET during request upload, drain
-                // any early origin response (e.g. 401/403/413) already queued in the kernel recv
-                // buffer before failing with 502 (without clobbering keep_alive_client_ before
-                // stale pooled-socket retry; handle_upstream_headers() forces close if body unread).
+                // RFC 9112 §9.6 + CONF-MED-02 + V161-MED-01: On EPIPE/ECONNRESET during request
+                // upload, drain any early origin response (e.g. 401/403/413) already queued in the
+                // kernel recv buffer before failing with 502 (without clobbering keep_alive_client_
+                // before stale pooled-socket retry).
                 if ((io.err == EPIPE || io.err == ECONNRESET) &&
                     state_ == State::StreamingToUpstream && !up_->upstream_resp_bytes_received &&
                     !is_client_backpressured()) {
                     const uint64_t tok_before = up_->upstream_tok.pack();
                     up_->upstream_write_buf.clear();
                     up_->upstream_no_recycle = true;
-                    const size_t drained = read_from_upstream();
+                    const auto ro = read_from_upstream();
                     if (state_ == State::Closed || !up_ ||
                         up_->upstream_tok.pack() != tok_before) {
                         return;
                     }
-                    if (drained > 0 || up_->upstream_resp_bytes_received) {
+                    if (ro.bytes > 0) {
+                        up_->epollerr_zero_reads = 0;
+                        if (state_ == State::StreamingToUpstream) {
+                            if (!up_->upstream_req_body_done) {
+                                keep_alive_client_ = false;
+                            }
+                            state_ = State::ReadingUpstreamHeaders;
+                            arm_timer(TimerKind::UpstreamHeader,
+                                      active_snap().clusters[cluster_idx_].cfg.header_timeout);
+                        }
+                        update_upstream_interest();
+                        update_client_interest();
+                        return;
+                    }
+                    if (ro.hit_would_block && ++up_->epollerr_zero_reads <= 2) {
                         update_upstream_interest();
                         update_client_interest();
                         return;
@@ -1951,10 +2032,11 @@ void ClientConn::send_to_upstream() {
     update_client_interest();
 }
 
-size_t ClientConn::read_from_upstream() {
-    if (!up_) return 0;
+ClientConn::UpstreamReadOutcome ClientConn::read_from_upstream() {
+    if (!up_) return {};
     bool upstream_eof = false;
     bool upstream_read_err = false;
+    bool hit_would_block = false;
 
     const size_t max_read_this_tick =
         (!up_->buffering_for_cache && state_ == State::StreamingUpstreamBody)
@@ -1981,17 +2063,22 @@ size_t ClientConn::read_from_upstream() {
             read_total += io.bytes;
             if (io.bytes < dst.size()) break;
         } else if (io.status == net::IoStatus::WouldBlock) {
+            hit_would_block = true;
             break;
         } else if (io.status == net::IoStatus::Eof) {
             upstream_eof = true;
+            up_->upstream_no_recycle = true; // V161-MED-02: Never recycle EOF'd FD
             break;
         } else {
-            // CONF-MED-03: Preserve already-buffered bytes (e.g. >=4096B early response followed
-            // by TCP RST) and parse them before reporting the read error!
+            // CONF-MED-03 + V161-MED-02: Preserve already-buffered bytes (e.g. >=4096B early
+            // response followed by TCP RST) and mark FD non-recyclable before reporting error.
             upstream_read_err = true;
+            up_->upstream_no_recycle = true;
             break;
         }
     }
+
+    const UpstreamReadOutcome outcome{.bytes = read_total, .hit_would_block = hit_would_block};
 
     // SEC2-MED-04: Continue parsing coalesced 1xx + final response in BOTH StreamingToUpstream
     // and ReadingUpstreamHeaders states!
@@ -2001,11 +2088,11 @@ size_t ClientConn::read_from_upstream() {
         up_->upstream_read_buf.consume(res.consumed);
         if (res.status == http::HttpParser::StepStatus::Error) {
             handle_upstream_io_error(false);
-            return read_total;
+            return outcome;
         }
         if (res.status == http::HttpParser::StepStatus::HeadComplete) {
             handle_upstream_headers();
-            if (state_ == State::Closed || !up_ || !up_->upstream_tok.valid()) return read_total;
+            if (state_ == State::Closed || !up_ || !up_->upstream_tok.valid()) return outcome;
             if (state_ != State::ReadingUpstreamHeaders && state_ != State::StreamingToUpstream) {
                 break;
             }
@@ -2026,41 +2113,41 @@ size_t ClientConn::read_from_upstream() {
                            up_->upstream_tok.valid();
                 });
             if (state_ != State::StreamingUpstreamBody || !up_ || !up_->upstream_tok.valid()) {
-                return read_total;
+                return outcome;
             }
             up_->upstream_read_buf.consume(res.consumed);
             if (res.status == http::HttpParser::StepStatus::Error) {
                 handle_upstream_io_error(false);
-                return read_total;
+                return outcome;
             }
             if (res.status == http::HttpParser::StepStatus::BodyComplete) {
                 finish_upstream_response();
-                return read_total;
+                return outcome;
             }
         }
 
         if (upstream_read_err) {
             handle_upstream_io_error(false);
-            return read_total;
+            return outcome;
         }
         if (upstream_eof) {
             if (up_->resp_parser.head().framing == http::BodyFraming::CloseDelimited) {
                 (void)up_->resp_parser.finish_close_delimited();
                 finish_upstream_response();
-                return read_total;
+                return outcome;
             }
             handle_upstream_io_error(false);
-            return read_total;
+            return outcome;
         }
     } else if (upstream_read_err || upstream_eof) {
         handle_upstream_io_error(false);
-        return read_total;
+        return outcome;
     }
 
     if (!orphaned_ && (!client_write_buf_.empty() || (up_ && !up_->pending_body_buf.empty()))) {
         flush_to_client();
     }
-    return read_total;
+    return outcome;
 }
 
 bool ClientConn::try_handle_passthrough_client_conditionals() {
@@ -2328,9 +2415,11 @@ void ClientConn::handle_upstream_headers() {
     if (up.stale_entry && resp.status_code == 304) {
         const MonotonicNs resp_mono = worker_.reactor().cached_mono_ns();
         const int64_t resp_wall = worker_.reactor().cached_wall_epoch_s();
+        const MonotonicNs up_req_mono =
+            up.upstream_start_mono_ns > 0 ? up.upstream_start_mono_ns : req_start_mono_ns_;
         auto merged = cache::merge_304_response(
             *up.stale_entry, req, req_base, resp, resp_base,
-            req_start_mono_ns_, resp_mono, resp_wall, cfg.cache, target_.peer_is_trusted);
+            up_req_mono, resp_mono, resp_wall, cfg.cache, target_.peer_is_trusted);
 
         const cache::PrimaryKey& store_key = up.head_revalidating_get ? get_key_ : primary_key_;
         uint64_t& reval_epoch = up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
@@ -2341,6 +2430,7 @@ void ClientConn::handle_upstream_headers() {
         } else {
             WorkerStats::inc(worker_.stats().revalidations_304);
             // SEC2-HIGH-08 + SEC3-MED-01: Verify exact key's epoch BEFORE invalidating old Vary.
+            cache::StoreStatus store_st = cache::StoreStatus::EpochMismatch;
             const uint64_t cur_ep = worker_.cache_mgr().l1().current_epoch(store_key.hash);
             if (cur_ep == reval_epoch) {
                 if (merged.updated->vary != up.stale_entry->vary) {
@@ -2348,14 +2438,17 @@ void ClientConn::handle_upstream_headers() {
                         worker_.cache_mgr(), store_key, up.stale_entry->vary);
                     reval_epoch = worker_.cache_mgr().l1().current_epoch(store_key.hash);
                 }
-                stored_ok = worker_.cache_mgr().store(
+                store_st = worker_.cache_mgr().store_detailed(
                     store_key, merged.updated, reval_epoch, &worker_.stats(), resp_mono, resp_wall);
             }
+            stored_ok = (store_st == cache::StoreStatus::Stored);
             if (stored_ok) {
                 release_singleflight_cached_if_leader(merged.updated);
-            } else {
+            } else if (store_st == cache::StoreStatus::EpochMismatch) {
                 // PERF5-H1: Epoch raced with concurrent invalidation -> retry lookup instead of herd.
                 release_singleflight_retry_if_leader();
+            } else {
+                release_singleflight_pass_if_leader();
             }
         }
 
@@ -2407,9 +2500,11 @@ void ClientConn::handle_upstream_headers() {
         route_cache_enabled_ && req_cache_mode_ != cache::RequestCacheMode::Bypass;
     if (may_store_route) {
         const int64_t now_wall = worker_.reactor().cached_wall_epoch_s();
+        const MonotonicNs up_req_mono =
+            up.upstream_start_mono_ns > 0 ? up.upstream_start_mono_ns : req_start_mono_ns_;
         up.prelim_decision = cache::evaluate_storability(
             req, req_base, resp, resp_base, body_len_for_policy, /*complete=*/true,
-            req_start_mono_ns_, now_mono, now_wall, cfg.cache, target_.peer_is_trusted);
+            up_req_mono, now_mono, now_wall, cfg.cache, target_.peer_is_trusted);
         up.prelim_decision_valid = resp_already_complete || resp.has_content_length;
     } else {
         up.prelim_decision = cache::StoreDecision{};
@@ -2695,12 +2790,14 @@ void ClientConn::finish_upstream_response() {
             (req.method == http::Method::Head ||
              (resp.has_content_length && up.cache_body_buf.size() == resp.content_length)) &&
             (resp_mono - up.upstream_headers_mono_ns) < 1'000'000'000LL;
+        const MonotonicNs up_req_mono =
+            up.upstream_start_mono_ns > 0 ? up.upstream_start_mono_ns : req_start_mono_ns_;
         const cache::StoreDecision decision =
             fast_reuse
                 ? up.prelim_decision
                 : cache::evaluate_storability(req, req_base, resp, resp_base,
                                               up.cache_body_buf.size(), /*complete=*/true,
-                                              req_start_mono_ns_, resp_mono, resp_wall, cfg.cache,
+                                              up_req_mono, resp_mono, resp_wall, cfg.cache,
                                               target_.peer_is_trusted);
         const MonotonicNs store_mono = fast_reuse ? up.upstream_headers_mono_ns : resp_mono;
 
@@ -2872,6 +2969,7 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
                                      up.pool_purge_epoch);
         worker_.ensure_sweep_timer_armed();
     } else {
+        up.upstream_err_deferred = false;
         worker_.reactor().remove_fd(up.upstream_tok);
         up.upstream_io.close();
         up.upstream_write_buf.clear();
@@ -3061,9 +3159,10 @@ void ClientConn::flush_to_client() {
         }
     }
 
-    if (state_ == State::StreamingUpstreamBody && up_ && up_->pending_body_buf.empty() &&
-        client_write_buf_.size() <= kLowWater) {
+    if ((state_ == State::StreamingUpstreamBody || state_ == State::ReadingUpstreamHeaders) &&
+        up_ && up_->pending_body_buf.empty() && client_write_buf_.size() <= kLowWater) {
         update_upstream_interest();
+        if (state_ == State::Closed) return;
     }
 
     if (state_ == State::FlushingClient && client_write_buf_.empty() &&
@@ -3211,6 +3310,7 @@ void ClientConn::close_client_side_or_orphan() {
                 active_snap().cfg->cache.orphan_fetch_timeout.count() * 1'000'000LL;
             timer_kind_ = TimerKind::OrphanFetch;
             deadline_ns_ = orphan_deadline_ns_;
+            update_upstream_interest();
             return;
         }
         up_->is_flight_leader = false;

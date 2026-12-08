@@ -447,8 +447,13 @@ TEST(Config, StrictAuthorityValidationAndWildcardAllowedHosts) {
 
     auto ok_wc = parse_config_string(
         "[server]\nlisten = \"127.0.0.1:8080\"\n"
-        "allowed_hosts = [\"*.example.com\", \"*.corp.local.\", \"[::1]:8080\"]\n"
+        "allowed_hosts = [\"*.example.com\", \"*.my_corp.local.\", \"[::1]:8080\"]\n"
         "[[upstreams]]\nname = \"app\"\nservers = [\"127.0.0.1:9000\"]\n"
-        "[[routes]]\nhost = \"*.example.com\"\nprefix = \"/\"\nupstream = \"app\"\n");
+        "[[routes]]\nhost = \"*.my_corp.local\"\nprefix = \"/\"\nupstream = \"app\"\n");
     ASSERT_OK(ok_wc);
+
+    // V161-LOW-02: Programmatic validate_config() rejects embedded NUL inside IPv6 brackets.
+    Config bad_nul = *ok_wc;
+    bad_nul.server.allowed_hosts.push_back(std::string("[::1\0junk]", 10));
+    EXPECT_ERR(validate_config(bad_nul));
 }

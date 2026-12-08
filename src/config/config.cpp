@@ -443,7 +443,7 @@ bool is_valid_host_or_authority(std::string_view h,
         for (char c : suffix) {
             const auto uc = static_cast<unsigned char>(c);
             const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
-                            (uc >= '0' && uc <= '9') || c == '-' || c == '.';
+                            (uc >= '0' && uc <= '9') || c == '-' || c == '.' || c == '_';
             if (!ok) return false;
         }
         return true;
@@ -452,7 +452,9 @@ bool is_valid_host_or_authority(std::string_view h,
         const size_t close = h.find(']');
         if (close == std::string_view::npos || close <= 1) return false;
         const std::string_view ip6_sv = h.substr(1, close - 1);
-        if (ip6_sv.size() >= INET6_ADDRSTRLEN) return false;
+        if (ip6_sv.size() >= INET6_ADDRSTRLEN || ip6_sv.find('\0') != std::string_view::npos) {
+            return false;
+        }
         char ip6_buf[INET6_ADDRSTRLEN]{};
         std::memcpy(ip6_buf, ip6_sv.data(), ip6_sv.size());
         struct in6_addr addr6{};

@@ -62,7 +62,8 @@ struct UpstreamTxn {
     MonotonicNs stream_deadline_ns{0};
     uint64_t req_body_bytes_received{0};
     uint8_t interim_1xx_count{0};
-    uint8_t coalesce_retries_{0}; // PERF5-H1: bounded post-invalidation RetryLookup loop
+    uint8_t coalesce_retries_{0};  // PERF5-H1: bounded post-invalidation RetryLookup loop
+    uint8_t epollerr_zero_reads{0}; // V161-HIGH-03: bound 0-byte WouldBlock retries under EPOLLERR
 
     bool head_revalidating_get{false};
     bool stripped_client_conditionals{false};
@@ -78,6 +79,7 @@ struct UpstreamTxn {
     bool upstream_resp_bytes_received{false};
     bool upstream_req_body_done{false};
     bool upstream_no_recycle{false}; // GAP-MED-06: forbid pooling after early upstream response
+    bool upstream_err_deferred{false}; // V161-MED-03: upstream FD detached while client backpressured
     bool upstream_started_in_balancer{false};
     bool is_half_open_probe{false};
     bool buffering_for_cache{false};
@@ -106,6 +108,7 @@ struct UpstreamTxn {
         req_body_bytes_received = 0;
         interim_1xx_count = 0;
         coalesce_retries_ = 0;
+        epollerr_zero_reads = 0;
         head_revalidating_get = false;
         stripped_client_conditionals = false;
         bypass_coalesce = false;
@@ -120,6 +123,7 @@ struct UpstreamTxn {
         upstream_resp_bytes_received = false;
         upstream_req_body_done = false;
         upstream_no_recycle = false;
+        upstream_err_deferred = false;
         upstream_started_in_balancer = false;
         is_half_open_probe = false;
         buffering_for_cache = false;
@@ -252,17 +256,22 @@ private:
     void release_singleflight_cached_if_leader(std::shared_ptr<const cache::StoredResponse> resp);
 
     // Upstream connection & streaming
+    struct UpstreamReadOutcome {
+        size_t bytes{0};
+        bool hit_would_block{false};
+    };
+
     void start_upstream_fetch(bool is_retry);
     void on_upstream_event(uint32_t events);
     void send_to_upstream();
-    size_t read_from_upstream();
+    UpstreamReadOutcome read_from_upstream();
     void handle_upstream_headers();
     void handle_upstream_body_chunk(std::span<const std::byte> data);
     void switch_buffered_to_passthrough(bool oversized);
     void finish_upstream_response();
     void handle_upstream_io_error(bool during_connect);
     void teardown_upstream(bool recycle_to_pool);
-    void update_upstream_interest() noexcept;
+    void update_upstream_interest();
 
     // Lifecycle & cleanup
     void finish_transaction();

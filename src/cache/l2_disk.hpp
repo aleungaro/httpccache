@@ -118,12 +118,14 @@ public:
     // restarts never resurrect invalidated responses (SEC2-HIGH-07).
     void invalidate(const PrimaryKey& key);
     void invalidate(uint64_t primary_hash);
-    // GAP-HIGH-08 + CONF-MED-05 + CONF-MED-06: Variant-scoped, sequence-ordered invalidation on
-    // fresh L1 overwrites — preserves sibling Vary variants, cancels queued older demotions, and
-    // never wipes newer (put_seq >= max_put_seq) demotions from other workers.
+    // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06: Variant-scoped, reverse-pipeline
+    // sequence-ordered invalidation on fresh L1 overwrites — preserves sibling Vary variants,
+    // cancels queued older demotions, records a bounded overwrite fence when stack-local demotes
+    // are in flight, and never wipes newer (put_seq >= max_put_seq) demotions from other workers.
     void invalidate_variant_before_seq(const PrimaryKey& key,
                                        const VaryRule& vary,
-                                       uint64_t max_put_seq);
+                                       uint64_t max_put_seq,
+                                       bool record_overwrite_fence = false);
     // Legacy whole-key helper retained for compatibility.
     void invalidate_if_present(const PrimaryKey& key);
 
@@ -245,9 +247,21 @@ private:
         }
     };
 
+    struct OverwriteFence {
+        uint64_t primary_hash{0};
+        uint64_t vary_sig_hash{0};
+        uint64_t vary_names_hash{0};
+        uint64_t max_put_seq{0};
+    };
+
     struct alignas(64) IndexShard {
+        static constexpr size_t kOverwriteFenceCap = 16;
         mutable std::shared_mutex mu; // PERF5-H3: shared_mutex enables concurrent L2 index lookups
         std::unordered_map<uint64_t, L2Bucket> map;
+        std::array<OverwriteFence, kOverwriteFenceCap> overwrite_fences{};
+        uint8_t overwrite_fence_head{0};
+        uint8_t overwrite_fence_count{0};
+        std::atomic<bool> has_overwrite_fences{false};
     };
 
     struct WriteJob {
@@ -331,6 +345,10 @@ private:
                                                   uint64_t vary_sig_hash,
                                                   uint64_t vary_names_hash,
                                                   uint64_t min_put_seq) const noexcept;
+    [[nodiscard]] bool is_superseded_by_overwrite_fence(uint64_t primary_hash,
+                                                        uint64_t vary_sig_hash,
+                                                        uint64_t vary_names_hash,
+                                                        uint64_t put_seq) const noexcept;
     void prune_index_on_wrap(uint32_t wrapped_seg_id, uint64_t new_gen, int64_t now_wall_s);
     void scan_segment(SegmentState& seg, int64_t now_wall_s);
     bool enqueue_read_job(ReadJob job);

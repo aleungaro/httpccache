@@ -139,6 +139,17 @@ private:
                 (void)send_all(cfd.get(), r);
                 return;
             }
+            if (path == "/early-413-huge") {
+                reqs_.fetch_add(1, std::memory_order_release);
+                // V161-MED-03: >64 KiB (96 KiB) early 413 response + close() with unread body -> RST
+                // while client_write_buf_ is backpressured!
+                const std::string body(98304, 'R');
+                const std::string r = std::format(
+                    "HTTP/1.1 413 Payload Too Large\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.size(), body);
+                (void)send_all(cfd.get(), r);
+                return;
+            }
 
             if (has_expect) {
                 if (!send_all(cfd.get(), "HTTP/1.1 100 Continue\r\n\r\n")) return;
@@ -600,6 +611,28 @@ TEST(ClientConnFSM, Upload413ZeroByteChunkRetryEarly403Expect100AndHeadHuge) {
         // Socket must be closed (no second response for smuggled body!)
         ParsedClientResp r_extra;
         EXPECT_FALSE(read_http_response(c.get(), rbuf, r_extra));
+    }
+
+    // 10. V161-MED-03: >64 KiB (96 KiB) RST-terminated early response under client backpressure
+    //     must deliver all 98,304 bytes cleanly without truncation!
+    {
+        // Temporarily lift tiny 11B/13B caps so 96 KiB triggers real >64 KiB client backpressure
+        // quickly without hitting the 2s test write timeout.
+        fi.max_read_bytes.store(0, std::memory_order_relaxed);
+        fi.max_write_bytes.store(2048, std::memory_order_relaxed);
+        fi.read_wouldblock_every.store(0, std::memory_order_relaxed);
+        fi.write_wouldblock_every.store(2, std::memory_order_relaxed);
+
+        UniqueFd c = connect_blocking(srv.bound_port());
+        ASSERT_TRUE(c.valid());
+        ASSERT_TRUE(send_blocking(
+            c.get(),
+            "POST /early-413-huge HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4096\r\n\r\npartial-upload-bytes"));
+        std::string rbuf;
+        ParsedClientResp r;
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r));
+        EXPECT_EQ(r.status, 413);
+        EXPECT_EQ(r.body.size(), 98304u);
     }
 
     srv.shutdown_gracefully();

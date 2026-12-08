@@ -550,6 +550,18 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         }
     }
 
+    // V161-MED-06: Reject demotions superseded by a concurrent fresh L1 overwrite fence.
+    if (slot.put_seq > 0 && shard.overwrite_fence_count > 0) {
+        for (uint8_t i = 0; i < shard.overwrite_fence_count; ++i) {
+            const auto& f = shard.overwrite_fences[i];
+            if (f.primary_hash == primary_hash && slot.put_seq < f.max_put_seq &&
+                (slot.vary_sig_hash == f.vary_sig_hash ||
+                 slot.vary_names_hash != f.vary_names_hash)) {
+                return false;
+            }
+        }
+    }
+
     auto slot_newer_or_eq = [](const L2Slot& a, const L2Slot& b) noexcept {
         if (a.put_seq != 0 || b.put_seq != 0) {
             if (a.put_seq != b.put_seq) {
@@ -709,6 +721,26 @@ bool L2DiskCache::has_newer_variant_in_index(uint64_t primary_hash,
     return false;
 }
 
+bool L2DiskCache::is_superseded_by_overwrite_fence(uint64_t primary_hash,
+                                                   uint64_t vary_sig_hash,
+                                                   uint64_t vary_names_hash,
+                                                   uint64_t put_seq) const noexcept {
+    if (put_seq == 0) return false;
+    const auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
+    if (!shard.has_overwrite_fences.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock lk(shard.mu);
+    for (uint8_t i = 0; i < shard.overwrite_fence_count; ++i) {
+        const auto& f = shard.overwrite_fences[i];
+        if (f.primary_hash == primary_hash && put_seq < f.max_put_seq &&
+            (vary_sig_hash == f.vary_sig_hash || vary_names_hash != f.vary_names_hash)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool L2DiskCache::may_contain(uint64_t primary_hash, int64_t now_wall_s) const noexcept {
     if (!opened_.load(std::memory_order_acquire)) return false;
     const auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
@@ -730,45 +762,15 @@ void L2DiskCache::invalidate(uint64_t primary_hash) {
 
 void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                                                 const VaryRule& vary,
-                                                uint64_t max_put_seq) {
+                                                uint64_t max_put_seq,
+                                                bool record_overwrite_fence) {
     if (!opened_.load(std::memory_order_acquire)) return;
 
-    // 1. Erase matching older slots (put_seq < max_put_seq) from in-memory L2Index, preserving
-    // sibling Vary variants and any newer (put_seq >= max_put_seq) demotions (CONF-MED-05/06).
-    bool needs_disk_tombstone = false;
-    {
-        bool any_older_match = false;
-        {
-            const auto& shard = index_shards_[key.hash & (kNumIndexShards - 1)];
-            std::shared_lock lk(shard.mu);
-            if (const auto it = shard.map.find(key.hash); it != shard.map.end()) {
-                for (uint8_t i = 0; i < it->second.count; ++i) {
-                    const auto& sl = it->second.at(i);
-                    if (sl.put_seq < max_put_seq &&
-                        (sl.vary_sig_hash == vary.vary_sig_hash ||
-                         sl.vary_names_hash != vary.vary_names_hash)) {
-                        any_older_match = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (any_older_match) {
-            needs_disk_tombstone = erase_variant_from_index(
-                key.hash, vary.vary_sig_hash, vary.vary_names_hash, std::nullopt, max_put_seq);
-        }
-    }
-
-    // 2. Fast lock-free skip if nothing was erased from L2Index AND no writes are queued/in-flight.
-    if (!needs_disk_tombstone &&
-        pending_or_inflight_writes_.load(std::memory_order_acquire) == 0) {
-        return;
-    }
-
-    // 3. Cancel any queued older demotion in write_queue_ and check whether writer_thread_ is
-    // currently flushing a batch containing this primary_hash (CONF-MED-06 Trigger A).
-    bool notify = false;
-    {
+    // V161-HIGH-02: Scan strictly in REVERSE pipeline order (write_queue_ & active_batch_hashes_
+    // FIRST, then L2Index) so a write finishing upsert_index() and clearing active_batch_hashes_
+    // can NEVER slip past both checks!
+    bool in_active_batch = false;
+    if (pending_or_inflight_writes_.load(std::memory_order_acquire) > 0) {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return;
 
@@ -785,45 +787,130 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
             }
         }
 
-        if (!needs_disk_tombstone) {
-            for (uint64_t h : active_batch_hashes_) {
-                if (h == key.hash) {
-                    needs_disk_tombstone = true;
+        for (uint64_t h : active_batch_hashes_) {
+            if (h == key.hash) {
+                in_active_batch = true;
+                break;
+            }
+        }
+    }
+
+    // 2. Erase matching older slots (put_seq < max_put_seq) from L2Index, preserving sibling
+    // Vary variants and newer (put_seq >= max_put_seq) demotions (CONF-MED-05/06).
+    // When stack-local L1 demotes are in flight, also record a bounded overwrite fence under the
+    // same shard.mu acquisition so un-enqueued older demotions are dropped in process_write_batch().
+    bool erased_from_index = false;
+    {
+        auto& shard = index_shards_[key.hash & (kNumIndexShards - 1)];
+        bool need_unique = record_overwrite_fence;
+        if (!need_unique) {
+            std::shared_lock lk(shard.mu);
+            if (const auto it = shard.map.find(key.hash); it != shard.map.end()) {
+                for (uint8_t i = 0; i < it->second.count; ++i) {
+                    const auto& sl = it->second.at(i);
+                    if (sl.put_seq < max_put_seq &&
+                        (sl.vary_sig_hash == vary.vary_sig_hash ||
+                         sl.vary_names_hash != vary.vary_names_hash)) {
+                        need_unique = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (need_unique) {
+            std::unique_lock lk(shard.mu);
+            if (const auto it = shard.map.find(key.hash); it != shard.map.end()) {
+                auto& bucket = it->second;
+                uint8_t removed = 0;
+                for (uint8_t i = 0; i < bucket.count;) {
+                    const auto& sl = bucket.at(i);
+                    if (sl.put_seq < max_put_seq &&
+                        (sl.vary_sig_hash == vary.vary_sig_hash ||
+                         sl.vary_names_hash != vary.vary_names_hash)) {
+                        bucket.erase_at(i);
+                        ++removed;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (removed > 0) {
+                    total_index_entries_.fetch_sub(removed, std::memory_order_relaxed);
+                    erased_from_index = true;
+                }
+                if (bucket.count == 0) {
+                    shard.map.erase(it);
+                }
+            }
+            if (record_overwrite_fence) {
+                bool updated = false;
+                for (uint8_t i = 0; i < shard.overwrite_fence_count; ++i) {
+                    auto& f = shard.overwrite_fences[i];
+                    if (f.primary_hash == key.hash && f.vary_sig_hash == vary.vary_sig_hash &&
+                        f.vary_names_hash == vary.vary_names_hash) {
+                        if (max_put_seq > f.max_put_seq) {
+                            f.max_put_seq = max_put_seq;
+                        }
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated) {
+                    const uint8_t idx = shard.overwrite_fence_head;
+                    shard.overwrite_fences[idx] = OverwriteFence{
+                        .primary_hash = key.hash,
+                        .vary_sig_hash = vary.vary_sig_hash,
+                        .vary_names_hash = vary.vary_names_hash,
+                        .max_put_seq = max_put_seq,
+                    };
+                    shard.overwrite_fence_head =
+                        static_cast<uint8_t>((idx + 1u) % IndexShard::kOverwriteFenceCap);
+                    if (shard.overwrite_fence_count < IndexShard::kOverwriteFenceCap) {
+                        ++shard.overwrite_fence_count;
+                    }
+                }
+                shard.has_overwrite_fences.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    if (!in_active_batch && !erased_from_index) {
+        return;
+    }
+
+    // 3. Persist variant-scoped tombstone so restarts never resurrect the older on-disk slot.
+    const size_t est = key.raw.size() + vary.approx_bytes() + sizeof(RecordHeader) + 16;
+    if (est + kDataStartOffset > cfg_.segment_size) {
+        return;
+    }
+    bool notify = false;
+    {
+        std::scoped_lock lk(write_mu_);
+        if (write_stopping_) return;
+        if (write_queue_.size() >= kMaxWriteJobs * 2) {
+            for (auto it = write_queue_.end(); it != write_queue_.begin();) {
+                --it;
+                if (!it->is_tombstone) {
+                    pending_write_bytes_ -= it->est_bytes;
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    write_queue_.erase(it);
+                    write_drops_.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
             }
         }
-
-        if (needs_disk_tombstone) {
-            const size_t est = key.raw.size() + vary.approx_bytes() + sizeof(RecordHeader) + 16;
-            if (est + kDataStartOffset <= cfg_.segment_size) {
-                if (write_queue_.size() >= kMaxWriteJobs * 2) {
-                    for (auto it = write_queue_.end(); it != write_queue_.begin();) {
-                        --it;
-                        if (!it->is_tombstone) {
-                            pending_write_bytes_ -= it->est_bytes;
-                            pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                            write_queue_.erase(it);
-                            write_drops_.fetch_add(1, std::memory_order_relaxed);
-                            break;
-                        }
-                    }
-                }
-                if (write_queue_.size() < kMaxWriteJobs * 4) {
-                    notify = write_queue_.empty();
-                    pending_write_bytes_ += est;
-                    write_queue_.push_back(WriteJob{
-                        .is_tombstone = true,
-                        .is_variant_tombstone = true,
-                        .key = key,
-                        .resp = nullptr,
-                        .tombstone_vary = vary,
-                        .est_bytes = est,
-                        .expected_epoch = std::nullopt,
-                        .put_seq = max_put_seq,
-                    });
-                }
-            }
+        if (write_queue_.size() < kMaxWriteJobs * 4) {
+            notify = write_queue_.empty();
+            pending_write_bytes_ += est;
+            write_queue_.push_back(WriteJob{
+                .is_tombstone = true,
+                .is_variant_tombstone = true,
+                .key = key,
+                .resp = nullptr,
+                .tombstone_vary = vary,
+                .est_bytes = est,
+                .expected_epoch = std::nullopt,
+                .put_seq = max_put_seq,
+            });
         }
     }
     if (notify) {
@@ -1376,6 +1463,27 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
         }
 
         const auto& resp = *job.resp;
+        // V161-MED-06: Never append a stale lower-put_seq demotion to disk after a newer variant
+        // or fresh overwrite fence (otherwise restart scan_segment() would replay stale V1 last!).
+        if (job.put_seq > 0) {
+            const uint64_t vsig = resp.vary.vary_sig_hash;
+            const uint64_t vnames = resp.vary.vary_names_hash;
+            bool superseded = is_superseded_by_overwrite_fence(
+                job.key.hash, vsig, vnames, job.put_seq);
+            if (!superseded) {
+                for (const auto& pe : pending_idx) {
+                    if (pe.primary_hash == job.key.hash && pe.slot.put_seq > job.put_seq &&
+                        (pe.slot.vary_sig_hash == vsig || pe.slot.vary_names_hash != vnames)) {
+                        superseded = true;
+                        break;
+                    }
+                }
+            }
+            if (superseded ||
+                has_newer_variant_in_index(job.key.hash, vsig, vnames, job.put_seq + 1)) {
+                continue;
+            }
+        }
         const uint32_t key_len = static_cast<uint32_t>(job.key.raw.size());
         const uint32_t sh_len = static_cast<uint32_t>(resp.static_hdr_len);
         const uint32_t body_len = static_cast<uint32_t>(resp.body_len);
@@ -1502,6 +1610,7 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
                     .vary_sig_hash = resp.vary.vary_sig_hash,
                     .vary_names_hash = resp.vary.vary_names_hash,
                     .generation = active_generation_,
+                    .put_seq = job.put_seq,
                     .seg_id = active_seg_idx_,
                     .offset = batch_start_off + staged_bytes,
                     .total_record_bytes = total_len,

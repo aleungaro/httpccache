@@ -310,6 +310,19 @@ TEST(CachePolicy, MixedWildcardConditionalsAndUnsizedHeadContentLength) {
                                                std::nullopt),
                   ClientConditionalAction::ServeFull);
 
+        // V161-LOW-05: Single-line mixed "*" + entity-tag must behave identically per RFC 9110 §5.3.
+        auto r_im_single = parse_req(
+            "GET /doc HTTP/1.1\r\nHost: a.com\r\nIf-Match: *, \"v1\"\r\n\r\n");
+        EXPECT_EQ(evaluate_client_conditionals(r_im_single.head(), r_im_single.head_buf(), 200,
+                                               "\"v1\"", std::nullopt),
+                  ClientConditionalAction::Return412);
+
+        auto r_inm_single = parse_req(
+            "GET /doc HTTP/1.1\r\nHost: a.com\r\nIf-None-Match: \"v1\", *\r\n\r\n");
+        EXPECT_EQ(evaluate_client_conditionals(r_inm_single.head(), r_inm_single.head_buf(), 200,
+                                               "\"v1\"", std::nullopt),
+                  ClientConditionalAction::ServeFull);
+
         // Sole "*" still matches even when stored_etag is empty.
         auto r_star = parse_req("GET /doc HTTP/1.1\r\nHost: a.com\r\nIf-None-Match: *\r\n\r\n");
         EXPECT_EQ(evaluate_client_conditionals(r_star.head(), r_star.head_buf(), 200, "",

@@ -855,5 +855,95 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
         EXPECT_EQ(demotes[1].observed_epoch, cur_ep);
     }
 
+    // V161-HIGH-01 + V161-HIGH-02 + V161-MED-06: Fast-path L2 write preserves put_seq,
+    // rejects older invalidate_variant_before_seq & older demotions (in RAM and across restart),
+    // and honors overwrite_fence for late-arriving lower-put_seq demotions!
+    {
+        const std::string dir_seq = temp_l2_dir("put_seq_ordering");
+        std::filesystem::remove_all(dir_seq);
+        config::CacheL2Config l2cfg = ccfg.l2;
+        l2cfg.dir = dir_seq;
+
+        {
+            L2DiskCache l2(l2cfg, clk);
+            ASSERT_OK(l2.open());
+
+            // 1. Write newer V2 (put_seq = 5) on normal fast path
+            auto v2 = make_stored("v2-newer", 300, clk, vr_gzip);
+            ASSERT_EQ(l2.try_enqueue_write_status(key, v2, std::nullopt, clk.now_wall_epoch_s(), 5),
+                      L2DiskCache::WriteStatus::Enqueued);
+            l2.flush_writes_for_test();
+
+            // 2. Older delayed invalidate_variant_before_seq(max_put_seq = 5) MUST NOT erase or
+            //    tombstone newer V2 (put_seq = 5)!
+            l2.invalidate_variant_before_seq(key, vr_gzip, 5, /*record_overwrite_fence=*/false);
+            l2.flush_writes_for_test();
+
+            // 3. Stale lower-put_seq V1 (put_seq = 2) arriving later MUST NOT overwrite V2 in RAM
+            //    or append after V2 on disk!
+            auto v1 = make_stored("v1-stale", 300, clk, vr_gzip);
+            ASSERT_EQ(l2.try_enqueue_write_status(key, v1, std::nullopt, clk.now_wall_epoch_s(), 2),
+                      L2DiskCache::WriteStatus::Enqueued);
+            l2.flush_writes_for_test();
+
+            // 4. Overwrite fence (record_overwrite_fence = true, max_put_seq = 10) for br variant
+            //    blocks a late-arriving br demotion with put_seq = 7 without affecting gzip!
+            const PrimaryKey k_fence = build_primary_key(Method::Get, "http", "a.com", "/fenced");
+            l2.invalidate_variant_before_seq(k_fence, vr_br, 10, /*record_overwrite_fence=*/true);
+            auto br_old = make_stored("br-old", 300, clk, vr_br);
+            ASSERT_EQ(l2.try_enqueue_write_status(k_fence, br_old, std::nullopt,
+                                                  clk.now_wall_epoch_s(), 7),
+                      L2DiskCache::WriteStatus::Enqueued);
+            auto gzip_sib = make_stored("gzip-sib", 300, clk, vr_gzip);
+            ASSERT_EQ(l2.try_enqueue_write_status(k_fence, gzip_sib, std::nullopt,
+                                                  clk.now_wall_epoch_s(), 7),
+                      L2DiskCache::WriteStatus::Enqueued);
+            l2.flush_writes_for_test();
+
+            // Verify k_fence has gzip_sib, NOT fenced br_old
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(l2.try_enqueue_read(
+                    k_fence, {OwnedHeader{.name = "Accept-Encoding", .value = "br"}},
+                    [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                EXPECT_FALSE(fut.get().hit);
+            }
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(l2.try_enqueue_read(
+                    k_fence, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                    [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                auto r = fut.get();
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                const auto body = r.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
+                          "gzip-sib");
+            }
+
+            l2.shutdown();
+        }
+
+        // Reopen L2 across restart: key MUST still recover "v2-newer" (neither tombstoned by
+        // max_put_seq=5 nor overwritten on disk by stale put_seq=2)!
+        {
+            L2DiskCache l2_reopen(l2cfg, clk);
+            ASSERT_OK(l2_reopen.open());
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            ASSERT_TRUE(l2_reopen.try_enqueue_read(
+                key, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}},
+                [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+            auto r = fut.get();
+            ASSERT_TRUE(r.hit && r.response != nullptr);
+            const auto body = r.response->body_bytes();
+            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
+                      "v2-newer");
+            l2_reopen.shutdown();
+        }
+        std::filesystem::remove_all(dir_seq);
+    }
+
     std::filesystem::remove_all(dir);
 }

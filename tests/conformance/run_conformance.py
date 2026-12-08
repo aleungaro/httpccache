@@ -1428,6 +1428,15 @@ def run_suite(binary_path):
                 b"POST /ok HTTP/1.1\r\nHost: sub.wild.example\r\nRange: bytes=0-0\r\n"
                 b"Cache-Control: only-if-cached\r\nContent-Length: 4\r\n\r\nbody")
             assert st_post == 200 and b_post == b"wild-ok", f"POST+Range+only-if-cached failed: {st_post}"
+            # V161-MED-04: HitForMiss marker + Cache-Control: only-if-cached MUST return 504 (0 origin hits!)
+            state.set_route("/hfm", {"headers": [("Cache-Control", "private, max-age=60")], "body": "priv"})
+            st_h1, _, _, _ = raw_request(p_75, b"GET /hfm HTTP/1.1\r\nHost: sub.wild.example\r\n\r\n")
+            assert st_h1 == 200
+            hits_before = len(state.get_log("/hfm"))
+            st_h2, _, _, _ = raw_request(
+                p_75, b"GET /hfm HTTP/1.1\r\nHost: sub.wild.example\r\nCache-Control: only-if-cached\r\n\r\n")
+            assert st_h2 == 504, f"HitForMiss + only-if-cached should be 504, got {st_h2}"
+            assert len(state.get_log("/hfm")) == hits_before, "HitForMiss + only-if-cached contacted origin!"
         finally:
             pr.send_signal(signal.SIGTERM)
             pr.communicate(timeout=10)

@@ -174,17 +174,37 @@ std::optional<ParsedETag> parse_etag(std::string_view sv) noexcept {
 bool match_etag_list(std::span<const std::string_view> header_values,
                      std::string_view stored_etag,
                      bool strong) noexcept {
-    // GAP-MED-03: RFC 9110 §13.1.1/§13.1.2: sole "*" matches any existing representation
-    // even when stored_etag is empty (and "*" is invalid when mixed with other entity-tags).
+    // GAP-MED-03 + V161-LOW-05: RFC 9110 §13.1.1/§13.1.2 & §5.3: sole "*" matches any existing
+    // representation even when stored_etag is empty, and "*" mixed with other entity-tags is
+    // rejected identically across both single-line ("*, \"a\"") and multi-line headers.
     bool saw_star = false;
     bool saw_non_star = false;
     for (std::string_view hv : header_values) {
-        const std::string_view trimmed = trim_ows(hv);
-        if (trimmed.empty()) continue;
-        if (trimmed == "*") {
-            saw_star = true;
-        } else {
-            saw_non_star = true;
+        size_t pos = 0;
+        const size_t n = hv.size();
+        while (pos < n) {
+            while (pos < n && (is_ows(hv[pos]) || hv[pos] == ',')) ++pos;
+            if (pos >= n) break;
+            const size_t start = pos;
+            bool in_quotes = false;
+            while (pos < n) {
+                if (hv[pos] == '"') {
+                    in_quotes = !in_quotes;
+                } else if (hv[pos] == ',' && !in_quotes) {
+                    break;
+                }
+                ++pos;
+            }
+            if (in_quotes) {
+                return false; // Unbalanced quote
+            }
+            const std::string_view item = trim_ows(hv.substr(start, pos - start));
+            if (item.empty()) continue;
+            if (item == "*") {
+                saw_star = true;
+            } else {
+                saw_non_star = true;
+            }
         }
     }
     if (saw_star) {
