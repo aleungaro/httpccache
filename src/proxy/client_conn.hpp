@@ -51,6 +51,8 @@ struct UpstreamTxn {
     std::string upstream_target_uri;
     std::optional<size_t> backend_idx;
     uint32_t backend_id{0};
+    uint64_t pool_purge_epoch{0};
+    uint64_t get_inval_epoch{0};
     std::string backend_endpoint_key;
     net::PlainTcpTransport upstream_io{UniqueFd{}};
     net::FdToken upstream_tok;
@@ -62,6 +64,7 @@ struct UpstreamTxn {
     uint8_t interim_1xx_count{0};
 
     bool head_revalidating_get{false};
+    bool stripped_client_conditionals{false};
     bool bypass_coalesce{false};
     bool was_coalesced_waiter{false};
     bool is_flight_leader{false};
@@ -91,6 +94,8 @@ struct UpstreamTxn {
         upstream_target_uri.clear();
         backend_idx.reset();
         backend_id = 0;
+        pool_purge_epoch = 0;
+        get_inval_epoch = 0;
         backend_endpoint_key.clear();
         upstream_start_mono_ns = 0;
         upstream_headers_mono_ns = 0;
@@ -98,6 +103,7 @@ struct UpstreamTxn {
         req_body_bytes_received = 0;
         interim_1xx_count = 0;
         head_revalidating_get = false;
+        stripped_client_conditionals = false;
         bypass_coalesce = false;
         was_coalesced_waiter = false;
         is_flight_leader = false;
@@ -115,14 +121,19 @@ struct UpstreamTxn {
         client_headers_sent = false;
         pending_final_chunk = false;
         prelim_decision_valid = false;
-        std::vector<std::byte>{}.swap(cache_body_buf);
+        // PERF3-M4: Retain <=32 KiB cache_body_buf capacity across misses to avoid malloc/free thrash.
+        if (cache_body_buf.capacity() <= 32 * 1024) {
+            cache_body_buf.clear();
+        } else {
+            std::vector<std::byte>{}.swap(cache_body_buf);
+        }
         std::vector<std::byte>{}.swap(pending_body_buf);
         pending_body_off = 0;
         reserved_inflight_bytes = 0;
         upstream_write_buf.clear();
         upstream_read_buf.clear();
-        upstream_write_buf.shrink_if_over(32 * 1024);
-        upstream_read_buf.shrink_if_over(32 * 1024);
+        upstream_write_buf.shrink_if_over(16 * 1024);
+        upstream_read_buf.shrink_if_over(16 * 1024);
     }
 };
 
@@ -185,13 +196,16 @@ private:
                                              std::shared_ptr<const cache::StoredResponse>>;
 
     [[nodiscard]] const RuntimeSnapshot& active_snap() const noexcept;
-    void pin_snapshot();
+    void pin_snapshot() noexcept;
+    void unpin_snapshot() noexcept;
+    void consume_pending_head_materialized();
     UpstreamTxn& ensure_up();
     void release_up() noexcept;
     void refresh_peer_trusted_if_needed(const RuntimeSnapshot& snap) noexcept;
     [[nodiscard]] bool is_client_backpressured() const noexcept;
     void free_cache_body_buf() noexcept;
     void free_pending_body_buf() noexcept;
+    [[nodiscard]] bool try_handle_passthrough_client_conditionals();
     [[nodiscard]] bool append_passthrough_response_headers(std::string_view fwd_reason,
                                                            bool include_content_length);
     void drain_pending_body_into_write_buf();
@@ -207,6 +221,7 @@ private:
     // Request dispatch & cache lookup
     void handle_parsed_request();
     void try_serve_from_l0_or_l1();
+    void serve_l0_fast_hit(cache::LocalResponsePtr l0_hit, int64_t age_s, int64_t ttl_s);
     void serve_cached_hit(CachedPayloadHandle handle,
                           bool is_l2_hit,
                           bool collapsed_waiter,
@@ -293,7 +308,9 @@ private:
     std::string cs_scratch_;
 
     // Request parsing & identity
-    std::shared_ptr<const RuntimeSnapshot> txn_snap_;
+    const RuntimeSnapshot* txn_snap_{nullptr};
+    size_t pending_head_consume_{0};
+    http::HostMemoHint host_memo_;
     http::HttpParser req_parser_;
     cache::NormalizedTarget target_;
     size_t cluster_idx_{0};

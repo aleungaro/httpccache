@@ -1,10 +1,18 @@
 #include "upstream/pool.hpp"
 
+#include "upstream/health.hpp"
+
+#include <algorithm>
 #include <cerrno>
+#include <limits>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
 namespace httpccache::upstream {
+
+namespace {
+constexpr uint32_t kInvalidBucket = std::numeric_limits<uint32_t>::max();
+} // namespace
 
 void UpstreamPool::teardown_entry(IdleEntry& e) {
     reactor_.remove_fd(e.tok);
@@ -16,22 +24,53 @@ uint32_t UpstreamPool::get_or_create_bucket(const std::string& endpoint_key) {
         return it->second;
     }
     const uint32_t id = static_cast<uint32_t>(buckets_.size());
-    buckets_.push_back(Bucket{.endpoint_key = endpoint_key, .entries = {}});
+    buckets_.push_back(Bucket{.endpoint_key = endpoint_key, .purge_epoch = 1, .entries = {}});
     key_to_bucket_.emplace(endpoint_key, id);
     return id;
 }
 
-UpstreamPool::PooledConn UpstreamPool::acquire_with_token(std::string_view endpoint_key) {
-    const auto it = key_to_bucket_.find(endpoint_key);
-    if (it == key_to_bucket_.end()) {
-        return PooledConn{};
+void UpstreamPool::sync_backends(const std::vector<ClusterInfo>& clusters) {
+    uint32_t max_id = 0;
+    bool has_any = false;
+    for (const auto& cl : clusters) {
+        for (const auto& b : cl.backends) {
+            has_any = true;
+            max_id = std::max(max_id, b.backend_id);
+        }
     }
-    auto& entries = buckets_[it->second].entries;
+    dense_bucket_ids_.clear();
+    if (!has_any) return;
+    dense_bucket_ids_.assign(static_cast<size_t>(max_id) + 1, kInvalidBucket);
+    for (const auto& cl : clusters) {
+        for (const auto& b : cl.backends) {
+            dense_bucket_ids_[b.backend_id] = get_or_create_bucket(b.endpoint_key);
+        }
+    }
+}
+
+uint64_t UpstreamPool::current_purge_epoch(uint32_t backend_id,
+                                           std::string_view endpoint_key) noexcept {
+    if (backend_id < dense_bucket_ids_.size()) {
+        const uint32_t bid = dense_bucket_ids_[backend_id];
+        if (bid < buckets_.size() && buckets_[bid].endpoint_key == endpoint_key) [[likely]] {
+            return buckets_[bid].purge_epoch;
+        }
+    }
+    if (const auto it = key_to_bucket_.find(endpoint_key); it != key_to_bucket_.end()) {
+        return buckets_[it->second].purge_epoch;
+    }
+    return 1;
+}
+
+UpstreamPool::PooledConn UpstreamPool::acquire_from_bucket(uint32_t bid) {
+    auto& bucket = buckets_[bid];
+    auto& entries = bucket.entries;
     const MonotonicNs now_ns = reactor_.cached_mono_ns();
 
     while (!entries.empty()) {
         IdleEntry entry = std::move(entries.back());
         entries.pop_back();
+        --total_idle_;
 
         if (entry.expire_mono_ns > 0 && now_ns >= entry.expire_mono_ns) {
             teardown_entry(entry);
@@ -47,10 +86,33 @@ UpstreamPool::PooledConn UpstreamPool::acquire_with_token(std::string_view endpo
             continue;
         }
 
-        return PooledConn{.fd = std::move(entry.fd), .tok = entry.tok};
+        return PooledConn{
+            .fd = std::move(entry.fd),
+            .tok = entry.tok,
+            .purge_epoch = bucket.purge_epoch,
+        };
     }
 
-    return PooledConn{};
+    return PooledConn{.fd = {}, .tok = {}, .purge_epoch = bucket.purge_epoch};
+}
+
+UpstreamPool::PooledConn UpstreamPool::acquire_by_id(uint32_t backend_id,
+                                                     std::string_view endpoint_key) {
+    if (backend_id < dense_bucket_ids_.size()) {
+        const uint32_t bid = dense_bucket_ids_[backend_id];
+        if (bid < buckets_.size() && buckets_[bid].endpoint_key == endpoint_key) [[likely]] {
+            return acquire_from_bucket(bid);
+        }
+    }
+    return acquire_with_token(endpoint_key);
+}
+
+UpstreamPool::PooledConn UpstreamPool::acquire_with_token(std::string_view endpoint_key) {
+    const auto it = key_to_bucket_.find(endpoint_key);
+    if (it == key_to_bucket_.end()) {
+        return PooledConn{};
+    }
+    return acquire_from_bucket(it->second);
 }
 
 UniqueFd UpstreamPool::acquire(std::string_view endpoint_key) {
@@ -61,21 +123,24 @@ UniqueFd UpstreamPool::acquire(std::string_view endpoint_key) {
     return std::move(conn.fd);
 }
 
-void UpstreamPool::release_with_token(const std::string& endpoint_key,
-                                      UniqueFd fd,
-                                      net::FdToken tok,
-                                      uint32_t max_idle,
-                                      std::chrono::milliseconds idle_timeout) {
-    if (!fd.valid() || max_idle == 0) {
+void UpstreamPool::release_to_bucket(uint32_t bid,
+                                     UniqueFd fd,
+                                     net::FdToken tok,
+                                     uint32_t max_idle,
+                                     std::chrono::milliseconds idle_timeout,
+                                     std::optional<uint64_t> expected_purge_epoch) {
+    auto& bucket = buckets_[bid];
+    // SEC3-MED-04: Reject recycling sockets checked out before a DNS IP change or health purge!
+    if (expected_purge_epoch && *expected_purge_epoch != bucket.purge_epoch) {
         if (tok.valid()) reactor_.remove_fd(tok);
         return;
     }
 
-    const uint32_t bid = get_or_create_bucket(endpoint_key);
-    auto& entries = buckets_[bid].entries;
+    auto& entries = bucket.entries;
     while (entries.size() >= max_idle) {
         teardown_entry(entries.front());
         entries.erase(entries.begin());
+        --total_idle_;
     }
 
     const uint64_t eid = next_id_++;
@@ -103,6 +168,42 @@ void UpstreamPool::release_with_token(const std::string& endpoint_key,
         .tok = reg_tok,
         .expire_mono_ns = deadline,
     });
+    ++total_idle_;
+}
+
+void UpstreamPool::release_by_id(uint32_t backend_id,
+                                 const std::string& endpoint_key,
+                                 UniqueFd fd,
+                                 net::FdToken tok,
+                                 uint32_t max_idle,
+                                 std::chrono::milliseconds idle_timeout,
+                                 std::optional<uint64_t> expected_purge_epoch) {
+    if (!fd.valid() || max_idle == 0) {
+        if (tok.valid()) reactor_.remove_fd(tok);
+        return;
+    }
+    if (backend_id < dense_bucket_ids_.size()) {
+        const uint32_t bid = dense_bucket_ids_[backend_id];
+        if (bid < buckets_.size() && buckets_[bid].endpoint_key == endpoint_key) [[likely]] {
+            release_to_bucket(bid, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
+            return;
+        }
+    }
+    release_with_token(endpoint_key, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
+}
+
+void UpstreamPool::release_with_token(const std::string& endpoint_key,
+                                      UniqueFd fd,
+                                      net::FdToken tok,
+                                      uint32_t max_idle,
+                                      std::chrono::milliseconds idle_timeout,
+                                      std::optional<uint64_t> expected_purge_epoch) {
+    if (!fd.valid() || max_idle == 0) {
+        if (tok.valid()) reactor_.remove_fd(tok);
+        return;
+    }
+    const uint32_t bid = get_or_create_bucket(endpoint_key);
+    release_to_bucket(bid, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
 }
 
 void UpstreamPool::release(const std::string& endpoint_key,
@@ -113,12 +214,14 @@ void UpstreamPool::release(const std::string& endpoint_key,
 }
 
 void UpstreamPool::sweep_expired(MonotonicNs now_ns) {
+    if (total_idle_ == 0) return;
     for (auto& b : buckets_) {
         auto& entries = b.entries;
         for (size_t i = 0; i < entries.size();) {
             if (entries[i].expire_mono_ns > 0 && now_ns >= entries[i].expire_mono_ns) {
                 teardown_entry(entries[i]);
                 entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+                --total_idle_;
             } else {
                 ++i;
             }
@@ -133,6 +236,7 @@ void UpstreamPool::evict_entry(uint32_t bucket_id, uint64_t entry_id) {
         if (entries[i].id == entry_id) {
             teardown_entry(entries[i]);
             entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+            --total_idle_;
             break;
         }
     }
@@ -141,16 +245,20 @@ void UpstreamPool::evict_entry(uint32_t bucket_id, uint64_t entry_id) {
 void UpstreamPool::purge_endpoint(std::string_view endpoint_key) {
     const auto it = key_to_bucket_.find(endpoint_key);
     if (it == key_to_bucket_.end()) return;
-    auto& entries = buckets_[it->second].entries;
-    for (auto& e : entries) {
+    auto& bucket = buckets_[it->second];
+    ++bucket.purge_epoch;
+    total_idle_ -= bucket.entries.size();
+    for (auto& e : bucket.entries) {
         teardown_entry(e);
     }
-    entries.clear();
+    bucket.entries.clear();
 }
 
 void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_endpoints) {
     for (auto& b : buckets_) {
         if (!b.endpoint_key.empty() && !active_endpoints.contains(b.endpoint_key)) {
+            ++b.purge_epoch;
+            total_idle_ -= b.entries.size();
             for (auto& e : b.entries) {
                 teardown_entry(e);
             }
@@ -161,19 +269,17 @@ void UpstreamPool::prune_except(const std::unordered_set<std::string>& active_en
 
 void UpstreamPool::close_all() {
     for (auto& b : buckets_) {
+        ++b.purge_epoch;
         for (auto& e : b.entries) {
             teardown_entry(e);
         }
         b.entries.clear();
     }
+    total_idle_ = 0;
 }
 
 size_t UpstreamPool::total_idle() const noexcept {
-    size_t total = 0;
-    for (const auto& b : buckets_) {
-        total += b.entries.size();
-    }
-    return total;
+    return total_idle_;
 }
 
 } // namespace httpccache::upstream

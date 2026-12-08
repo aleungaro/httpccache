@@ -367,8 +367,11 @@ VoidResult L2DiskCache::open() {
     write_stopping_ = false;
     reader_queues_.clear();
     reader_queues_.reserve(cfg_.reader_threads);
+    reader_active_slots_.clear();
+    reader_active_slots_.reserve(cfg_.reader_threads);
     for (uint32_t i = 0; i < cfg_.reader_threads; ++i) {
         reader_queues_.push_back(std::make_unique<ReaderQueue>());
+        reader_active_slots_.push_back(std::make_unique<ReaderActiveSlot>());
     }
     opened_ = true;
 
@@ -418,6 +421,7 @@ void L2DiskCache::shutdown() {
     }
     reader_threads_.clear();
     reader_queues_.clear();
+    reader_active_slots_.clear();
     segments_.clear();
     opened_ = false;
 }
@@ -471,6 +475,10 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
                 pread_all(seg.fd.get(), meta_buf.data(), rec.meta_len, meta_off)) {
                 StoredResponse tmp;
                 if (deserialize_meta(meta_buf, tmp)) {
+                    // SEC3-HIGH-05: Record recovered HEAD entries so POST invalidates them after restart!
+                    if (key_str.starts_with(std::string_view("HEAD\0", 5))) {
+                        recovered_head_entries_ = true;
+                    }
                     const uint64_t p_hash = hash64(key_str);
                     (void)upsert_index(p_hash,
                                        L2Slot{
@@ -662,9 +670,8 @@ bool L2DiskCache::try_enqueue_write(PrimaryKey key,
 
 bool L2DiskCache::enqueue_read_job(ReadJob job) {
     if (reader_queues_.empty()) return false;
-    const size_t q_idx =
-        static_cast<size_t>(read_rr_.fetch_add(1, std::memory_order_relaxed)) %
-        reader_queues_.size();
+    // PERF3-H6: Hash-partitioned reader queue (zero global read_rr_ atomic bouncing + key locality).
+    const size_t q_idx = static_cast<size_t>(job.key.hash % reader_queues_.size());
     auto& rq = *reader_queues_[q_idx];
     const size_t per_q_cap =
         std::max<size_t>(64, (kMaxReadJobsTotal + reader_queues_.size() - 1) / reader_queues_.size());
@@ -724,7 +731,7 @@ bool L2DiskCache::try_enqueue_read_fused(const PrimaryKey& key,
                                          std::string_view req_base,
                                          int64_t now_wall_s,
                                          L2ReadTarget target) {
-    if (!opened_ || !target.fn) return false;
+    if (!opened_ || (!target.fn && !target.batch_fn)) return false;
 
     ReadJob job;
     bool needs_vary_headers = false;
@@ -818,14 +825,14 @@ bool L2DiskCache::advance_writer_segment() {
     const uint64_t next_gen = active_generation_ + 1u;
     auto& seg = *segments_[next_seg_idx];
 
-    // SEC-10 + PERF2-05: Publish new generation & wait for active readers before overwriting.
+    // SEC-10 + PERF3-H6: Publish new generation & wait on per-reader private slots before wrap.
     const uint64_t prev_gen = seg.generation.load(std::memory_order_relaxed);
     seg.generation.store(next_gen, std::memory_order_seq_cst);
     seg.writer_waiting.store(true, std::memory_order_seq_cst);
-    uint32_t r = seg.active_readers.load(std::memory_order_seq_cst);
-    while (r != 0u) {
-        seg.active_readers.wait(r, std::memory_order_seq_cst);
-        r = seg.active_readers.load(std::memory_order_seq_cst);
+    for (auto& rs : reader_active_slots_) {
+        while (rs->active_seg.load(std::memory_order_seq_cst) == next_seg_idx) {
+            rs->active_seg.wait(next_seg_idx, std::memory_order_seq_cst);
+        }
     }
     seg.writer_waiting.store(false, std::memory_order_release);
 
@@ -904,6 +911,10 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
 
     for (const auto& job : batch) {
         if (job.is_tombstone) {
+            // SEC3-LOW-04: Cancel any earlier Write for the same key staged in this batch.
+            std::erase_if(pending_idx, [&](const PendingIndexEntry& pe) {
+                return pe.primary_hash == job.key.hash;
+            });
             const uint32_t key_len = static_cast<uint32_t>(job.key.raw.size());
             const uint32_t total_len =
                 align8(static_cast<uint32_t>(sizeof(RecordHeader) + key_len));
@@ -1085,10 +1096,12 @@ void L2DiskCache::process_write_batch(const std::vector<WriteJob>& batch) {
 }
 
 L2ReadResult L2DiskCache::process_read(const ReadJob& job,
+                                       size_t reader_idx,
+                                       int64_t now_wall_s,
+                                       MonotonicNs now_mono_ns,
                                        std::unique_ptr<std::byte[]>& scratch,
                                        size_t& scratch_cap) {
-    const int64_t now_wall_s = clock_.now_wall_epoch_s();
-    const MonotonicNs now_mono_ns = clock_.now_mono_ns();
+    auto& my_slot = *reader_active_slots_[reader_idx];
 
     for (uint8_t ci = 0; ci < job.candidate_count; ++ci) {
         const auto& slot = job.candidates[ci];
@@ -1097,19 +1110,18 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
         }
         auto& seg = *segments_[slot.seg_id];
 
-        // SEC-10: seq_cst Dekker ordering prevents concurrent segment wrap tearing.
-        seg.active_readers.fetch_add(1, std::memory_order_seq_cst);
+        // SEC-10 + PERF3-H6: Per-reader Dekker publication on private cache line (0 shared RMW!).
+        my_slot.active_seg.store(slot.seg_id, std::memory_order_seq_cst);
         struct ReaderGuard {
             SegmentState& s;
+            ReaderActiveSlot& rs;
             ~ReaderGuard() {
-                if (s.active_readers.fetch_sub(1, std::memory_order_seq_cst) == 1u) {
-                    // PERF2-05: Only issue futex notify when writer is actually wrapping.
-                    if (s.writer_waiting.load(std::memory_order_seq_cst)) [[unlikely]] {
-                        s.active_readers.notify_one();
-                    }
+                rs.active_seg.store(kNoActiveSeg, std::memory_order_seq_cst);
+                if (s.writer_waiting.load(std::memory_order_seq_cst)) [[unlikely]] {
+                    rs.active_seg.notify_one();
                 }
             }
-        } guard{seg};
+        } guard{seg, my_slot};
 
         if (seg.generation.load(std::memory_order_seq_cst) != slot.generation) {
             continue;
@@ -1263,14 +1275,56 @@ void L2DiskCache::reader_loop(std::stop_token st, size_t reader_idx) {
             }
         }
 
+        // PERF3-H6: Hoist clock reads to once per batch & group completions per Worker* ctx.
+        const int64_t batch_wall_s = clock_.now_wall_epoch_s();
+        const MonotonicNs batch_mono_ns = clock_.now_mono_ns();
+
+        struct BatchGroup {
+            void* ctx{nullptr};
+            void (*batch_fn)(void*, std::span<L2ReadCompletion>){nullptr};
+            std::array<L2ReadCompletion, 8> items{};
+            size_t count{0};
+        };
+        std::array<BatchGroup, 8> groups{};
+        size_t group_count = 0;
+
         for (auto& job : batch) {
-            L2ReadResult res = process_read(job, scratch, scratch_cap);
-            if (job.target.fn) {
+            L2ReadResult res =
+                process_read(job, reader_idx, batch_wall_s, batch_mono_ns, scratch, scratch_cap);
+            if (job.target.batch_fn && job.target.ctx) {
+                BatchGroup* grp = nullptr;
+                for (size_t gi = 0; gi < group_count; ++gi) {
+                    if (groups[gi].ctx == job.target.ctx &&
+                        groups[gi].batch_fn == job.target.batch_fn) {
+                        grp = &groups[gi];
+                        break;
+                    }
+                }
+                if (!grp && group_count < groups.size()) {
+                    grp = &groups[group_count++];
+                    grp->ctx = job.target.ctx;
+                    grp->batch_fn = job.target.batch_fn;
+                    grp->count = 0;
+                }
+                if (grp && grp->count < grp->items.size()) {
+                    grp->items[grp->count++] = L2ReadCompletion{
+                        .conn_id = job.target.conn_id,
+                        .flight_id = job.target.flight_id,
+                        .result = std::move(res),
+                    };
+                }
+            } else if (job.target.fn) {
                 job.target.fn(job.target.ctx, job.target.conn_id, job.target.flight_id,
                               std::move(res));
             } else if (job.cb) {
                 job.cb(std::move(res));
             }
+        }
+
+        for (size_t gi = 0; gi < group_count; ++gi) {
+            groups[gi].batch_fn(
+                groups[gi].ctx,
+                std::span<L2ReadCompletion>{groups[gi].items.data(), groups[gi].count});
         }
     }
 }

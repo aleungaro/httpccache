@@ -1,5 +1,6 @@
 #include "net/timer_heap.hpp"
 
+#include <bit>
 #include <cerrno>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -63,8 +64,10 @@ TimerHandle TimerHeap::schedule(MonotonicNs deadline_ns, TimerCallback cb) {
     } else {
         slot_idx = static_cast<uint32_t>(slots_.size());
         slots_.emplace_back();
-        // SEC-28: pre-reserve so noexcept cancel() never allocates on push_back.
-        free_slots_.reserve(slots_.size());
+        // SEC-28 + SEC3-LOW-06: Geometric pre-reserve avoids O(N) reallocations on ramp-up.
+        if (free_slots_.capacity() < slots_.size()) {
+            free_slots_.reserve(std::bit_ceil(slots_.size()));
+        }
     }
 
     auto& s = slots_[slot_idx];

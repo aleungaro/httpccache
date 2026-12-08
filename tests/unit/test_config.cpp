@@ -176,6 +176,14 @@ TEST(Units, ByteSizeDurationCidrAndEndpoint) {
     EXPECT_FALSE(v4->matches_ip("::ffff:10.21.0.1"));
     EXPECT_FALSE(v4->matches_ip("::ffff:192.168.1.1"));
 
+    // SEC3-INFO-02: IPv4-mapped IPv6 CIDR normalizes to IPv4 and matches plain IPv4 peers too.
+    auto v4_mapped_cidr = parse_cidr("::ffff:127.0.0.1/128");
+    ASSERT_OK(v4_mapped_cidr);
+    EXPECT_FALSE(v4_mapped_cidr->is_ipv6);
+    EXPECT_TRUE(v4_mapped_cidr->matches_ip("127.0.0.1"));
+    EXPECT_TRUE(v4_mapped_cidr->matches_ip("::ffff:127.0.0.1"));
+    EXPECT_FALSE(v4_mapped_cidr->matches_ip("127.0.0.2"));
+
     auto v6 = parse_cidr("2001:db8::1/32");
     ASSERT_OK(v6);
     EXPECT_TRUE(v6->is_ipv6);
@@ -386,4 +394,30 @@ upstream = "app"
                                                 "\n[cache.l1]\nmax_bytes = \"256MiB\"\nshards = 32\n");
     ASSERT_OK(unsafe_candidate);
     EXPECT_ERR(merge_for_hot_reload(*active, *unsafe_candidate));
+
+    // SEC3-LOW-02: Unsigned uint64_t overflow on max_request_line_bytes + max_header_bytes rejected.
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[limits]\nmax_request_line_bytes = \"18446744073709551000B\"\n"
+                                   "max_header_bytes = \"1000B\"\n"));
+
+    // PERF3-H7: server.cpu_affinity parses cleanly and is restart-required on hot reload.
+    auto aff_cfg = parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+cpu_affinity = false
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml");
+    ASSERT_OK(aff_cfg);
+    EXPECT_FALSE(aff_cfg->server.cpu_affinity);
+    auto aff_plan = merge_for_hot_reload(*active, *aff_cfg);
+    ASSERT_OK(aff_plan);
+    EXPECT_TRUE(contains_str(aff_plan->diff.restart_required, "server.cpu_affinity"));
 }

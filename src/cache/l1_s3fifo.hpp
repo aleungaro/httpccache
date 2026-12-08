@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,7 +21,7 @@
 
 namespace httpccache::cache {
 
-inline constexpr size_t kNumEpochSlots = 4096;
+inline constexpr size_t kNumEpochSlots = 8192;
 inline constexpr size_t kHardMaxVariantsPerKey = 16;
 
 // Pre-hashed map key reusing the already-computed SipHash-2-4 PrimaryKey::hash
@@ -151,9 +152,13 @@ public:
 
     [[nodiscard]] size_t total_bytes_used() const noexcept;
     [[nodiscard]] size_t total_entries() const noexcept;
-    // PERF2-15: Fast check whether any HEAD entry has ever been stored (avoids wasted HEAD invalidation).
+    // PERF2-15 + SEC3-HIGH-05: Fast check whether any HEAD entry has ever been stored (or recovered
+    // from L2 on restart), using release/acquire ordering across shards.
     [[nodiscard]] bool has_seen_head_entries() const noexcept {
-        return seen_head_entries_.load(std::memory_order_relaxed);
+        return seen_head_entries_.load(std::memory_order_acquire);
+    }
+    void mark_head_entries_seen() noexcept {
+        seen_head_entries_.store(true, std::memory_order_release);
     }
 
 private:
@@ -171,7 +176,8 @@ private:
         VaryRule vary;
         EntryKind kind{EntryKind::Response};
         QueueTag queue{QueueTag::None};
-        uint8_t freq{0}; // Guarded by Shard::mu_, saturated in [0, 3]
+        // PERF3-M1: Atomic frequency counter allows concurrent shared_lock L1 hits (saturated in [0, 3]).
+        std::atomic<uint8_t> freq{0};
 
         MonotonicNs hfm_expires_mono_ns{0};
         size_t charge_bytes{0};
@@ -218,23 +224,31 @@ private:
         }
     };
 
-    // PERF2-04: Zero-allocation fixed-capacity open-addressed GhostQueue (0 mallocs under shard.mu_).
+    // PERF2-04 + PERF3-H5 + SEC3-MED-08: Lazy-allocated, fixed-capacity open-addressed GhostQueue.
+    // Stores ring_idx alongside encoded fp so erase_if_present() clears ring_[ring_idx] in O(1),
+    // preventing ghost resurrection or duplicates on rehash while keeping startup RSS at 0 B.
     class GhostQueue {
     public:
-        explicit GhostQueue(size_t cap);
+        explicit GhostQueue(size_t cap = 0) noexcept : cap_(cap) {}
         bool erase_if_present(uint64_t fp) noexcept;
-        void push(uint64_t fp) noexcept;
+        void push(uint64_t fp);
 
     private:
+        struct TableSlot {
+            uint64_t encoded{0}; // 0 = empty, 1 = tombstone, >=2 = encoded fp
+            uint32_t ring_idx{0};
+        };
+
         [[nodiscard]] static uint64_t encode(uint64_t fp) noexcept {
             return fp < 2ULL ? (fp + 2ULL) : fp;
         }
+        void ensure_allocated();
         void remove_from_table(uint64_t encoded) noexcept;
-        void insert_into_table(uint64_t encoded) noexcept;
+        void insert_into_table(uint64_t encoded, uint32_t ring_idx) noexcept;
         void rehash_table() noexcept;
 
         std::vector<uint64_t> ring_;
-        std::vector<uint64_t> table_; // 0 = empty, 1 = tombstone, >=2 = encoded fp
+        std::vector<TableSlot> table_;
         size_t head_{0};
         size_t size_{0};
         size_t cap_{0};
@@ -242,7 +256,7 @@ private:
     };
 
     struct alignas(64) Shard {
-        mutable std::mutex mu_;
+        mutable std::shared_mutex mu_;
         size_t budget_bytes{0};
         size_t small_budget_bytes{0};
         size_t small_bytes{0};
@@ -250,7 +264,7 @@ private:
 
         IntrusiveList small;
         IntrusiveList main;
-        GhostQueue ghost{1024};
+        GhostQueue ghost{0};
         std::unordered_map<PrehashedKey, PrimaryBucket, PrehashedKeyHash, PrehashedKeyEqual>
             primary_index;
     };

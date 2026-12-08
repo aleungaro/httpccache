@@ -29,7 +29,7 @@ void Logger::set_sink_for_test(std::FILE* sink) noexcept {
     flush();
     std::scoped_lock lk(mu_);
     sink_ = sink ? sink : stderr;
-    custom_sink_ = (sink != nullptr);
+    custom_sink_.store(sink != nullptr, std::memory_order_release);
 }
 
 void Logger::ensure_async_thread_locked() {
@@ -58,7 +58,10 @@ void Logger::flush() noexcept {
     std::unique_lock lk(async_mu_);
     if (!async_started_) return;
     async_cv_.notify_one();
-    async_empty_cv_.wait(lk, [this]() { return async_queue_.empty() || async_stop_; });
+    // SEC3-MED-06: Wait until both the queue is empty AND any popped batch has finished fwrite/fflush.
+    async_empty_cv_.wait(lk, [this]() {
+        return (async_queue_.empty() && !async_in_flight_) || async_stop_;
+    });
 }
 
 void Logger::async_writer_loop() {
@@ -79,10 +82,12 @@ void Logger::async_writer_loop() {
             }
             dropped = async_dropped_;
             async_dropped_ = 0;
-            if (batch.empty() && async_stop_) {
+            if (batch.empty() && dropped == 0 && async_stop_) {
+                async_in_flight_ = false;
                 async_empty_cv_.notify_all();
                 break;
             }
+            async_in_flight_ = !batch.empty() || dropped > 0;
         }
 
         combined.clear();
@@ -102,6 +107,7 @@ void Logger::async_writer_loop() {
 
         {
             std::scoped_lock lk(async_mu_);
+            async_in_flight_ = false;
             if (async_queue_.empty()) {
                 async_empty_cv_.notify_all();
             }
@@ -202,31 +208,24 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         format_logfmt_value(component),
         format_logfmt_value(message));
 
-    // PERF2-09: Route Debug lines through bounded async queue (when writing to stderr)
-    // so slow stderr/Docker log drivers can never block worker epoll reactors.
-    if (lvl == LogLevel::Debug) {
-        bool use_async = false;
+    // PERF2-09 + SEC3-MED-05: Route Debug lines through bounded async queue (when writing to stderr)
+    // without locking blocking mu_, so slow stderr/Docker log drivers never stall epoll workers.
+    if (lvl == LogLevel::Debug && !custom_sink_.load(std::memory_order_acquire)) {
+        bool notify = false;
         {
-            std::scoped_lock lk(mu_);
-            use_async = !custom_sink_;
-        }
-        if (use_async) {
-            bool notify = false;
-            {
-                std::scoped_lock lk(async_mu_);
-                ensure_async_thread_locked();
-                if (async_queue_.size() < kMaxAsyncLines) {
-                    notify = async_queue_.empty();
-                    async_queue_.push_back(std::move(line));
-                } else {
-                    ++async_dropped_;
-                }
+            std::scoped_lock lk(async_mu_);
+            ensure_async_thread_locked();
+            if (async_queue_.size() < kMaxAsyncLines) {
+                notify = async_queue_.empty();
+                async_queue_.push_back(std::move(line));
+            } else {
+                ++async_dropped_;
             }
-            if (notify) {
-                async_cv_.notify_one();
-            }
-            return;
         }
+        if (notify) {
+            async_cv_.notify_one();
+        }
+        return;
     }
 
     std::scoped_lock lk(mu_);

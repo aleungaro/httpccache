@@ -137,17 +137,20 @@ void build_primary_key_into(PrimaryKey& dst,
     const std::string_view m_sv = http::to_string(method);
     const size_t total =
         m_sv.size() + scheme.size() + normalized_authority.size() + target_uri.size() + 3;
-    dst.raw.clear();
-    if (dst.raw.capacity() < total) {
-        dst.raw.reserve(total);
-    }
-    dst.raw.append(m_sv);
-    dst.raw.push_back('\0');
-    dst.raw.append(scheme);
-    dst.raw.push_back('\0');
-    dst.raw.append(normalized_authority);
-    dst.raw.push_back('\0');
-    dst.raw.append(target_uri);
+    // PERF3-H3: Single-pass resize_and_overwrite eliminates 7 std::string mutations.
+    dst.raw.resize_and_overwrite(total, [&](char* p, size_t) noexcept -> size_t {
+        std::memcpy(p, m_sv.data(), m_sv.size());
+        p += m_sv.size();
+        *p++ = '\0';
+        std::memcpy(p, scheme.data(), scheme.size());
+        p += scheme.size();
+        *p++ = '\0';
+        std::memcpy(p, normalized_authority.data(), normalized_authority.size());
+        p += normalized_authority.size();
+        *p++ = '\0';
+        std::memcpy(p, target_uri.data(), target_uri.size());
+        return total;
+    });
     dst.hash = hash64(dst.raw);
 }
 

@@ -71,11 +71,12 @@ public:
                                            int backlog);
     [[nodiscard]] uint16_t bound_port() const noexcept;
 
-    [[nodiscard]] VoidResult start();
+    [[nodiscard]] VoidResult start(int pin_cpu = -1);
     void join();
 
     // Thread-safe cross-thread event posting (coalesced via eventfd).
     void post(WorkerEvent ev);
+    void post_batch(std::vector<WorkerEvent>& batch);
 
     // Accessors used by ClientConn on this worker's own thread only.
     [[nodiscard]] uint16_t id() const noexcept { return worker_id_; }
@@ -88,12 +89,34 @@ public:
     [[nodiscard]] const std::shared_ptr<const RuntimeSnapshot>& snapshot() const noexcept {
         return snapshot_;
     }
+    // PERF3-H2: Worker-local non-atomic snapshot pinning (0 cross-core shared_ptr atomics!).
+    [[nodiscard]] const RuntimeSnapshot* pin_current_snapshot() noexcept {
+        ++active_snap_refs_;
+        return snapshot_.get();
+    }
+    void unpin_snapshot(const RuntimeSnapshot* ptr) noexcept {
+        if (!ptr) return;
+        if (ptr == snapshot_.get()) [[likely]] {
+            if (active_snap_refs_ > 0) --active_snap_refs_;
+            return;
+        }
+        for (size_t i = 0; i < retired_snaps_.size(); ++i) {
+            if (retired_snaps_[i].first.get() == ptr) {
+                if (--retired_snaps_[i].second == 0) {
+                    retired_snaps_[i] = std::move(retired_snaps_.back());
+                    retired_snaps_.pop_back();
+                }
+                return;
+            }
+        }
+    }
     [[nodiscard]] bool is_draining() const noexcept { return draining_; }
 
-    // Called by ClientConn to schedule deferred destruction, pipelined resume & drain check.
+    // Called by ClientConn to schedule deferred destruction, pipelined resume, pool sweep & drain.
     void close_connection(uint64_t conn_id);
     void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
+    void ensure_sweep_timer_armed();
 
     // PERF2-02: Per-worker freelist for cold upstream/singleflight transaction state.
     [[nodiscard]] std::unique_ptr<UpstreamTxn> acquire_upstream_txn();
@@ -109,9 +132,12 @@ private:
     void check_drain_complete();
 
     uint16_t worker_id_{0};
+    int pin_cpu_{-1};
     cache::CacheManager& cache_mgr_;
     WorkerStats& stats_;
     std::shared_ptr<const RuntimeSnapshot> snapshot_;
+    uint32_t active_snap_refs_{0};
+    std::vector<std::pair<std::shared_ptr<const RuntimeSnapshot>, uint32_t>> retired_snaps_;
 
     net::Reactor reactor_;
     UniqueFd listen_fd_;

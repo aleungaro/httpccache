@@ -106,12 +106,36 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
                 return True
             return False
 
+        def _parse_content_length(self, allow_nonzero: bool) -> int | None:
+            # SEC3-LOW-03: Validate all Content-Length headers (reject duplicates/non-numeric and
+            # non-zero CL on GET/HEAD to prevent CL.0 smuggling on persistent connections).
+            cl_vals = self.headers.get_all("Content-Length") or []
+            if not cl_vals:
+                return 0
+            if len(cl_vals) > 1:
+                self._send_bytes(400, b'{"error":"duplicate Content-Length"}\n', force_close=True)
+                return None
+            raw = cl_vals[0].strip()
+            if not raw.isdigit():
+                self._send_bytes(400, b'{"error":"invalid Content-Length"}\n', force_close=True)
+                return None
+            length = int(raw)
+            if not allow_nonzero and length > 0:
+                self._send_bytes(400, b'{"error":"unexpected body on read method"}\n', force_close=True)
+                return None
+            if length > MAX_BODY_BYTES:
+                self._send_bytes(413, b'{"error":"payload too large"}\n', force_close=True)
+                return None
+            return length
+
         def _handle_read(self, head_only: bool) -> None:
             if not state.inflight_sem.acquire(blocking=False):
                 self._send_bytes(503, b'{"error":"busy"}\n', head_only=head_only, force_close=True)
                 return
             try:
                 if self._reject_transfer_encoding():
+                    return
+                if self._parse_content_length(allow_nonzero=False) is None:
                     return
 
                 parsed = urllib.parse.urlsplit(self.path)
@@ -326,17 +350,14 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
             try:
                 if self._reject_transfer_encoding():
                     return
-                raw_cl = self.headers.get("Content-Length", "0")
-                try:
-                    length = int(raw_cl)
-                except ValueError:
-                    self._send_bytes(400, b'{"error":"invalid Content-Length"}\n', force_close=True)
-                    return
-                if length < 0 or length > MAX_BODY_BYTES:
-                    self._send_bytes(413, b'{"error":"payload too large"}\n', force_close=True)
+                length = self._parse_content_length(allow_nonzero=True)
+                if length is None:
                     return
                 if length > 0:
-                    _ = self.rfile.read(length)
+                    body = self.rfile.read(length)
+                    if len(body) < length:
+                        self.close_connection = True
+                        return
                 new_ver = state.bump_version()
                 payload = (
                     json.dumps(

@@ -16,9 +16,10 @@ struct SipHashKey {
     uint64_t k1{0};
 };
 
-// SipHash-2-4 (Aumasson & Bernstein) for DoS-resistant hash tables.
-[[nodiscard]] inline uint64_t siphash24(std::span<const std::byte> data,
-                                        SipHashKey key) noexcept {
+// Templated SipHash-c-d (Aumasson & Bernstein) for DoS-resistant hash tables.
+template <int C, int D>
+[[nodiscard]] inline uint64_t siphash_cd(std::span<const std::byte> data,
+                                         SipHashKey key) noexcept {
     auto sipround = [](uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
         v0 += v1;
         v1 = std::rotl(v1, 13);
@@ -60,8 +61,7 @@ struct SipHashKey {
     for (size_t i = 0; i < full_blocks; ++i) {
         const uint64_t m = load_le64(ptr + i * 8);
         v3 ^= m;
-        sipround(v0, v1, v2, v3);
-        sipround(v0, v1, v2, v3);
+        for (int r = 0; r < C; ++r) sipround(v0, v1, v2, v3);
         v0 ^= m;
     }
 
@@ -73,21 +73,31 @@ struct SipHashKey {
     }
 
     v3 ^= b;
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
+    for (int r = 0; r < C; ++r) sipround(v0, v1, v2, v3);
     v0 ^= b;
 
     v2 ^= 0xFFULL;
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
-    sipround(v0, v1, v2, v3);
+    for (int r = 0; r < D; ++r) sipround(v0, v1, v2, v3);
 
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
+[[nodiscard]] inline uint64_t siphash24(std::span<const std::byte> data,
+                                        SipHashKey key) noexcept {
+    return siphash_cd<2, 4>(data, key);
+}
+
 [[nodiscard]] inline uint64_t siphash24(std::string_view sv, SipHashKey key) noexcept {
-    return siphash24(std::as_bytes(std::span<const char>{sv.data(), sv.size()}), key);
+    return siphash_cd<2, 4>(std::as_bytes(std::span<const char>{sv.data(), sv.size()}), key);
+}
+
+[[nodiscard]] inline uint64_t siphash13(std::span<const std::byte> data,
+                                        SipHashKey key) noexcept {
+    return siphash_cd<1, 3>(data, key);
+}
+
+[[nodiscard]] inline uint64_t siphash13(std::string_view sv, SipHashKey key) noexcept {
+    return siphash_cd<1, 3>(std::as_bytes(std::span<const char>{sv.data(), sv.size()}), key);
 }
 
 namespace detail {
@@ -113,12 +123,13 @@ void init_process_hash_key_once() noexcept;
 }
 void set_process_hash_key_for_test(SipHashKey key) noexcept;
 
+// PERF3-M2: Keyed SipHash-1-3 for DoS-resistant hash tables (2x fewer compression rounds).
 [[nodiscard]] inline uint64_t hash64(std::span<const std::byte> data) noexcept {
-    return siphash24(data, process_hash_key());
+    return siphash13(data, process_hash_key());
 }
 
 [[nodiscard]] inline uint64_t hash64(std::string_view sv) noexcept {
-    return siphash24(sv, process_hash_key());
+    return siphash13(sv, process_hash_key());
 }
 
 // 64-bit mixing helper (SplitMix64 finalizer) for combining independent hashes.
@@ -164,9 +175,11 @@ inline constexpr auto kCrc32cTable = make_crc32c_table();
 } // namespace detail
 
 // Incremental CRC32C (Castagnoli, RFC 3720). Pass 0 as initial crc.
-// Uses hardware SSE4.2 CRC32 instructions on x86_64 when available, else consteval LUT.
+// Uses 3-way parallel hardware SSE4.2 CRC32 instructions on x86_64 when available, else consteval LUT.
 [[nodiscard]] uint32_t crc32c_update(uint32_t crc,
                                      std::span<const std::byte> data) noexcept;
+[[nodiscard]] uint32_t crc32c_update_sw(uint32_t crc,
+                                        std::span<const std::byte> data) noexcept;
 
 [[nodiscard]] inline uint32_t crc32c(std::span<const std::byte> data) noexcept {
     return crc32c_update(0u, data);

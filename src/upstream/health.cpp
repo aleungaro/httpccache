@@ -284,11 +284,14 @@ bool WorkerBalancer::is_healthy(const BackendInfo& b,
     return true;
 }
 
-WorkerBalancer::PassiveState& WorkerBalancer::state_for(const BackendInfo& b) {
-    if (b.backend_id < dense_states_.size() && dense_keys_[b.backend_id] == b.endpoint_key) [[likely]] {
+WorkerBalancer::PassiveState& WorkerBalancer::state_for(const BackendInfo& b,
+                                                        uint64_t snap_generation) {
+    // PERF3-L3: Skip string compare when snapshot generation matches synced dense table.
+    if (snap_generation != 0 && snap_generation == synced_snap_gen_ &&
+        b.backend_id < dense_states_.size()) [[likely]] {
         return dense_states_[b.backend_id];
     }
-    return states_[b.endpoint_key];
+    return state_for(b.backend_id, b.endpoint_key);
 }
 
 WorkerBalancer::PassiveState& WorkerBalancer::state_for(uint32_t backend_id,
@@ -296,11 +299,17 @@ WorkerBalancer::PassiveState& WorkerBalancer::state_for(uint32_t backend_id,
     if (backend_id < dense_states_.size() && dense_keys_[backend_id] == endpoint_key) [[likely]] {
         return dense_states_[backend_id];
     }
+    // SEC3-HIGH-04: If SIGHUP shifted backend_id while a request was in flight, resolve against
+    // the live dense table so inflight and half_open_in_flight are never leaked/wedged!
+    if (const auto it = key_to_dense_id_.find(endpoint_key); it != key_to_dense_id_.end()) {
+        return dense_states_[it->second];
+    }
     return states_[endpoint_key];
 }
 
 void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
-                                   const std::vector<std::string>& reset_endpoints) {
+                                   const std::vector<std::string>& reset_endpoints,
+                                   uint64_t snap_generation) {
     for (size_t i = 0; i < dense_states_.size(); ++i) {
         if (!dense_keys_[i].empty()) {
             states_[dense_keys_[i]] = dense_states_[i];
@@ -320,13 +329,17 @@ void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
     }
     dense_states_.clear();
     dense_keys_.clear();
+    key_to_dense_id_.clear();
+    synced_snap_gen_ = snap_generation;
     if (!has_any) return;
 
     dense_states_.resize(static_cast<size_t>(max_id) + 1);
     dense_keys_.resize(static_cast<size_t>(max_id) + 1);
+    key_to_dense_id_.reserve(static_cast<size_t>(max_id) + 1);
     for (const auto& cl : clusters) {
         for (const auto& b : cl.backends) {
             dense_keys_[b.backend_id] = b.endpoint_key;
+            key_to_dense_id_[b.endpoint_key] = b.backend_id;
             if (const auto it = states_.find(b.endpoint_key); it != states_.end()) {
                 dense_states_[b.backend_id] = it->second;
             }
@@ -337,6 +350,13 @@ void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
 size_t WorkerBalancer::pick(const ClusterInfo& cluster,
                             MonotonicNs now_ns,
                             std::optional<size_t> exclude_idx) {
+    return pick(cluster, now_ns, exclude_idx, 0);
+}
+
+size_t WorkerBalancer::pick(const ClusterInfo& cluster,
+                            MonotonicNs now_ns,
+                            std::optional<size_t> exclude_idx,
+                            uint64_t snap_generation) {
     const size_t n = cluster.backends.size();
     if (n <= 1) return 0;
 
@@ -361,7 +381,7 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
 
     for (size_t i = 0; i < n; ++i) {
         if (exclude_idx && *exclude_idx == i) continue;
-        auto& ps = state_for(cluster.backends[i]);
+        auto& ps = state_for(cluster.backends[i], snap_generation);
         bool half_open = false;
         if (is_healthy(cluster.backends[i], ps, now_ns, half_open)) {
             push_healthy(i);
@@ -372,10 +392,10 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     // (avoiding exclude_idx if possible).
     if (healthy_count == 0) {
         size_t best = (exclude_idx && *exclude_idx == 0) ? 1 : 0;
-        uint32_t best_inflight = state_for(cluster.backends[best]).inflight;
+        uint32_t best_inflight = state_for(cluster.backends[best], snap_generation).inflight;
         for (size_t i = 0; i < n; ++i) {
             if (exclude_idx && *exclude_idx == i) continue;
-            const uint32_t inf = state_for(cluster.backends[i]).inflight;
+            const uint32_t inf = state_for(cluster.backends[i], snap_generation).inflight;
             if (inf < best_inflight) {
                 best = i;
                 best_inflight = inf;
@@ -395,14 +415,14 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
 
         const size_t a = get_healthy(idx_a);
         const size_t b = get_healthy(idx_b);
-        const auto& sa = state_for(cluster.backends[a]);
-        const auto& sb = state_for(cluster.backends[b]);
+        const auto& sa = state_for(cluster.backends[a], snap_generation);
+        const auto& sb = state_for(cluster.backends[b], snap_generation);
         const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
         const double score_b = static_cast<double>(sb.inflight + 1u) * sb.ewma_rtt_us;
         chosen = (score_a <= score_b) ? a : b;
     }
 
-    auto& ps = state_for(cluster.backends[chosen]);
+    auto& ps = state_for(cluster.backends[chosen], snap_generation);
     if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns) {
         ps.half_open_in_flight = true;
     }
@@ -414,7 +434,7 @@ void WorkerBalancer::on_request_start(uint32_t backend_id, const std::string& en
 }
 
 void WorkerBalancer::on_request_start(const std::string& endpoint_key) {
-    ++states_[endpoint_key].inflight;
+    ++state_for(std::numeric_limits<uint32_t>::max(), endpoint_key).inflight;
 }
 
 void WorkerBalancer::on_request_done(uint32_t backend_id,

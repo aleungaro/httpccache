@@ -1,5 +1,6 @@
 #include "net/reactor.hpp"
 
+#include <bit>
 #include <cerrno>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -52,8 +53,11 @@ Result<FdToken> Reactor::add_fd(int fd, uint32_t events, FdCallback cb) {
     } else {
         slot_idx = static_cast<uint32_t>(slots_.size());
         slots_.emplace_back();
-        // SEC-28: pre-reserve so noexcept remove_fd() never allocates on push_back.
-        free_slots_.reserve(slots_.size());
+        // SEC-28 + SEC3-LOW-06: Geometric pre-reserve so noexcept remove_fd() never allocates
+        // and high-water growth stays O(log N) allocations instead of O(N).
+        if (free_slots_.capacity() < slots_.size()) {
+            free_slots_.reserve(std::bit_ceil(slots_.size()));
+        }
     }
 
     auto& s = slots_[slot_idx];
@@ -157,7 +161,10 @@ void Reactor::run() {
 
     while (running_) {
         // Drain any cross-thread wakeup posted before sleeping without needing an eventfd write.
-        if (wakeup_pending_.exchange(false, std::memory_order_seq_cst)) {
+        // PERF3-M3: Relaxed pre-check skips lock xchg on the common empty-inbox tick; the full
+        // seq_cst Dekker handshake below guarantees zero lost wakeups.
+        if (wakeup_pending_.load(std::memory_order_relaxed) &&
+            wakeup_pending_.exchange(false, std::memory_order_acq_rel)) {
             if (wakeup_fn_) {
                 wakeup_fn_();
             }

@@ -107,9 +107,11 @@ private:
     std::vector<DeferredCallback> deferred_;
     std::vector<DeferredCallback> deferred_drain_;
 
-    std::atomic<bool> wakeup_pending_{false};
+    // PERF3-M3: Isolate cross-thread wakeup atomics on their own cache line so notify_wakeup()
+    // never invalidates the worker's hot cached_mono_ns_ cache line.
+    alignas(64) std::atomic<bool> wakeup_pending_{false};
     std::atomic<bool> in_epoll_wait_{false};
-    std::move_only_function<void()> wakeup_fn_;
+    alignas(64) std::move_only_function<void()> wakeup_fn_;
     MonotonicNs cached_mono_ns_{0};
     MonotonicNs last_wall_refresh_mono_ns_{0};
     int64_t cached_wall_epoch_s_{0};

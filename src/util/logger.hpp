@@ -98,15 +98,17 @@ private:
 
     alignas(64) std::mutex mu_;
     std::FILE* sink_{stderr};
-    bool custom_sink_{false};
+    // SEC3-MED-05: Atomic flag so log_debug() never locks blocking mu_ when stderr stalls.
+    std::atomic<bool> custom_sink_{false};
 
     // Bounded async debug log queue (never blocks workers when stderr stalls).
     static constexpr size_t kMaxAsyncLines = 4096;
-    std::mutex async_mu_;
+    alignas(64) std::mutex async_mu_;
     std::condition_variable async_cv_;
     std::condition_variable async_empty_cv_;
     std::deque<std::string> async_queue_;
     uint64_t async_dropped_{0};
+    bool async_in_flight_{false};
     bool async_started_{false};
     bool async_stop_{false};
     std::thread async_thread_;

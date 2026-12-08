@@ -29,6 +29,7 @@ struct ServerConfig {
     EndpointAddr listen{.host = "0.0.0.0", .port = 8080};
     uint32_t workers{0}; // 0 = auto-detect hardware_concurrency()
     bool reuseport{true};
+    bool cpu_affinity{true}; // PERF3-H7: Pin workers to distinct physical cores when available
     uint32_t backlog{4096};
     std::chrono::milliseconds shutdown_grace{15'000};
     std::string via_pseudonym{"httpccache"};

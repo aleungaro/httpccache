@@ -6,11 +6,60 @@
 #include "util/logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <csignal>
+#include <fstream>
+#include <sched.h>
+#include <set>
 #include <thread>
 
 namespace httpccache::proxy {
+
+namespace {
+
+// PERF3-H7: Discover allowed logical CPUs ordered with distinct physical cores FIRST
+// (preventing workers from colliding on SMT siblings of the same physical core).
+std::vector<int> discover_physical_first_cpus() {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (::sched_getaffinity(0, sizeof(mask), &mask) != 0) {
+        return {};
+    }
+    std::vector<int> allowed;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(static_cast<size_t>(cpu), &mask)) {
+            allowed.push_back(cpu);
+        }
+    }
+    if (allowed.size() < 2) {
+        return {};
+    }
+
+    std::vector<int> primaries;
+    std::vector<int> siblings;
+    std::set<int> seen_cores;
+    for (int cpu : allowed) {
+        int core_rep = cpu;
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                        "/topology/thread_siblings_list");
+        if (f.is_open()) {
+            int first_id = -1;
+            if (f >> first_id && first_id >= 0) {
+                core_rep = first_id;
+            }
+        }
+        if (seen_cores.insert(core_rep).second) {
+            primaries.push_back(cpu);
+        } else {
+            siblings.push_back(cpu);
+        }
+    }
+    primaries.insert(primaries.end(), siblings.begin(), siblings.end());
+    return primaries;
+}
+
+} // namespace
 
 Server::Server(std::shared_ptr<const config::Config> initial_cfg,
                std::string config_path,
@@ -48,11 +97,22 @@ VoidResult Server::start() {
         num_workers = std::max<uint32_t>(1, std::thread::hardware_concurrency());
     }
 
-    // Wire Singleflight wakeup callback to target worker's eventfd inbox.
+    // Wire Singleflight single & batched wakeup callbacks to target worker's eventfd inbox.
     cache_mgr_->coalesce().set_wakeup_fn(
         [this](uint16_t reactor_id, cache::CoalesceNotification notif) {
             if (reactor_id < workers_.size()) {
                 workers_[reactor_id]->post(EvCoalesceDone{.notif = std::move(notif)});
+            }
+        });
+    cache_mgr_->coalesce().set_batch_wakeup_fn(
+        [this](uint16_t reactor_id, std::vector<cache::CoalesceNotification>& batch) {
+            if (reactor_id < workers_.size() && !batch.empty()) {
+                std::vector<WorkerEvent> evs;
+                evs.reserve(batch.size());
+                for (auto& n : batch) {
+                    evs.push_back(EvCoalesceDone{.notif = std::move(n)});
+                }
+                workers_[reactor_id]->post_batch(evs);
             }
         });
 
@@ -82,10 +142,12 @@ VoidResult Server::start() {
         for (auto& w : workers_) {
             w->join();
         }
-        workers_.clear();
+        // SEC3-HIGH-06: Shut down CacheManager (joining L2 reader threads that hold raw Worker*)
+        // BEFORE destroying workers_, matching shutdown_gracefully() order.
         if (cache_mgr_) {
             cache_mgr_->shutdown();
         }
+        workers_.clear();
     };
 
     for (uint32_t i = 0; i < num_workers; ++i) {
@@ -106,8 +168,14 @@ VoidResult Server::start() {
 
     // SEC-23: start all Worker reactors BEFORE starting HealthChecker so on_unhealthy_
     // can never race against Reactor::init() on efd_.
-    for (auto& w : workers_) {
-        if (auto r = w->start(); !r) {
+    // PERF3-H7: Pin workers to distinct physical cores first when cpu_affinity is enabled.
+    const std::vector<int> pin_order =
+        (initial_cfg->server.cpu_affinity && num_workers > 1) ? discover_physical_first_cpus()
+                                                              : std::vector<int>{};
+    for (size_t i = 0; i < workers_.size(); ++i) {
+        const int target_cpu =
+            !pin_order.empty() ? pin_order[i % pin_order.size()] : -1;
+        if (auto r = workers_[i]->start(target_cpu); !r) {
             rollback_startup();
             return r;
         }
@@ -151,8 +219,8 @@ VoidResult Server::run_signal_loop() {
     net::Reactor main_reactor;
     if (auto r = main_reactor.init(); !r) return r;
 
-    // SEC2-MED-08: Run SIGHUP config parse + blocking DNS resolution on a dedicated worker thread
-    // so slow/unreachable DNS never blocks SIGTERM / SIGINT / SIGUSR1 on the signal loop!
+    // SEC2-MED-08 + SEC3-LOW-05: Shared-ownership reload handoff + jthread RAII guard so
+    // stuck DNS never leaks references or delays SIGTERM graceful worker drain.
     struct PendingReloadResult {
         std::shared_ptr<const RuntimeSnapshot> new_snap;
         std::vector<std::string> restart_required;
@@ -161,11 +229,15 @@ VoidResult Server::run_signal_loop() {
         bool clear_cli_override{false};
         std::optional<Error> error;
     };
-    std::mutex reload_mu;
-    std::optional<PendingReloadResult> reload_result;
+    struct ReloadSharedState {
+        std::mutex mu;
+        std::optional<PendingReloadResult> result;
+        std::atomic<bool> reactor_alive{true};
+    };
+    auto reload_shared = std::make_shared<ReloadSharedState>();
     bool reload_in_flight = false;
     bool reload_queued_again = false;
-    std::thread reload_thread;
+    std::jthread reload_thread;
 
     auto launch_reload = [&]() {
         if (config_path_.empty()) {
@@ -184,8 +256,8 @@ VoidResult Server::run_signal_loop() {
         auto base_snap = active_snapshot_;
         const auto cli_ovr = cli_log_level_override_;
         const auto last_file_lvl = last_file_log_level_;
-        reload_thread = std::thread([path_copy, base_snap, cli_ovr, last_file_lvl, &reload_mu,
-                                     &reload_result, &main_reactor]() {
+        reload_thread = std::jthread([path_copy, base_snap, cli_ovr, last_file_lvl, reload_shared,
+                                      &main_reactor]() {
             PendingReloadResult out;
             auto parsed = config::load_config_file(path_copy);
             if (!parsed) {
@@ -215,18 +287,20 @@ VoidResult Server::run_signal_loop() {
                 }
             }
             {
-                std::scoped_lock lk(reload_mu);
-                reload_result = std::move(out);
+                std::scoped_lock lk(reload_shared->mu);
+                reload_shared->result = std::move(out);
+                if (reload_shared->reactor_alive.load(std::memory_order_acquire)) {
+                    main_reactor.notify_wakeup();
+                }
             }
-            main_reactor.notify_wakeup();
         });
     };
 
     main_reactor.set_wakeup_handler([&]() {
         std::optional<PendingReloadResult> res;
         {
-            std::scoped_lock lk(reload_mu);
-            res.swap(reload_result);
+            std::scoped_lock lk(reload_shared->mu);
+            res.swap(reload_shared->result);
         }
         if (!res) return;
         if (reload_thread.joinable()) {
@@ -284,10 +358,16 @@ VoidResult Server::run_signal_loop() {
     if (!tok) return std::unexpected(tok.error());
 
     main_reactor.run();
+    // SEC3-LOW-05: Mark reactor stopped under lock, then drain workers immediately without
+    // blocking SIGTERM behind a potentially stalled DNS lookup in reload_thread!
+    {
+        std::scoped_lock lk(reload_shared->mu);
+        reload_shared->reactor_alive.store(false, std::memory_order_release);
+    }
+    shutdown_gracefully();
     if (reload_thread.joinable()) {
         reload_thread.join();
     }
-    shutdown_gracefully();
     return {};
 }
 

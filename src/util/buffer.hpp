@@ -4,14 +4,15 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <string_view>
-#include <vector>
 
 namespace httpccache {
 
 // Contiguous bounded byte buffer for non-blocking socket reads/writes.
 // Enforces a hard capacity ceiling to keep per-connection memory strictly bounded.
+// PERF3-H5: Uses make_unique_for_overwrite to avoid wasted zero-fills before read/memcpy.
 class IoBuffer {
 public:
     static constexpr size_t kDefaultInitialCapacity = 4096;
@@ -21,9 +22,16 @@ public:
                       size_t initial_capacity = 0)
         : max_capacity_(max_capacity) {
         if (initial_capacity > 0) {
-            buf_.resize(std::min(initial_capacity, max_capacity_));
+            const size_t cap = std::min(initial_capacity, max_capacity_);
+            buf_ = std::make_unique_for_overwrite<std::byte[]>(cap);
+            cap_ = cap;
         }
     }
+
+    IoBuffer(IoBuffer&&) noexcept = default;
+    IoBuffer& operator=(IoBuffer&&) noexcept = default;
+    IoBuffer(const IoBuffer&) = delete;
+    IoBuffer& operator=(const IoBuffer&) = delete;
 
     [[nodiscard]] size_t size() const noexcept { return write_pos_ - read_pos_; }
     [[nodiscard]] bool empty() const noexcept { return read_pos_ == write_pos_; }
@@ -31,11 +39,11 @@ public:
     [[nodiscard]] size_t remaining_capacity() const noexcept { return max_capacity_ - size(); }
 
     [[nodiscard]] std::span<const std::byte> readable() const noexcept {
-        return {buf_.data() + read_pos_, size()};
+        return {buf_.get() + read_pos_, size()};
     }
 
     [[nodiscard]] std::string_view readable_str() const noexcept {
-        return {reinterpret_cast<const char*>(buf_.data() + read_pos_), size()};
+        return {reinterpret_cast<const char*>(buf_.get() + read_pos_), size()};
     }
 
     // Returns a writable slice of up to `desired` bytes (clamped to remaining_capacity()).
@@ -47,24 +55,33 @@ public:
         }
         const size_t target = std::min(desired, avail_budget);
 
-        if (buf_.size() - write_pos_ < target) {
+        if (cap_ - write_pos_ < target) {
             compact();
         }
-        if (buf_.size() - write_pos_ < target) {
+        if (cap_ - write_pos_ < target) {
             const size_t needed = write_pos_ + target;
-            size_t new_cap = buf_.empty() ? kDefaultInitialCapacity : buf_.size();
+            size_t new_cap = (cap_ == 0) ? kDefaultInitialCapacity : cap_;
             while (new_cap < needed && new_cap < max_capacity_) {
                 new_cap = (new_cap > max_capacity_ / 2) ? max_capacity_ : (new_cap * 2);
             }
-            buf_.resize(std::min(new_cap, max_capacity_));
+            new_cap = std::min(new_cap, max_capacity_);
+            auto next = std::make_unique_for_overwrite<std::byte[]>(new_cap);
+            const size_t unread = size();
+            if (unread > 0) {
+                std::memcpy(next.get(), buf_.get() + read_pos_, unread);
+            }
+            buf_ = std::move(next);
+            cap_ = new_cap;
+            read_pos_ = 0;
+            write_pos_ = unread;
         }
 
-        const size_t writable_now = std::min(buf_.size() - write_pos_, avail_budget);
-        return {buf_.data() + write_pos_, writable_now};
+        const size_t writable_now = std::min(cap_ - write_pos_, avail_budget);
+        return {buf_.get() + write_pos_, writable_now};
     }
 
     void commit(size_t n) noexcept {
-        assert(write_pos_ + n <= buf_.size());
+        assert(write_pos_ + n <= cap_);
         write_pos_ += n;
     }
 
@@ -108,26 +125,27 @@ public:
         }
         const size_t unread = size();
         if (unread > 0) {
-            std::memmove(buf_.data(), buf_.data() + read_pos_, unread);
+            std::memmove(buf_.get(), buf_.get() + read_pos_, unread);
         }
         read_pos_ = 0;
         write_pos_ = unread;
     }
 
     void shrink_if_over(size_t threshold) {
-        if (empty() && buf_.capacity() > threshold) {
+        if (empty() && cap_ > threshold) {
             release_memory();
         }
     }
 
     void release_memory() {
         clear();
-        buf_.clear();
-        buf_.shrink_to_fit();
+        buf_.reset();
+        cap_ = 0;
     }
 
 private:
-    std::vector<std::byte> buf_;
+    std::unique_ptr<std::byte[]> buf_;
+    size_t cap_{0};
     size_t read_pos_{0};
     size_t write_pos_{0};
     size_t max_capacity_{kDefaultMaxCapacity};

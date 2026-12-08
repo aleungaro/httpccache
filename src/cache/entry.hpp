@@ -193,7 +193,7 @@ struct alignas(64) StoredResponse {
     void pack_storage(std::string_view static_headers, std::span<const std::byte> body) {
         static_hdr_len = static_headers.size();
         body_len = body.size();
-        storage = std::make_unique<std::byte[]>(static_hdr_len + body_len);
+        storage = std::make_unique_for_overwrite<std::byte[]>(static_hdr_len + body_len);
         if (static_hdr_len > 0) {
             std::memcpy(storage.get(), static_headers.data(), static_hdr_len);
         }
@@ -214,7 +214,11 @@ struct LocalResponse {
     uint32_t refcount{1};
     uint16_t status_code{200};
     bool forbid_stale{false};
-    mutable uint16_t cached_prefix_len{0}; // Bytes written right-aligned before kInlinePrefixHeadroom
+    mutable uint16_t cached_prefix_len{0};     // Bytes written right-aligned before kInlinePrefixHeadroom
+    // PERF3-H1: Count of in-flight connections still reading [0..kInlinePrefixHeadroom).
+    // Suspended connections detach mid-prefix state into dynamic_prefix_, so this is 0 on entry to
+    // serve_cached_hit(), letting 64 KiB hits refresh the inline prefix even while refcount > 2!
+    mutable uint16_t inline_prefix_readers{0};
 
     int64_t freshness_lifetime_s{0};
     int64_t corrected_initial_age_s{0};
@@ -336,7 +340,7 @@ struct LocalResponse {
         }
 
         const size_t payload_total = src.static_hdr_len + src.body_len;
-        lr->storage = std::make_unique<std::byte[]>(kInlinePrefixHeadroom + payload_total);
+        lr->storage = std::make_unique_for_overwrite<std::byte[]>(kInlinePrefixHeadroom + payload_total);
         if (payload_total > 0) {
             std::memcpy(lr->storage.get() + kInlinePrefixHeadroom, src.storage.get(), payload_total);
         }

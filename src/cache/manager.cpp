@@ -34,7 +34,12 @@ CacheManager::~CacheManager() {
 
 VoidResult CacheManager::start() {
     if (l2_) {
-        return l2_->open();
+        auto r = l2_->open();
+        if (!r) return r;
+        // SEC3-HIGH-05: Hydrate L1 HEAD-seen flag if L2 recovery found any persisted HEAD entries.
+        if (l2_->has_recovered_head_entries()) {
+            l1_.mark_head_entries_seen();
+        }
     }
     return {};
 }

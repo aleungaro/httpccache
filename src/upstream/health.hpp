@@ -110,9 +110,14 @@ public:
                               MonotonicNs now_ns,
                               std::optional<size_t> exclude_idx = std::nullopt);
 
-    // Fast dense-ID overloads (0 SipHash lookups on hot path, PERF2-07).
+    // Fast dense-ID overloads (0 SipHash lookups on hot path, PERF2-07 + SEC3-HIGH-04).
     void sync_backends(const std::vector<ClusterInfo>& clusters,
-                       const std::vector<std::string>& reset_endpoints = {});
+                       const std::vector<std::string>& reset_endpoints = {},
+                       uint64_t snap_generation = 0);
+    [[nodiscard]] size_t pick(const ClusterInfo& cluster,
+                              MonotonicNs now_ns,
+                              std::optional<size_t> exclude_idx,
+                              uint64_t snap_generation);
     void on_request_start(uint32_t backend_id, const std::string& endpoint_key);
     void on_request_done(uint32_t backend_id,
                          const std::string& endpoint_key,
@@ -139,7 +144,7 @@ private:
         bool half_open_in_flight{false};
     };
 
-    [[nodiscard]] PassiveState& state_for(const BackendInfo& b);
+    [[nodiscard]] PassiveState& state_for(const BackendInfo& b, uint64_t snap_generation = 0);
     [[nodiscard]] PassiveState& state_for(uint32_t backend_id, const std::string& endpoint_key);
 
     [[nodiscard]] bool is_healthy(const BackendInfo& b,
@@ -147,8 +152,11 @@ private:
                                   MonotonicNs now_ns,
                                   bool& claim_half_open) const noexcept;
 
+    uint64_t synced_snap_gen_{0};
     std::vector<PassiveState> dense_states_;
     std::vector<std::string> dense_keys_;
+    std::unordered_map<std::string, uint32_t, TransparentStringHash, TransparentStringEqual>
+        key_to_dense_id_;
     std::unordered_map<std::string, PassiveState, TransparentStringHash, TransparentStringEqual>
         states_;
     uint64_t rr_counter_{0};

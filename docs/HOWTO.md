@@ -147,9 +147,11 @@ What you should observe:
      - `comp=upstream msg="worker=0 event=fetch upstream=app backend=127.0.0.1:9001 reused=0 retry=0 uri=/api/items"`
      - `comp=access msg="worker=0 peer=127.0.0.1 method=GET host=127.0.0.1:8080 uri=/api/items status=200 cache=miss_stored upstream=app backend=127.0.0.1:9001 age_s=0 ttl_s=30 dur_us=..."`
    - Request 2:
+     - `comp=access msg="... status=200 cache=l1_hit ..."`
+   - Request 3:
      - `comp=cache msg="worker=0 event=l0_promote host=127.0.0.1:8080 uri=/api/items"`
      - `comp=access msg="... status=200 cache=l1_hit ..."`
-   - Requests 3–4:
+   - Request 4:
      - `comp=access msg="... status=200 cache=l0_hit ..."`
 
 > **Tip**: With `workers = 2` (or `0` for auto-detect), `SO_REUSEPORT` distributes new TCP connections across workers. Each worker promotes a hot key into its own thread-local L0 on its first L1 hit, and subsequent requests on that worker serve as `cache=l0_hit`.
@@ -553,7 +555,7 @@ for preset in debug release asan-ubsan tsan; do
 done
 ```
 
-### 52-Case Black-Box RFC 9111 & Security Conformance Suite
+### 59-Case Black-Box RFC 9111 & Security Conformance Suite
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache

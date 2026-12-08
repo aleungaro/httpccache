@@ -430,3 +430,41 @@ TEST(CacheManager, TwelveThreadConcurrentStress) {
     mgr.shutdown();
     std::filesystem::remove_all(dir);
 }
+
+TEST(CacheL1L2, L2RestartHydratesHeadSeenFlagForPostInvalidation) {
+    // SEC3-HIGH-05: A HEAD entry persisted in L2 across restart must hydrate L1's
+    // seen_head_entries_ flag so POST invalidates it even before any new HEAD hits L1!
+    FakeClock clk;
+    const std::string dir =
+        std::format("/tmp/httpccache_l2_head_restart_{}", static_cast<long>(::getpid()));
+    std::filesystem::remove_all(dir);
+
+    config::CacheConfig cfg;
+    cfg.l1.shards = 4;
+    cfg.l1.max_bytes = 64 * 1024;
+    cfg.max_object_bytes = 4 * 1024;
+    cfg.l2.enabled = true;
+    cfg.l2.dir = dir;
+    cfg.l2.segment_size = 64 * 1024;
+    cfg.l2.max_bytes = 256 * 1024;
+    cfg.l2.reader_threads = 1;
+
+    const PrimaryKey head_key = build_primary_key(Method::Head, "http", "a.com", "/doc");
+    {
+        CacheManager mgr1(cfg, clk);
+        ASSERT_OK(mgr1.start());
+        ASSERT_TRUE(mgr1.l2() != nullptr);
+        ASSERT_TRUE(mgr1.l2()->try_enqueue_write(head_key, make_stored("", 300, clk)));
+        mgr1.l2()->flush_writes_for_test();
+        mgr1.shutdown();
+    }
+
+    {
+        CacheManager mgr2(cfg, clk);
+        ASSERT_OK(mgr2.start());
+        EXPECT_TRUE(mgr2.l1().has_seen_head_entries());
+        mgr2.shutdown();
+    }
+
+    std::filesystem::remove_all(dir);
+}

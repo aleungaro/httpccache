@@ -2,6 +2,7 @@
 
 #include "http/cache_control.hpp"
 
+#include <algorithm>
 #include <charconv>
 
 namespace httpccache::cache {
@@ -60,6 +61,16 @@ void CoalesceTable::set_wakeup_fn(CoalesceWakeupFn fn) {
     }
     wakeup_storage_.push_back(std::make_unique<CoalesceWakeupFn>(std::move(fn)));
     wakeup_ptr_.store(wakeup_storage_.back().get(), std::memory_order_release);
+}
+
+void CoalesceTable::set_batch_wakeup_fn(CoalesceBatchWakeupFn fn) {
+    std::scoped_lock lk(cb_mu_);
+    if (!fn) {
+        batch_wakeup_ptr_.store(nullptr, std::memory_order_release);
+        return;
+    }
+    batch_wakeup_storage_.push_back(std::make_unique<CoalesceBatchWakeupFn>(std::move(fn)));
+    batch_wakeup_ptr_.store(batch_wakeup_storage_.back().get(), std::memory_order_release);
 }
 
 void CoalesceTable::set_max_waiters(uint32_t max_waiters) noexcept {
@@ -140,7 +151,33 @@ size_t CoalesceTable::finish_with_outcome(std::string_view flight_key,
         return 0;
     }
 
-    if (const auto* cb = load_wakeup()) {
+    if (const auto* bcb = load_batch_wakeup(); bcb && waiters_to_wake.size() > 1) {
+        // PERF3-M4: Group notifications by reactor_id -> 1 Worker::post_batch() per worker!
+        std::sort(waiters_to_wake.begin(), waiters_to_wake.end(),
+                  [](const WaiterRef& a, const WaiterRef& b) {
+                      return a.reactor_id < b.reactor_id;
+                  });
+        std::vector<CoalesceNotification> batch;
+        batch.reserve(waiters_to_wake.size());
+        size_t i = 0;
+        while (i < waiters_to_wake.size()) {
+            const uint16_t rid = waiters_to_wake[i].reactor_id;
+            batch.clear();
+            while (i < waiters_to_wake.size() && waiters_to_wake[i].reactor_id == rid) {
+                batch.push_back(CoalesceNotification{
+                    .conn_id = waiters_to_wake[i].conn_id,
+                    .flight_id = flight_id,
+                    .leader_gen = 0,
+                    .outcome = outcome,
+                    .flight_key = {},
+                    .flight_hash = h,
+                    .response = resp,
+                });
+                ++i;
+            }
+            (*bcb)(rid, batch);
+        }
+    } else if (const auto* cb = load_wakeup()) {
         for (const auto& w : waiters_to_wake) {
             (*cb)(w.reactor_id, CoalesceNotification{
                                     .conn_id = w.conn_id,

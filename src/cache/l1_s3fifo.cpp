@@ -39,24 +39,28 @@ void L1S3FifoCache::IntrusiveList::unlink(CacheEntry* e) noexcept {
     --count;
 }
 
-L1S3FifoCache::GhostQueue::GhostQueue(size_t cap) : ring_(cap, 0), cap_(cap) {
-    const size_t tcap = std::max<size_t>(16, std::bit_ceil(cap * 2 + 1));
-    table_.assign(tcap, 0ULL);
+void L1S3FifoCache::GhostQueue::ensure_allocated() {
+    if (!table_.empty() || cap_ == 0) return;
+    ring_.assign(cap_, 0ULL);
+    // PERF3-H5: Fix bit_ceil(cap * 2) (no +1 doubling power-of-2 capacities).
+    const size_t tcap = std::max<size_t>(16, std::bit_ceil(cap_ * 2));
+    table_.assign(tcap, TableSlot{});
 }
 
 void L1S3FifoCache::GhostQueue::rehash_table() noexcept {
     if (table_.empty()) return;
     const size_t mask = table_.size() - 1;
-    std::fill(table_.begin(), table_.end(), 0ULL);
+    std::fill(table_.begin(), table_.end(), TableSlot{});
     tombstones_ = 0;
     for (size_t i = 0; i < size_; ++i) {
-        const uint64_t val = ring_[(head_ + i) % cap_];
+        const size_t ridx = (head_ + i) % cap_;
+        const uint64_t val = ring_[ridx];
         if (val < 2ULL) continue;
         size_t idx = static_cast<size_t>(val) & mask;
-        while (table_[idx] >= 2ULL) {
+        while (table_[idx].encoded >= 2ULL) {
             idx = (idx + 1) & mask;
         }
-        table_[idx] = val;
+        table_[idx] = TableSlot{.encoded = val, .ring_idx = static_cast<uint32_t>(ridx)};
     }
 }
 
@@ -65,10 +69,10 @@ void L1S3FifoCache::GhostQueue::remove_from_table(uint64_t encoded) noexcept {
     const size_t mask = table_.size() - 1;
     size_t idx = static_cast<size_t>(encoded) & mask;
     for (size_t probe = 0; probe < table_.size(); ++probe) {
-        const uint64_t v = table_[idx];
+        const uint64_t v = table_[idx].encoded;
         if (v == 0ULL) return;
         if (v == encoded) {
-            table_[idx] = 1ULL; // Tombstone
+            table_[idx].encoded = 1ULL; // Tombstone
             ++tombstones_;
             return;
         }
@@ -76,7 +80,7 @@ void L1S3FifoCache::GhostQueue::remove_from_table(uint64_t encoded) noexcept {
     }
 }
 
-void L1S3FifoCache::GhostQueue::insert_into_table(uint64_t encoded) noexcept {
+void L1S3FifoCache::GhostQueue::insert_into_table(uint64_t encoded, uint32_t ring_idx) noexcept {
     if (table_.empty()) return;
     if ((size_ + tombstones_ + 1) * 4 >= table_.size() * 3) {
         rehash_table();
@@ -85,16 +89,17 @@ void L1S3FifoCache::GhostQueue::insert_into_table(uint64_t encoded) noexcept {
     size_t idx = static_cast<size_t>(encoded) & mask;
     size_t first_tomb = table_.size();
     for (size_t probe = 0; probe < table_.size(); ++probe) {
-        const uint64_t v = table_[idx];
+        const uint64_t v = table_[idx].encoded;
         if (v == 0ULL) {
             const size_t dst = (first_tomb < table_.size()) ? first_tomb : idx;
-            if (table_[dst] == 1ULL) --tombstones_;
-            table_[dst] = encoded;
+            if (table_[dst].encoded == 1ULL) --tombstones_;
+            table_[dst] = TableSlot{.encoded = encoded, .ring_idx = ring_idx};
             return;
         }
         if (v == 1ULL && first_tomb == table_.size()) {
             first_tomb = idx;
         } else if (v == encoded) {
+            table_[idx].ring_idx = ring_idx;
             return;
         }
         idx = (idx + 1) & mask;
@@ -107,10 +112,15 @@ bool L1S3FifoCache::GhostQueue::erase_if_present(uint64_t fp) noexcept {
     const size_t mask = table_.size() - 1;
     size_t idx = static_cast<size_t>(enc) & mask;
     for (size_t probe = 0; probe < table_.size(); ++probe) {
-        const uint64_t v = table_[idx];
+        const uint64_t v = table_[idx].encoded;
         if (v == 0ULL) return false;
         if (v == enc) {
-            table_[idx] = 1ULL;
+            // SEC3-MED-08: Clear ring slot in O(1) so rehash never resurrects erased ghosts!
+            const uint32_t ridx = table_[idx].ring_idx;
+            if (ridx < ring_.size() && ring_[ridx] == enc) {
+                ring_[ridx] = 0ULL;
+            }
+            table_[idx].encoded = 1ULL;
             ++tombstones_;
             return true;
         }
@@ -119,32 +129,36 @@ bool L1S3FifoCache::GhostQueue::erase_if_present(uint64_t fp) noexcept {
     return false;
 }
 
-void L1S3FifoCache::GhostQueue::push(uint64_t fp) noexcept {
-    if (cap_ == 0 || table_.empty()) return;
+void L1S3FifoCache::GhostQueue::push(uint64_t fp) {
+    if (cap_ == 0) return;
+    ensure_allocated();
     const uint64_t enc = encode(fp);
     // Check if already present
     const size_t mask = table_.size() - 1;
     size_t idx = static_cast<size_t>(enc) & mask;
     for (size_t probe = 0; probe < table_.size(); ++probe) {
-        const uint64_t v = table_[idx];
+        const uint64_t v = table_[idx].encoded;
         if (v == 0ULL) break;
         if (v == enc) return;
         idx = (idx + 1) & mask;
     }
 
+    uint32_t dst_ring_idx = 0;
     if (size_ == cap_) {
         const uint64_t evicted = ring_[head_];
         if (evicted >= 2ULL) {
             remove_from_table(evicted);
         }
+        dst_ring_idx = static_cast<uint32_t>(head_);
         ring_[head_] = enc;
         head_ = (head_ + 1) % cap_;
     } else {
         const size_t pos = (head_ + size_) % cap_;
+        dst_ring_idx = static_cast<uint32_t>(pos);
         ring_[pos] = enc;
         ++size_;
     }
-    insert_into_table(enc);
+    insert_into_table(enc, dst_ring_idx);
 }
 
 L1S3FifoCache::L1S3FifoCache(L1Options opts, InvalEpochTable& inval_epochs)
@@ -206,20 +220,20 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
                                      MonotonicNs now_mono_ns) {
     L1LookupResult out;
     auto& shard = *shards_[shard_index(key.hash)];
-    SmallDropBuf deferred_drops;
+    bool needs_hfm_cleanup = false;
 
+    // PERF3-M1: Concurrent read-only L1 hits under std::shared_lock (0 exclusive lock contention).
     {
-        std::scoped_lock lk(shard.mu_);
+        std::shared_lock lk(shard.mu_);
         const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
         if (it == shard.primary_index.end()) {
             return out;
         }
 
-        auto& bucket = it->second;
+        const auto& bucket = it->second;
         out.observed_epoch =
             inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.load(std::memory_order_acquire);
 
-        // Scan newest-inserted variants first (bucket stores insertions at tail, so iterate backwards).
         for (int idx = static_cast<int>(bucket.count) - 1; idx >= 0; --idx) {
             CacheEntry* e = bucket.variants[static_cast<size_t>(idx)];
             if (e->kind == EntryKind::HitForMiss) {
@@ -227,47 +241,62 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
                     out.status = L1LookupResult::Status::HitForMiss;
                     return out;
                 }
-                // Lazily expire stale HitForMiss entry
-                if (e->queue == QueueTag::Small) {
-                    shard.small.unlink(e);
-                    shard.small_bytes -= e->charge_bytes;
-                } else {
-                    shard.main.unlink(e);
-                    shard.main_bytes -= e->charge_bytes;
-                }
-                bucket.variants[static_cast<size_t>(idx)] = bucket.variants[bucket.count - 1];
-                bucket.variants[bucket.count - 1] = nullptr;
-                --bucket.count;
-                deferred_drops.push(e);
+                needs_hfm_cleanup = true;
                 continue;
             }
 
             if (e->vary.matches(req, req_base)) {
-                if (e->freq < 3) {
-                    ++e->freq;
+                uint8_t cur_freq = e->freq.load(std::memory_order_relaxed);
+                if (cur_freq < 3) {
+                    ++cur_freq;
+                    e->freq.store(cur_freq, std::memory_order_relaxed);
                 }
                 out.status = L1LookupResult::Status::Hit;
                 out.response = e->response;
-                // PERF2-04: Promote to lock-free L0 on the first L1 hit (freq >= 1 || Main)
-                // so hot keys re-enter L0 immediately after POST invalidations.
+                // PERF3-H5: Selective L0 admission (freq >= 2 || Main) prevents one-hit wonders
+                // from 6x-cloning across every worker's L0 cache under Zipf workloads.
                 out.eligible_for_l0 = !e->response->requires_revalidation &&
                                       e->response->is_fresh(now_mono_ns) &&
                                       e->response->body_len <= opts_.l0_max_object_bytes &&
                                       e->response->static_hdr_len <= 8192 &&
-                                      (e->freq >= 1 || e->queue == QueueTag::Main);
+                                      (cur_freq >= 2 || e->queue == QueueTag::Main);
                 break;
             }
         }
 
-        if (bucket.count == 0) {
-            shard.primary_index.erase(it);
-        } else if (out.status == L1LookupResult::Status::Miss && !bucket.known_vary_names.empty()) {
-            // PERF-08: only clone known_vary_names on Miss (unused on Hits).
+        if (out.status == L1LookupResult::Status::Miss && !bucket.known_vary_names.empty()) {
             out.known_vary_names = bucket.known_vary_names;
         }
     }
 
-    // deferred_drops destructs outside shard.mu_
+    if (needs_hfm_cleanup) [[unlikely]] {
+        SmallDropBuf deferred_drops;
+        std::unique_lock lk(shard.mu_);
+        if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
+            it != shard.primary_index.end()) {
+            auto& bucket = it->second;
+            for (int idx = static_cast<int>(bucket.count) - 1; idx >= 0; --idx) {
+                CacheEntry* e = bucket.variants[static_cast<size_t>(idx)];
+                if (e->kind == EntryKind::HitForMiss && now_mono_ns >= e->hfm_expires_mono_ns) {
+                    if (e->queue == QueueTag::Small) {
+                        shard.small.unlink(e);
+                        shard.small_bytes -= e->charge_bytes;
+                    } else {
+                        shard.main.unlink(e);
+                        shard.main_bytes -= e->charge_bytes;
+                    }
+                    bucket.variants[static_cast<size_t>(idx)] = bucket.variants[bucket.count - 1];
+                    bucket.variants[bucket.count - 1] = nullptr;
+                    --bucket.count;
+                    deferred_drops.push(e);
+                }
+            }
+            if (bucket.count == 0) {
+                shard.primary_index.erase(it);
+            }
+        }
+    }
+
     return out;
 }
 
@@ -292,12 +321,12 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
     node->vary = resp->vary;
     node->variant_fp = mix64(key.hash, resp->vary.vary_sig_hash);
     node->kind = EntryKind::Response;
-    node->freq = 0;
+    node->freq.store(0, std::memory_order_relaxed);
     node->charge_bytes = charge;
     node->response = std::move(resp);
 
     if (key.raw.starts_with(std::string_view("HEAD\0", 5))) {
-        seen_head_entries_.store(true, std::memory_order_relaxed);
+        seen_head_entries_.store(true, std::memory_order_release);
     }
 
     SmallDropBuf deferred_drops;
@@ -356,9 +385,11 @@ bool L1S3FifoCache::put(const PrimaryKey& key,
             for (uint8_t i = 1; i < bucket.count; ++i) {
                 const CacheEntry* cur = bucket.variants[i];
                 const CacheEntry* best = bucket.variants[victim_idx];
+                const uint8_t cf = cur->freq.load(std::memory_order_relaxed);
+                const uint8_t bf = best->freq.load(std::memory_order_relaxed);
                 const bool cur_worse =
-                    (cur->freq < best->freq) ||
-                    (cur->freq == best->freq && cur->queue == QueueTag::Small &&
+                    (cf < bf) ||
+                    (cf == bf && cur->queue == QueueTag::Small &&
                      best->queue == QueueTag::Main);
                 if (cur_worse) {
                     victim_idx = i;
@@ -570,9 +601,9 @@ void L1S3FifoCache::evict_from_small(Shard& shard,
     if (!e) return;
     shard.small_bytes -= e->charge_bytes;
 
-    if (e->freq >= 1) {
+    if (e->freq.load(std::memory_order_relaxed) >= 1) {
         // Promote to Main queue
-        e->freq = 0;
+        e->freq.store(0, std::memory_order_relaxed);
         e->queue = QueueTag::Main;
         shard.main.push_front(e);
         shard.main_bytes += e->charge_bytes;
@@ -593,8 +624,9 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
     CacheEntry* e = shard.main.pop_back();
     if (!e) return;
 
-    if (e->freq > 0) {
-        --e->freq;
+    const uint8_t cur_freq = e->freq.load(std::memory_order_relaxed);
+    if (cur_freq > 0) {
+        e->freq.store(static_cast<uint8_t>(cur_freq - 1), std::memory_order_relaxed);
         shard.main.push_front(e);
     } else {
         shard.main_bytes -= e->charge_bytes;
@@ -617,7 +649,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
 size_t L1S3FifoCache::total_bytes_used() const noexcept {
     size_t total = 0;
     for (const auto& s : shards_) {
-        std::scoped_lock lk(s->mu_);
+        std::shared_lock lk(s->mu_);
         total += s->small_bytes + s->main_bytes;
     }
     return total;
@@ -626,7 +658,7 @@ size_t L1S3FifoCache::total_bytes_used() const noexcept {
 size_t L1S3FifoCache::total_entries() const noexcept {
     size_t total = 0;
     for (const auto& s : shards_) {
-        std::scoped_lock lk(s->mu_);
+        std::shared_lock lk(s->mu_);
         total += s->small.count + s->main.count;
     }
     return total;

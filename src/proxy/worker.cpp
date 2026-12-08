@@ -5,6 +5,8 @@
 #include "util/logger.hpp"
 
 #include <cerrno>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/epoll.h>
 
 namespace httpccache::proxy {
@@ -20,7 +22,8 @@ Worker::Worker(uint16_t worker_id,
       l0_(cache_mgr_.create_l0_cache()),
       pool_(reactor_) {
     if (snapshot_) {
-        balancer_.sync_backends(snapshot_->clusters);
+        balancer_.sync_backends(snapshot_->clusters, {}, snapshot_->generation);
+        pool_.sync_backends(snapshot_->clusters);
     }
 }
 
@@ -41,7 +44,8 @@ uint16_t Worker::bound_port() const noexcept {
     return listen_fd_.valid() ? net::get_bound_port(listen_fd_.get()) : 0;
 }
 
-VoidResult Worker::start() {
+VoidResult Worker::start(int pin_cpu) {
+    pin_cpu_ = pin_cpu;
     if (auto r = reactor_.init(); !r) return r;
 
     reactor_.set_wakeup_handler([this]() { drain_inbox(); });
@@ -74,7 +78,26 @@ void Worker::post(WorkerEvent ev) {
     reactor_.notify_wakeup();
 }
 
+void Worker::post_batch(std::vector<WorkerEvent>& batch) {
+    if (batch.empty()) return;
+    {
+        std::scoped_lock lk(inbox_mu_);
+        inbox_.reserve(inbox_.size() + batch.size());
+        for (auto& ev : batch) {
+            inbox_.push_back(std::move(ev));
+        }
+    }
+    batch.clear();
+    reactor_.notify_wakeup();
+}
+
 void Worker::run_thread() {
+    if (pin_cpu_ >= 0 && pin_cpu_ < CPU_SETSIZE) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(static_cast<size_t>(pin_cpu_), &mask);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(mask), &mask);
+    }
     // SEC2-CRIT-04: Never drain EvStartDrain before reactor_.run(); Reactor drains wakeup_fn_()
     // at the top of its loop and preserves stop_requested_ if stop() was already called.
     reactor_.run();
@@ -87,6 +110,8 @@ void Worker::run_thread() {
     listen_fd_.reset();
     pool_.close_all();
     conns_.clear();
+    retired_snaps_.clear();
+    active_snap_refs_ = 0;
     txn_freelist_.clear();
     l0_->clear();
 }
@@ -123,13 +148,21 @@ void Worker::handle_event(WorkerEvent& ev) {
         [this](auto& e) {
             using T = std::decay_t<decltype(e)>;
             if constexpr (std::is_same_v<T, EvReloadSnapshot>) {
+                if (snapshot_ && active_snap_refs_ > 0) {
+                    retired_snaps_.emplace_back(std::move(snapshot_), active_snap_refs_);
+                    active_snap_refs_ = 0;
+                }
                 snapshot_ = std::move(e.snapshot);
                 pool_.prune_except(snapshot_->active_endpoints);
                 for (const auto& ep : snapshot_->changed_ip_endpoints) {
                     pool_.purge_endpoint(ep);
                 }
+                pool_.sync_backends(snapshot_->clusters);
+                // SEC3-HIGH-04: Run sync_backends() BEFORE prune_except() so removed dense entries
+                // are flushed to states_ first and then pruned cleanly.
+                balancer_.sync_backends(
+                    snapshot_->clusters, snapshot_->changed_ip_endpoints, snapshot_->generation);
                 balancer_.prune_except(snapshot_->active_endpoints);
-                balancer_.sync_backends(snapshot_->clusters, snapshot_->changed_ip_endpoints);
             } else if constexpr (std::is_same_v<T, EvStartDrain>) {
                 if (draining_) return;
                 draining_ = true;
@@ -228,12 +261,20 @@ void Worker::on_accept_ready() {
     }
 }
 
+void Worker::ensure_sweep_timer_armed() {
+    if (!sweep_timer_.valid() && (!conns_.empty() || pool_.total_idle() > 0)) {
+        schedule_timeout_sweep();
+    }
+}
+
 void Worker::schedule_timeout_sweep() {
-    if (conns_.empty()) {
+    // SEC3-MED-07: Keep sweep timer armed while either client conns OR idle upstream sockets exist!
+    if (conns_.empty() && pool_.total_idle() == 0) {
         reactor_.cancel_timer(sweep_timer_);
         return;
     }
-    sweep_timer_ = reactor_.schedule_after(std::chrono::milliseconds(100), [this]() {
+    // PERF3-L2: 250ms periodic sweep (all configured timeouts are >= 1s; cuts timer wakeups 2.5x).
+    sweep_timer_ = reactor_.schedule_after(std::chrono::milliseconds(250), [this]() {
         run_timeout_sweep();
     });
 }
@@ -257,8 +298,10 @@ void Worker::run_timeout_sweep() {
             }
         }
     }
-    if (!conns_.empty()) {
+    if (!conns_.empty() || pool_.total_idle() > 0) {
         schedule_timeout_sweep();
+    } else {
+        reactor_.cancel_timer(sweep_timer_);
     }
 }
 
@@ -271,7 +314,7 @@ void Worker::resume_pipelined(uint64_t conn_id) {
 void Worker::close_connection(uint64_t conn_id) {
     reactor_.defer([this, conn_id]() {
         conns_.erase(conn_id);
-        if (conns_.empty()) {
+        if (conns_.empty() && pool_.total_idle() == 0) {
             reactor_.cancel_timer(sweep_timer_);
         }
         check_drain_complete();

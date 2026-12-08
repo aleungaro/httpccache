@@ -37,35 +37,52 @@ bool is_client_conditional(std::string_view name) noexcept {
 } // namespace
 
 bool is_fixed_hop_by_hop(std::string_view name) noexcept {
-    return ascii_iequals(name, "Connection") || ascii_iequals(name, "Keep-Alive") ||
-           ascii_iequals(name, "Proxy-Connection") || ascii_iequals(name, "Proxy-Authenticate") ||
-           ascii_iequals(name, "Proxy-Authorization") || ascii_iequals(name, "TE") ||
-           ascii_iequals(name, "Trailer") || ascii_iequals(name, "Transfer-Encoding") ||
-           ascii_iequals(name, "Upgrade");
+    // PERF3-M4: Length-switched dispatch (1 comparison vs 9 linear scans).
+    switch (name.size()) {
+        case 2:  return ascii_iequals(name, "TE");
+        case 7:  return ascii_iequals(name, "Trailer") || ascii_iequals(name, "Upgrade");
+        case 10: return ascii_iequals(name, "Connection") || ascii_iequals(name, "Keep-Alive");
+        case 16: return ascii_iequals(name, "Proxy-Connection");
+        case 17: return ascii_iequals(name, "Transfer-Encoding");
+        case 18: return ascii_iequals(name, "Proxy-Authenticate");
+        case 19: return ascii_iequals(name, "Proxy-Authorization");
+        default: return false;
+    }
 }
 
 bool is_untrusted_proxy_header(std::string_view name) noexcept {
-    // SEC2-MED-01: Strip all unkeyed forwarding / scheme / rewrite headers to prevent poisoning.
-    return ascii_iequals(name, "X-Forwarded-Host") || ascii_iequals(name, "X-Host") ||
-           ascii_iequals(name, "X-Forwarded-Server") || ascii_iequals(name, "Forwarded") ||
-           ascii_iequals(name, "X-Original-URL") || ascii_iequals(name, "X-Rewrite-URL") ||
-           ascii_iequals(name, "X-Forwarded-Scheme") ||
-           ascii_iequals(name, "X-Forwarded-Prefix") || ascii_iequals(name, "X-Forwarded-Ssl") ||
-           ascii_iequals(name, "Front-End-Https") || ascii_iequals(name, "X-Url-Scheme") ||
-           ascii_iequals(name, "X-Original-Host") ||
-           ascii_iequals(name, "X-HTTP-Host-Override") ||
-           ascii_iequals(name, "X-Forwarded-Uri") || ascii_iequals(name, "X-Original-Uri") ||
-           ascii_iequals(name, "X-HTTP-Method-Override") ||
-           ascii_iequals(name, "X-Method-Override") || ascii_iequals(name, "X-HTTP-Method");
+    // SEC2-MED-01 + PERF3-M4: Length-switched dispatch for all unkeyed forwarding / rewrite headers.
+    switch (name.size()) {
+        case 6:  return ascii_iequals(name, "X-Host");
+        case 9:  return ascii_iequals(name, "Forwarded");
+        case 12: return ascii_iequals(name, "X-Url-Scheme");
+        case 13: return ascii_iequals(name, "X-Rewrite-URL") || ascii_iequals(name, "X-HTTP-Method");
+        case 14: return ascii_iequals(name, "X-Original-URL") || ascii_iequals(name, "X-Original-Uri");
+        case 15: return ascii_iequals(name, "X-Forwarded-Ssl") ||
+                        ascii_iequals(name, "Front-End-Https") ||
+                        ascii_iequals(name, "X-Original-Host") ||
+                        ascii_iequals(name, "X-Forwarded-Uri");
+        case 16: return ascii_iequals(name, "X-Forwarded-Host");
+        case 17: return ascii_iequals(name, "X-Method-Override");
+        case 18: return ascii_iequals(name, "X-Forwarded-Server") ||
+                        ascii_iequals(name, "X-Forwarded-Scheme") ||
+                        ascii_iequals(name, "X-Forwarded-Prefix");
+        case 20: return ascii_iequals(name, "X-HTTP-Host-Override");
+        case 22: return ascii_iequals(name, "X-HTTP-Method-Override");
+        default: return false;
+    }
 }
 
 bool is_proxy_rewritten_header(std::string_view name, bool peer_is_trusted) noexcept {
-    if (is_untrusted_proxy_header(name) || ascii_iequals(name, "X-Real-IP") ||
+    // SEC3-MED-03: Always reject fixed hop-by-hop headers and X-Forwarded-For (which the proxy
+    // unconditionally appends peer_ip to, even for trusted peers, so raw client Vary matching
+    // could be spoofed by untrusted clients).
+    if (is_fixed_hop_by_hop(name) || is_untrusted_proxy_header(name) ||
+        ascii_iequals(name, "X-Forwarded-For") || ascii_iequals(name, "X-Real-IP") ||
         ascii_iequals(name, "X-Forwarded-Port") || ascii_iequals(name, "Via")) {
         return true;
     }
-    if (!peer_is_trusted &&
-        (ascii_iequals(name, "X-Forwarded-For") || ascii_iequals(name, "X-Forwarded-Proto"))) {
+    if (!peer_is_trusted && ascii_iequals(name, "X-Forwarded-Proto")) {
         return true;
     }
     return false;

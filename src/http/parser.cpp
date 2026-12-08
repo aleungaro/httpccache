@@ -122,6 +122,7 @@ void HttpParser::reset(Mode mode, bool request_was_head) {
     state_ = State::StartLine;
     last_error_ = ParseError::None;
     head_buf_.clear();
+    active_head_view_ = {};
     scan_pos_ = 0;
     header_block_start_ = 0;
     head_.reset_for_reuse();
@@ -239,6 +240,112 @@ bool HttpParser::validate_and_normalize_host(std::string_view raw,
     return true;
 }
 
+HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::byte> in,
+                                                          HostMemoHint* host_memo) {
+    if (state_ == State::Error) {
+        return StepResult::err(last_error_);
+    }
+    if (state_ != State::StartLine && state_ != State::Headers) {
+        return StepResult::head_complete(0);
+    }
+
+    // Fast path: head_buf_ is empty and we're at StartLine -> parse directly over `in` (0 copies!).
+    // If headers don't finish within `in` (fragmented packet), copy the partial prefix into
+    // head_buf_ once at exit so subsequent calls seamlessly use the buffered path.
+    if (head_buf_.empty() && state_ == State::StartLine && !in.empty()) {
+        const size_t max_total = limits_.max_request_line_bytes + limits_.max_header_bytes;
+        const char* base_ptr = reinterpret_cast<const char*>(in.data());
+        active_head_view_ = std::string_view(base_ptr, in.size());
+        size_t consumed = 0;
+
+        while (consumed < in.size()) {
+            const size_t avail = in.size() - consumed;
+            const size_t budget = (consumed < max_total) ? (max_total - consumed) : 0;
+            if (budget == 0) {
+                active_head_view_ = {};
+                return fail(mode_error(state_ == State::StartLine
+                                           ? ParseError::UriTooLong
+                                           : ParseError::HeaderFieldsTooLarge),
+                            "header section exceeds limit");
+            }
+            const size_t scan_len = std::min(avail, budget);
+            const char* cur = base_ptr + consumed;
+            const void* lf_ptr = std::memchr(cur, '\n', scan_len);
+            if (!lf_ptr) {
+                const void* cr_ptr = std::memchr(cur, '\r', scan_len);
+                if (cr_ptr != nullptr &&
+                    static_cast<size_t>(static_cast<const char*>(cr_ptr) - cur) + 1 < scan_len) {
+                    active_head_view_ = {};
+                    return fail(mode_error(), "bare CR without LF");
+                }
+                consumed += scan_len;
+                break;
+            }
+            const size_t seg_len = static_cast<size_t>(static_cast<const char*>(lf_ptr) - cur) + 1;
+            const size_t pre_lf = seg_len - 1;
+            if (pre_lf == 0 || cur[pre_lf - 1] != '\r') {
+                active_head_view_ = {};
+                return fail(mode_error(), "bare LF without CR");
+            }
+            if (pre_lf > 1 && std::memchr(cur, '\r', pre_lf - 1) != nullptr) {
+                active_head_view_ = {};
+                return fail(mode_error(), "bare CR without LF");
+            }
+
+            const size_t line_start = consumed;
+            consumed += seg_len;
+            const size_t line_end = consumed - 2;
+            scan_pos_ = consumed;
+
+            if (state_ == State::StartLine) {
+                if (line_end - line_start > limits_.max_request_line_bytes) {
+                    active_head_view_ = {};
+                    return fail(mode_error(ParseError::UriTooLong), "start line exceeds limit");
+                }
+                auto r = parse_start_line(line_start, line_end);
+                if (r.status == StepStatus::Error) {
+                    active_head_view_ = {};
+                    r.consumed = consumed;
+                    return r;
+                }
+                header_block_start_ = scan_pos_;
+                state_ = State::Headers;
+            } else {
+                if (scan_pos_ - header_block_start_ > limits_.max_header_bytes) {
+                    active_head_view_ = {};
+                    return fail(mode_error(ParseError::HeaderFieldsTooLarge),
+                                "total headers exceed limit");
+                }
+                if (line_end == line_start) {
+                    active_head_view_ = std::string_view(base_ptr, consumed);
+                    auto r = finalize_headers(host_memo);
+                    r.consumed = consumed;
+                    return r;
+                }
+                auto r = parse_header_line(line_start, line_end);
+                if (r.status == StepStatus::Error) {
+                    active_head_view_ = {};
+                    r.consumed = consumed;
+                    return r;
+                }
+            }
+        }
+
+        // Fragmented head: materialize partial prefix into owned head_buf_.
+        head_buf_.assign(base_ptr, consumed);
+        active_head_view_ = head_buf_;
+        if (state_ == State::StartLine && (head_buf_.size() - scan_pos_) > limits_.max_request_line_bytes) {
+            return fail(mode_error(ParseError::UriTooLong), "start line exceeds limit");
+        }
+        if (state_ == State::Headers && (head_buf_.size() - header_block_start_) > limits_.max_header_bytes) {
+            return fail(mode_error(ParseError::HeaderFieldsTooLarge), "total headers exceed limit");
+        }
+        return StepResult::need_more(consumed);
+    }
+
+    return consume_head(in);
+}
+
 HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
     if (state_ == State::Error) {
         return StepResult::err(last_error_);
@@ -276,6 +383,7 @@ HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
                 return fail(mode_error(), "bare CR without LF");
             }
             head_buf_.append(cur, scan_len);
+            active_head_view_ = head_buf_;
             consumed += scan_len;
             continue;
         }
@@ -303,6 +411,7 @@ HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
         }
 
         head_buf_.append(cur, seg_len);
+        active_head_view_ = head_buf_;
         consumed += seg_len;
 
         const size_t line_end = head_buf_.size() - 2;
@@ -354,7 +463,7 @@ HttpParser::StepResult HttpParser::parse_start_line(size_t line_start, size_t li
 }
 
 HttpParser::StepResult HttpParser::parse_request_line(size_t line_start, size_t line_end) {
-    const std::string_view line(head_buf_.data() + line_start, line_end - line_start);
+    const std::string_view line(active_head_view_.data() + line_start, line_end - line_start);
     if (line.empty()) {
         return fail(ParseError::BadRequest, "empty request line");
     }
@@ -405,7 +514,7 @@ HttpParser::StepResult HttpParser::parse_request_line(size_t line_start, size_t 
 }
 
 HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
-    const std::string_view sv = target.view(head_buf_);
+    const std::string_view sv = target.view(active_head_view_);
     if (sv.empty()) {
         return fail(ParseError::BadRequest, "empty request target");
     }
@@ -463,7 +572,7 @@ HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
             };
         }
         if (limits_.reject_dot_segments && (has_dot || has_pct) &&
-            has_dot_segment(head_.path.view(head_buf_))) {
+            has_dot_segment(head_.path.view(active_head_view_))) {
             return fail(ParseError::BadRequest, "dot-segments in URI path rejected");
         }
         return {};
@@ -520,14 +629,14 @@ HttpParser::StepResult HttpParser::validate_uri_and_extract(Slice target) {
     }
 
     if (limits_.reject_dot_segments && !head_.path.empty() &&
-        has_dot_segment(head_.path.view(head_buf_))) {
+        has_dot_segment(head_.path.view(active_head_view_))) {
         return fail(ParseError::BadRequest, "dot-segments in URI path rejected");
     }
     return {};
 }
 
 HttpParser::StepResult HttpParser::parse_response_line(size_t line_start, size_t line_end) {
-    const std::string_view line(head_buf_.data() + line_start, line_end - line_start);
+    const std::string_view line(active_head_view_.data() + line_start, line_end - line_start);
     // Minimum: "HTTP/1.1 200" (12 chars) or "HTTP/1.1 200 " (13 chars)
     if (line.size() < 12) {
         return fail(ParseError::BadGateway, "truncated upstream status line");
@@ -572,7 +681,7 @@ HttpParser::StepResult HttpParser::parse_response_line(size_t line_start, size_t
 }
 
 HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t line_end) {
-    const std::string_view line(head_buf_.data() + line_start, line_end - line_start);
+    const std::string_view line(active_head_view_.data() + line_start, line_end - line_start);
     if (line.size() > limits_.max_single_header_bytes) {
         return fail(mode_error(ParseError::HeaderFieldsTooLarge), "single header exceeds limit");
     }
@@ -622,7 +731,7 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
     };
     head_.headers.push_back(HeaderField{.name = name_sl, .value = val_sl});
 
-    const std::string_view val_sv = val_sl.view(head_buf_);
+    const std::string_view val_sv = val_sl.view(active_head_view_);
 
     // PERF2-11: Length-switched header dispatch (1-2 comparisons instead of 16 linear scans).
     switch (name_sv.size()) {
@@ -751,7 +860,7 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
     return {};
 }
 
-HttpParser::StepResult HttpParser::finalize_headers() {
+HttpParser::StepResult HttpParser::finalize_headers(HostMemoHint* host_memo) {
     head_.flags_populated = true;
     // Reject simultaneous Transfer-Encoding + Content-Length (RFC 9112 §6.3 smuggling defense).
     if (head_.has_transfer_encoding && head_.has_content_length) {
@@ -781,20 +890,31 @@ HttpParser::StepResult HttpParser::finalize_headers() {
         }
         const std::string_view scheme =
             head_.target_form == TargetForm::Absolute
-                ? (ascii_iequals(head_.absolute_scheme.view(head_buf_), "https") ? "https" : "http")
+                ? (ascii_iequals(head_.absolute_scheme.view(active_head_view_), "https") ? "https" : "http")
                 : "http";
 
         if (!head_.host.empty()) {
-            if (!validate_and_normalize_host(head_.host.view(head_buf_), scheme,
-                                             head_.normalized_host)) {
-                return fail(ParseError::BadRequest, "invalid Host header");
+            const std::string_view raw_host = head_.host.view(active_head_view_);
+            if (host_memo && !host_memo->raw.empty() && raw_host == host_memo->raw &&
+                scheme == host_memo->scheme) [[likely]] {
+                head_.normalized_host = host_memo->normalized;
+                head_.normalized_host_scheme = host_memo->scheme;
+            } else {
+                if (!validate_and_normalize_host(raw_host, scheme, head_.normalized_host)) {
+                    return fail(ParseError::BadRequest, "invalid Host header");
+                }
+                head_.normalized_host_scheme = scheme;
+                if (host_memo) {
+                    host_memo->raw.assign(raw_host);
+                    host_memo->scheme = scheme;
+                    host_memo->normalized = head_.normalized_host;
+                }
             }
-            head_.normalized_host_scheme = scheme;
         }
         if (head_.target_form == TargetForm::Absolute) {
             std::string norm_abs;
             if (!validate_and_normalize_host(
-                    head_.absolute_authority.view(head_buf_), scheme, norm_abs)) {
+                    head_.absolute_authority.view(active_head_view_), scheme, norm_abs)) {
                 return fail(ParseError::BadRequest, "invalid authority in absolute-form URI");
             }
             if (!head_.normalized_host.empty() && head_.normalized_host != norm_abs) {

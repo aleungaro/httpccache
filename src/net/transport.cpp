@@ -37,8 +37,9 @@ IoResult PlainTcpTransport::writev(std::span<const struct iovec> iovs) noexcept 
         return IoResult{.status = IoStatus::Ok, .bytes = 0, .err = 0};
     }
 
-    // PERF-03: fast path for 1-iovec writes or small 2-iovec writes (<= 4 KiB):
-    // coalesce into a single contiguous ::send(..., MSG_NOSIGNAL), avoiding msghdr/iovec overhead.
+    // PERF-03 + PERF3-M1: Fast path for 1-iovec writes or 2-iovec writes <= 16 KiB:
+    // coalesce into a single contiguous ::send(..., MSG_NOSIGNAL), so 8 KiB L1/L2 hits
+    // avoid ::sendmsg() msghdr/iovec overhead too.
     if (iovs.size() == 1) {
         while (true) {
             const ssize_t n = ::send(fd_.get(), iovs[0].iov_base, iovs[0].iov_len, MSG_NOSIGNAL);
@@ -52,8 +53,10 @@ IoResult PlainTcpTransport::writev(std::span<const struct iovec> iovs) noexcept 
             return IoResult{.status = IoStatus::Error, .bytes = 0, .err = errno};
         }
     }
-    if (iovs.size() == 2 && iovs[0].iov_len + iovs[1].iov_len <= 4096) {
-        std::byte stack_buf[4096];
+    constexpr size_t kStackCoalesceCap = 16 * 1024;
+    if (iovs.size() == 2 && iovs[0].iov_len <= kStackCoalesceCap &&
+        iovs[1].iov_len <= kStackCoalesceCap - iovs[0].iov_len) {
+        std::byte stack_buf[kStackCoalesceCap];
         const size_t total = iovs[0].iov_len + iovs[1].iov_len;
         if (iovs[0].iov_len > 0) {
             std::memcpy(stack_buf, iovs[0].iov_base, iovs[0].iov_len);

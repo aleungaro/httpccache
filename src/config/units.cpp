@@ -241,6 +241,21 @@ Result<CidrPrefix> parse_cidr(std::string_view sv) {
     }
 
     apply_prefix_mask(out.network, addr_len, out.prefix_len);
+
+    // SEC3-INFO-02: Normalize IPv4-mapped IPv6 CIDRs (::ffff:a.b.c.d/96..128) to IPv4 so
+    // configured IPv4-mapped CIDRs also match plain IPv4 peer strings.
+    if (out.is_ipv6 && out.prefix_len >= 96) {
+        static constexpr std::array<uint8_t, 12> kV4MappedPrefix{
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (std::memcmp(out.network.data(), kV4MappedPrefix.data(), 12) == 0) {
+            std::array<uint8_t, 16> v4_net{};
+            std::memcpy(v4_net.data(), out.network.data() + 12, 4);
+            out.network = v4_net;
+            out.is_ipv6 = false;
+            out.prefix_len = static_cast<uint8_t>(out.prefix_len - 96);
+            apply_prefix_mask(out.network, 4, out.prefix_len);
+        }
+    }
     return out;
 }
 

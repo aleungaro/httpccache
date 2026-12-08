@@ -20,6 +20,18 @@ struct ParserLimits {
     bool reject_dot_segments{true};
 };
 
+struct HostMemoHint {
+    std::string raw;
+    std::string_view scheme{};
+    std::string normalized;
+
+    void clear() noexcept {
+        raw.clear();
+        scheme = {};
+        normalized.clear();
+    }
+};
+
 // Shared incremental RFC 9112 HTTP/1.1 parser for both client requests and upstream responses.
 // Strict smuggling resistance: rejects CL+TE, duplicate CL, non-chunked TE, bare CR/LF,
 // obs-fold, whitespace before ':', CTLs, missing/duplicate Host, and authority mismatches.
@@ -75,11 +87,23 @@ public:
 
     [[nodiscard]] State state() const noexcept { return state_; }
     [[nodiscard]] const ParsedHead& head() const noexcept { return head_; }
-    [[nodiscard]] std::string_view head_buf() const noexcept { return head_buf_; }
+    [[nodiscard]] std::string_view head_buf() const noexcept { return active_head_view_; }
 
-    // Feed bytes until HeadComplete (or Error). Returns how many bytes of `in` were consumed;
-    // any remaining bytes in `in` belong to the message body (or next pipelined message).
+    // Feed bytes until HeadComplete (or Error). Copies head bytes into owned head_buf_.
     [[nodiscard]] StepResult consume_head(std::span<const std::byte> in);
+
+    // PERF3-H3: Zero-copy fast path for callers (like ClientConn) that keep `in` alive until
+    // synchronous completion or call materialize_head_buf() before consuming `in`.
+    [[nodiscard]] StepResult consume_head_zero_copy(std::span<const std::byte> in,
+                                                    HostMemoHint* host_memo = nullptr);
+
+    // Materialize a zero-copy head view into owned head_buf_ before `in` is invalidated.
+    void materialize_head_buf() {
+        if (head_buf_.empty() && !active_head_view_.empty()) {
+            head_buf_.assign(active_head_view_);
+            active_head_view_ = head_buf_;
+        }
+    }
 
     // Feed body bytes into `sink(std::span<const std::byte>) -> bool`.
     // Returning false from `sink` aborts body consumption immediately.
@@ -153,7 +177,7 @@ private:
     StepResult parse_request_line(size_t line_start, size_t line_end);
     StepResult parse_response_line(size_t line_start, size_t line_end);
     StepResult parse_header_line(size_t line_start, size_t line_end);
-    StepResult finalize_headers();
+    StepResult finalize_headers(HostMemoHint* host_memo = nullptr);
     StepResult validate_uri_and_extract(Slice target);
 
     Mode mode_{Mode::Request};
@@ -163,6 +187,7 @@ private:
     ParseError last_error_{ParseError::None};
 
     std::string head_buf_;
+    std::string_view active_head_view_{};
     size_t scan_pos_{0};
     size_t header_block_start_{0};
     ParsedHead head_;

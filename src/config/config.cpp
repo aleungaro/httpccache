@@ -153,8 +153,9 @@ VoidResult read_string_array(const TomlTable& tbl, std::string_view key, std::ve
 VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
     if (auto r = check_allowed_keys(
             tbl, "server",
-            {"listen", "workers", "reuseport", "backlog", "shutdown_grace", "via_pseudonym",
-             "max_via_hops", "default_scheme", "trusted_proxies", "allowed_hosts", "log_level"});
+            {"listen", "workers", "reuseport", "cpu_affinity", "backlog", "shutdown_grace",
+             "via_pseudonym", "max_via_hops", "default_scheme", "trusted_proxies", "allowed_hosts",
+             "log_level"});
         !r) {
         return r;
     }
@@ -175,6 +176,7 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
 
     if (auto r = read_u32(tbl, "workers", out.workers); !r) return r;
     if (auto r = read_bool(tbl, "reuseport", out.reuseport); !r) return r;
+    if (auto r = read_bool(tbl, "cpu_affinity", out.cpu_affinity); !r) return r;
     if (auto r = read_u32(tbl, "backlog", out.backlog); !r) return r;
     if (auto r = read_duration(tbl, "shutdown_grace", out.shutdown_grace); !r) return r;
     if (auto r = read_string(tbl, "via_pseudonym", out.via_pseudonym); !r) return r;
@@ -454,7 +456,11 @@ VoidResult validate_config(const Config& cfg) {
     if (cfg.limits.max_header_bytes < 512) {
         return err("limits.max_header_bytes must be >= 512");
     }
-    if (cfg.limits.max_request_line_bytes + cfg.limits.max_header_bytes > 112ULL * 1024ULL) {
+    constexpr uint64_t kMaxHeadTotal = 112ULL * 1024ULL;
+    // SEC3-LOW-02: Overflow-safe sum check (prevents uint64_t wraparound on extreme values).
+    if (cfg.limits.max_request_line_bytes > kMaxHeadTotal ||
+        cfg.limits.max_header_bytes > kMaxHeadTotal ||
+        cfg.limits.max_request_line_bytes > kMaxHeadTotal - cfg.limits.max_header_bytes) {
         return err("limits.max_request_line_bytes + limits.max_header_bytes must be <= 112KiB");
     }
     if (cfg.limits.max_headers_count == 0) {

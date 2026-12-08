@@ -32,9 +32,17 @@ struct L2ReadResult {
 
 using L2ReadCallback = std::function<void(L2ReadResult)>;
 
-// PERF2-05: Zero-allocation trivial callback target for Worker -> L2 read completion.
+struct L2ReadCompletion {
+    uint64_t conn_id{0};
+    uint64_t flight_id{0};
+    L2ReadResult result;
+};
+
+// PERF2-05 + PERF3-H6: Zero-allocation trivial callback target for Worker -> L2 read completion.
+// When batch_fn is set, reader_loop() groups completions per ctx (Worker*) for 1 inbox lock/batch.
 struct L2ReadTarget {
     void (*fn)(void* ctx, uint64_t conn_id, uint64_t flight_id, L2ReadResult res){nullptr};
+    void (*batch_fn)(void* ctx, std::span<L2ReadCompletion> items){nullptr};
     void* ctx{nullptr};
     uint64_t conn_id{0};
     uint64_t flight_id{0};
@@ -108,6 +116,10 @@ public:
         return read_sheds_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] size_t indexed_entries() const noexcept;
+    // SEC3-HIGH-05: True if startup scan_segment() recovered any HEAD entry from disk.
+    [[nodiscard]] bool has_recovered_head_entries() const noexcept {
+        return recovered_head_entries_;
+    }
 
 private:
     struct alignas(8) SegmentHeader {
@@ -140,12 +152,18 @@ private:
     };
     static_assert(sizeof(RecordHeader) == 72);
 
+    static constexpr uint64_t kNoActiveSeg = ~uint64_t{0};
+
     struct alignas(64) SegmentState {
         UniqueFd fd;
         uint32_t segment_id{0};
         std::atomic<uint64_t> generation{0};
-        std::atomic<uint32_t> active_readers{0};
         std::atomic<bool> writer_waiting{false}; // PERF2-05: avoid notify_one() in steady state
+    };
+
+    // PERF3-H6: Per-reader private cache line for active segment tracking (0 cross-reader bouncing).
+    struct alignas(64) ReaderActiveSlot {
+        std::atomic<uint64_t> active_seg{kNoActiveSeg};
     };
 
     struct L2Slot {
@@ -197,6 +215,9 @@ private:
     void reader_loop(std::stop_token st, size_t reader_idx);
     void process_write_batch(const std::vector<WriteJob>& batch);
     L2ReadResult process_read(const ReadJob& job,
+                              size_t reader_idx,
+                              int64_t now_wall_s,
+                              MonotonicNs now_mono_ns,
                               std::unique_ptr<std::byte[]>& scratch,
                               size_t& scratch_cap);
     bool advance_writer_segment();
@@ -232,10 +253,11 @@ private:
     size_t pending_write_bytes_{0};
     bool write_stopping_{false};
     bool opened_{false};
+    bool recovered_head_entries_{false};
 
-    // Sharded bounded read queues (1 per reader thread)
+    // Sharded bounded read queues (1 per reader thread) + per-reader active segment slots.
     std::vector<std::unique_ptr<ReaderQueue>> reader_queues_;
-    std::atomic<uint32_t> read_rr_{0};
+    std::vector<std::unique_ptr<ReaderActiveSlot>> reader_active_slots_;
     static constexpr size_t kMaxWriteJobs = 512;
     static constexpr size_t kMaxReadJobsTotal = 1024;
 

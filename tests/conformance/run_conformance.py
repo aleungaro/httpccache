@@ -138,7 +138,13 @@ health_check_path = "/healthz"
 health_check_interval = "10s"
 """
 
-    routes = ""
+    routes = """
+[[routes]]
+host = "*"
+prefix = "/admin"
+upstream = "origin"
+cache_enabled = false
+"""
     if extra_origin_port is not None:
         routes += """
 [[routes]]
@@ -773,6 +779,134 @@ def run_suite(binary_path):
         st2, _, b2, _ = raw_request(proxy_port, b"GET /t52-next HTTP/1.1\r\nHost: a.com\r\n\r\n")
         assert st2 == 200 and b2 == b"clean-next", f"pool poisoned! st2={st2} b2={b2!r}"
 
+    def t53_sec3_high01_canonical_empty_query_no_route_bypass():
+        # SEC3-HIGH-01: GET //admin? and /%61dmin? must still match /admin (cache_enabled=false)!
+        state.set_route("/admin?", {"headers": [("Cache-Control", "public, max-age=300")], "body": "secret"})
+        st1, h1, _, _ = raw_request(proxy_port, b"GET //admin? HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        st2, h2, _, _ = raw_request(proxy_port, b"GET /%61dmin? HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200 and "fwd=bypass" in hdr(h1, "cache-status"), f"//admin? bypassed /admin: {h1}"
+        assert st2 == 200 and "fwd=bypass" in hdr(h2, "cache-status"), f"/%61dmin? bypassed /admin: {h2}"
+
+    def recv_one_response(sock):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            c = sock.recv(8192)
+            if not c:
+                break
+            buf += c
+        assert b"\r\n\r\n" in buf, f"incomplete response: {buf!r}"
+        idx = buf.index(b"\r\n\r\n")
+        head_raw = buf[:idx].decode("latin1")
+        rem = buf[idx + 4:]
+        lines = head_raw.split("\r\n")
+        status = int(lines[0].split(" ", 2)[1])
+        headers = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers.setdefault(k.strip().lower(), []).append(v.strip())
+        cl = int(headers["content-length"][0]) if "content-length" in headers else 0
+        while len(rem) < cl:
+            c = sock.recv(8192)
+            if not c:
+                break
+            rem += c
+        return status, headers, rem[:cl]
+
+    def t54_sec3_high02_expect_100_bodyless_and_keepalive():
+        # SEC3-HIGH-02: Bodyless GET with Expect: 100-continue strips Expect and preserves framing.
+        state.set_route("/t54", {"headers": [("Cache-Control", "max-age=60")], "body": "clean54"})
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=5) as s:
+            s.settimeout(5)
+            s.sendall(
+                b"GET /t54 HTTP/1.1\r\nHost: a.com\r\nExpect: 100-continue\r\n\r\n"
+            )
+            st1, _, b1 = recv_one_response(s)
+            assert st1 == 200 and b1 == b"clean54", f"st1={st1} b1={b1!r}"
+            orig_hdrs = {k.lower(): v for k, v in state.get_log("/t54")[0]["headers"]}
+            assert "expect" not in orig_hdrs, f"Expect not stripped on GET: {orig_hdrs}"
+            s.sendall(b"GET /t54 HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n")
+            st2, h2, b2 = recv_one_response(s)
+            assert st2 == 200 and b2 == b"clean54" and "hit" in hdr(h2, "cache-status")
+
+    def t55_sec3_high03_half_closed_large_upload():
+        # SEC3-HIGH-03: >128 KiB POST followed immediately by SHUT_WR must NOT truncate/408!
+        state.set_route("/t55-upload", {"status": 200, "headers": [("Cache-Control", "no-store")], "body": "uploaded"})
+        payload = b"U" * (160 * 1024)
+        req = (
+            f"POST /t55-upload HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n"
+            f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
+        )
+        with socket.create_connection(("127.0.0.1", proxy_port), timeout=10) as s:
+            s.settimeout(10)
+            s.sendall(req)
+            s.shutdown(socket.SHUT_WR)
+            st, _, b = recv_one_response(s)
+        assert st == 200 and b == b"uploaded", f"st={st} b={b!r}"
+        assert len(state.get_log("/t55-upload")) == 1
+
+    def t56_sec3_med02_uncacheable_passthrough_client_conditionals():
+        # SEC3-MED-02: Uncacheable GET with If-Match mismatch -> 412; fresh uncacheable
+        # If-None-Match -> local 304; HitForMiss forwards If-None-Match to origin -> 304!
+        state.set_route("/t56-im", {
+            "headers": [("Cache-Control", "no-store"), ("ETag", '"v56"')],
+            "body": "uncacheable-body",
+            "validate_conditionals": True,
+        })
+        state.set_route("/t56-inm", {
+            "headers": [("Cache-Control", "no-store"), ("ETag", '"v56"')],
+            "body": "uncacheable-body",
+        })
+        st1, _, _, _ = raw_request(
+            proxy_port, b'GET /t56-im HTTP/1.1\r\nHost: a.com\r\nIf-Match: "wrong"\r\n\r\n'
+        )
+        assert st1 == 412, f"expected 412 on uncacheable If-Match mismatch, got {st1}"
+        # Fresh uncacheable miss with If-None-Match -> proxy evaluates locally & returns 304!
+        st2, h2, b2, _ = raw_request(
+            proxy_port, b'GET /t56-inm HTTP/1.1\r\nHost: a.com\r\nIf-None-Match: "v56"\r\n\r\n'
+        )
+        assert st2 == 304 and b2 == b"", f"expected 304 on fresh uncacheable If-None-Match, got {st2} {h2}"
+        # Subsequent HitForMiss on /t56-im forwards If-None-Match straight to origin -> 304!
+        st3, h3, b3, _ = raw_request(
+            proxy_port, b'GET /t56-im HTTP/1.1\r\nHost: a.com\r\nIf-None-Match: "v56"\r\n\r\n'
+        )
+        assert st3 == 304 and b3 == b"", f"expected 304 on HitForMiss If-None-Match, got {st3} {h3}"
+
+    def t57_sec3_med03_vary_xff_and_hop_by_hop_uncached():
+        # SEC3-MED-03: Vary: X-Forwarded-For and Vary: Connection must never be cached.
+        state.set_route("/t57-xff", {
+            "headers": [("Cache-Control", "public, max-age=60"), ("Vary", "X-Forwarded-For")],
+            "body": "xff-body",
+        })
+        state.set_route("/t57-hbh", {
+            "headers": [("Cache-Control", "public, max-age=60"), ("Vary", "Connection")],
+            "body": "hbh-body",
+        })
+        _, h1, _, _ = raw_request(proxy_port, b"GET /t57-xff HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        _, h2, _, _ = raw_request(proxy_port, b"GET /t57-hbh HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert "stored" not in hdr(h1, "cache-status"), f"Vary: X-Forwarded-For cached! {h1}"
+        assert "stored" not in hdr(h2, "cache-status"), f"Vary: Connection cached! {h2}"
+
+    def t58_sec3_med01_head_reval_404_invalidates_stale_get():
+        # SEC3-MED-01: Stale GET 200 revalidated by HEAD returning cacheable 404 must evict GET 200!
+        state.set_route("/t58", {
+            "headers": [("Cache-Control", "max-age=1"), ("ETag", '"e58"')],
+            "body": "old-body",
+        })
+        st1, _, _, _ = raw_request(proxy_port, b"GET /t58 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st1 == 200
+        time.sleep(1.15)
+        state.set_route("/t58", {
+            "status": 404,
+            "headers": [("Cache-Control", "max-age=60")],
+            "body": "",
+        })
+        st2, _, _, _ = raw_request(proxy_port, b"HEAD /t58 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st2 == 404, f"expected 404 on HEAD reval, got {st2}"
+        # Next HEAD must hit the cached 404 (not the evicted stale GET 200!)
+        st3, h3, _, _ = raw_request(proxy_port, b"HEAD /t58 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+        assert st3 == 404 and "hit" in hdr(h3, "cache-status"), f"st3={st3} h3={h3}"
+
     cases = [
         ("T01", "Host normalization & default :80 strip", t01),
         ("T02", "Absolute-form authority mismatch -> 400", t02),
@@ -824,6 +958,12 @@ def run_suite(binary_path):
         ("T50", "SEC2-LOW-02: Encoded %2e%2e Location invalidates target", t50_sec2_low02_location_encoded_dot_invalidation),
         ("T51", "SEC2-MED-01: 304 with Connection-stripped Vary evicts safely", t51_sec2_med01_304_connection_stripped_vary),
         ("T52", "SEC2-CRIT-02: Early upstream 401 does not poison keep-alive pool", t52_sec2_crit02_early_401_no_upstream_pool_poison),
+        ("T53", "SEC3-HIGH-01: //admin? & /%61dmin? cannot bypass /admin cache_enabled=false", t53_sec3_high01_canonical_empty_query_no_route_bypass),
+        ("T54", "SEC3-HIGH-02: Bodyless GET Expect: 100-continue stripped & framing intact", t54_sec3_high02_expect_100_bodyless_and_keepalive),
+        ("T55", "SEC3-HIGH-03: Half-closed >160KiB POST upload completes without truncation", t55_sec3_high03_half_closed_large_upload),
+        ("T56", "SEC3-MED-02: Uncacheable GET honors If-Match 412 & If-None-Match 304", t56_sec3_med02_uncacheable_passthrough_client_conditionals),
+        ("T57", "SEC3-MED-03: Vary: X-Forwarded-For & Vary: Connection never cached", t57_sec3_med03_vary_xff_and_hop_by_hop_uncached),
+        ("T58", "SEC3-MED-01: HEAD reval returning 404 evicts stale GET 200", t58_sec3_med01_head_reval_404_invalidates_stale_get),
     ]
 
     for cid, name, fn in cases:
@@ -877,6 +1017,56 @@ def run_suite(binary_path):
         results.append(("T37", "L2 disk demotion & zero-origin-hit promotion", True, ""))
     except AssertionError as exc:
         results.append(("T37", "L2 disk demotion & zero-origin-hit promotion", False, str(exc)))
+
+    # T59: SEC3-HIGH-05 — Persisted L2 HEAD entry invalidated by POST after process restart
+    def run_t59():
+        l2_dir = os.path.join(tmpdir, "l2_head")
+        cfg_l2 = os.path.join(tmpdir, "l2_head.toml")
+        p_l2 = pick_free_port()
+        write_config(cfg_l2, p_l2, origin.port, l2_dir=l2_dir, l1_bytes="64KiB",
+                     max_obj="4KiB", l2_enabled=True)
+        # Process 1: Cache HEAD /hdoc and flood L1 to demote it into L2!
+        pr1 = subprocess.Popen([binary_path, "--config", cfg_l2],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_l2)
+            state.reset()
+            state.set_route("/hdoc", {"headers": [("Cache-Control", "max-age=300"), ("X-Ver", "v1")], "body": ""})
+            raw_request(p_l2, b"HEAD /hdoc HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            raw_request(p_l2, b"HEAD /hdoc HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            for i in range(60):
+                u = f"/hflood/{i}"
+                state.set_route(u, {"headers": [("Cache-Control", "max-age=300")], "body": "H" * 2048})
+                raw_request(p_l2, f"GET {u} HTTP/1.1\r\nHost: a.com\r\n\r\n".encode())
+                raw_request(p_l2, f"GET {u} HTTP/1.1\r\nHost: a.com\r\n\r\n".encode())
+            time.sleep(0.15)
+        finally:
+            pr1.send_signal(signal.SIGTERM)
+            pr1.communicate(timeout=10)
+            assert pr1.returncode == 0
+
+        # Process 2: Restart from L2, immediately POST /hdoc (before any HEAD hits L1!), then HEAD /hdoc
+        pr2 = subprocess.Popen([binary_path, "--config", cfg_l2],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_l2)
+            state.reset()
+            state.set_route("/hdoc", {"status": 201, "headers": [("Cache-Control", "no-store")], "body": "updated"})
+            st_p, _, _, _ = raw_request(p_l2, b"POST /hdoc HTTP/1.1\r\nHost: a.com\r\nContent-Length: 0\r\n\r\n")
+            assert st_p == 201
+            state.set_route("/hdoc", {"headers": [("Cache-Control", "max-age=300"), ("X-Ver", "v2")], "body": ""})
+            st_h, hh, _, _ = raw_request(p_l2, b"HEAD /hdoc HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st_h == 200 and hdr(hh, "x-ver") == "v2", f"stale L2 HEAD survived POST! hh={hh}"
+        finally:
+            pr2.send_signal(signal.SIGTERM)
+            pr2.communicate(timeout=10)
+            assert pr2.returncode == 0
+
+    try:
+        run_t59()
+        results.append(("T59", "SEC3-HIGH-05: L2 HEAD invalidated by POST after restart", True, ""))
+    except AssertionError as exc:
+        results.append(("T59", "SEC3-HIGH-05: L2 HEAD invalidated by POST after restart", False, str(exc)))
 
     origin.stop()
     origin2.stop()

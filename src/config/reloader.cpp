@@ -15,6 +15,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.server.reuseport != candidate.server.reuseport) {
         diff.restart_required.emplace_back("server.reuseport");
     }
+    if (active.server.cpu_affinity != candidate.server.cpu_affinity) {
+        diff.restart_required.emplace_back("server.cpu_affinity");
+    }
     if (active.server.backlog != candidate.server.backlog) {
         diff.restart_required.emplace_back("server.backlog");
     }
@@ -91,6 +94,7 @@ Result<ReloadPlan> merge_for_hot_reload(const Config& active, const Config& cand
     merged->server.listen = active.server.listen;
     merged->server.workers = active.server.workers;
     merged->server.reuseport = active.server.reuseport;
+    merged->server.cpu_affinity = active.server.cpu_affinity;
     merged->server.backlog = active.server.backlog;
     merged->cache.l0 = active.cache.l0;
     merged->cache.l1.shards = active.cache.l1.shards;

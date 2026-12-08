@@ -160,8 +160,63 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         return out;
     }
 
-    const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
-    const auto resp_cc = http::parse_cache_control(resp.all_headers(resp_base, "Cache-Control"));
+    // PERF3-M4: Single-pass header extraction over req.headers and resp.headers instead of
+    // 10+ separate linear scans and heap std::vector<string_view> allocations.
+    std::vector<std::string_view> req_cc_vals;
+    bool req_has_auth = false;
+    bool req_has_cookie = false;
+    if (req.has_flag(http::kHdrCacheControl) || req.has_flag(http::kHdrAuthorization) ||
+        !req.flags_populated) {
+        for (const auto& h : req.headers) {
+            const std::string_view n = h.name.view(req_base);
+            switch (n.size()) {
+                case 6:
+                    if (ascii_iequals(n, "Cookie")) req_has_cookie = true;
+                    break;
+                case 13:
+                    if (ascii_iequals(n, "Cache-Control")) req_cc_vals.push_back(h.value.view(req_base));
+                    else if (ascii_iequals(n, "Authorization")) req_has_auth = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+    } else if (cfg.heuristic_freshness_enabled) {
+        req_has_cookie = req.has_header(req_base, "Cookie");
+    }
+
+    std::vector<std::string_view> resp_cc_vals;
+    std::vector<std::string_view> resp_vary_vals;
+    std::vector<std::string_view> expires_vals;
+    std::optional<std::string_view> date_hdr;
+    std::optional<std::string_view> lm_hdr;
+    bool has_set_cookie = false;
+    bool has_etag = false;
+    for (const auto& h : resp.headers) {
+        const std::string_view n = h.name.view(resp_base);
+        switch (n.size()) {
+            case 4:
+                if (ascii_iequals(n, "Vary")) resp_vary_vals.push_back(h.value.view(resp_base));
+                else if (ascii_iequals(n, "Date") && !date_hdr) date_hdr = h.value.view(resp_base);
+                else if (ascii_iequals(n, "ETag")) has_etag = true;
+                break;
+            case 7:
+                if (ascii_iequals(n, "Expires")) expires_vals.push_back(h.value.view(resp_base));
+                break;
+            case 10:
+                if (ascii_iequals(n, "Set-Cookie")) has_set_cookie = true;
+                break;
+            case 13:
+                if (ascii_iequals(n, "Cache-Control")) resp_cc_vals.push_back(h.value.view(resp_base));
+                else if (ascii_iequals(n, "Last-Modified") && !lm_hdr) lm_hdr = h.value.view(resp_base);
+                break;
+            default:
+                break;
+        }
+    }
+
+    const auto req_cc = http::parse_cache_control(req_cc_vals);
+    const auto resp_cc = http::parse_cache_control(resp_cc_vals);
 
     // 5 & 6. Request or Response no-store
     if (req_cc.no_store || resp_cc.no_store) {
@@ -175,7 +230,7 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     }
 
     // 8. Vary: * or too many Vary fields (or Vary field stripped by client Connection header!)
-    const auto parsed_vary = http::parse_vary_header(resp.all_headers(resp_base, "Vary"));
+    const auto parsed_vary = http::parse_vary_header(resp_vary_vals);
     if (parsed_vary.is_star || parsed_vary.fields.size() > cfg.max_vary_fields) {
         out.should_mark_hit_for_miss = true;
         return out;
@@ -201,7 +256,6 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     }
 
     // 9. Set-Cookie safety policy
-    const bool has_set_cookie = resp.has_header(resp_base, "Set-Cookie");
     if (has_set_cookie) {
         if (cfg.set_cookie_policy == config::SetCookiePolicy::NoStore) {
             out.should_mark_hit_for_miss = true;
@@ -213,18 +267,16 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     }
 
     // 10. Authorization gating (RFC 9111 §3.5): max-age alone is NOT sufficient!
-    if (req.has_header(req_base, "Authorization")) {
+    if (req_has_auth) {
         if (!resp_cc.s_maxage.has_value() && !resp_cc.is_public && !resp_cc.must_revalidate) {
             return out;
         }
     }
 
     // Freshness lifetime precedence (RFC 9111 §4.2.1)
-    const auto date_hdr = resp.find_header(resp_base, "Date");
     const auto date_epoch = date_hdr ? http::parse_http_date(*date_hdr) : std::nullopt;
     const int64_t date_ref = date_epoch.value_or(resp_wall_s);
 
-    const auto expires_vals = resp.all_headers(resp_base, "Expires");
     const bool has_explicit_freshness =
         resp_cc.s_maxage.has_value() || resp_cc.max_age.has_value() || !expires_vals.empty();
 
@@ -249,8 +301,8 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         }
         freshness_s = min_exp_s;
     } else if (cfg.heuristic_freshness_enabled && is_heuristically_cacheable_status(st) &&
-               !req.has_header(req_base, "Cookie") && !req.has_header(req_base, "Authorization")) {
-        if (const auto lm_hdr = resp.find_header(resp_base, "Last-Modified")) {
+               !req_has_cookie && !req_has_auth) {
+        if (lm_hdr) {
             if (const auto lm_s = http::parse_http_date(*lm_hdr); lm_s && *lm_s <= date_ref) {
                 const int64_t heur = (date_ref - *lm_s) / 10;
                 const int64_t cap = cfg.heuristic_max_ttl.count() / 1000;
@@ -260,8 +312,7 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
         }
     }
 
-    const bool has_validators =
-        resp.has_header(resp_base, "ETag") || resp.has_header(resp_base, "Last-Modified");
+    const bool has_validators = has_etag || lm_hdr.has_value();
 
     // 11. Response Cache-Control: no-cache -> store only if validators exist
     if (resp_cc.no_cache) {
@@ -790,16 +841,28 @@ std::vector<PrimaryKey> collect_invalidation_keys(http::Method req_method,
         if (const auto resolved = resolve_same_origin_target(
                 target.scheme, target.normalized_authority, target.target_uri, hdr_val)) {
             add_uri(*resolved);
-            // SEC2-LOW-02: If route used strip_prefix, also invalidate the public prefixed URI.
-            if (!stripped_prefix.empty() && stripped_prefix != "/" && !resolved->starts_with(stripped_prefix)) {
-                std::string prefixed;
-                prefixed.reserve(stripped_prefix.size() + resolved->size());
-                prefixed.append(stripped_prefix);
-                if (prefixed.back() == '/' && !resolved->empty() && resolved->front() == '/') {
-                    prefixed.pop_back();
+            // SEC2-LOW-02 + SEC3-LOW-01: If route used strip_prefix, enforce segment boundary
+            // before skipping prefixing (e.g. Location: /api-docs/1 on prefix="/api" must still
+            // invalidate /api/api-docs/1, and Location: / invalidates both /api and /api/).
+            std::string_view pfx = stripped_prefix;
+            while (pfx.size() > 1 && pfx.back() == '/') {
+                pfx.remove_suffix(1);
+            }
+            if (!pfx.empty() && pfx != "/") {
+                const bool already_has_pfx =
+                    resolved->starts_with(pfx) &&
+                    (resolved->size() == pfx.size() || (*resolved)[pfx.size()] == '/' ||
+                     (*resolved)[pfx.size()] == '?');
+                if (!already_has_pfx) {
+                    std::string prefixed;
+                    prefixed.reserve(pfx.size() + resolved->size());
+                    prefixed.append(pfx);
+                    prefixed.append(*resolved);
+                    add_uri(prefixed);
+                    if (*resolved == "/" && stripped_prefix == pfx) {
+                        add_uri(pfx);
+                    }
                 }
-                prefixed.append(*resolved);
-                add_uri(prefixed);
             }
         }
     };

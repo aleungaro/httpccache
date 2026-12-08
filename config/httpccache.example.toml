@@ -5,6 +5,7 @@
 listen = "0.0.0.0:8080"
 workers = 0                      # 0 = auto-detect hardware_concurrency()
 reuseport = true
+cpu_affinity = true              # Pin workers to distinct physical cores first
 backlog = 4096
 shutdown_grace = "15s"
 via_pseudonym = "httpccache"

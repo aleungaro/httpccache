@@ -246,3 +246,33 @@ TEST(Stats, MultithreadedAggregation) {
     EXPECT_EQ(snap.l0_hits, 4000ULL);
     EXPECT_TRUE(snap.format_logfmt().find("requests=4000 l0_hits=4000") != std::string::npos);
 }
+
+TEST(Hash, Crc32cThreeWayHardwareMatchesSoftwareExact) {
+    // PERF3-H6: Verify 3-way parallel SSE4.2 CRC32C matches software bit-for-bit across
+    // stripe boundaries (3 * 512 = 1536 bytes), unaligned tails, and incremental updates.
+    constexpr size_t kLengths[] = {
+        0, 1, 7, 8, 9, 63, 64, 511, 512, 513, 1535, 1536, 1537, 3072, 4096, 8192, 16385, 65536};
+    std::vector<std::byte> buf(65536);
+    uint64_t x = 0x123456789abcdef0ULL;
+    for (size_t i = 0; i < buf.size(); ++i) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        buf[i] = static_cast<std::byte>(x >> 56);
+    }
+
+    for (size_t len : kLengths) {
+        const auto slice = std::span<const std::byte>(buf.data(), len);
+        const uint32_t hw = crc32c_update(0u, slice);
+        const uint32_t sw = crc32c_update_sw(0u, slice);
+        EXPECT_EQ(hw, sw);
+        // Also test non-zero initial CRC chaining (e.g. split at len / 3).
+        const size_t split = len / 3;
+        const uint32_t hw_inc = crc32c_update(crc32c_update(0u, slice.first(split)),
+                                              slice.subspan(split));
+        EXPECT_EQ(hw_inc, sw);
+    }
+
+    const SipHashKey k{0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
+    using namespace std::string_view_literals;
+    EXPECT_EQ(siphash13("GET\0http\0a.com\0/items"sv, k), siphash13("GET\0http\0a.com\0/items"sv, k));
+    EXPECT_NE(siphash13("GET\0http\0a.com\0/items"sv, k), siphash13("GET\0http\0a.com\0/item2"sv, k));
+}

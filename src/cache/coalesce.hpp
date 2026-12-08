@@ -36,6 +36,8 @@ struct CoalesceNotification {
 };
 
 using CoalesceWakeupFn = std::function<void(uint16_t reactor_id, CoalesceNotification)>;
+using CoalesceBatchWakeupFn =
+    std::function<void(uint16_t reactor_id, std::vector<CoalesceNotification>&)>;
 
 struct JoinResult {
     enum class Role : uint8_t { Leader = 0, Waiter, BypassFull };
@@ -67,6 +69,7 @@ public:
                            CoalesceWakeupFn wakeup_fn = nullptr);
 
     void set_wakeup_fn(CoalesceWakeupFn fn);
+    void set_batch_wakeup_fn(CoalesceBatchWakeupFn fn);
     void set_max_waiters(uint32_t max_waiters) noexcept;
 
     [[nodiscard]] JoinResult join_or_lead(std::string_view flight_key,
@@ -187,14 +190,19 @@ private:
     [[nodiscard]] const CoalesceWakeupFn* load_wakeup() const noexcept {
         return wakeup_ptr_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] const CoalesceBatchWakeupFn* load_batch_wakeup() const noexcept {
+        return batch_wakeup_ptr_.load(std::memory_order_acquire);
+    }
 
     std::array<Shard, kNumShards> shards_;
     std::atomic<uint32_t> max_waiters_{1024};
 
-    // PERF2-14: Lock-free read of immutable wakeup function (append-only storage for lifetime).
+    // PERF2-14 + PERF3-M4: Lock-free read of immutable wakeup callbacks (append-only storage).
     std::mutex cb_mu_;
     std::vector<std::unique_ptr<CoalesceWakeupFn>> wakeup_storage_;
     std::atomic<const CoalesceWakeupFn*> wakeup_ptr_{nullptr};
+    std::vector<std::unique_ptr<CoalesceBatchWakeupFn>> batch_wakeup_storage_;
+    std::atomic<const CoalesceBatchWakeupFn*> batch_wakeup_ptr_{nullptr};
 };
 
 } // namespace httpccache::cache
