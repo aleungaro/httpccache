@@ -46,8 +46,11 @@ int64_t compute_corrected_initial_age(const http::ParsedHead& resp,
         }
     }
 
+    // V166-LOW-03: Iterate resp.headers directly (0 heap allocations) so noexcept is exact.
     int64_t age_value = 0;
-    for (std::string_view raw_age : resp.all_headers(resp_base, "Age")) {
+    for (const auto& h : resp.headers) {
+        if (!ascii_iequals(h.name.view(resp_base), "Age")) continue;
+        const std::string_view raw_age = h.value.view(resp_base);
         size_t pos = 0;
         while (pos < raw_age.size()) {
             const size_t comma = raw_age.find(',', pos);

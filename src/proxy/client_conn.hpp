@@ -165,13 +165,13 @@ public:
     // True when no active transaction is running and no buffered request bytes exist.
     [[nodiscard]] bool is_idle() const noexcept;
     void mark_force_close() noexcept { force_close_after_txn_ = true; }
-    void force_abort_now();
+    void force_abort_now() noexcept;
 
     // Cross-thread async callbacks & worker sweep hooks (invoked on Worker's epoll thread).
-    void on_coalesce_done(cache::CoalesceNotification notif);
-    void on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result);
-    void on_pipelined_resume();
-    void on_timeout();
+    void on_coalesce_done(cache::CoalesceNotification notif) noexcept;
+    void on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) noexcept;
+    void on_pipelined_resume() noexcept;
+    void on_timeout() noexcept;
     [[nodiscard]] MonotonicNs deadline_ns() const noexcept { return deadline_ns_; }
 
 private:
@@ -223,7 +223,12 @@ private:
     void pump_request_body_to_upstream();
 
     // Client socket handlers
-    void on_client_event(uint32_t events);
+    void on_client_event(uint32_t events) noexcept;
+    void on_client_event_impl(uint32_t events);
+    void on_coalesce_done_impl(cache::CoalesceNotification notif);
+    void on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult result);
+    void on_pipelined_resume_impl();
+    void on_timeout_impl();
     void read_from_client();
     void flush_to_client();
     void update_client_interest() noexcept;
@@ -262,7 +267,8 @@ private:
     };
 
     void start_upstream_fetch(bool is_retry);
-    void on_upstream_event(uint32_t events);
+    void on_upstream_event(uint32_t events) noexcept;
+    void on_upstream_event_impl(uint32_t events);
     void send_to_upstream();
     UpstreamReadOutcome read_from_upstream();
     void handle_upstream_headers();
@@ -277,7 +283,7 @@ private:
     void finish_transaction();
     void reset_transaction_state();
     void close_client_side_or_orphan();
-    void destroy_self();
+    void destroy_self() noexcept;
     void arm_timer(TimerKind kind, std::chrono::milliseconds delay) noexcept;
     void arm_timer_deadline(TimerKind kind, MonotonicNs deadline_ns) noexcept;
     void cancel_timer() noexcept;

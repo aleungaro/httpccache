@@ -129,13 +129,13 @@ public:
                          const config::UpstreamConfig& cfg,
                          MonotonicNs now_ns,
                          uint64_t req_snap_gen = 0);
-    // GAP-LOW-06 + LOW-N4: Cancel an in-flight request (e.g., client abort/disconnect before
-    // response) without clearing consec_failures/ejected_until_ns; only releases half_open_in_flight
-    // when THIS cancelled request was the half-open probe.
+    // GAP-LOW-06 + LOW-N4 + V166-HIGH-02: Cancel an in-flight request without clearing
+    // consec_failures/ejected_until_ns; strictly noexcept (lookup-only, never inserts into states_)
+    // so ClientConn::~ClientConn() / destroy_self() cannot std::terminate() on OOM.
     void on_request_cancelled(uint32_t backend_id,
                               const std::string& endpoint_key,
                               uint64_t req_snap_gen = 0,
-                              bool was_half_open_probe = true);
+                              bool was_half_open_probe = true) noexcept;
 
     void on_request_start(const std::string& endpoint_key, uint64_t req_snap_gen = 0);
     void on_request_done(const std::string& endpoint_key,

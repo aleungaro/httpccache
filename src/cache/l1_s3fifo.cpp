@@ -227,9 +227,8 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
     // GAP-MED-10 + V165-LOW-04: Mark HEAD seen BEFORE reading epoch/lookup so concurrent POST
     // invalidations cannot skip HEAD invalidation; guard monotonic latch with acquire load to
     // avoid unconditional seq_cst RFO invalidations on every HEAD hit.
-    if (key.raw.starts_with(std::string_view("HEAD\0", 5)) &&
-        !seen_head_entries_.load(std::memory_order_acquire)) [[unlikely]] {
-        seen_head_entries_.store(true, std::memory_order_seq_cst);
+    if (key.raw.starts_with(std::string_view("HEAD\0", 5))) {
+        mark_head_entries_seen();
     }
 
     L1LookupResult out;
@@ -338,9 +337,8 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
     node->charge_bytes = charge;
     node->response = std::move(resp);
 
-    if (key.raw.starts_with(std::string_view("HEAD\0", 5)) &&
-        !seen_head_entries_.load(std::memory_order_acquire)) [[unlikely]] {
-        seen_head_entries_.store(true, std::memory_order_seq_cst);
+    if (key.raw.starts_with(std::string_view("HEAD\0", 5))) {
+        mark_head_entries_seen();
     }
 
     // V165-LOW-01: Pre-allocate BucketOverflow + known_vary_names outside shard.mu_ so OOM

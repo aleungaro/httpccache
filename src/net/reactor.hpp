@@ -61,6 +61,10 @@ public:
 
     // Schedule cleanup to run at the end of the current epoll_wait batch (prevents inline UAF).
     void defer(DeferredCallback fn) { deferred_.push_back(std::move(fn)); }
+    // V166-MED-01: Non-allocating per-tick reaper hook invoked after each epoll batch / defer pass.
+    void set_post_tick_handler(std::move_only_function<void() noexcept> fn) {
+        post_tick_fn_ = std::move(fn);
+    }
 
     void set_wakeup_handler(std::move_only_function<void()> fn) { wakeup_fn_ = std::move(fn); }
     // Thread-safe: coalesces multiple notifications into a single eventfd write().
@@ -112,6 +116,7 @@ private:
     alignas(64) std::atomic<bool> wakeup_pending_{false};
     std::atomic<bool> in_epoll_wait_{false};
     alignas(64) std::move_only_function<void()> wakeup_fn_;
+    std::move_only_function<void() noexcept> post_tick_fn_;
     MonotonicNs cached_mono_ns_{0};
     MonotonicNs last_wall_refresh_mono_ns_{0};
     int64_t cached_wall_epoch_s_{0};

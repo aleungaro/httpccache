@@ -99,17 +99,25 @@ ClientConn::ClientConn(Worker& worker, uint64_t conn_id, UniqueFd client_fd, std
       client_io_(std::move(client_fd)) {}
 
 ClientConn::~ClientConn() {
+    // V166-HIGH-02: Isolate potentially-allocating singleflight cleanup so ~ClientConn() can
+    // never call std::terminate() on OOM; always release inflight bytes, upstream, snapshot, & FD.
     cancel_timer();
     if (up_) {
         if (up_->is_flight_waiter) {
-            worker_.cache_mgr().coalesce().cancel_waiter(
-                up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
             up_->is_flight_waiter = false;
+            try {
+                worker_.cache_mgr().coalesce().cancel_waiter(
+                    up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
+            } catch (...) {
+            }
         }
         if (up_->is_flight_leader) {
-            worker_.cache_mgr().coalesce().leader_abort(
-                up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
             up_->is_flight_leader = false;
+            try {
+                worker_.cache_mgr().coalesce().leader_abort(
+                    up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
+            } catch (...) {
+            }
         }
         if (up_->reserved_inflight_bytes > 0) {
             worker_.cache_mgr().release_inflight_bytes(up_->reserved_inflight_bytes);
@@ -230,19 +238,27 @@ bool ClientConn::is_idle() const noexcept {
            std::holds_alternative<std::monostate>(cached_handle_);
 }
 
-void ClientConn::force_abort_now() {
+void ClientConn::force_abort_now() noexcept {
     state_ = State::Closed;
-    cancel_timer();
+    orphan_deadline_ns_ = 0;
+    timer_kind_ = TimerKind::None;
+    deadline_ns_ = 0;
     if (up_) {
         if (up_->is_flight_waiter) {
-            worker_.cache_mgr().coalesce().cancel_waiter(
-                up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
             up_->is_flight_waiter = false;
+            try {
+                worker_.cache_mgr().coalesce().cancel_waiter(
+                    up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
+            } catch (...) {
+            }
         }
         if (up_->is_flight_leader) {
-            worker_.cache_mgr().coalesce().finish_error(
-                up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
             up_->is_flight_leader = false;
+            try {
+                worker_.cache_mgr().coalesce().finish_error(
+                    up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
+            } catch (...) {
+            }
         }
         if (up_->reserved_inflight_bytes > 0) {
             worker_.cache_mgr().release_inflight_bytes(up_->reserved_inflight_bytes);
@@ -251,6 +267,7 @@ void ClientConn::force_abort_now() {
         teardown_upstream(false);
         release_up();
     }
+    unpin_snapshot();
     worker_.reactor().remove_fd(client_tok_);
     client_io_.close();
 }
@@ -304,7 +321,22 @@ void ClientConn::abort_client_stall(uint16_t status_if_unsent) {
                      std::string(http::default_reason_phrase(status_if_unsent)) + "\n", false);
 }
 
-void ClientConn::on_timeout() {
+void ClientConn::on_timeout() noexcept {
+    try {
+        on_timeout_impl();
+    } catch (const std::exception& ex) {
+        try {
+            log_error("conn", "worker={} conn={} timeout_exception={}", worker_.id(), conn_id_,
+                      ex.what());
+        } catch (...) {
+        }
+        destroy_self();
+    } catch (...) {
+        destroy_self();
+    }
+}
+
+void ClientConn::on_timeout_impl() {
     if (state_ == State::Closed) return;
     const TimerKind kind = timer_kind_;
     timer_kind_ = TimerKind::None;
@@ -461,7 +493,22 @@ void ClientConn::update_upstream_interest() {
     worker_.reactor().mod_fd(up_->upstream_tok, mask);
 }
 
-void ClientConn::on_client_event(uint32_t events) {
+void ClientConn::on_client_event(uint32_t events) noexcept {
+    try {
+        on_client_event_impl(events);
+    } catch (const std::exception& ex) {
+        try {
+            log_error("conn", "worker={} conn={} client_event_exception={}", worker_.id(), conn_id_,
+                      ex.what());
+        } catch (...) {
+        }
+        destroy_self();
+    } catch (...) {
+        destroy_self();
+    }
+}
+
+void ClientConn::on_client_event_impl(uint32_t events) {
     if (state_ == State::Closed || orphaned_) return;
     client_interest_updated_ = false;
 
@@ -519,7 +566,22 @@ void ClientConn::on_client_event(uint32_t events) {
     }
 }
 
-void ClientConn::on_pipelined_resume() {
+void ClientConn::on_pipelined_resume() noexcept {
+    try {
+        on_pipelined_resume_impl();
+    } catch (const std::exception& ex) {
+        try {
+            log_error("conn", "worker={} conn={} pipelined_exception={}", worker_.id(), conn_id_,
+                      ex.what());
+        } catch (...) {
+        }
+        destroy_self();
+    } catch (...) {
+        destroy_self();
+    }
+}
+
+void ClientConn::on_pipelined_resume_impl() {
     if (state_ == State::Closed || orphaned_) return;
     if (state_ == State::ReadingReqHeaders && !client_read_buf_.empty()) {
         client_interest_updated_ = false;
@@ -1022,7 +1084,22 @@ void ClientConn::start_l2_or_upstream() {
     start_upstream_fetch(/*is_retry=*/false);
 }
 
-void ClientConn::on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) {
+void ClientConn::on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) noexcept {
+    try {
+        on_disk_read_done_impl(flight_id, std::move(result));
+    } catch (const std::exception& ex) {
+        try {
+            log_error("conn", "worker={} conn={} disk_read_exception={}", worker_.id(), conn_id_,
+                      ex.what());
+        } catch (...) {
+        }
+        destroy_self();
+    } catch (...) {
+        destroy_self();
+    }
+}
+
+void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult result) {
     // GAP-CRIT-01: Match strictly against monotonic per-ClientConn l2_read_id!
     if (state_ != State::WaitingDiskRead || !up_ || flight_id == 0 ||
         flight_id != up_->l2_read_id) {
@@ -1111,7 +1188,22 @@ void ClientConn::on_disk_read_done(uint64_t flight_id, cache::L2ReadResult resul
     start_upstream_fetch(/*is_retry=*/false);
 }
 
-void ClientConn::on_coalesce_done(cache::CoalesceNotification notif) {
+void ClientConn::on_coalesce_done(cache::CoalesceNotification notif) noexcept {
+    try {
+        on_coalesce_done_impl(std::move(notif));
+    } catch (const std::exception& ex) {
+        try {
+            log_error("conn", "worker={} conn={} coalesce_exception={}", worker_.id(), conn_id_,
+                      ex.what());
+        } catch (...) {
+        }
+        destroy_self();
+    } catch (...) {
+        destroy_self();
+    }
+}
+
+void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
     if (state_ != State::WaitingCoalesce || !up_ || notif.flight_id != up_->flight_id) {
         // SEC-04 + SEC2-CRIT-03: re-abort with exact leader_gen so healthy leaders are never killed!
         if (notif.outcome == cache::CoalesceOutcome::PromotedToLeader &&
@@ -1764,7 +1856,15 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
         }
     }
 
-    // SEC2-HIGH-05: Immediately pair pick() with on_request_start() (zero early-return gap!).
+    // SEC2-HIGH-05 + V166-MED-02: Pre-reserve backend_endpoint_key BEFORE pick() so std::bad_alloc
+    // can never occur between claiming a half-open probe in pick() and setting
+    // upstream_started_in_balancer = true!
+    size_t max_ep_len = 0;
+    for (const auto& b : cluster.backends) {
+        max_ep_len = std::max(max_ep_len, b.endpoint_key.size());
+    }
+    up.backend_endpoint_key.reserve(max_ep_len);
+
     const std::optional<size_t> exclude = is_retry ? up.backend_idx : std::nullopt;
     bool claimed_half_open = false;
     const size_t bidx =
@@ -1847,7 +1947,22 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     }
 }
 
-void ClientConn::on_upstream_event(uint32_t events) {
+void ClientConn::on_upstream_event(uint32_t events) noexcept {
+    try {
+        on_upstream_event_impl(events);
+    } catch (const std::exception& ex) {
+        try {
+            log_error("conn", "worker={} conn={} upstream_event_exception={}", worker_.id(), conn_id_,
+                      ex.what());
+        } catch (...) {
+        }
+        destroy_self();
+    } catch (...) {
+        destroy_self();
+    }
+}
+
+void ClientConn::on_upstream_event_impl(uint32_t events) {
     if (state_ == State::Closed || !up_ || !up_->upstream_tok.valid()) return;
     // GAP-HIGH-03: Capture active upstream token so a stale-socket retry inside send_to_upstream()
     // never lets old FD events (EPOLLIN|EPOLLHUP) bleed into the freshly dialed retry socket.
@@ -3362,7 +3477,7 @@ void ClientConn::close_client_side_or_orphan() {
     destroy_self();
 }
 
-void ClientConn::destroy_self() {
+void ClientConn::destroy_self() noexcept {
     if (state_ == State::Closed) return;
     state_ = State::Closed;
     orphan_deadline_ns_ = 0;
@@ -3370,14 +3485,20 @@ void ClientConn::destroy_self() {
     deadline_ns_ = 0;
     if (up_) {
         if (up_->is_flight_waiter) {
-            worker_.cache_mgr().coalesce().cancel_waiter(
-                up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
             up_->is_flight_waiter = false;
+            try {
+                worker_.cache_mgr().coalesce().cancel_waiter(
+                    up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
+            } catch (...) {
+            }
         }
         if (up_->is_flight_leader) {
-            worker_.cache_mgr().coalesce().leader_abort(
-                up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
             up_->is_flight_leader = false;
+            try {
+                worker_.cache_mgr().coalesce().leader_abort(
+                    up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
+            } catch (...) {
+            }
         }
         free_cache_body_buf();
         free_pending_body_buf();

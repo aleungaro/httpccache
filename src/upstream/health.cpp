@@ -562,14 +562,24 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
 void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
                                           const std::string& endpoint_key,
                                           uint64_t req_snap_gen,
-                                          bool was_half_open_probe) {
-    auto& ps = state_for(backend_id, endpoint_key);
-    if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
+                                          bool was_half_open_probe) noexcept {
+    // V166-HIGH-02: Never insert into states_[] on cancellation so teardown paths stay noexcept.
+    PassiveState* ps = nullptr;
+    if (backend_id < dense_states_.size() && dense_keys_[backend_id] == endpoint_key) [[likely]] {
+        ps = &dense_states_[backend_id];
+    } else if (const auto it = key_to_dense_id_.find(endpoint_key); it != key_to_dense_id_.end()) {
+        ps = &dense_states_[it->second];
+    } else if (const auto sit = states_.find(endpoint_key); sit != states_.end()) {
+        ps = &sit->second;
+    } else {
         return;
     }
-    if (ps.inflight > 0) --ps.inflight;
+    if (req_snap_gen != 0 && req_snap_gen < ps->reset_snap_gen) {
+        return;
+    }
+    if (ps->inflight > 0) --ps->inflight;
     if (was_half_open_probe) {
-        ps.half_open_in_flight = false;
+        ps->half_open_in_flight = false;
     }
 }
 

@@ -186,8 +186,12 @@ public:
     [[nodiscard]] bool has_seen_head_entries() const noexcept {
         return seen_head_entries_.load(std::memory_order_seq_cst);
     }
+    // V166-LOW-04: Guard monotonic false->true latch with acquire load to avoid unconditional
+    // seq_cst RFO cache-line invalidations on live HEAD traffic while preserving Dekker ordering.
     void mark_head_entries_seen() noexcept {
-        seen_head_entries_.store(true, std::memory_order_seq_cst);
+        if (!seen_head_entries_.load(std::memory_order_acquire)) [[unlikely]] {
+            seen_head_entries_.store(true, std::memory_order_seq_cst);
+        }
     }
     // V161-MED-06 + V162-MED-02: Track demote_out candidates still in OTHER threads' stack
     // vectors between shard.mu_ release and L2DiskCache::try_enqueue_write_status().

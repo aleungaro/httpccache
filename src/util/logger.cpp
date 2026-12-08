@@ -2,9 +2,10 @@
 
 #include "util/string_util.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
-#include <vector>
 
 namespace httpccache {
 
@@ -73,37 +74,44 @@ void Logger::flush() noexcept {
 }
 
 void Logger::async_writer_loop() {
-    std::vector<std::string> batch;
-    batch.reserve(128);
+    // V166-MED-03: Stack-allocated batch avoids heap allocation at thread startup and pop time
+    // so OOM can never escape async_writer_loop() and call std::terminate().
+    std::array<std::string, 128> batch;
+    size_t batch_len = 0;
     std::string combined;
-    combined.reserve(16384);
 
     while (true) {
-        batch.clear();
+        for (size_t i = 0; i < batch_len; ++i) {
+            batch[i] = std::string{};
+        }
+        batch_len = 0;
         uint64_t dropped = 0;
         {
             std::unique_lock lk(async_mu_);
             async_cv_.wait(lk, [this]() { return !async_queue_.empty() || async_stop_; });
-            while (!async_queue_.empty() && batch.size() < 128) {
-                batch.push_back(std::move(async_queue_.front()));
+            while (!async_queue_.empty() && batch_len < batch.size()) {
+                batch[batch_len++] = std::move(async_queue_.front());
                 async_queue_.pop_front();
             }
             dropped = async_dropped_;
             async_dropped_ = 0;
-            if (batch.empty() && dropped == 0 && async_stop_) {
+            if (batch_len == 0 && dropped == 0 && async_stop_) {
                 async_in_flight_ = false;
                 async_empty_cv_.notify_all();
                 break;
             }
-            async_in_flight_ = !batch.empty() || dropped > 0;
+            async_in_flight_ = (batch_len > 0) || dropped > 0;
         }
 
-        // V165-HIGH-02: Guard batch concatenation/formatting against std::bad_alloc so OOM never
-        // terminates the async writer thread or leaves async_in_flight_ stuck true.
+        // V165-HIGH-02 + V166-MED-03: Guard batch concatenation/formatting against std::bad_alloc
+        // so OOM never terminates the async writer thread or leaves async_in_flight_ stuck true.
         try {
+            if (combined.capacity() < 16384) {
+                combined.reserve(16384);
+            }
             combined.clear();
-            for (const auto& s : batch) {
-                combined.append(s);
+            for (size_t i = 0; i < batch_len; ++i) {
+                combined.append(batch[i]);
             }
             if (dropped > 0) {
                 const auto now = std::chrono::system_clock::now();
@@ -136,9 +144,9 @@ void Logger::async_writer_loop() {
         } catch (...) {
             // Zero-allocation fallback under OOM: flush already-owned strings directly.
             std::scoped_lock lk(mu_);
-            for (const auto& s : batch) {
-                if (!s.empty()) {
-                    (void)std::fwrite(s.data(), 1, s.size(), sink_);
+            for (size_t i = 0; i < batch_len; ++i) {
+                if (!batch[i].empty()) {
+                    (void)std::fwrite(batch[i].data(), 1, batch[i].size(), sink_);
                 }
             }
             (void)std::fflush(sink_);
@@ -255,13 +263,24 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         {
             std::scoped_lock lk(async_mu_);
             if (!custom_sink_.load(std::memory_order_acquire) && !async_stop_) {
-                routed_async = true;
-                ensure_async_thread_locked();
-                if (async_queue_.size() < kMaxAsyncLines) {
-                    notify = async_queue_.empty();
-                    async_queue_.push_back(std::move(line));
-                } else {
-                    ++async_dropped_;
+                // V166-MED-03: Catch thread-spawn (pids_limit/ENOMEM) and queue-push OOM so debug
+                // logging never escapes worker/health threads and terminates the daemon.
+                try {
+                    ensure_async_thread_locked();
+                    routed_async = true;
+                    if (async_queue_.size() < kMaxAsyncLines) {
+                        notify = async_queue_.empty();
+                        async_queue_.push_back(std::move(line));
+                    } else {
+                        ++async_dropped_;
+                    }
+                } catch (...) {
+                    if (async_started_) {
+                        routed_async = true;
+                        ++async_dropped_;
+                    } else {
+                        routed_async = false; // Fall back to non-allocating sync fwrite below
+                    }
                 }
             }
         }

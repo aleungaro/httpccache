@@ -117,7 +117,7 @@ public:
     [[nodiscard]] bool is_draining() const noexcept { return draining_; }
 
     // Called by ClientConn to schedule deferred destruction, pipelined resume, pool sweep & drain.
-    void close_connection(uint64_t conn_id);
+    void close_connection(uint64_t conn_id) noexcept;
     void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
     void ensure_sweep_timer_armed();
@@ -152,7 +152,8 @@ private:
     void on_accept_ready();
     void schedule_timeout_sweep();
     void run_timeout_sweep();
-    void check_drain_complete();
+    void reap_pending_closes() noexcept;
+    void check_drain_complete() noexcept;
 
     uint16_t worker_id_{0};
     int pin_cpu_{-1};
@@ -179,6 +180,7 @@ private:
 
     uint64_t next_conn_id_{1};
     std::unordered_map<uint64_t, std::unique_ptr<ClientConn>> conns_;
+    std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 
     bool draining_{false};
     net::TimerHandle drain_timer_;

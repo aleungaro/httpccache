@@ -1024,9 +1024,13 @@ HttpParser::StepResult HttpParser::finalize_headers(HostMemoHint* host_memo) {
                 }
                 head_.normalized_host_scheme = scheme;
                 if (host_memo) {
-                    host_memo->raw.assign(raw_host);
+                    // V166-LOW-05: Commit raw + normalized atomically via locals so OOM cannot
+                    // leave HostMemoHint torn across keep-alive reuse.
+                    std::string new_raw(raw_host);
+                    std::string new_norm(head_.normalized_host);
+                    host_memo->raw = std::move(new_raw);
                     host_memo->scheme = scheme;
-                    host_memo->normalized = head_.normalized_host;
+                    host_memo->normalized = std::move(new_norm);
                 }
             }
         }

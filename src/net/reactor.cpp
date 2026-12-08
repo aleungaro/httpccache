@@ -144,7 +144,13 @@ void Reactor::notify_wakeup() noexcept {
 }
 
 void Reactor::reap_deferred() {
-    while (!deferred_.empty()) {
+    while (true) {
+        if (post_tick_fn_) {
+            post_tick_fn_();
+        }
+        if (deferred_.empty()) {
+            break;
+        }
         deferred_drain_.clear();
         deferred_drain_.swap(deferred_);
         for (auto& fn : deferred_drain_) {
@@ -210,13 +216,21 @@ void Reactor::run() {
             if (tok.slot >= slots_.size()) continue;
             auto& s = slots_[tok.slot];
             if (!s.alive || s.gen != tok.gen || !s.cb) continue;
-            // SEC-05: move callback onto stack during invocation so re-entrant add_fd/remove_fd/rebind_cb
-            // can never invalidate or overwrite the active closure.
+            // SEC-05 + V166-HIGH-03: move callback onto stack during invocation so re-entrant
+            // add_fd/remove_fd/rebind_cb can never invalidate the active closure, and restore s.cb
+            // via RAII even if cb() throws an exception.
             FdCallback cb = std::move(s.cb);
+            struct CbRestoreGuard {
+                FdSlot& slot;
+                uint32_t gen;
+                FdCallback& cb_ref;
+                ~CbRestoreGuard() noexcept {
+                    if (slot.alive && slot.gen == gen && !slot.cb) {
+                        slot.cb = std::move(cb_ref);
+                    }
+                }
+            } restore_guard{s, tok.gen, cb};
             cb(events[i].events);
-            if (s.alive && s.gen == tok.gen && !s.cb) {
-                s.cb = std::move(cb);
-            }
         }
         reap_deferred();
     }
