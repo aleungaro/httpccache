@@ -36,6 +36,19 @@ Worker::~Worker() {
     join();
 }
 
+std::unique_ptr<net::Transport> Worker::create_upstream_transport(
+    UniqueFd fd,
+    const config::UpstreamConfig& ucfg,
+    const upstream::BackendInfo& backend) const {
+    if (!fd.valid()) {
+        return nullptr;
+    }
+    if (upstream_transport_factory_) {
+        return upstream_transport_factory_(std::move(fd), ucfg, backend);
+    }
+    return std::make_unique<net::PlainTcpTransport>(std::move(fd));
+}
+
 VoidResult Worker::bind_listener(const config::EndpointAddr& listen_addr,
                                  bool reuseport,
                                  int backlog) {
@@ -129,6 +142,57 @@ void Worker::post_coalesce_batch(std::span<cache::CoalesceNotification> items) {
         }
     }
     reactor_.notify_wakeup();
+}
+
+bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSession> session) {
+    if (!session || draining_) {
+        return false;
+    }
+    // V166-MED-01: Pre-reserve close reaper BEFORE inserting into conns_ so
+    // close_connection() is guaranteed non-allocating / noexcept.
+    if (pending_close_ids_.capacity() < conns_.size() + 1) {
+        pending_close_ids_.reserve(std::max<size_t>(64, (conns_.size() + 1) * 2));
+    }
+    if (auto started = session->start(); !started) {
+        return false;
+    }
+    conns_.emplace(conn_id, std::move(session));
+    sync_connection_gauges();
+    if (!sweep_timer_.valid()) {
+        try {
+            schedule_timeout_sweep();
+        } catch (...) {
+            // V166-LOW-01: Roll back adopted session if sweep timer failed to arm.
+            conns_.erase(conn_id);
+            sync_connection_gauges();
+            throw;
+        }
+    }
+    return true;
+}
+
+bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
+                                     std::string peer_ip) {
+    if (!transport || transport->fd() < 0 || draining_) {
+        return false;
+    }
+    const uint32_t max_conns = snapshot_->cfg->limits.max_connections_per_worker;
+    if (conns_.size() >= max_conns) {
+        WorkerStats::inc(stats_.client_errors);
+        return false;
+    }
+    const uint64_t cid = next_conn_id_++;
+    auto conn = std::make_unique<ClientConn>(*this, cid, std::move(transport), std::move(peer_ip));
+    return adopt_client_session(cid, std::move(conn));
+}
+
+bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
+                                    std::unique_ptr<net::Transport> transport,
+                                    std::string peer_ip) {
+    if (!alpn_handoff_ || !transport || draining_) {
+        return false;
+    }
+    return alpn_handoff_(*this, alpn_protocol, std::move(transport), std::move(peer_ip));
 }
 
 void Worker::run_thread() {
@@ -390,29 +454,22 @@ void Worker::on_accept_ready() {
                 continue;
             }
 
-            // V166-MED-01: Pre-reserve close reaper BEFORE inserting into conns_ so
-            // close_connection() is guaranteed non-allocating / noexcept.
-            if (pending_close_ids_.capacity() < conns_.size() + 1) {
-                pending_close_ids_.reserve(std::max<size_t>(64, (conns_.size() + 1) * 2));
-            }
-
             const uint64_t cid = next_conn_id_++;
-            auto conn =
-                std::make_unique<ClientConn>(*this, cid, std::move(*res), std::move(peer_ip));
-            if (auto started = conn->start(); started) {
-                conns_.emplace(cid, std::move(conn));
-                sync_connection_gauges();
-                if (!sweep_timer_.valid()) {
-                    try {
-                        schedule_timeout_sweep();
-                    } catch (...) {
-                        // V166-LOW-01: Roll back accepted conn if sweep timer failed to arm.
-                        conns_.erase(cid);
-                        sync_connection_gauges();
-                        throw;
-                    }
+            std::unique_ptr<ClientSession> conn;
+            if (client_transport_factory_) {
+                auto transport = client_transport_factory_(std::move(*res), *snapshot_);
+                if (!transport) {
+                    WorkerStats::inc(stats_.client_errors);
+                    continue;
                 }
+                conn = std::make_unique<ClientConn>(
+                    *this, cid, std::move(transport), std::move(peer_ip));
+            } else {
+                // Zero-allocation PlainTcpTransport hot path!
+                conn = std::make_unique<ClientConn>(
+                    *this, cid, std::move(*res), std::move(peer_ip));
             }
+            (void)adopt_client_session(cid, std::move(conn));
         } catch (const std::exception& ex) {
             try {
                 log_error("worker", "worker={} accept_exception={}", worker_id_, ex.what());
@@ -635,20 +692,14 @@ void Worker::check_drain_complete() noexcept {
 #ifdef HTTPCCACHE_FAULT_INJECTION
 bool Worker::inject_client_fd_for_test(UniqueFd client_fd, std::string peer_ip) {
     if (!client_fd.valid() || draining_) return false;
-    if (pending_close_ids_.capacity() < conns_.size() + 1) {
-        pending_close_ids_.reserve(std::max<size_t>(64, (conns_.size() + 1) * 2));
-    }
     const uint64_t cid = next_conn_id_++;
     auto conn = std::make_unique<ClientConn>(*this, cid, std::move(client_fd), std::move(peer_ip));
-    if (auto started = conn->start(); started) {
-        conns_.emplace(cid, std::move(conn));
-        sync_connection_gauges();
-        if (!sweep_timer_.valid()) {
-            schedule_timeout_sweep();
-        }
-        return true;
-    }
-    return false;
+    return adopt_client_session(cid, std::move(conn));
+}
+
+bool Worker::inject_client_transport_for_test(std::unique_ptr<net::Transport> transport,
+                                              std::string peer_ip) {
+    return accept_client_transport(std::move(transport), std::move(peer_ip));
 }
 #endif
 

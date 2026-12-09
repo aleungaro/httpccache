@@ -19,18 +19,40 @@ std::atomic<uint64_t> g_snapshot_gen{1};
 
 Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::shared_ptr<const config::Config> cfg,
-    const RuntimeSnapshot* prev) {
+    const RuntimeSnapshot* prev,
+    std::vector<std::string> server_alpn_protocols) {
+    struct PrevTlsParams {
+        bool tls{false};
+        std::string tls_sni;
+        std::string tls_ca_file;
+        bool tls_verify{true};
+        std::string tls_client_cert;
+        std::string tls_client_key;
+
+        [[nodiscard]] bool operator==(const PrevTlsParams&) const noexcept = default;
+    };
     struct PrevBackend {
         net::ResolvedAddr resolved;
         std::shared_ptr<upstream::SharedBackendHealth> health;
+        PrevTlsParams tls_params;
     };
 
     std::unordered_map<std::string_view, PrevBackend> prev_backends;
     if (prev) {
         for (const auto& cl : prev->clusters) {
+            const PrevTlsParams tp{
+                .tls = cl.cfg.tls,
+                .tls_sni = cl.cfg.tls_sni,
+                .tls_ca_file = cl.cfg.tls_ca_file,
+                .tls_verify = cl.cfg.tls_verify,
+                .tls_client_cert = cl.cfg.tls_client_cert,
+                .tls_client_key = cl.cfg.tls_client_key,
+            };
             for (const auto& b : cl.backends) {
                 prev_backends.emplace(b.endpoint_key,
-                                      PrevBackend{.resolved = b.resolved, .health = b.health});
+                                      PrevBackend{.resolved = b.resolved,
+                                                  .health = b.health,
+                                                  .tls_params = tp});
             }
         }
     }
@@ -38,6 +60,27 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     auto snap = std::make_shared<RuntimeSnapshot>();
     snap->generation = g_snapshot_gen.fetch_add(1, std::memory_order_relaxed);
     snap->cfg = cfg;
+    snap->tls_server_cfg = cfg->server;
+    snap->tls_server_cfg.default_scheme = "https";
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+    if (cfg->server.tls.enabled) {
+        auto srv_ctx = net::TlsServerContext::create(
+            cfg->server.tls, std::move(server_alpn_protocols));
+        if (!srv_ctx) {
+            return std::unexpected(std::move(srv_ctx.error()));
+        }
+        snap->server_tls_ctx = std::move(*srv_ctx);
+    }
+#else
+    (void)server_alpn_protocols;
+    if (cfg->server.tls.enabled) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            "server.tls.enabled requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON"));
+    }
+#endif
+
     snap->routes = upstream::RouteTable::build(*cfg);
     snap->clusters.reserve(cfg->upstreams.size());
 
@@ -83,11 +126,40 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         dedup_by_key;
     uint32_t next_backend_id = 0;
 
+    std::unordered_set<std::string> purged_keys;
+
     for (const auto& u : cfg->upstreams) {
         upstream::ClusterInfo ci;
         ci.name = u.name;
         ci.cfg = u;
         ci.backends.reserve(u.servers.size());
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+        if (u.tls) {
+            auto cli_ctx = net::TlsClientContext::create(u);
+            if (!cli_ctx) {
+                return std::unexpected(std::move(cli_ctx.error()));
+            }
+            ci.tls_ctx = std::move(*cli_ctx);
+        }
+#else
+        if (u.tls) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format(
+                    "upstream '{}' tls=true requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON",
+                    u.name)));
+        }
+#endif
+
+        const PrevTlsParams cur_tp{
+            .tls = u.tls,
+            .tls_sni = u.tls_sni,
+            .tls_ca_file = u.tls_ca_file,
+            .tls_verify = u.tls_verify,
+            .tls_client_cert = u.tls_client_cert,
+            .tls_client_key = u.tls_client_key,
+        };
 
         for (const auto& ep : u.servers) {
             const std::string base_key = ep.to_string();
@@ -124,7 +196,9 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                         } else {
                             // SEC2-MED-08: DNS IP changed -> fresh health + purge stale idle pool!
                             health_ptr = std::make_shared<upstream::SharedBackendHealth>();
-                            snap->changed_ip_endpoints.push_back(key);
+                            if (purged_keys.insert(key).second) {
+                                snap->changed_ip_endpoints.push_back(key);
+                            }
                         }
                     } else {
                         health_ptr = std::make_shared<upstream::SharedBackendHealth>();
@@ -144,14 +218,25 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
             }
 
             for (const auto& eb : base_it->second) {
+                if (const auto pit = prev_backends.find(eb.endpoint_key);
+                    pit != prev_backends.end() && pit->second.tls_params != cur_tp) {
+                    // Upstream TLS parameters changed on SIGHUP -> purge idle pool sockets.
+                    if (purged_keys.insert(eb.endpoint_key).second) {
+                        snap->changed_ip_endpoints.push_back(eb.endpoint_key);
+                    }
+                }
                 snap->active_endpoints.insert(eb.endpoint_key);
-                ci.backends.push_back(upstream::BackendInfo{
+                upstream::BackendInfo bi{
                     .backend_id = eb.backend_id,
                     .endpoint = ep,
                     .resolved = eb.resolved,
                     .endpoint_key = eb.endpoint_key,
                     .health = eb.health,
-                });
+#ifdef HTTPCCACHE_ENABLE_TLS
+                    .tls_ctx = ci.tls_ctx,
+#endif
+                };
+                ci.backends.push_back(std::move(bi));
             }
         }
 
@@ -180,6 +265,9 @@ std::vector<upstream::ProbeTarget> build_probe_targets(const RuntimeSnapshot& sn
                 .fall = cl.cfg.health_fall,
                 .rise = cl.cfg.health_rise,
                 .health = b.health,
+#ifdef HTTPCCACHE_ENABLE_TLS
+                .tls_ctx = cl.tls_ctx,
+#endif
             });
         }
     }

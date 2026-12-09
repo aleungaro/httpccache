@@ -38,7 +38,10 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 1.6.13 (C++23, zero-dep Linux epoll)
+httpccache 2.0.0 (C++23, zero-dep Linux epoll)
+# Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
+# httpccache 2.0.0+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 2.0.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit
@@ -556,7 +559,23 @@ for preset in debug release asan-ubsan tsan gcc-analyzer; do
 done
 ```
 
-### 76-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T76`)
+### Optional TLS 1.3, mTLS, HTTP/2 & Admin Listener (`v1.7` / `v2.0`)
+
+- **Admin Server (`[admin]`)**: Enable `admin.enabled = true` to expose `GET /healthz`, drain-aware `GET /readyz` (`503` during `SIGTERM` drain or when all backends are down), Prometheus `GET /metrics` (counters, request latency histogram, live connection/cache gauges), and Bearer-authenticated `POST /purge` (fail-closed `403` when `admin.auth_token` is empty; supports URI purge via `host`+`uri` or O(K) `Surrogate-Key` tag purge).
+- **Modern Caching Controls**: Supports RFC 5861 `stale-while-revalidate` & `stale-if-error`, RFC 9213 `CDN-Cache-Control` / `Surrogate-Control`, per-route TTL overrides (`default_ttl`, `min_ttl`, `max_ttl`), periodic multi-IP DNS refresh (`dns_refresh_interval`), and L2 `dir_mode` (`"0700"`, `"0750"`, `"0770"`).
+- **Opt-In TLS 1.3 & HTTP/2 Builds**:
+  ```bash
+  # TLS 1.3 ingress + upstream HTTPS/mTLS (requires OpenSSL >= 3.0)
+  cmake --preset release-tls && cmake --build --preset release-tls -j
+  ctest --preset release-tls --output-on-failure
+
+  # TLS 1.3 + HTTP/2 ingress (requires OpenSSL >= 3.0 & libnghttp2)
+  cmake --preset release-h2 && cmake --build --preset release-h2 -j
+  ctest --preset release-h2 --output-on-failure
+  ```
+  Configure `[server.tls]` (`enabled = true`, `cert_file`, `key_file`, `http2 = true`, `max_concurrent_streams = 128`, optional `client_ca_file` + `require_client_cert = true`) and `[[upstreams]]` (`tls = true`, `tls_sni`, `tls_ca_file`, `tls_verify = true`, optional `tls_client_cert`/`tls_client_key`). Certificates hot-reload atomically on `SIGHUP`.
+
+### 81-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T81`)
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache

@@ -1,0 +1,1029 @@
+#include "test_framework.hpp"
+
+#include "config/config.hpp"
+#include "net/socket.hpp"
+#include "net/tls_context.hpp"
+#include "net/tls_transport.hpp"
+#include "proxy/server.hpp"
+#include "upstream/health.hpp"
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+using namespace httpccache;
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct BioDeleter {
+    void operator()(BIO* b) const noexcept { BIO_free_all(b); }
+};
+struct EvpPkeyDeleter {
+    void operator()(EVP_PKEY* k) const noexcept { EVP_PKEY_free(k); }
+};
+struct X509Deleter {
+    void operator()(X509* x) const noexcept { X509_free(x); }
+};
+struct SslCtxDeleter {
+    void operator()(SSL_CTX* c) const noexcept { SSL_CTX_free(c); }
+};
+struct SslDeleter {
+    void operator()(SSL* s) const noexcept { SSL_free(s); }
+};
+
+using UniqueBio = std::unique_ptr<BIO, BioDeleter>;
+using UniquePkey = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using UniqueX509 = std::unique_ptr<X509, X509Deleter>;
+using UniqueSslCtx = std::unique_ptr<SSL_CTX, SslCtxDeleter>;
+using UniqueSsl = std::unique_ptr<SSL, SslDeleter>;
+
+struct CertBundle {
+    UniquePkey key;
+    UniqueX509 cert;
+    std::string cert_path;
+    std::string key_path;
+};
+
+bool add_x509_ext(X509* issuer, X509* subject, int nid, const char* value) {
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, issuer, subject, nullptr, nullptr, 0);
+    X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, &v3ctx, nid, value);
+    if (!ext) return false;
+    const int rc = X509_add_ext(subject, ext, -1);
+    X509_EXTENSION_free(ext);
+    return rc == 1;
+}
+
+UniquePkey gen_ec_p256_key() {
+    return UniquePkey(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"));
+}
+
+bool write_pem_pair(const CertBundle& b) {
+    {
+        UniqueBio bio(BIO_new_file(b.cert_path.c_str(), "wb"));
+        if (!bio || PEM_write_bio_X509(bio.get(), b.cert.get()) != 1) return false;
+    }
+    {
+        UniqueBio bio(BIO_new_file(b.key_path.c_str(), "wb"));
+        if (!bio ||
+            PEM_write_bio_PrivateKey(bio.get(), b.key.get(), nullptr, nullptr, 0, nullptr, nullptr) !=
+                1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool make_cert(const std::string& dir,
+               const std::string& stem,
+               const char* cn,
+               long serial,
+               bool is_ca,
+               const char* san,
+               const char* eku,
+               const CertBundle* issuer,
+               CertBundle& out) {
+    out.key = gen_ec_p256_key();
+    out.cert = UniqueX509(X509_new());
+    if (!out.key || !out.cert) return false;
+
+    if (X509_set_version(out.cert.get(), 2) != 1) return false;
+    if (ASN1_INTEGER_set(X509_get_serialNumber(out.cert.get()), serial) != 1) return false;
+    if (!X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), -60L)) return false;
+    if (!X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), 86400L)) return false;
+    if (X509_set_pubkey(out.cert.get(), out.key.get()) != 1) return false;
+
+    struct X509NameDeleter {
+        void operator()(X509_NAME* n) const noexcept { X509_NAME_free(n); }
+    };
+    std::unique_ptr<X509_NAME, X509NameDeleter> subj(X509_NAME_new());
+    if (!subj) return false;
+    if (X509_NAME_add_entry_by_txt(subj.get(), "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) != 1) {
+        return false;
+    }
+    if (X509_set_subject_name(out.cert.get(), subj.get()) != 1) {
+        return false;
+    }
+
+    X509* issuer_cert = issuer ? issuer->cert.get() : out.cert.get();
+    EVP_PKEY* issuer_key = issuer ? issuer->key.get() : out.key.get();
+    if (X509_set_issuer_name(out.cert.get(), X509_get_subject_name(issuer_cert)) != 1) {
+        return false;
+    }
+
+    if (is_ca) {
+        if (!add_x509_ext(issuer_cert, out.cert.get(), NID_basic_constraints, "critical,CA:TRUE")) {
+            return false;
+        }
+        if (!add_x509_ext(issuer_cert, out.cert.get(), NID_key_usage,
+                          "critical,keyCertSign,cRLSign")) {
+            return false;
+        }
+    } else {
+        if (!add_x509_ext(issuer_cert, out.cert.get(), NID_basic_constraints, "critical,CA:FALSE")) {
+            return false;
+        }
+        if (!add_x509_ext(issuer_cert, out.cert.get(), NID_key_usage,
+                          "critical,digitalSignature")) {
+            return false;
+        }
+        if (eku && !add_x509_ext(issuer_cert, out.cert.get(), NID_ext_key_usage, eku)) {
+            return false;
+        }
+        if (san && !add_x509_ext(issuer_cert, out.cert.get(), NID_subject_alt_name, san)) {
+            return false;
+        }
+    }
+
+    if (X509_sign(out.cert.get(), issuer_key, EVP_sha256()) == 0) {
+        return false;
+    }
+
+    out.cert_path = (fs::path(dir) / (stem + ".crt")).string();
+    out.key_path = (fs::path(dir) / (stem + ".key")).string();
+    return write_pem_pair(out);
+}
+
+struct EphemeralPki {
+    fs::path dir;
+    CertBundle ca1;
+    CertBundle ca2;
+    CertBundle server1;
+    CertBundle server2;
+    CertBundle server_wrong_san;
+    CertBundle server_untrusted;
+    CertBundle client1;
+    CertBundle client2;
+
+    EphemeralPki() {
+        static std::atomic<uint64_t> counter{0};
+        const auto id = counter.fetch_add(1, std::memory_order_relaxed);
+        dir = fs::temp_directory_path() /
+              std::format("httpccache_tls_test_{}_{}", static_cast<long>(::getpid()), id);
+        fs::create_directories(dir);
+    }
+
+    ~EphemeralPki() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+
+    bool init() {
+        const std::string d = dir.string();
+        if (!make_cert(d, "ca1", "Test-Root-CA-1", 1, true, nullptr, nullptr, nullptr, ca1)) {
+            return false;
+        }
+        if (!make_cert(d, "ca2", "Test-Root-CA-2", 2, true, nullptr, nullptr, nullptr, ca2)) {
+            return false;
+        }
+        if (!make_cert(d, "server1", "localhost", 1001, false,
+                       "DNS:localhost,IP:127.0.0.1", "serverAuth", &ca1, server1)) {
+            return false;
+        }
+        if (!make_cert(d, "server2", "reloaded.localhost", 2002, false,
+                       "DNS:localhost,DNS:reloaded.localhost,IP:127.0.0.1", "serverAuth", &ca1,
+                       server2)) {
+            return false;
+        }
+        if (!make_cert(d, "server_wrong_san", "wrong.example", 1003, false,
+                       "DNS:wrong.example", "serverAuth", &ca1, server_wrong_san)) {
+            return false;
+        }
+        if (!make_cert(d, "server_untrusted", "localhost", 1004, false,
+                       "DNS:localhost,IP:127.0.0.1", "serverAuth", &ca2, server_untrusted)) {
+            return false;
+        }
+        if (!make_cert(d, "client1", "mtls-client-1", 3001, false, nullptr, "clientAuth", &ca1,
+                       client1)) {
+            return false;
+        }
+        if (!make_cert(d, "client2", "mtls-client-2", 3002, false, nullptr, "clientAuth", &ca2,
+                       client2)) {
+            return false;
+        }
+        return true;
+    }
+};
+
+struct TestOrigin {
+    bool use_tls{false};
+    std::string cert_file;
+    std::string key_file;
+    std::string client_ca_file;
+    bool require_client_cert{false};
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> accepted_conns{0};
+    std::atomic<uint32_t> requests_handled{0};
+    std::atomic<uint16_t> health_status{200};
+    std::string response_cache_control{"public, max-age=60"};
+
+    std::mutex req_mu;
+    std::string last_request_head;
+
+    UniqueFd listen_fd;
+    uint16_t port{0};
+    UniqueSslCtx ssl_ctx;
+    std::thread accept_thread;
+    std::mutex threads_mu;
+    std::vector<std::thread> conn_threads;
+
+    ~TestOrigin() { shutdown(); }
+
+    bool start() {
+        if (use_tls) {
+            ssl_ctx.reset(SSL_CTX_new(TLS_server_method()));
+            if (!ssl_ctx) return false;
+            if (SSL_CTX_set_min_proto_version(ssl_ctx.get(), TLS1_2_VERSION) != 1) return false;
+            if (SSL_CTX_use_certificate_chain_file(ssl_ctx.get(), cert_file.c_str()) != 1) {
+                return false;
+            }
+            if (SSL_CTX_use_PrivateKey_file(ssl_ctx.get(), key_file.c_str(), SSL_FILETYPE_PEM) !=
+                1) {
+                return false;
+            }
+            if (require_client_cert && !client_ca_file.empty()) {
+                if (SSL_CTX_load_verify_locations(ssl_ctx.get(), client_ca_file.c_str(), nullptr) !=
+                    1) {
+                    return false;
+                }
+                STACK_OF(X509_NAME)* list = SSL_load_client_CA_file(client_ca_file.c_str());
+                if (!list) return false;
+                SSL_CTX_set_client_CA_list(ssl_ctx.get(), list);
+                SSL_CTX_set_verify(
+                    ssl_ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+            }
+        }
+
+        auto lfd = net::create_listen_socket(
+            config::EndpointAddr{.host = "127.0.0.1", .port = 0}, /*reuseport=*/false, 64);
+        if (!lfd) return false;
+        listen_fd = std::move(*lfd);
+        port = net::get_bound_port(listen_fd.get());
+        if (port == 0) return false;
+
+        accept_thread = std::thread([this]() { run_accept(); });
+        return true;
+    }
+
+    void shutdown() {
+        stop.store(true, std::memory_order_release);
+        if (listen_fd.valid()) {
+            ::shutdown(listen_fd.get(), SHUT_RDWR);
+        }
+        if (accept_thread.joinable()) {
+            accept_thread.join();
+        }
+        std::vector<std::thread> to_join;
+        {
+            std::scoped_lock lk(threads_mu);
+            to_join.swap(conn_threads);
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+        listen_fd.reset();
+    }
+
+    void run_accept() {
+        while (!stop.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = listen_fd.get(), .events = POLLIN, .revents = 0};
+            const int prc = ::poll(&pfd, 1, 50);
+            if (prc <= 0) continue;
+
+            std::string peer;
+            auto cfd = net::accept_nonblocking(listen_fd.get(), peer);
+            if (!cfd || !cfd->valid()) continue;
+
+            accepted_conns.fetch_add(1, std::memory_order_relaxed);
+            int raw_fd = cfd->release();
+            std::scoped_lock lk(threads_mu);
+            conn_threads.emplace_back([this, raw_fd]() { handle_conn(UniqueFd(raw_fd)); });
+        }
+    }
+
+    static bool wait_fd(int fd, short events, int timeout_ms) {
+        struct pollfd pfd{.fd = fd, .events = events, .revents = 0};
+        return ::poll(&pfd, 1, timeout_ms) > 0;
+    }
+
+    bool read_some(int fd, SSL* ssl, char* buf, size_t cap, ssize_t& out_n) {
+        while (!stop.load(std::memory_order_acquire)) {
+            if (ssl) {
+                ERR_clear_error();
+                const int rc = SSL_read(ssl, buf, static_cast<int>(cap));
+                if (rc > 0) {
+                    out_n = rc;
+                    return true;
+                }
+                const int err = SSL_get_error(ssl, rc);
+                if (err == SSL_ERROR_WANT_READ) {
+                    (void)wait_fd(fd, POLLIN, 50);
+                    continue;
+                }
+                if (err == SSL_ERROR_WANT_WRITE) {
+                    (void)wait_fd(fd, POLLOUT, 50);
+                    continue;
+                }
+                return false;
+            }
+            const ssize_t n = ::read(fd, buf, cap);
+            if (n > 0) {
+                out_n = n;
+                return true;
+            }
+            if (n == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                (void)wait_fd(fd, POLLIN, 50);
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool write_all(int fd, SSL* ssl, std::string_view data) {
+        size_t off = 0;
+        while (off < data.size() && !stop.load(std::memory_order_acquire)) {
+            if (ssl) {
+                ERR_clear_error();
+                const int rc = SSL_write(
+                    ssl, data.data() + off, static_cast<int>(data.size() - off));
+                if (rc > 0) {
+                    off += static_cast<size_t>(rc);
+                    continue;
+                }
+                const int err = SSL_get_error(ssl, rc);
+                if (err == SSL_ERROR_WANT_WRITE) {
+                    (void)wait_fd(fd, POLLOUT, 50);
+                    continue;
+                }
+                if (err == SSL_ERROR_WANT_READ) {
+                    (void)wait_fd(fd, POLLIN, 50);
+                    continue;
+                }
+                return false;
+            }
+            const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+            if (n > 0) {
+                off += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                (void)wait_fd(fd, POLLOUT, 50);
+                continue;
+            }
+            return false;
+        }
+        return off == data.size();
+    }
+
+    void handle_conn(UniqueFd fd) {
+        UniqueSsl ssl;
+        if (use_tls) {
+            ssl.reset(SSL_new(ssl_ctx.get()));
+            if (!ssl) return;
+            SSL_set_fd(ssl.get(), fd.get());
+            while (!stop.load(std::memory_order_acquire)) {
+                ERR_clear_error();
+                const int rc = SSL_accept(ssl.get());
+                if (rc == 1) break;
+                const int err = SSL_get_error(ssl.get(), rc);
+                if (err == SSL_ERROR_WANT_READ) {
+                    (void)wait_fd(fd.get(), POLLIN, 50);
+                } else if (err == SSL_ERROR_WANT_WRITE) {
+                    (void)wait_fd(fd.get(), POLLOUT, 50);
+                } else {
+                    return;
+                }
+            }
+            if (stop.load(std::memory_order_acquire)) return;
+        }
+
+        std::string buf;
+        char tmp[4096];
+        while (!stop.load(std::memory_order_acquire)) {
+            size_t end_pos = buf.find("\r\n\r\n");
+            while (end_pos == std::string::npos) {
+                ssize_t n = 0;
+                if (!read_some(fd.get(), ssl.get(), tmp, sizeof(tmp), n)) {
+                    return;
+                }
+                buf.append(tmp, static_cast<size_t>(n));
+                end_pos = buf.find("\r\n\r\n");
+            }
+            const std::string req_head = buf.substr(0, end_pos + 4);
+            buf.erase(0, end_pos + 4);
+
+            {
+                std::scoped_lock lk(req_mu);
+                last_request_head = req_head;
+            }
+
+            const bool is_health = req_head.starts_with("GET /healthz ");
+            if (!is_health) {
+                const uint32_t seq = requests_handled.fetch_add(1, std::memory_order_relaxed) + 1;
+                const std::string body = std::format("origin-body-{}", seq);
+                const std::string resp = std::format(
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Length: {}\r\n"
+                    "Cache-Control: {}\r\n"
+                    "Connection: keep-alive\r\n\r\n{}",
+                    body.size(), response_cache_control, body);
+                if (!write_all(fd.get(), ssl.get(), resp)) return;
+            } else {
+                const uint16_t code = health_status.load(std::memory_order_acquire);
+                const std::string body = (code == 200) ? "ok\n" : "down\n";
+                const std::string resp = std::format(
+                    "HTTP/1.1 {} {}\r\n"
+                    "Content-Length: {}\r\n"
+                    "Connection: close\r\n\r\n{}",
+                    code, code == 200 ? "OK" : "Service Unavailable", body.size(), body);
+                (void)write_all(fd.get(), ssl.get(), resp);
+                return;
+            }
+        }
+    }
+};
+
+struct TlsClientReply {
+    bool handshake_ok{false};
+    int tls_version{0};
+    long peer_serial{-1};
+    std::string peer_cn;
+    std::string alpn;
+    std::string raw_response;
+};
+
+TlsClientReply send_https_request(uint16_t port,
+                                  std::string_view req,
+                                  const std::string& ca_file,
+                                  const std::string& client_cert = {},
+                                  const std::string& client_key = {},
+                                  std::string_view sni = "localhost") {
+    TlsClientReply out;
+
+    UniqueSslCtx ctx(SSL_CTX_new(TLS_client_method()));
+    if (!ctx) return out;
+    if (SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION) != 1) return out;
+    if (!ca_file.empty()) {
+        if (SSL_CTX_load_verify_locations(ctx.get(), ca_file.c_str(), nullptr) != 1) return out;
+        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+    } else {
+        SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_NONE, nullptr);
+    }
+    if (!client_cert.empty() && !client_key.empty()) {
+        if (SSL_CTX_use_certificate_chain_file(ctx.get(), client_cert.c_str()) != 1) return out;
+        if (SSL_CTX_use_PrivateKey_file(ctx.get(), client_key.c_str(), SSL_FILETYPE_PEM) != 1) {
+            return out;
+        }
+    }
+
+    const unsigned char alpn_wire[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    (void)SSL_CTX_set_alpn_protos(ctx.get(), alpn_wire, sizeof(alpn_wire));
+
+    UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) return out;
+    struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    (void)::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (::connect(fd.get(), reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+        return out;
+    }
+
+    UniqueSsl ssl(SSL_new(ctx.get()));
+    if (!ssl) return out;
+    if (!sni.empty()) {
+        std::string sni_str(sni);
+        (void)SSL_ctrl(ssl.get(), SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
+                       const_cast<char*>(sni_str.c_str()));
+        if (!ca_file.empty()) {
+            X509_VERIFY_PARAM* param = SSL_get0_param(ssl.get());
+            (void)X509_VERIFY_PARAM_set1_host(param, sni_str.data(), sni_str.size());
+        }
+    }
+    SSL_set_fd(ssl.get(), fd.get());
+
+    ERR_clear_error();
+    if (SSL_connect(ssl.get()) != 1) {
+        return out;
+    }
+    out.handshake_ok = true;
+    out.tls_version = SSL_version(ssl.get());
+
+    const unsigned char* alpn_data = nullptr;
+    unsigned int alpn_len = 0;
+    SSL_get0_alpn_selected(ssl.get(), &alpn_data, &alpn_len);
+    if (alpn_data && alpn_len > 0) {
+        out.alpn.assign(reinterpret_cast<const char*>(alpn_data), alpn_len);
+    }
+
+    UniqueX509 peer(SSL_get1_peer_certificate(ssl.get()));
+    if (peer) {
+        out.peer_serial = ASN1_INTEGER_get(X509_get0_serialNumber(peer.get()));
+        const X509_NAME* subj = X509_get_subject_name(peer.get());
+        if (subj) {
+            const int idx = X509_NAME_get_index_by_NID(subj, NID_commonName, -1);
+            if (idx >= 0) {
+                const X509_NAME_ENTRY* entry = X509_NAME_get_entry(subj, idx);
+                const ASN1_STRING* data = entry ? X509_NAME_ENTRY_get_data(entry) : nullptr;
+                if (data) {
+                    unsigned char* utf8 = nullptr;
+                    const int len = ASN1_STRING_to_UTF8(&utf8, data);
+                    if (len > 0 && utf8) {
+                        out.peer_cn.assign(
+                            reinterpret_cast<const char*>(utf8), static_cast<size_t>(len));
+                    }
+                    OPENSSL_free(utf8);
+                }
+            }
+        }
+    }
+
+    size_t off = 0;
+    while (off < req.size()) {
+        const int w = SSL_write(ssl.get(), req.data() + off, static_cast<int>(req.size() - off));
+        if (w <= 0) return out;
+        off += static_cast<size_t>(w);
+    }
+
+    char buf[4096];
+    while (true) {
+        const int r = SSL_read(ssl.get(), buf, sizeof(buf));
+        if (r > 0) {
+            out.raw_response.append(buf, static_cast<size_t>(r));
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+std::string send_http_request(uint16_t port, std::string_view req) {
+    UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) return {};
+    struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    (void)::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    if (::connect(fd.get(), reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+        return {};
+    }
+
+    size_t off = 0;
+    while (off < req.size()) {
+        const ssize_t w = ::send(fd.get(), req.data() + off, req.size() - off, MSG_NOSIGNAL);
+        if (w <= 0) return {};
+        off += static_cast<size_t>(w);
+    }
+
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        const ssize_t r = ::read(fd.get(), buf, sizeof(buf));
+        if (r > 0) {
+            resp.append(buf, static_cast<size_t>(r));
+        } else {
+            break;
+        }
+    }
+    return resp;
+}
+
+config::Config make_base_config(uint16_t origin_port) {
+    config::Config cfg;
+    cfg.server.listen = config::EndpointAddr{.host = "127.0.0.1", .port = 0};
+    cfg.server.workers = 1;
+    cfg.server.reuseport = false;
+    cfg.server.cpu_affinity = false;
+    cfg.server.shutdown_grace = std::chrono::milliseconds(1'500);
+    cfg.server.default_scheme = "http";
+    cfg.server.log_level = LogLevel::Error;
+
+    cfg.cache.l1.shards = 4;
+    cfg.cache.l1.max_bytes = 8ULL * 1024 * 1024;
+    cfg.cache.max_object_bytes = 256 * 1024;
+    cfg.cache.l0.enabled = true;
+    cfg.cache.l0.max_bytes_per_worker = 1024 * 1024;
+    cfg.cache.l0.max_object_bytes = 64 * 1024;
+
+    config::UpstreamConfig up;
+    up.name = "origin";
+    up.servers.push_back(config::EndpointAddr{.host = "127.0.0.1", .port = origin_port});
+    up.connect_timeout = std::chrono::milliseconds(2'000);
+    up.header_timeout = std::chrono::milliseconds(3'000);
+    up.body_timeout = std::chrono::milliseconds(3'000);
+    up.health_check_interval = std::chrono::milliseconds(60'000);
+    up.health_check_timeout = std::chrono::milliseconds(1'000);
+    cfg.upstreams.push_back(std::move(up));
+
+    config::RouteConfig rt;
+    rt.host = "*";
+    rt.prefix = "/";
+    rt.upstream = "origin";
+    rt.cache_enabled = true;
+    cfg.routes.push_back(std::move(rt));
+    return cfg;
+}
+
+} // namespace
+
+TEST(TlsIngress, CacheMissHitL0AndHttpsScheme) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = pki.server1.cert_path;
+    cfg.server.tls.key_file = pki.server1.key_path;
+    cfg.server.tls.min_version = "1.3";
+
+    ASSERT_OK(config::validate_config(cfg));
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+    ASSERT_GT(port, 0u);
+
+    constexpr std::string_view req =
+        "GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // 1st request: TLS 1.3 ingress -> cache MISS -> stored
+    const auto r1 = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(r1.handshake_ok);
+    EXPECT_EQ(r1.tls_version, TLS1_3_VERSION);
+    EXPECT_EQ(r1.alpn, "http/1.1");
+    EXPECT_EQ(r1.peer_serial, 1001L);
+    EXPECT_TRUE(r1.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+    EXPECT_TRUE(r1.raw_response.find("origin-body-1") != std::string::npos);
+    EXPECT_TRUE(r1.raw_response.find("fwd=miss") != std::string::npos);
+    EXPECT_EQ(origin.requests_handled.load(), 1u);
+
+    // Verify TLS ingress overrode default_scheme ("http") to "https" for X-Forwarded-Proto.
+    {
+        std::scoped_lock lk(origin.req_mu);
+        EXPECT_TRUE(origin.last_request_head.find("X-Forwarded-Proto: https") != std::string::npos);
+    }
+
+    // 2nd & 3rd requests: served from cache (L1 / L0 hit) without hitting origin again!
+    const auto r2 = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(r2.handshake_ok);
+    EXPECT_TRUE(r2.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+    EXPECT_TRUE(r2.raw_response.find("origin-body-1") != std::string::npos);
+    EXPECT_TRUE(r2.raw_response.find("; hit") != std::string::npos);
+
+    const auto r3 = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(r3.handshake_ok);
+    EXPECT_TRUE(r3.raw_response.find("origin-body-1") != std::string::npos);
+    EXPECT_TRUE(r3.raw_response.find("; hit") != std::string::npos);
+    EXPECT_EQ(origin.requests_handled.load(), 1u);
+
+    const auto stats = server.stats_snapshot();
+    EXPECT_GE(stats.l0_hits + stats.l1_hits, 2u);
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsIngress, MtlsRequiresValidClientCert) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = pki.server1.cert_path;
+    cfg.server.tls.key_file = pki.server1.key_path;
+    cfg.server.tls.min_version = "1.3";
+    cfg.server.tls.client_ca_file = pki.ca1.cert_path;
+    cfg.server.tls.require_client_cert = true;
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    constexpr std::string_view req =
+        "GET /secret HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // Valid client cert signed by CA1 -> succeeds.
+    const auto ok_r = send_https_request(
+        port, req, pki.ca1.cert_path, pki.client1.cert_path, pki.client1.key_path);
+    ASSERT_TRUE(ok_r.handshake_ok);
+    EXPECT_TRUE(ok_r.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    // Missing client cert -> TLS 1.3 post-handshake certificate alert fails request/handshake.
+    const auto no_cert_r = send_https_request(port, req, pki.ca1.cert_path);
+    EXPECT_TRUE(!no_cert_r.handshake_ok || no_cert_r.raw_response.empty());
+
+    // Untrusted client cert (signed by CA2) -> rejected.
+    const auto bad_cert_r = send_https_request(
+        port, req, pki.ca1.cert_path, pki.client2.cert_path, pki.client2.key_path);
+    EXPECT_TRUE(!bad_cert_r.handshake_ok || bad_cert_r.raw_response.empty());
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsUpstream, HttpsSanVerificationAndPoolReuse) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    // 1. Valid HTTPS origin with SAN DNS:localhost, IP:127.0.0.1
+    TestOrigin good_origin;
+    good_origin.use_tls = true;
+    good_origin.cert_file = pki.server1.cert_path;
+    good_origin.key_file = pki.server1.key_path;
+    good_origin.response_cache_control = "no-store";
+    ASSERT_TRUE(good_origin.start());
+
+    auto cfg = make_base_config(good_origin.port);
+    cfg.upstreams[0].tls = true;
+    cfg.upstreams[0].tls_sni = "localhost";
+    cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    cfg.upstreams[0].tls_verify = true;
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    // Send 3 uncached requests sequentially -> must reuse 1 warm TLS connection from UpstreamPool!
+    for (int i = 1; i <= 3; ++i) {
+        const std::string req = std::format(
+            "GET /item/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", i);
+        const std::string resp = send_http_request(port, req);
+        EXPECT_TRUE(resp.find("HTTP/1.1 200 OK") != std::string::npos);
+        EXPECT_TRUE(resp.find(std::format("origin-body-{}", i)) != std::string::npos);
+    }
+    EXPECT_EQ(good_origin.requests_handled.load(), 3u);
+    EXPECT_EQ(good_origin.accepted_conns.load(), 1u);
+
+    server.shutdown_gracefully();
+    good_origin.shutdown();
+
+    // 2. Wrong SAN cert signed by trusted CA1 -> strict SAN verification rejects -> 502
+    TestOrigin wrong_san_origin;
+    wrong_san_origin.use_tls = true;
+    wrong_san_origin.cert_file = pki.server_wrong_san.cert_path;
+    wrong_san_origin.key_file = pki.server_wrong_san.key_path;
+    ASSERT_TRUE(wrong_san_origin.start());
+
+    auto wrong_san_cfg = make_base_config(wrong_san_origin.port);
+    wrong_san_cfg.upstreams[0].tls = true;
+    wrong_san_cfg.upstreams[0].tls_sni = "localhost";
+    wrong_san_cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    wrong_san_cfg.upstreams[0].tls_verify = true;
+
+    proxy::Server srv_wrong_san(std::make_shared<const config::Config>(wrong_san_cfg));
+    ASSERT_OK(srv_wrong_san.start());
+    const std::string r_bad_san = send_http_request(
+        srv_wrong_san.bound_port(),
+        "GET /bad-san HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r_bad_san.find("HTTP/1.1 502 ") != std::string::npos);
+    EXPECT_EQ(wrong_san_origin.requests_handled.load(), 0u);
+    srv_wrong_san.shutdown_gracefully();
+    wrong_san_origin.shutdown();
+
+    // 3. Untrusted CA2 cert -> strict CA verification rejects -> 502
+    TestOrigin untrusted_origin;
+    untrusted_origin.use_tls = true;
+    untrusted_origin.cert_file = pki.server_untrusted.cert_path;
+    untrusted_origin.key_file = pki.server_untrusted.key_path;
+    ASSERT_TRUE(untrusted_origin.start());
+
+    auto untrusted_cfg = make_base_config(untrusted_origin.port);
+    untrusted_cfg.upstreams[0].tls = true;
+    untrusted_cfg.upstreams[0].tls_sni = "localhost";
+    untrusted_cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    untrusted_cfg.upstreams[0].tls_verify = true;
+
+    proxy::Server srv_untrusted(std::make_shared<const config::Config>(untrusted_cfg));
+    ASSERT_OK(srv_untrusted.start());
+    const std::string r_untrusted = send_http_request(
+        srv_untrusted.bound_port(),
+        "GET /untrusted HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r_untrusted.find("HTTP/1.1 502 ") != std::string::npos);
+    EXPECT_EQ(untrusted_origin.requests_handled.load(), 0u);
+    srv_untrusted.shutdown_gracefully();
+}
+
+TEST(TlsUpstream, MtlsClientCertToOrigin) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin mtls_origin;
+    mtls_origin.use_tls = true;
+    mtls_origin.cert_file = pki.server1.cert_path;
+    mtls_origin.key_file = pki.server1.key_path;
+    mtls_origin.client_ca_file = pki.ca1.cert_path;
+    mtls_origin.require_client_cert = true;
+    mtls_origin.response_cache_control = "no-store";
+    ASSERT_TRUE(mtls_origin.start());
+
+    // Valid mTLS client cert -> 200 OK
+    auto good_cfg = make_base_config(mtls_origin.port);
+    good_cfg.upstreams[0].tls = true;
+    good_cfg.upstreams[0].tls_sni = "localhost";
+    good_cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    good_cfg.upstreams[0].tls_verify = true;
+    good_cfg.upstreams[0].tls_client_cert = pki.client1.cert_path;
+    good_cfg.upstreams[0].tls_client_key = pki.client1.key_path;
+
+    proxy::Server good_srv(std::make_shared<const config::Config>(good_cfg));
+    ASSERT_OK(good_srv.start());
+    const std::string r_ok = send_http_request(
+        good_srv.bound_port(),
+        "GET /mtls-up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r_ok.find("HTTP/1.1 200 OK") != std::string::npos);
+    EXPECT_EQ(mtls_origin.requests_handled.load(), 1u);
+    good_srv.shutdown_gracefully();
+
+    // Missing / untrusted client cert -> 502 Bad Gateway
+    auto bad_cfg = make_base_config(mtls_origin.port);
+    bad_cfg.upstreams[0].tls = true;
+    bad_cfg.upstreams[0].tls_sni = "localhost";
+    bad_cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    bad_cfg.upstreams[0].tls_verify = true;
+    bad_cfg.upstreams[0].tls_client_cert = pki.client2.cert_path;
+    bad_cfg.upstreams[0].tls_client_key = pki.client2.key_path;
+
+    proxy::Server bad_srv(std::make_shared<const config::Config>(bad_cfg));
+    ASSERT_OK(bad_srv.start());
+    const std::string r_fail = send_http_request(
+        bad_srv.bound_port(),
+        "GET /mtls-up-fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r_fail.find("HTTP/1.1 502 ") != std::string::npos);
+    EXPECT_EQ(mtls_origin.requests_handled.load(), 1u);
+    bad_srv.shutdown_gracefully();
+}
+
+TEST(TlsReload, HotReloadServerCertificateWithoutDowntime) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = pki.server1.cert_path;
+    cfg.server.tls.key_file = pki.server1.key_path;
+    cfg.server.tls.min_version = "1.3";
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    constexpr std::string_view req =
+        "GET /reload-test HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // Initial cert: serial 1001, CN=localhost
+    const auto before = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(before.handshake_ok);
+    EXPECT_EQ(before.peer_serial, 1001L);
+    EXPECT_EQ(before.peer_cn, "localhost");
+    EXPECT_TRUE(before.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    // Invalid reload (non-existent cert file) must fail cleanly without disrupting active workers!
+    auto bad_cfg = cfg;
+    bad_cfg.server.tls.cert_file = (pki.dir / "does_not_exist.crt").string();
+    EXPECT_ERR(server.reload_from_config(bad_cfg));
+
+    const auto still_old = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(still_old.handshake_ok);
+    EXPECT_EQ(still_old.peer_serial, 1001L);
+
+    // Valid hot-reload to cert #2 (serial 2002, CN=reloaded.localhost)
+    auto cfg2 = cfg;
+    cfg2.server.tls.cert_file = pki.server2.cert_path;
+    cfg2.server.tls.key_file = pki.server2.key_path;
+    ASSERT_OK(server.reload_from_config(cfg2));
+
+    // Poll briefly until worker processes EvReloadSnapshot from its inbox.
+    TlsClientReply after;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        after = send_https_request(port, req, pki.ca1.cert_path);
+        if (after.handshake_ok && after.peer_serial == 2002L) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(after.handshake_ok);
+    EXPECT_EQ(after.peer_serial, 2002L);
+    EXPECT_EQ(after.peer_cn, "reloaded.localhost");
+    EXPECT_TRUE(after.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsHealthCheck, HttpsActiveProbeHealthyAndUnhealthy) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin https_origin;
+    https_origin.use_tls = true;
+    https_origin.cert_file = pki.server1.cert_path;
+    https_origin.key_file = pki.server1.key_path;
+    https_origin.health_status.store(503, std::memory_order_release);
+    ASSERT_TRUE(https_origin.start());
+
+    config::UpstreamConfig ucfg;
+    ucfg.name = "https-hc";
+    ucfg.servers.push_back(config::EndpointAddr{.host = "127.0.0.1", .port = https_origin.port});
+    ucfg.tls = true;
+    ucfg.tls_sni = "localhost";
+    ucfg.tls_ca_file = pki.ca1.cert_path;
+    ucfg.tls_verify = true;
+    ucfg.health_check_path = "/healthz";
+    ucfg.health_check_interval = std::chrono::milliseconds(100);
+    ucfg.health_check_timeout = std::chrono::milliseconds(1'000);
+    ucfg.health_fall = 2;
+    ucfg.health_rise = 2;
+
+    auto tls_ctx = net::TlsClientContext::create(ucfg);
+    ASSERT_OK(tls_ctx);
+
+    auto resolved = net::resolve_endpoint(ucfg.servers[0]);
+    ASSERT_OK(resolved);
+
+    auto health = std::make_shared<upstream::SharedBackendHealth>();
+    std::atomic<uint32_t> unhealthy_cb_count{0};
+    upstream::HealthChecker hc([&](const std::string&) {
+        unhealthy_cb_count.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    upstream::ProbeTarget pt;
+    pt.endpoint_key = ucfg.servers[0].to_string();
+    pt.endpoint = ucfg.servers[0];
+    pt.resolved = *resolved;
+    pt.health_check_path = "/healthz";
+    pt.interval = std::chrono::milliseconds(100);
+    pt.timeout = std::chrono::milliseconds(1'000);
+    pt.fall = 2;
+    pt.rise = 2;
+    pt.health = health;
+    pt.tls_ctx = *tls_ctx;
+
+    ASSERT_OK(hc.start({pt}));
+
+    // Origin returns 503 over HTTPS -> must transition healthy -> unhealthy after 2 failures.
+    for (int i = 0; i < 60 && health->active_healthy.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_FALSE(health->active_healthy.load(std::memory_order_acquire));
+    EXPECT_GE(unhealthy_cb_count.load(), 1u);
+
+    // Flip origin /healthz to 200 OK over HTTPS -> must recover to healthy after 2 successes.
+    https_origin.health_status.store(200, std::memory_order_release);
+    for (int i = 0; i < 60 && !health->active_healthy.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    EXPECT_TRUE(health->active_healthy.load(std::memory_order_acquire));
+
+    hc.stop();
+}

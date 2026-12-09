@@ -1,5 +1,9 @@
 #include "upstream/health.hpp"
 
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_context.hpp"
+#include "net/tls_transport.hpp"
+#endif
 #include "util/logger.hpp"
 
 #include <algorithm>
@@ -7,6 +11,7 @@
 #include <cmath>
 #include <format>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace httpccache::upstream {
@@ -187,8 +192,16 @@ void HealthChecker::retry_deferred_work() noexcept {
 void HealthChecker::cancel_probe_io(ActiveProbe& p) {
     reactor_.cancel_timer(p.timeout_timer);
     reactor_.remove_fd(p.tok);
-    p.fd.reset();
+    if (p.io) {
+        p.io->close();
+        p.io.reset();
+    }
     p.in_flight = false;
+    p.connecting = false;
+    p.handshaking = false;
+    p.handshake_want_write = false;
+    p.want_read_for_write = false;
+    p.want_write_for_read = false;
     p.send_off = 0;
     p.recv_buf.clear();
 }
@@ -212,9 +225,16 @@ void HealthChecker::apply_pending_targets() {
             auto ap = std::make_unique<ActiveProbe>();
             ap->target = (*next)[i];
             for (const auto& old_p : probes_) {
+                const bool same_tls =
+#ifdef HTTPCCACHE_ENABLE_TLS
+                    (static_cast<bool>(old_p->target.tls_ctx) ==
+                     static_cast<bool>(ap->target.tls_ctx));
+#else
+                    true;
+#endif
                 if (old_p->target.health == ap->target.health &&
                     old_p->target.endpoint_key == ap->target.endpoint_key &&
-                    old_p->target.health_check_path == ap->target.health_check_path) {
+                    old_p->target.health_check_path == ap->target.health_check_path && same_tls) {
                     ap->consec_fail = old_p->consec_fail;
                     ap->consec_ok = old_p->consec_ok;
                     break;
@@ -224,9 +244,15 @@ void HealthChecker::apply_pending_targets() {
                                  ap->target.endpoint.host.front() != '[';
             const std::string base_host = is_ipv6 ? std::format("[{}]", ap->target.endpoint.host)
                                                   : ap->target.endpoint.host;
-            // GAP-MED-17: Emit explicit :port in Host header when port != 80 (RFC 9110 §7.2).
+            // GAP-MED-17: Emit explicit :port in Host header when port != default (RFC 9110 §7.2).
+            const uint16_t default_port =
+#ifdef HTTPCCACHE_ENABLE_TLS
+                ap->target.tls_ctx ? 443u : 80u;
+#else
+                80u;
+#endif
             const std::string host_hdr =
-                (ap->target.endpoint.port == 80)
+                (ap->target.endpoint.port == default_port)
                     ? base_host
                     : std::format("{}:{}", base_host, ap->target.endpoint.port);
             ap->send_buf = std::format(
@@ -285,6 +311,126 @@ void HealthChecker::schedule_probe(size_t idx, std::chrono::milliseconds delay) 
     p.next_timer = reactor_.schedule_after(delay, [this, idx]() { start_probe(idx); });
 }
 
+void HealthChecker::update_probe_interest(ActiveProbe& p) {
+    if (!p.in_flight || !p.tok.valid()) return;
+    uint32_t mask = 0;
+    if (p.connecting) {
+        mask = EPOLLOUT | EPOLLERR | EPOLLHUP;
+    } else if (p.handshaking) {
+        mask = p.handshake_want_write ? (EPOLLOUT | EPOLLERR | EPOLLHUP)
+                                      : (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP);
+    } else if (p.send_off < p.send_buf.size()) {
+        mask = p.want_read_for_write ? (EPOLLIN | EPOLLRDHUP) : EPOLLOUT;
+    } else {
+        mask = p.want_write_for_read ? EPOLLOUT : (EPOLLIN | EPOLLRDHUP);
+    }
+    reactor_.mod_fd(p.tok, mask);
+}
+
+void HealthChecker::on_probe_event(size_t idx, uint32_t ev) {
+    if (idx >= probes_.size()) return;
+    auto& pr = *probes_[idx];
+    if (!pr.in_flight || !pr.io) return;
+
+    if ((ev & EPOLLERR) != 0u) {
+        finish_probe(idx, false);
+        return;
+    }
+
+    if (pr.connecting) {
+        if ((ev & EPOLLHUP) != 0u || net::check_connect_error(pr.io->fd()) != 0) {
+            finish_probe(idx, false);
+            return;
+        }
+        pr.connecting = false;
+        pr.handshaking = !pr.io->handshake_done();
+    }
+
+    if (pr.handshaking) {
+        if ((ev & EPOLLHUP) != 0u) {
+            finish_probe(idx, false);
+            return;
+        }
+        const auto io = pr.io->handshake();
+        if (io.status == net::IoStatus::Ok && pr.io->handshake_done()) {
+            pr.handshaking = false;
+            pr.handshake_want_write = false;
+        } else if (io.status == net::IoStatus::WantWrite) {
+            pr.handshake_want_write = true;
+            update_probe_interest(pr);
+            return;
+        } else if (io.status == net::IoStatus::WantRead ||
+                   io.status == net::IoStatus::WouldBlock) {
+            pr.handshake_want_write = false;
+            update_probe_interest(pr);
+            return;
+        } else {
+            finish_probe(idx, false);
+            return;
+        }
+    }
+
+    if (pr.send_off < pr.send_buf.size()) {
+        while (pr.send_off < pr.send_buf.size()) {
+            struct iovec iov{};
+            iov.iov_base = const_cast<char*>(pr.send_buf.data() + pr.send_off);
+            iov.iov_len = pr.send_buf.size() - pr.send_off;
+            const auto io = pr.io->writev(std::span<const struct iovec>{&iov, 1});
+            if (io.status == net::IoStatus::Ok) {
+                pr.want_read_for_write = false;
+                pr.send_off += io.bytes;
+                if (io.bytes == 0) break;
+            } else if (io.status == net::IoStatus::WouldBlock ||
+                       io.status == net::IoStatus::WantWrite) {
+                pr.want_read_for_write = false;
+                break;
+            } else if (io.status == net::IoStatus::WantRead) {
+                pr.want_read_for_write = true;
+                break;
+            } else {
+                finish_probe(idx, false);
+                return;
+            }
+        }
+    }
+
+    if (pr.send_off == pr.send_buf.size()) {
+        std::byte buf[256];
+        while (pr.recv_buf.size() < 64) {
+            const auto io = pr.io->read(buf);
+            if (io.status == net::IoStatus::Ok) {
+                pr.want_write_for_read = false;
+                pr.recv_buf.append(reinterpret_cast<const char*>(buf), io.bytes);
+                if (pr.recv_buf.find("\r\n") != std::string::npos) {
+                    finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                    return;
+                }
+            } else if (io.status == net::IoStatus::Eof) {
+                finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+                return;
+            } else if (io.status == net::IoStatus::WouldBlock ||
+                       io.status == net::IoStatus::WantRead) {
+                pr.want_write_for_read = false;
+                break;
+            } else if (io.status == net::IoStatus::WantWrite) {
+                pr.want_write_for_read = true;
+                break;
+            } else {
+                finish_probe(idx, false);
+                return;
+            }
+        }
+        // CONF-MED-08: Only force-evaluate on the 64-byte status-line read cap, NOT on EAGAIN
+        // at 12 bytes (which would skip byte-12 delimiter validation on split TCP segments!).
+        if (pr.recv_buf.size() >= 64) {
+            finish_probe(idx, parse_probe_2xx(pr.recv_buf));
+            return;
+        }
+    }
+
+    update_probe_interest(pr);
+}
+
 void HealthChecker::start_probe(size_t idx) {
     if (idx >= probes_.size()) return;
     auto& p = *probes_[idx];
@@ -299,8 +445,29 @@ void HealthChecker::start_probe(size_t idx) {
             return;
         }
 
-        p.fd = std::move(*fd);
+        std::unique_ptr<net::Transport> transport;
+#ifdef HTTPCCACHE_ENABLE_TLS
+        if (p.target.tls_ctx) {
+            auto tls = net::TlsTransport::create_client(
+                std::move(*fd), p.target.tls_ctx, p.target.endpoint.host);
+            if (!tls) {
+                finish_probe(idx, false);
+                return;
+            }
+            transport = std::move(*tls);
+        } else
+#endif
+        {
+            transport = std::make_unique<net::PlainTcpTransport>(std::move(*fd));
+        }
+
+        p.io = std::move(transport);
         p.in_flight = true;
+        p.connecting = !connected;
+        p.handshaking = connected && !p.io->handshake_done();
+        p.handshake_want_write = false;
+        p.want_read_for_write = false;
+        p.want_write_for_read = false;
         p.send_off = 0;
         p.recv_buf.clear();
 
@@ -311,69 +478,10 @@ void HealthChecker::start_probe(size_t idx) {
             finish_probe(idx, false);
         });
 
-        auto tok = reactor_.add_fd(p.fd.get(), EPOLLOUT | EPOLLIN | EPOLLRDHUP,
-                                   [this, idx](uint32_t ev) {
-            if (idx >= probes_.size()) return;
-            auto& pr = *probes_[idx];
-            if (!pr.in_flight) return;
-
-            if ((ev & EPOLLERR) != 0u) {
-                finish_probe(idx, false);
-                return;
-            }
-
-            if (pr.send_off < pr.send_buf.size() && (ev & EPOLLOUT) != 0u) {
-                if (net::check_connect_error(pr.fd.get()) != 0) {
-                    finish_probe(idx, false);
-                    return;
-                }
-                while (pr.send_off < pr.send_buf.size()) {
-                    const ssize_t n = ::send(pr.fd.get(), pr.send_buf.data() + pr.send_off,
-                                             pr.send_buf.size() - pr.send_off, MSG_NOSIGNAL);
-                    if (n > 0) {
-                        pr.send_off += static_cast<size_t>(n);
-                    } else if (n < 0 && errno == EINTR) {
-                        continue;
-                    } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        break;
-                    } else {
-                        finish_probe(idx, false);
-                        return;
-                    }
-                }
-                if (pr.send_off == pr.send_buf.size()) {
-                    reactor_.mod_fd(pr.tok, EPOLLIN | EPOLLRDHUP);
-                }
-            }
-
-            if ((ev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
-                char buf[256];
-                while (pr.recv_buf.size() < 64) {
-                    const ssize_t n = ::read(pr.fd.get(), buf, sizeof(buf));
-                    if (n > 0) {
-                        pr.recv_buf.append(buf, static_cast<size_t>(n));
-                        if (pr.recv_buf.find("\r\n") != std::string::npos) {
-                            finish_probe(idx, parse_probe_2xx(pr.recv_buf));
-                            return;
-                        }
-                    } else if (n == 0) {
-                        finish_probe(idx, parse_probe_2xx(pr.recv_buf));
-                        return;
-                    } else if (errno == EINTR) {
-                        continue;
-                    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        break;
-                    } else {
-                        finish_probe(idx, false);
-                        return;
-                    }
-                }
-                // CONF-MED-08: Only force-evaluate on the 64-byte status-line read cap, NOT on EAGAIN
-                // at 12 bytes (which would skip byte-12 delimiter validation on split TCP segments!).
-                if (pr.recv_buf.size() >= 64) {
-                    finish_probe(idx, parse_probe_2xx(pr.recv_buf));
-                }
-            }
+        const uint32_t init_ev =
+            p.connecting ? (EPOLLOUT | EPOLLERR | EPOLLHUP) : (EPOLLOUT | EPOLLIN | EPOLLRDHUP);
+        auto tok = reactor_.add_fd(p.io->fd(), init_ev, [this, idx](uint32_t ev) {
+            on_probe_event(idx, ev);
         });
 
         if (!tok) {
@@ -381,8 +489,12 @@ void HealthChecker::start_probe(size_t idx) {
             return;
         }
         p.tok = *tok;
+
+        if (connected) {
+            on_probe_event(idx, EPOLLOUT);
+        }
     } catch (...) {
-        // V167-HIGH-05 + V168-HIGH-01: Never leak p.fd or wedge p.in_flight on OOM; cancel IO and
+        // V167-HIGH-05 + V168-HIGH-01: Never leak p.io or wedge p.in_flight on OOM; cancel IO and
         // re-schedule (flagging post-tick retry if timer scheduling itself fails under OOM).
         cancel_probe_io(p);
         try {

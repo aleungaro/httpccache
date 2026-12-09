@@ -37,6 +37,15 @@ public:
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
 
+    // Optional Wave C hooks: configure TLS ALPN protocol list (e.g. {"h2", "http/1.1"}) and
+    // non-HTTP/1.1 ALPN session handoff handler before start().
+    void set_tls_alpn_protocols(std::vector<std::string> protocols) {
+        tls_alpn_protocols_ = std::move(protocols);
+    }
+    void set_alpn_handoff_handler(Worker::AlpnHandoffHandler handler) noexcept {
+        alpn_handoff_handler_ = std::move(handler);
+    }
+
     // Bind listeners, open L2 disk cache (if enabled), start HealthChecker & Worker threads.
     [[nodiscard]] VoidResult start();
 
@@ -79,6 +88,9 @@ private:
     std::vector<WorkerStats> worker_stats_;
     WorkerStats admin_purge_stats_{};
     std::vector<std::unique_ptr<Worker>> workers_;
+
+    std::vector<std::string> tls_alpn_protocols_{"http/1.1"};
+    Worker::AlpnHandoffHandler alpn_handoff_handler_;
 
     std::atomic<bool> draining_{false};
     uint16_t bound_port_{0};

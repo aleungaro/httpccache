@@ -3,6 +3,7 @@
 #include "config/config.hpp"
 #include "net/reactor.hpp"
 #include "net/socket.hpp"
+#include "net/transport.hpp"
 #include "util/clock.hpp"
 #include "util/hash.hpp"
 
@@ -18,6 +19,12 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef HTTPCCACHE_ENABLE_TLS
+namespace httpccache::net {
+class TlsClientContext;
+} // namespace httpccache::net
+#endif
+
 namespace httpccache::upstream {
 
 struct alignas(64) SharedBackendHealth {
@@ -30,12 +37,18 @@ struct BackendInfo {
     net::ResolvedAddr resolved;
     std::string endpoint_key; // Canonical "host:port"
     std::shared_ptr<SharedBackendHealth> health;
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::shared_ptr<const net::TlsClientContext> tls_ctx{};
+#endif
 };
 
 struct ClusterInfo {
     std::string name;
     config::UpstreamConfig cfg;
     std::vector<BackendInfo> backends;
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::shared_ptr<const net::TlsClientContext> tls_ctx{};
+#endif
 };
 
 struct ProbeTarget {
@@ -48,6 +61,9 @@ struct ProbeTarget {
     uint32_t fall{3};
     uint32_t rise{2};
     std::shared_ptr<SharedBackendHealth> health;
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::shared_ptr<const net::TlsClientContext> tls_ctx{};
+#endif
 };
 
 using UnhealthyTransitionCallback = std::function<void(const std::string& endpoint_key)>;
@@ -72,18 +88,25 @@ private:
         uint32_t consec_ok{0};
         net::TimerHandle next_timer;
         net::TimerHandle timeout_timer;
-        UniqueFd fd;
+        std::unique_ptr<net::Transport> io;
         net::FdToken tok;
         std::string send_buf;
         size_t send_off{0};
         std::string recv_buf;
         bool in_flight{false};
+        bool connecting{false};
+        bool handshaking{false};
+        bool handshake_want_write{false};
+        bool want_read_for_write{false};
+        bool want_write_for_read{false};
     };
 
     void run_loop();
     void apply_pending_targets();
     void schedule_probe(size_t idx, std::chrono::milliseconds delay);
     void start_probe(size_t idx);
+    void on_probe_event(size_t idx, uint32_t ev);
+    void update_probe_interest(ActiveProbe& p);
     void finish_probe(size_t idx, bool ok);
     void cancel_probe_io(ActiveProbe& p);
     void retry_deferred_work() noexcept;

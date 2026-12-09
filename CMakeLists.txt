@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 1.7.0
-    DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
+    VERSION 2.0.0
+    DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
 
@@ -20,6 +20,21 @@ option(HTTPCCACHE_BUILD_TESTS "Build unit and integration tests" ON)
 option(HTTPCCACHE_BUILD_TOOLS "Build zero-dep benchmark origin and loadgen tools" ON)
 option(HTTPCCACHE_NATIVE_ARCH "Optimize for host CPU (-march=native)" OFF)
 option(HTTPCCACHE_HARDENING "Enable compiler and linker security hardening flags" ON)
+option(HTTPCCACHE_ENABLE_TLS "Enable opt-in OpenSSL TLS 1.3 ingress and upstream HTTPS/mTLS" OFF)
+option(HTTPCCACHE_ENABLE_H2 "Enable opt-in HTTP/2 ingress via libnghttp2 (requires HTTPCCACHE_ENABLE_TLS=ON)" OFF)
+
+if(HTTPCCACHE_ENABLE_H2 AND NOT HTTPCCACHE_ENABLE_TLS)
+    message(FATAL_ERROR "HTTPCCACHE_ENABLE_H2=ON requires HTTPCCACHE_ENABLE_TLS=ON")
+endif()
+
+if(HTTPCCACHE_ENABLE_TLS)
+    find_package(OpenSSL 3.0 REQUIRED)
+endif()
+
+if(HTTPCCACHE_ENABLE_H2)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(NGHTTP2 REQUIRED IMPORTED_TARGET libnghttp2)
+endif()
 
 # Strict warning flags shared across all targets
 add_library(httpccache_warnings INTERFACE)
@@ -108,6 +123,9 @@ target_link_libraries(httpccache_config
     PUBLIC httpccache_util
     PRIVATE httpccache_warnings
 )
+if(HTTPCCACHE_ENABLE_TLS)
+    target_compile_definitions(httpccache_config PUBLIC HTTPCCACHE_ENABLE_TLS=1)
+endif()
 
 # Layer 1: Pure-logic HTTP/1.1 RFC 9110/9111/9112/9211 parser, serializer & headers
 add_library(httpccache_http STATIC
@@ -148,6 +166,14 @@ target_link_libraries(httpccache_net
     PUBLIC httpccache_util httpccache_config
     PRIVATE httpccache_warnings
 )
+if(HTTPCCACHE_ENABLE_TLS)
+    target_sources(httpccache_net PRIVATE
+        src/net/tls_context.cpp
+        src/net/tls_transport.cpp
+    )
+    target_compile_definitions(httpccache_net PUBLIC HTTPCCACHE_ENABLE_TLS=1)
+    target_link_libraries(httpccache_net PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif()
 
 # Layer 3: Multi-upstream routing, keep-alive pools, active/passive health, DNS refresh & P2C balancer
 add_library(httpccache_upstream STATIC
@@ -175,12 +201,24 @@ add_library(httpccache_proxy STATIC
     src/proxy/runtime_snapshot.cpp
     src/proxy/worker.cpp
     src/proxy/client_conn.cpp
+    src/proxy/response_delivery.cpp
+    src/proxy/cache_handler.cpp
+    src/proxy/upstream_exchange.cpp
+    src/proxy/upstream_response.cpp
+    src/proxy/background_reval.cpp
     src/proxy/server.cpp
 )
 target_link_libraries(httpccache_proxy
     PUBLIC httpccache_cache httpccache_upstream httpccache_admin
     PRIVATE httpccache_warnings
 )
+if(HTTPCCACHE_ENABLE_H2)
+    target_sources(httpccache_proxy PRIVATE
+        src/proxy/h2_session.cpp
+    )
+    target_compile_definitions(httpccache_proxy PUBLIC HTTPCCACHE_ENABLE_H2=1)
+    target_link_libraries(httpccache_proxy PUBLIC PkgConfig::NGHTTP2)
+endif()
 
 # Main executable
 add_executable(httpccache src/main.cpp)
@@ -338,6 +376,14 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         PUBLIC httpccache_util httpccache_config
         PRIVATE httpccache_warnings
     )
+    if(HTTPCCACHE_ENABLE_TLS)
+        target_sources(httpccache_net_fault PRIVATE
+            src/net/tls_context.cpp
+            src/net/tls_transport.cpp
+        )
+        target_compile_definitions(httpccache_net_fault PUBLIC HTTPCCACHE_ENABLE_TLS=1)
+        target_link_libraries(httpccache_net_fault PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+    endif()
 
     add_library(httpccache_upstream_fault STATIC
         src/upstream/router.cpp
@@ -364,6 +410,11 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         src/proxy/runtime_snapshot.cpp
         src/proxy/worker.cpp
         src/proxy/client_conn.cpp
+        src/proxy/response_delivery.cpp
+        src/proxy/cache_handler.cpp
+        src/proxy/upstream_exchange.cpp
+        src/proxy/upstream_response.cpp
+        src/proxy/background_reval.cpp
         src/proxy/server.cpp
     )
     target_compile_definitions(httpccache_proxy_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
@@ -371,6 +422,13 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         PUBLIC httpccache_cache httpccache_upstream_fault httpccache_admin_fault
         PRIVATE httpccache_warnings
     )
+    if(HTTPCCACHE_ENABLE_H2)
+        target_sources(httpccache_proxy_fault PRIVATE
+            src/proxy/h2_session.cpp
+        )
+        target_compile_definitions(httpccache_proxy_fault PUBLIC HTTPCCACHE_ENABLE_H2=1)
+        target_link_libraries(httpccache_proxy_fault PUBLIC PkgConfig::NGHTTP2)
+    endif()
 
     httpccache_add_test(
         NAME test_client_conn_fsm
@@ -379,4 +437,24 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         LABELS integration fsm
         TIMEOUT 60
     )
+
+    if(HTTPCCACHE_ENABLE_TLS)
+        httpccache_add_test(
+            NAME test_tls
+            SOURCES tests/unit/test_tls.cpp
+            LIBS httpccache_proxy OpenSSL::SSL OpenSSL::Crypto
+            LABELS unit integration tls
+            TIMEOUT 60
+        )
+    endif()
+
+    if(HTTPCCACHE_ENABLE_H2)
+        httpccache_add_test(
+            NAME test_h2
+            SOURCES tests/unit/test_h2.cpp
+            LIBS httpccache_proxy OpenSSL::SSL OpenSSL::Crypto PkgConfig::NGHTTP2
+            LABELS unit integration tls h2
+            TIMEOUT 60
+        )
+    endif()
 endif()

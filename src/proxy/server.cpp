@@ -3,6 +3,12 @@
 #include "config/reloader.hpp"
 #include "http/parser.hpp"
 #include "net/reactor.hpp"
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_transport.hpp"
+#endif
+#ifdef HTTPCCACHE_ENABLE_H2
+#include "proxy/h2_session.hpp"
+#endif
 #include "util/clock.hpp"
 #include "util/logger.hpp"
 
@@ -181,6 +187,23 @@ std::vector<int> discover_physical_first_cpus() {
     return primaries;
 }
 
+std::vector<std::string> resolve_server_alpn(const config::Config& cfg,
+                                             const std::vector<std::string>& configured) {
+    // Preserve explicit caller overrides via Server::set_tls_alpn_protocols().
+    const bool is_default = (configured.size() == 1 && configured[0] == "http/1.1");
+    if (!is_default) {
+        return configured;
+    }
+#ifdef HTTPCCACHE_ENABLE_H2
+    if (cfg.server.tls.enabled && cfg.server.tls.http2) {
+        return {"h2", "http/1.1"};
+    }
+#else
+    (void)cfg;
+#endif
+    return {"http/1.1"};
+}
+
 } // namespace
 
 struct Server::SignalLoopDnsBridge {
@@ -224,7 +247,9 @@ void Server::apply_dns_refresh_sync() {
     auto base_snap = load_active_snapshot();
     if (!base_snap || !base_snap->cfg) return;
 
-    auto new_snap = build_runtime_snapshot(base_snap->cfg, base_snap.get());
+    auto new_snap = build_runtime_snapshot(
+        base_snap->cfg, base_snap.get(),
+        resolve_server_alpn(*base_snap->cfg, tls_alpn_protocols_));
     if (!new_snap) {
         log_error("dns", "dns_refresh snapshot rebuild failed: {}", new_snap.error().format());
         return;
@@ -253,7 +278,8 @@ VoidResult Server::start() {
     auto initial_cfg = load_active_snapshot()->cfg;
     Logger::instance().set_level(initial_cfg->server.log_level);
 
-    auto snap = build_runtime_snapshot(initial_cfg, nullptr);
+    auto snap = build_runtime_snapshot(
+        initial_cfg, nullptr, resolve_server_alpn(*initial_cfg, tls_alpn_protocols_));
     if (!snap) return std::unexpected(snap.error());
     store_active_snapshot(std::move(*snap));
     auto cur_snap = load_active_snapshot();
@@ -343,6 +369,61 @@ VoidResult Server::start() {
     for (uint32_t i = 0; i < num_workers; ++i) {
         auto w = std::make_unique<Worker>(
             static_cast<uint16_t>(i), *cache_mgr_, worker_stats_[i], cur_snap);
+#ifdef HTTPCCACHE_ENABLE_TLS
+        if (initial_cfg->server.tls.enabled) {
+            w->set_client_transport_factory(
+                [](UniqueFd fd, const RuntimeSnapshot& s) -> std::unique_ptr<net::Transport> {
+                    if (!s.server_tls_ctx) return nullptr;
+                    auto tls = net::TlsTransport::create_server(std::move(fd), s.server_tls_ctx);
+                    if (!tls) {
+                        log_warn("tls", "client transport create failed: {}", tls.error().format());
+                        return nullptr;
+                    }
+                    return std::move(*tls);
+                });
+        }
+        w->set_upstream_transport_factory(
+            [](UniqueFd fd,
+               const config::UpstreamConfig& ucfg,
+               const upstream::BackendInfo& backend) -> std::unique_ptr<net::Transport> {
+                if (!ucfg.tls) {
+                    return std::make_unique<net::PlainTcpTransport>(std::move(fd));
+                }
+                if (!backend.tls_ctx) {
+                    log_warn("tls", "upstream={} backend={} missing TlsClientContext",
+                             ucfg.name, backend.endpoint_key);
+                    return nullptr;
+                }
+                auto tls = net::TlsTransport::create_client(
+                    std::move(fd), backend.tls_ctx, backend.endpoint.host);
+                if (!tls) {
+                    log_warn("tls", "upstream={} backend={} tls init failed: {}",
+                             ucfg.name, backend.endpoint_key, tls.error().format());
+                    return nullptr;
+                }
+                return std::move(*tls);
+            });
+#endif
+        if (alpn_handoff_handler_) {
+            w->set_alpn_handoff_handler(alpn_handoff_handler_);
+        }
+#ifdef HTTPCCACHE_ENABLE_H2
+        else if (initial_cfg->server.tls.enabled) {
+            w->set_alpn_handoff_handler(
+                [](Worker& worker,
+                   std::string_view alpn,
+                   std::unique_ptr<net::Transport> transport,
+                   std::string peer_ip) -> bool {
+                    if (alpn != "h2") {
+                        return false;
+                    }
+                    const uint64_t cid = worker.next_conn_id();
+                    auto h2 = std::make_unique<Http2ClientSession>(
+                        worker, cid, std::move(transport), std::move(peer_ip));
+                    return worker.adopt_client_session(cid, std::move(h2));
+                });
+        }
+#endif
         if (auto r = w->bind_listener(bind_addr, use_reuseport, backlog); !r) {
             startup_guard.run();
             return r;
@@ -422,8 +503,10 @@ VoidResult Server::start() {
             if (!cache_mgr_) return 0;
             auto snap_now = load_active_snapshot();
             const std::string scheme =
-                (snap_now && snap_now->cfg) ? snap_now->cfg->server.default_scheme
-                                            : std::string("http");
+                (snap_now && snap_now->cfg)
+                    ? (snap_now->cfg->server.tls.enabled ? std::string("https")
+                                                         : snap_now->cfg->server.default_scheme)
+                    : std::string("http");
             std::string norm_host;
             if (!http::HttpParser::validate_and_normalize_host(host, scheme, norm_host)) {
                 return 0;
@@ -556,9 +639,10 @@ VoidResult Server::run_signal_loop() {
             auto base_snap = load_active_snapshot();
             const auto cli_ovr = cli_log_level_override_;
             const auto last_file_lvl = last_file_log_level_;
+            const auto alpn_copy = tls_alpn_protocols_;
             const bool build_probes = (health_checker_ != nullptr);
             reload_thread = std::thread([from_file, path_copy, base_snap, cli_ovr, last_file_lvl,
-                                         build_probes, reload_shared]() {
+                                         alpn_copy, build_probes, reload_shared]() {
                 PendingReloadResult out;
                 out.from_file = from_file;
                 try {
@@ -581,7 +665,9 @@ VoidResult Server::run_signal_loop() {
                             if (!plan) {
                                 out.error = plan.error();
                             } else {
-                                auto built = build_runtime_snapshot(plan->effective, base_snap.get());
+                                auto built = build_runtime_snapshot(
+                                    plan->effective, base_snap.get(),
+                                    resolve_server_alpn(*plan->effective, alpn_copy));
                                 if (!built) {
                                     out.error = built.error();
                                 } else {
@@ -595,7 +681,9 @@ VoidResult Server::run_signal_loop() {
                             }
                         }
                     } else {
-                        auto built = build_runtime_snapshot(base_snap->cfg, base_snap.get());
+                        auto built = build_runtime_snapshot(
+                            base_snap->cfg, base_snap.get(),
+                            resolve_server_alpn(*base_snap->cfg, alpn_copy));
                         if (!built) {
                             out.error = built.error();
                         } else {
@@ -855,7 +943,9 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
         log_warn("reload", "field={} requires restart; keeping active value", field);
     }
 
-    auto new_snap = build_runtime_snapshot(plan->effective, base_snap.get());
+    auto new_snap = build_runtime_snapshot(
+        plan->effective, base_snap.get(),
+        resolve_server_alpn(*plan->effective, tls_alpn_protocols_));
     if (!new_snap) return std::unexpected(new_snap.error());
 
     // V166-LOW-02: Build probe targets before mutating logger/cache live state.
@@ -960,6 +1050,23 @@ StatsSnapshot Server::stats_snapshot() const noexcept {
 void Server::log_stats_summary() const {
     const StatsSnapshot snap = stats_snapshot();
     log_info("stats", "{}", snap.format_logfmt());
+}
+
+std::vector<std::string> resolve_server_alpn(const config::Config& cfg,
+                                             const std::vector<std::string>& configured) {
+    // Preserve explicit caller overrides via Server::set_tls_alpn_protocols().
+    const bool is_default = (configured.size() == 1 && configured[0] == "http/1.1");
+    if (!is_default) {
+        return configured;
+    }
+#ifdef HTTPCCACHE_ENABLE_H2
+    if (cfg.server.tls.enabled && cfg.server.tls.http2) {
+        return {"h2", "http/1.1"};
+    }
+#else
+    (void)cfg;
+#endif
+    return {"http/1.1"};
 }
 
 } // namespace httpccache::proxy

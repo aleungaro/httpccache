@@ -17,6 +17,32 @@ FaultInjector& global_fault_injector() noexcept {
 }
 #endif
 
+namespace {
+
+[[nodiscard]] bool probe_fd_idle_clean(int raw_fd) noexcept {
+    if (raw_fd < 0) {
+        return false;
+    }
+    // SEC2-CRIT-02: Probe socket with non-blocking MSG_PEEK; a clean idle HTTP/1.1 socket
+    // must return EAGAIN/EWOULDBLOCK. >= 0 indicates stale EOF or unsolicited upstream data!
+    char peek_byte = 0;
+    const ssize_t prc = ::recv(raw_fd, &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return prc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+} // namespace
+
+bool Transport::is_idle_clean() const noexcept {
+    if (!handshake_done() || has_pending_read_bytes()) {
+        return false;
+    }
+    return probe_fd_idle_clean(fd());
+}
+
+bool PlainTcpTransport::is_idle_clean() const noexcept {
+    return probe_fd_idle_clean(fd_.get());
+}
+
 IoResult PlainTcpTransport::read(std::span<std::byte> dst) noexcept {
     if (!fd_.valid()) {
         return IoResult{.status = IoStatus::Error, .bytes = 0, .err = EBADF};

@@ -743,3 +743,159 @@ max_ttl = "60s"
     ASSERT_TRUE(plan.effective->routes[0].max_ttl.has_value());
     EXPECT_EQ(plan.effective->routes[0].max_ttl->count(), 60'000);
 }
+
+TEST(Config, TlsFieldsValidationAndHotReload) {
+    // Defaults when TLS is omitted.
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_FALSE(def_cfg->server.tls.enabled);
+    EXPECT_EQ(def_cfg->server.tls.min_version, "1.3");
+    EXPECT_FALSE(def_cfg->server.tls.require_client_cert);
+    EXPECT_TRUE(def_cfg->server.tls.http2);
+    EXPECT_EQ(def_cfg->server.tls.max_concurrent_streams, 128u);
+    EXPECT_FALSE(def_cfg->upstreams[0].tls);
+    EXPECT_TRUE(def_cfg->upstreams[0].tls_verify);
+
+    // Invalid max_concurrent_streams rejected (0 and > 1024).
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[server.tls]\nmax_concurrent_streams = 0\n"));
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[server.tls]\nmax_concurrent_streams = 1025\n"));
+
+    // Valid http2 & max_concurrent_streams parsed even when TLS is disabled.
+    auto h2_opts_only = parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[server.tls]\nhttp2 = false\nmax_concurrent_streams = 256\n");
+    ASSERT_OK(h2_opts_only);
+    EXPECT_FALSE(h2_opts_only->server.tls.http2);
+    EXPECT_EQ(h2_opts_only->server.tls.max_concurrent_streams, 256u);
+
+    // Invalid min_version rejected.
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[server.tls]\nmin_version = \"1.1\"\n"));
+
+    // require_client_cert without client_ca_file rejected.
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[server.tls]\nrequire_client_cert = true\n"));
+
+    // server.tls.enabled without cert_file / key_file rejected.
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[server.tls]\nenabled = true\ncert_file = \"/tmp/cert.pem\"\n"));
+
+    // Upstream tls_client_cert without tls_client_key rejected (and vice versa).
+    EXPECT_ERR(parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+tls_client_cert = "/tmp/client.pem"
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml"));
+    EXPECT_ERR(parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+tls_client_key = "/tmp/client.key"
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml"));
+
+    constexpr std::string_view kTlsFull = R"toml(
+[server]
+listen = "127.0.0.1:8443"
+
+[server.tls]
+enabled = true
+cert_file = "/tmp/server.crt"
+key_file = "/tmp/server.key"
+min_version = "1.2"
+client_ca_file = "/tmp/ca.crt"
+require_client_cert = true
+http2 = true
+max_concurrent_streams = 256
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9443"]
+tls = true
+tls_sni = "origin.internal"
+tls_ca_file = "/tmp/origin-ca.crt"
+tls_verify = true
+tls_client_cert = "/tmp/up-client.crt"
+tls_client_key = "/tmp/up-client.key"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml";
+
+    auto parsed = parse_config_string(kTlsFull);
+#ifndef HTTPCCACHE_ENABLE_TLS
+    ASSERT_ERR(parsed);
+    EXPECT_TRUE(parsed.error().message.find("HTTPCCACHE_ENABLE_TLS") != std::string::npos);
+
+    auto up_tls_only = parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9443"]
+tls = true
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml");
+    ASSERT_ERR(up_tls_only);
+    EXPECT_TRUE(up_tls_only.error().message.find("HTTPCCACHE_ENABLE_TLS") != std::string::npos);
+#else
+    ASSERT_OK(parsed);
+    EXPECT_TRUE(parsed->server.tls.enabled);
+    EXPECT_EQ(parsed->server.tls.cert_file, "/tmp/server.crt");
+    EXPECT_EQ(parsed->server.tls.key_file, "/tmp/server.key");
+    EXPECT_EQ(parsed->server.tls.min_version, "1.2");
+    EXPECT_EQ(parsed->server.tls.client_ca_file, "/tmp/ca.crt");
+    EXPECT_TRUE(parsed->server.tls.require_client_cert);
+    EXPECT_TRUE(parsed->server.tls.http2);
+    EXPECT_EQ(parsed->server.tls.max_concurrent_streams, 256u);
+    EXPECT_TRUE(parsed->upstreams[0].tls);
+    EXPECT_EQ(parsed->upstreams[0].tls_sni, "origin.internal");
+    EXPECT_EQ(parsed->upstreams[0].tls_ca_file, "/tmp/origin-ca.crt");
+    EXPECT_TRUE(parsed->upstreams[0].tls_verify);
+    EXPECT_EQ(parsed->upstreams[0].tls_client_cert, "/tmp/up-client.crt");
+    EXPECT_EQ(parsed->upstreams[0].tls_client_key, "/tmp/up-client.key");
+
+    // Hot reload: server.tls.enabled is restart-required, cert/key/CA & upstream TLS live-reloadable.
+    Config candidate = *parsed;
+    candidate.server.tls.enabled = false;
+    candidate.server.tls.cert_file = "/tmp/server-v2.crt";
+    candidate.server.tls.key_file = "/tmp/server-v2.key";
+    candidate.server.tls.http2 = false;
+    candidate.server.tls.max_concurrent_streams = 64;
+    candidate.upstreams[0].tls_sni = "origin-v2.internal";
+    auto plan = merge_for_hot_reload(*parsed, candidate);
+    ASSERT_OK(plan);
+    EXPECT_TRUE(contains_str(plan->diff.restart_required, "server.tls.enabled"));
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "server.tls"));
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "upstreams"));
+    EXPECT_TRUE(plan->effective->server.tls.enabled);
+    EXPECT_EQ(plan->effective->server.tls.cert_file, "/tmp/server-v2.crt");
+    EXPECT_FALSE(plan->effective->server.tls.http2);
+    EXPECT_EQ(plan->effective->server.tls.max_concurrent_streams, 64u);
+    EXPECT_EQ(plan->effective->upstreams[0].tls_sni, "origin-v2.internal");
+#endif
+}

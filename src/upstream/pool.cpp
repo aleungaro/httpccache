@@ -4,10 +4,8 @@
 
 #include <algorithm>
 #include <bit>
-#include <cerrno>
 #include <limits>
 #include <sys/epoll.h>
-#include <sys/socket.h>
 
 namespace httpccache::upstream {
 
@@ -28,7 +26,10 @@ struct TokenRollbackGuard {
 
 void UpstreamPool::teardown_entry(IdleEntry& e) {
     reactor_.remove_fd(e.tok);
-    e.fd.reset();
+    if (e.transport) {
+        e.transport->close();
+        e.transport.reset();
+    }
 }
 
 uint32_t UpstreamPool::get_or_create_bucket(const std::string& endpoint_key) {
@@ -115,23 +116,21 @@ UpstreamPool::PooledConn UpstreamPool::acquire_from_bucket(uint32_t bid) {
             continue;
         }
 
-        // SEC2-CRIT-02: Probe socket with non-blocking MSG_PEEK; a clean idle HTTP/1.1 socket
-        // must return EAGAIN/EWOULDBLOCK. >= 0 indicates stale EOF or unsolicited upstream data!
-        char peek_byte = 0;
-        const ssize_t prc = ::recv(entry.fd.get(), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (prc >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+        // SEC2-CRIT-02: Transport-level idle cleanliness probe (MSG_PEEK for TCP; SSL_pending +
+        // MSG_PEEK for TLS) rejects stale EOF or unsolicited upstream bytes before reuse.
+        if (!entry.transport || !entry.transport->is_idle_clean()) {
             teardown_entry(entry);
             continue;
         }
 
         return PooledConn{
-            .fd = std::move(entry.fd),
+            .transport = std::move(entry.transport),
             .tok = entry.tok,
             .purge_epoch = bucket.purge_epoch,
         };
     }
 
-    return PooledConn{.fd = {}, .tok = {}, .purge_epoch = bucket.purge_epoch};
+    return PooledConn{.transport = {}, .tok = {}, .purge_epoch = bucket.purge_epoch};
 }
 
 UpstreamPool::PooledConn UpstreamPool::acquire_by_id(uint32_t backend_id,
@@ -158,21 +157,25 @@ UniqueFd UpstreamPool::acquire(std::string_view endpoint_key) {
     if (conn.tok.valid()) {
         reactor_.remove_fd(conn.tok);
     }
-    return std::move(conn.fd);
+    return conn.transport ? conn.transport->release_fd() : UniqueFd{};
 }
 
 void UpstreamPool::release_to_bucket(uint32_t bid,
-                                     UniqueFd fd,
+                                     std::unique_ptr<net::Transport> transport,
                                      net::FdToken tok,
                                      uint32_t max_idle,
                                      std::chrono::milliseconds idle_timeout,
                                      std::optional<uint64_t> expected_purge_epoch) {
-    // V165-HIGH-03: Guard tok so any exception removes reg_tok BEFORE parameter fd closes,
-    // and pre-reserve entries BEFORE registering/rebinding with reactor_.
+    // V165-HIGH-03: Guard tok so any exception/return removes reg_tok BEFORE parameter transport
+    // closes its FD, and pre-reserve entries BEFORE registering/rebinding with reactor_.
     TokenRollbackGuard tok_guard{reactor_, tok};
 
+    if (!transport || transport->fd() < 0 || max_idle == 0) {
+        return;
+    }
+
     auto& bucket = buckets_[bid];
-    // SEC3-MED-04: Reject recycling sockets checked out before a DNS IP change or health purge!
+    // SEC3-MED-04: Reject recycling transports checked out before a DNS IP change or health purge!
     if (expected_purge_epoch && *expected_purge_epoch != bucket.purge_epoch) {
         return;
     }
@@ -195,7 +198,7 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
             return;
         }
     } else {
-        auto added = reactor_.add_fd(fd.get(), EPOLLIN | EPOLLRDHUP, std::move(idle_cb));
+        auto added = reactor_.add_fd(transport->fd(), EPOLLIN | EPOLLRDHUP, std::move(idle_cb));
         if (!added) {
             return;
         }
@@ -209,12 +212,51 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
 
     entries.push_back(IdleEntry{
         .id = eid,
-        .fd = std::move(fd),
+        .transport = std::move(transport),
         .tok = reg_tok,
         .expire_mono_ns = deadline,
     });
     tok_guard.dismiss();
     ++total_idle_;
+}
+
+void UpstreamPool::release_transport_by_id(uint32_t backend_id,
+                                           const std::string& endpoint_key,
+                                           std::unique_ptr<net::Transport> transport,
+                                           net::FdToken tok,
+                                           uint32_t max_idle,
+                                           std::chrono::milliseconds idle_timeout,
+                                           std::optional<uint64_t> expected_purge_epoch) {
+    if (!transport || transport->fd() < 0 || max_idle == 0) {
+        if (tok.valid()) reactor_.remove_fd(tok);
+        return;
+    }
+    if (backend_id < dense_bucket_ids_.size()) {
+        const uint32_t bid = dense_bucket_ids_[backend_id];
+        if (bid < buckets_.size() && buckets_[bid].endpoint_key == endpoint_key) [[likely]] {
+            release_to_bucket(
+                bid, std::move(transport), tok, max_idle, idle_timeout, expected_purge_epoch);
+            return;
+        }
+    }
+    release_transport_with_token(
+        endpoint_key, std::move(transport), tok, max_idle, idle_timeout, expected_purge_epoch);
+}
+
+void UpstreamPool::release_transport_with_token(const std::string& endpoint_key,
+                                                std::unique_ptr<net::Transport> transport,
+                                                net::FdToken tok,
+                                                uint32_t max_idle,
+                                                std::chrono::milliseconds idle_timeout,
+                                                std::optional<uint64_t> expected_purge_epoch) {
+    // V165-HIGH-03: Ensure tok is removed from reactor_ before transport closes if bucket alloc throws.
+    TokenRollbackGuard tok_guard{reactor_, tok};
+    if (!transport || transport->fd() < 0 || max_idle == 0) {
+        return;
+    }
+    const uint32_t bid = get_or_create_bucket(endpoint_key);
+    tok_guard.dismiss();
+    release_to_bucket(bid, std::move(transport), tok, max_idle, idle_timeout, expected_purge_epoch);
 }
 
 void UpstreamPool::release_by_id(uint32_t backend_id,
@@ -224,18 +266,14 @@ void UpstreamPool::release_by_id(uint32_t backend_id,
                                  uint32_t max_idle,
                                  std::chrono::milliseconds idle_timeout,
                                  std::optional<uint64_t> expected_purge_epoch) {
+    TokenRollbackGuard tok_guard{reactor_, tok};
     if (!fd.valid() || max_idle == 0) {
-        if (tok.valid()) reactor_.remove_fd(tok);
         return;
     }
-    if (backend_id < dense_bucket_ids_.size()) {
-        const uint32_t bid = dense_bucket_ids_[backend_id];
-        if (bid < buckets_.size() && buckets_[bid].endpoint_key == endpoint_key) [[likely]] {
-            release_to_bucket(bid, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
-            return;
-        }
-    }
-    release_with_token(endpoint_key, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
+    auto transport = std::make_unique<net::PlainTcpTransport>(std::move(fd));
+    tok_guard.dismiss();
+    release_transport_by_id(backend_id, endpoint_key, std::move(transport), tok, max_idle,
+                            idle_timeout, expected_purge_epoch);
 }
 
 void UpstreamPool::release_with_token(const std::string& endpoint_key,
@@ -244,14 +282,14 @@ void UpstreamPool::release_with_token(const std::string& endpoint_key,
                                       uint32_t max_idle,
                                       std::chrono::milliseconds idle_timeout,
                                       std::optional<uint64_t> expected_purge_epoch) {
-    // V165-HIGH-03: Ensure tok is removed from reactor_ before fd closes if get_or_create_bucket throws.
     TokenRollbackGuard tok_guard{reactor_, tok};
     if (!fd.valid() || max_idle == 0) {
         return;
     }
-    const uint32_t bid = get_or_create_bucket(endpoint_key);
+    auto transport = std::make_unique<net::PlainTcpTransport>(std::move(fd));
     tok_guard.dismiss();
-    release_to_bucket(bid, std::move(fd), tok, max_idle, idle_timeout, expected_purge_epoch);
+    release_transport_with_token(
+        endpoint_key, std::move(transport), tok, max_idle, idle_timeout, expected_purge_epoch);
 }
 
 void UpstreamPool::release(const std::string& endpoint_key,

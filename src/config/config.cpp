@@ -208,7 +208,8 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
             tbl, "server",
             {"listen", "workers", "reuseport", "cpu_affinity", "backlog", "shutdown_grace",
              "via_pseudonym", "max_via_hops", "default_scheme", "trusted_proxies", "allowed_hosts",
-             "log_level"});
+             "log_level"},
+            {"tls"});
         !r) {
         return r;
     }
@@ -270,6 +271,26 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
                             ll->as_string())));
         }
         out.log_level = *parsed;
+    }
+
+    if (const auto* tls = tbl.find_table("tls")) {
+        if (auto r = check_allowed_keys(
+                *tls, "server.tls",
+                {"enabled", "cert_file", "key_file", "min_version", "client_ca_file",
+                 "require_client_cert", "http2", "max_concurrent_streams"});
+            !r) {
+            return r;
+        }
+        if (auto r = read_bool(*tls, "enabled", out.tls.enabled); !r) return r;
+        if (auto r = read_string(*tls, "cert_file", out.tls.cert_file); !r) return r;
+        if (auto r = read_string(*tls, "key_file", out.tls.key_file); !r) return r;
+        if (auto r = read_string(*tls, "min_version", out.tls.min_version); !r) return r;
+        if (auto r = read_string(*tls, "client_ca_file", out.tls.client_ca_file); !r) return r;
+        if (auto r = read_bool(*tls, "require_client_cert", out.tls.require_client_cert); !r) return r;
+        if (auto r = read_bool(*tls, "http2", out.tls.http2); !r) return r;
+        if (auto r = read_u32(*tls, "max_concurrent_streams", out.tls.max_concurrent_streams); !r) {
+            return r;
+        }
     }
 
     return {};
@@ -425,7 +446,8 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
             {"name", "servers", "balancer", "connect_timeout", "header_timeout", "body_timeout",
              "pool_max_idle_per_worker", "pool_idle_timeout", "health_check_path",
              "health_check_interval", "health_check_timeout", "health_fall", "health_rise",
-             "passive_fail_threshold", "passive_eject_duration", "dns_refresh_interval"});
+             "passive_fail_threshold", "passive_eject_duration", "dns_refresh_interval",
+             "tls", "tls_sni", "tls_ca_file", "tls_verify", "tls_client_cert", "tls_client_key"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -485,6 +507,12 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
             out.dns_refresh_interval = *parsed;
         }
     }
+    if (auto r = read_bool(tbl, "tls", out.tls); !r) return std::unexpected(r.error());
+    if (auto r = read_string(tbl, "tls_sni", out.tls_sni); !r) return std::unexpected(r.error());
+    if (auto r = read_string(tbl, "tls_ca_file", out.tls_ca_file); !r) return std::unexpected(r.error());
+    if (auto r = read_bool(tbl, "tls_verify", out.tls_verify); !r) return std::unexpected(r.error());
+    if (auto r = read_string(tbl, "tls_client_cert", out.tls_client_cert); !r) return std::unexpected(r.error());
+    if (auto r = read_string(tbl, "tls_client_key", out.tls_client_key); !r) return std::unexpected(r.error());
 
     return out;
 }
@@ -642,6 +670,32 @@ VoidResult validate_config(const Config& cfg) {
                 "server.allowed_hosts entry '{}' must be a valid host/authority or '*.domain'",
                 ah));
         }
+    }
+
+    // [server.tls]
+    if (cfg.server.tls.min_version != "1.2" && cfg.server.tls.min_version != "1.3") {
+        return err(std::format(
+            "server.tls.min_version '{}' must be '1.2' or '1.3'", cfg.server.tls.min_version));
+    }
+    if (cfg.server.tls.max_concurrent_streams == 0 ||
+        cfg.server.tls.max_concurrent_streams > 1024u) {
+        return err("server.tls.max_concurrent_streams must be in [1, 1024]");
+    }
+    if (has_ctl_or_nul(cfg.server.tls.cert_file) || has_ctl_or_nul(cfg.server.tls.key_file) ||
+        has_ctl_or_nul(cfg.server.tls.client_ca_file)) {
+        return err("server.tls file paths cannot contain control characters");
+    }
+    if (cfg.server.tls.require_client_cert && cfg.server.tls.client_ca_file.empty()) {
+        return err("server.tls.require_client_cert requires non-empty server.tls.client_ca_file");
+    }
+    if (cfg.server.tls.enabled) {
+        if (cfg.server.tls.cert_file.empty() || cfg.server.tls.key_file.empty()) {
+            return err("server.tls.enabled requires non-empty server.tls.cert_file and key_file");
+        }
+#ifndef HTTPCCACHE_ENABLE_TLS
+        return err(
+            "server.tls.enabled requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON");
+#endif
     }
 
     // [admin]
@@ -820,6 +874,22 @@ VoidResult validate_config(const Config& cfg) {
         }
         if (u.dns_refresh_interval.count() < 0) {
             return err(std::format("upstream '{}' dns_refresh_interval cannot be negative", u.name));
+        }
+        if (has_ctl_or_nul(u.tls_sni) || has_ctl_or_nul(u.tls_ca_file) ||
+            has_ctl_or_nul(u.tls_client_cert) || has_ctl_or_nul(u.tls_client_key)) {
+            return err(std::format("upstream '{}' TLS fields cannot contain control characters",
+                                   u.name));
+        }
+        if (u.tls_client_cert.empty() != u.tls_client_key.empty()) {
+            return err(std::format(
+                "upstream '{}' tls_client_cert and tls_client_key must be set together", u.name));
+        }
+        if (u.tls) {
+#ifndef HTTPCCACHE_ENABLE_TLS
+            return err(std::format(
+                "upstream '{}' tls=true requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON",
+                u.name));
+#endif
         }
     }
 

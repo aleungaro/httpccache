@@ -694,3 +694,199 @@ TEST(ClientConnFSM, Upload413ZeroByteChunkRetryEarly403Expect100AndHeadHuge) {
 
     srv.shutdown_gracefully();
 }
+
+namespace {
+
+// Mock async TLS-like Transport for end-to-end Worker + ClientConn testing:
+// - 2-step async handshake (WantWrite -> WantRead -> Ok)
+// - Cross-interest injection (WantWrite on 1st read, WantRead on 1st writev)
+// - Buffered decrypted bytes (has_pending_read_bytes() == true across 1-byte reads)
+// - Optional ALPN protocol for Wave C handoff verification.
+class AsyncMockTlsTransport final : public net::Transport {
+public:
+    AsyncMockTlsTransport(UniqueFd fd,
+                          std::string alpn,
+                          bool handshake_needs_read,
+                          bool inject_cross_interest,
+                          std::atomic<bool>* write_want_read_signaled = nullptr) noexcept
+        : inner_(std::move(fd)),
+          alpn_(std::move(alpn)),
+          hs_needs_read_(handshake_needs_read),
+          inject_cross_(inject_cross_interest),
+          write_want_read_signaled_(write_want_read_signaled) {}
+
+    [[nodiscard]] int fd() const noexcept override { return inner_.fd(); }
+    void set_fd(UniqueFd fd) noexcept override { inner_.set_fd(std::move(fd)); }
+    [[nodiscard]] UniqueFd release_fd() noexcept override { return inner_.release_fd(); }
+
+    [[nodiscard]] net::IoResult handshake() noexcept override {
+        if (hs_done_) return net::IoResult::ok(0);
+        if (hs_step_ == 0) {
+            ++hs_step_;
+            return net::IoResult::want_write();
+        }
+        if (hs_needs_read_ && hs_step_ == 1) {
+            ++hs_step_;
+            return net::IoResult::want_read();
+        }
+        hs_done_ = true;
+        return net::IoResult::ok(0);
+    }
+    [[nodiscard]] bool handshake_done() const noexcept override { return hs_done_; }
+    [[nodiscard]] std::string_view alpn_protocol() const noexcept override { return alpn_; }
+    [[nodiscard]] bool has_pending_read_bytes() const noexcept override {
+        return pending_off_ < pending_buf_.size();
+    }
+    [[nodiscard]] bool is_tls() const noexcept override { return true; }
+
+    [[nodiscard]] net::IoResult read(std::span<std::byte> dst) noexcept override {
+        if (inject_cross_ && !did_read_want_write_) {
+            did_read_want_write_ = true;
+            return net::IoResult::want_write();
+        }
+        if (pending_off_ < pending_buf_.size()) {
+            const size_t avail = pending_buf_.size() - pending_off_;
+            const size_t n = std::min<size_t>({avail, dst.size(), 16});
+            std::memcpy(dst.data(), pending_buf_.data() + pending_off_, n);
+            pending_off_ += n;
+            if (pending_off_ == pending_buf_.size()) {
+                pending_buf_.clear();
+                pending_off_ = 0;
+            }
+            return net::IoResult::ok(n);
+        }
+        std::byte tmp[1024];
+        const auto io = inner_.read(std::span<std::byte>{tmp, sizeof(tmp)});
+        if (io.status != net::IoStatus::Ok || io.bytes == 0) {
+            return io;
+        }
+        const size_t take = std::min<size_t>({io.bytes, dst.size(), 16});
+        std::memcpy(dst.data(), tmp, take);
+        if (take < io.bytes) {
+            pending_buf_.assign(tmp + take, tmp + io.bytes);
+            pending_off_ = 0;
+        }
+        return net::IoResult::ok(take);
+    }
+
+    [[nodiscard]] net::IoResult writev(std::span<const struct iovec> iovs) noexcept override {
+        if (inject_cross_ && !did_write_want_read_) {
+            did_write_want_read_ = true;
+            if (write_want_read_signaled_) {
+                write_want_read_signaled_->store(true, std::memory_order_release);
+            }
+            return net::IoResult::want_read();
+        }
+        return inner_.writev(iovs);
+    }
+
+    void shutdown_write() noexcept override { inner_.shutdown_write(); }
+    void close() noexcept override { inner_.close(); }
+
+private:
+    net::PlainTcpTransport inner_;
+    std::string alpn_;
+    bool hs_needs_read_{true};
+    bool inject_cross_{false};
+    std::atomic<bool>* write_want_read_signaled_{nullptr};
+    int hs_step_{0};
+    bool hs_done_{false};
+    bool did_read_want_write_{false};
+    bool did_write_want_read_{false};
+    std::vector<std::byte> pending_buf_;
+    size_t pending_off_{0};
+};
+
+} // namespace
+
+TEST(ClientConnFSM, AsyncTlsHandshakeCrossInterestPendingBytesAndAlpnHandoff) {
+    FaultGuard fg;
+    FaultMockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_fsm_config(origin.port());
+    auto snap = proxy::build_runtime_snapshot(cfg, nullptr);
+    ASSERT_OK(snap);
+    cache::CacheManager cache_mgr(cfg->cache, SystemClock::instance());
+    ASSERT_OK(cache_mgr.start());
+
+    WorkerStats stats{};
+    proxy::Worker worker(0, cache_mgr, stats, *snap);
+
+    std::atomic<int> alpn_handoff_count{0};
+    std::string handed_alpn;
+    worker.set_alpn_handoff_handler(
+        [&](proxy::Worker&, std::string_view alpn, std::unique_ptr<net::Transport> tr,
+            std::string) -> bool {
+            handed_alpn = std::string(alpn);
+            alpn_handoff_count.fetch_add(1, std::memory_order_release);
+            return tr != nullptr && tr->handshake_done();
+        });
+
+    // Inject mock upstream TLS transport factory (async WantWrite -> Ok handshake + pending-bytes drain).
+    worker.set_upstream_transport_factory(
+        [](UniqueFd fd, const config::UpstreamConfig&,
+           const upstream::BackendInfo&) -> std::unique_ptr<net::Transport> {
+            return std::make_unique<AsyncMockTlsTransport>(
+                std::move(fd), "http/1.1", /*handshake_needs_read=*/false,
+                /*inject_cross_interest=*/false);
+        });
+
+    ASSERT_OK(worker.bind_listener(config::EndpointAddr{"127.0.0.1", 0}, false, 64));
+    const uint16_t port = worker.bound_port();
+    ASSERT_GT(port, 0u);
+
+    std::atomic<bool> next_alpn_h2{false};
+    std::atomic<bool> write_want_read_hit{false};
+    worker.set_client_transport_factory(
+        [&](UniqueFd fd, const proxy::RuntimeSnapshot&) -> std::unique_ptr<net::Transport> {
+            const bool h2 = next_alpn_h2.load(std::memory_order_acquire);
+            return std::make_unique<AsyncMockTlsTransport>(
+                std::move(fd), h2 ? "h2" : "http/1.1", /*handshake_needs_read=*/true,
+                /*inject_cross_interest=*/!h2, &write_want_read_hit);
+        });
+
+    ASSERT_OK(worker.start());
+
+    // 1. HTTP/1.1 over mock async TLS transport (client & upstream handshakes + cross-interest +
+    //    buffered pending_read_bytes drain + keep-alive L0/L1 hit!)
+    {
+        UniqueFd c = connect_blocking(port);
+        ASSERT_TRUE(c.valid());
+        ASSERT_TRUE(send_blocking(c.get(), "GET /item-tls HTTP/1.1\r\nHost: a.com\r\n\r\n"));
+        // Wait for ClientConn's 1st writev() to return WantRead, then send req #2 to fire EPOLLIN
+        // and prove ClientConn retries flush_to_client() on EPOLLIN without spinning or stalling!
+        for (int i = 0; i < 200 && !write_want_read_hit.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        EXPECT_TRUE(write_want_read_hit.load(std::memory_order_acquire));
+        ASSERT_TRUE(send_blocking(c.get(), "GET /item-tls HTTP/1.1\r\nHost: a.com\r\n\r\n"));
+
+        std::string rbuf;
+        ParsedClientResp r1, r2;
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r1));
+        EXPECT_EQ(r1.status, 200);
+        ASSERT_TRUE(read_http_response(c.get(), rbuf, r2));
+        EXPECT_EQ(r2.status, 200);
+        EXPECT_EQ(r1.body, r2.body);
+    }
+
+    // 2. ALPN "h2" handoff triggers Wave C hook cleanly after client handshake completes!
+    {
+        next_alpn_h2.store(true, std::memory_order_release);
+        UniqueFd c = connect_blocking(port);
+        ASSERT_TRUE(c.valid());
+        // Trigger client EPOLLIN for step 1 WantRead of mock handshake
+        ASSERT_TRUE(send_blocking(c.get(), "P"));
+        for (int i = 0; i < 100 && alpn_handoff_count.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(alpn_handoff_count.load(std::memory_order_acquire), 1);
+        EXPECT_EQ(handed_alpn, "h2");
+    }
+
+    const MonotonicNs now_ns = SystemClock::instance().now_mono().time_since_epoch().count();
+    worker.request_drain(now_ns + 500'000'000LL);
+    worker.join();
+    cache_mgr.shutdown();
+}

@@ -62,7 +62,7 @@ jobs:
           ./build/release/httpccache --check-config config/httpccache.local-multi.toml
           ./build/release/httpccache --check-config docker/httpccache.docker.toml
 
-      - name: Run 76-case black-box conformance suite (${{ matrix.preset }})
+      - name: Run 81-case black-box conformance suite (${{ matrix.preset }})
         if: matrix.preset == 'release' || matrix.preset == 'asan-ubsan' || matrix.preset == 'tsan'
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
@@ -108,5 +108,41 @@ jobs:
       - name: Run CTest (Clang C++23)
         run: ctest --test-dir build/clang-release --output-on-failure --parallel "$(nproc)"
 
-      - name: Run 76-case black-box conformance suite (Clang C++23)
+      - name: Run 81-case black-box conformance suite (Clang C++23)
         run: python3 tests/conformance/run_conformance.py --binary build/clang-release/httpccache
+
+  tls-h2:
+    name: OpenSSL TLS + HTTP/2 (release-h2 + asan-h2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL & nghttp2 dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libnghttp2-dev pkg-config
+          g++ --version | head -n 1
+          cmake --version | head -n 1
+          pkg-config --modversion openssl libnghttp2
+
+      - name: Configure & Build (release-h2)
+        run: |
+          cmake --preset release-h2
+          cmake --build --preset release-h2 -j "$(nproc)"
+          ./build/release-h2/httpccache --version
+
+      - name: Run CTest (release-h2)
+        run: ctest --preset release-h2 --output-on-failure --parallel "$(nproc)"
+
+      - name: Configure & Build (asan-h2)
+        run: |
+          cmake --preset asan-h2
+          cmake --build --preset asan-h2 -j "$(nproc)"
+
+      - name: Run CTest (asan-h2)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --preset asan-h2 --output-on-failure --parallel "$(nproc)"

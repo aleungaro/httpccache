@@ -73,6 +73,57 @@
         "CMAKE_CXX_FLAGS": "-O0 -g --coverage -D_GLIBCXX_ASSERTIONS",
         "CMAKE_EXE_LINKER_FLAGS": "--coverage"
       }
+    },
+    {
+      "name": "debug-tls",
+      "inherits": "debug",
+      "displayName": "Debug + OpenSSL TLS",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON"
+      }
+    },
+    {
+      "name": "release-tls",
+      "inherits": "release",
+      "displayName": "Release + OpenSSL TLS",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON"
+      }
+    },
+    {
+      "name": "asan-tls",
+      "inherits": "asan-ubsan",
+      "displayName": "ASan + UBSan + OpenSSL TLS",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON"
+      }
+    },
+    {
+      "name": "debug-h2",
+      "inherits": "debug",
+      "displayName": "Debug + OpenSSL TLS + nghttp2 HTTP/2",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON",
+        "HTTPCCACHE_ENABLE_H2": "ON"
+      }
+    },
+    {
+      "name": "release-h2",
+      "inherits": "release",
+      "displayName": "Release + OpenSSL TLS + nghttp2 HTTP/2",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON",
+        "HTTPCCACHE_ENABLE_H2": "ON"
+      }
+    },
+    {
+      "name": "asan-h2",
+      "inherits": "asan-ubsan",
+      "displayName": "ASan + UBSan + OpenSSL TLS + nghttp2 HTTP/2",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON",
+        "HTTPCCACHE_ENABLE_H2": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -104,6 +155,36 @@
     {
       "name": "coverage",
       "configurePreset": "coverage",
+      "jobs": 12
+    },
+    {
+      "name": "debug-tls",
+      "configurePreset": "debug-tls",
+      "jobs": 12
+    },
+    {
+      "name": "release-tls",
+      "configurePreset": "release-tls",
+      "jobs": 12
+    },
+    {
+      "name": "asan-tls",
+      "configurePreset": "asan-tls",
+      "jobs": 12
+    },
+    {
+      "name": "debug-h2",
+      "configurePreset": "debug-h2",
+      "jobs": 12
+    },
+    {
+      "name": "release-h2",
+      "configurePreset": "release-h2",
+      "jobs": 12
+    },
+    {
+      "name": "asan-h2",
+      "configurePreset": "asan-h2",
       "jobs": 12
     }
   ],
@@ -150,6 +231,50 @@
       "configurePreset": "coverage",
       "output": { "outputOnFailure": true },
       "execution": { "jobs": 12 }
+    },
+    {
+      "name": "debug-tls",
+      "configurePreset": "debug-tls",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 }
+    },
+    {
+      "name": "release-tls",
+      "configurePreset": "release-tls",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 }
+    },
+    {
+      "name": "asan-tls",
+      "configurePreset": "asan-tls",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:strict_string_checks=1:check_initialization_order=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "debug-h2",
+      "configurePreset": "debug-h2",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 }
+    },
+    {
+      "name": "release-h2",
+      "configurePreset": "release-h2",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 }
+    },
+    {
+      "name": "asan-h2",
+      "configurePreset": "asan-h2",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 },
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=1:strict_string_checks=1:check_initialization_order=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
     }
   ]
 }

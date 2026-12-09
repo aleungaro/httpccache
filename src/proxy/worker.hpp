@@ -5,6 +5,8 @@
 #include "cache/l2_disk.hpp"
 #include "cache/manager.hpp"
 #include "net/reactor.hpp"
+#include "net/transport.hpp"
+#include "proxy/client_sink.hpp"
 #include "proxy/runtime_snapshot.hpp"
 #include "upstream/health.hpp"
 #include "upstream/pool.hpp"
@@ -14,9 +16,11 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <variant>
@@ -60,6 +64,28 @@ using WorkerEvent = std::variant<EvReloadSnapshot,
 // Shared-nothing thread-per-core epoll Worker.
 class Worker {
 public:
+    // Wave B hook: optional factory wrapping an accepted client fd (e.g. TlsTransport).
+    // Returning nullptr rejects the connection (increments client_errors).
+    using ClientTransportFactory =
+        std::function<std::unique_ptr<net::Transport>(UniqueFd, const RuntimeSnapshot&)>;
+
+    // Wave B hook: optional factory wrapping a dialed upstream fd (e.g. TlsTransport for HTTPS/mTLS).
+    // Returning nullptr falls back to PlainTcpTransport when no TLS is configured on the cluster,
+    // or signals dial failure when TLS is required.
+    using UpstreamTransportFactory =
+        std::function<std::unique_ptr<net::Transport>(UniqueFd,
+                                                      const config::UpstreamConfig&,
+                                                      const upstream::BackendInfo&)>;
+
+    // Wave C hook: invoked on the Worker thread when a client TLS transport negotiates a
+    // non-HTTP/1.1 ALPN protocol (e.g. "h2"). Returning true transfers ownership of `transport`
+    // to the handler (typically adopting an Http2ClientSession via adopt_client_session()).
+    using AlpnHandoffHandler =
+        std::function<bool(Worker&,
+                           std::string_view alpn_protocol,
+                           std::unique_ptr<net::Transport> transport,
+                           std::string peer_ip)>;
+
     Worker(uint16_t worker_id,
            cache::CacheManager& cache_mgr,
            WorkerStats& stats,
@@ -68,6 +94,26 @@ public:
 
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
+
+    // Configure optional transport/protocol hooks (must be set before start()).
+    void set_client_transport_factory(ClientTransportFactory factory) noexcept {
+        client_transport_factory_ = std::move(factory);
+    }
+    void set_upstream_transport_factory(UpstreamTransportFactory factory) noexcept {
+        upstream_transport_factory_ = std::move(factory);
+    }
+    void set_alpn_handoff_handler(AlpnHandoffHandler handler) noexcept {
+        alpn_handoff_ = std::move(handler);
+    }
+    [[nodiscard]] bool has_alpn_handoff_handler() const noexcept {
+        return static_cast<bool>(alpn_handoff_);
+    }
+
+    // Wrap a freshly dialed upstream socket using the configured factory (or PlainTcpTransport).
+    [[nodiscard]] std::unique_ptr<net::Transport> create_upstream_transport(
+        UniqueFd fd,
+        const config::UpstreamConfig& ucfg,
+        const upstream::BackendInfo& backend) const;
 
     // Bind listening socket (must be called before start(); allows ephemeral port discovery).
     [[nodiscard]] VoidResult bind_listener(const config::EndpointAddr& listen_addr,
@@ -87,7 +133,17 @@ public:
     void post_disk_read_batch(std::span<cache::L2ReadCompletion> items);
     void post_coalesce_batch(std::span<cache::CoalesceNotification> items);
 
-    // Accessors used by ClientConn on this worker's own thread only.
+    // Worker-thread session adoption & transport accept hooks (used by Worker, Wave B, Wave C).
+    [[nodiscard]] uint64_t next_conn_id() noexcept { return next_conn_id_++; }
+    [[nodiscard]] bool adopt_client_session(uint64_t conn_id,
+                                            std::unique_ptr<ClientSession> session);
+    [[nodiscard]] bool accept_client_transport(std::unique_ptr<net::Transport> transport,
+                                               std::string peer_ip);
+    [[nodiscard]] bool handoff_alpn_transport(std::string_view alpn_protocol,
+                                              std::unique_ptr<net::Transport> transport,
+                                              std::string peer_ip);
+
+    // Accessors used by ClientConn / ClientSession on this worker's own thread only.
     [[nodiscard]] uint16_t id() const noexcept { return worker_id_; }
     [[nodiscard]] net::Reactor& reactor() noexcept { return reactor_; }
     [[nodiscard]] cache::CacheManager& cache_mgr() noexcept { return cache_mgr_; }
@@ -123,7 +179,7 @@ public:
 
     static constexpr size_t kMaxBackgroundRevals = 32;
 
-    // Called by ClientConn to schedule deferred destruction, pipelined resume, pool sweep & drain.
+    // Called by ClientSession to schedule deferred destruction, pipelined resume, pool sweep & drain.
     void close_connection(uint64_t conn_id) noexcept;
     void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
@@ -158,8 +214,10 @@ public:
     }
 
 #ifdef HTTPCCACHE_FAULT_INJECTION
-    // VER-01: Test-only injection of a pre-connected client fd (socketpair) directly into Worker.
+    // VER-01: Test-only injection of a pre-connected client fd or Transport directly into Worker.
     [[nodiscard]] bool inject_client_fd_for_test(UniqueFd client_fd, std::string peer_ip = "127.0.0.1");
+    [[nodiscard]] bool inject_client_transport_for_test(std::unique_ptr<net::Transport> transport,
+                                                        std::string peer_ip = "127.0.0.1");
     [[nodiscard]] size_t active_connection_count_for_test() const noexcept { return conns_.size(); }
 #endif
 
@@ -182,6 +240,10 @@ private:
     uint32_t active_snap_refs_{0};
     std::vector<std::pair<std::shared_ptr<const RuntimeSnapshot>, uint32_t>> retired_snaps_;
 
+    ClientTransportFactory client_transport_factory_;
+    UpstreamTransportFactory upstream_transport_factory_;
+    AlpnHandoffHandler alpn_handoff_;
+
     net::Reactor reactor_;
     UniqueFd listen_fd_;
     net::FdToken listen_tok_;
@@ -198,7 +260,7 @@ private:
     std::array<uint16_t, 2048> l2_promo_tags_{}; // 4 KiB per-worker 2-hit L2->L1 admission filter
 
     uint64_t next_conn_id_{1};
-    std::unordered_map<uint64_t, std::unique_ptr<ClientConn>> conns_;
+    std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> conns_;
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 
     uint64_t next_bg_reval_id_{1};

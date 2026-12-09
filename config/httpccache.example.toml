@@ -1,4 +1,4 @@
-# httpccache example configuration (v1)
+# httpccache example configuration (v2.0.0)
 # Validate before deploying: httpccache --check-config config/httpccache.example.toml
 
 [server]
@@ -14,6 +14,21 @@ default_scheme = "http"
 trusted_proxies = []             # e.g. ["127.0.0.1/32", "10.0.0.0/8", "::1/128"]
 allowed_hosts = []               # Empty = allow any Host header; set allowlist in production
 log_level = "info"               # debug | info | warn | error
+
+[server.tls]
+enabled = false                  # Requires -DHTTPCCACHE_ENABLE_TLS=ON (and -DHTTPCCACHE_ENABLE_H2=ON for HTTP/2)
+cert_file = ""                   # PEM certificate chain path (live-reloadable on SIGHUP)
+key_file = ""                    # PEM private key path (live-reloadable on SIGHUP)
+min_version = "1.3"              # "1.3" (default) | "1.2"
+client_ca_file = ""              # Optional CA bundle for ingress mTLS
+require_client_cert = false      # Set true with client_ca_file for strict ingress mTLS
+http2 = true                     # Advertise ALPN "h2" when built with -DHTTPCCACHE_ENABLE_H2=ON
+max_concurrent_streams = 128     # HTTP/2 MAX_CONCURRENT_STREAMS in [1, 1024]
+
+[admin]
+enabled = false                  # Dedicated admin listener (/healthz, /readyz, /metrics, /purge)
+listen = "127.0.0.1:9090"        # Bind to loopback or private network
+auth_token = ""                  # Bearer token for POST /purge (fail-closed 403 when empty; live-reloadable)
 
 [limits]
 max_request_line_bytes = "8KiB"
@@ -43,6 +58,10 @@ singleflight_wait_timeout = "15s"
 orphan_fetch_timeout = "5s"
 max_waiters_per_flight = 1024
 max_inflight_fetch_bytes = "128MiB"
+stale_while_revalidate_enabled = true  # RFC 5861 background revalidation
+stale_if_error_enabled = true          # RFC 5861 serve stale on upstream 5xx/timeout/error
+max_tags_per_object = 32               # Surrogate-Key tag cap per cached object
+max_tag_length = 128                   # Max byte length per Surrogate-Key tag
 
 [cache.l0]
 enabled = true                   # Per-worker lock-free hot-key cache (zero cross-core atomics)
@@ -64,6 +83,7 @@ min_ttl = "30s"
 reader_threads = 4
 max_pending_write_bytes = "64MiB"
 max_index_entries = 1_000_000
+dir_mode = "0700"                # Allowed: "0700", "0750", or "0770" (world access forbidden)
 
 [[upstreams]]
 name = "api_origin"
@@ -81,6 +101,13 @@ health_fall = 3
 health_rise = 2
 passive_fail_threshold = 5
 passive_eject_duration = "10s"
+dns_refresh_interval = "30s"     # Periodic multi-IP DNS refresh ("0s" or 0 to disable)
+tls = false                      # Set true for upstream HTTPS/mTLS (requires -DHTTPCCACHE_ENABLE_TLS=ON)
+tls_sni = ""                     # Optional SNI override (defaults to server hostname)
+tls_ca_file = ""                 # Optional custom CA bundle for upstream verification
+tls_verify = true                # Strict CA + SAN verification (never disable in production)
+tls_client_cert = ""             # Optional client cert for upstream mTLS
+tls_client_key = ""              # Optional client key for upstream mTLS
 
 [[upstreams]]
 name = "static_origin"
@@ -105,6 +132,9 @@ prefix = "/static/"
 upstream = "static_origin"
 strip_prefix = false
 cache_enabled = true
+# default_ttl = "60s"            # Optional per-route fallback TTL when origin omits freshness
+# min_ttl = "5s"                 # Optional per-route minimum TTL floor
+# max_ttl = "10m"                # Optional per-route maximum TTL ceiling
 
 [[routes]]
 host = "*"
@@ -112,3 +142,6 @@ prefix = "/"
 upstream = "api_origin"
 strip_prefix = false
 cache_enabled = true
+# default_ttl = "60s"            # Optional per-route fallback TTL when origin omits freshness
+# min_ttl = "5s"                 # Optional per-route minimum TTL floor
+# max_ttl = "10m"                # Optional per-route maximum TTL ceiling

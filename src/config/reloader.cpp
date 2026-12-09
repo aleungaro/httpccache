@@ -21,6 +21,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.server.backlog != candidate.server.backlog) {
         diff.restart_required.emplace_back("server.backlog");
     }
+    if (active.server.tls.enabled != candidate.server.tls.enabled) {
+        diff.restart_required.emplace_back("server.tls.enabled");
+    }
     if (active.admin.enabled != candidate.admin.enabled) {
         diff.restart_required.emplace_back("admin.enabled");
     }
@@ -58,6 +61,15 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     }
     if (active.server.log_level != candidate.server.log_level) {
         diff.live_changes.emplace_back("server.log_level");
+    }
+    if (active.server.tls.cert_file != candidate.server.tls.cert_file ||
+        active.server.tls.key_file != candidate.server.tls.key_file ||
+        active.server.tls.min_version != candidate.server.tls.min_version ||
+        active.server.tls.client_ca_file != candidate.server.tls.client_ca_file ||
+        active.server.tls.require_client_cert != candidate.server.tls.require_client_cert ||
+        active.server.tls.http2 != candidate.server.tls.http2 ||
+        active.server.tls.max_concurrent_streams != candidate.server.tls.max_concurrent_streams) {
+        diff.live_changes.emplace_back("server.tls");
     }
     if (active.admin.auth_token != candidate.admin.auth_token) {
         diff.live_changes.emplace_back("admin.auth_token");
@@ -109,6 +121,7 @@ Result<ReloadPlan> merge_for_hot_reload(const Config& active, const Config& cand
     merged->server.reuseport = active.server.reuseport;
     merged->server.cpu_affinity = active.server.cpu_affinity;
     merged->server.backlog = active.server.backlog;
+    merged->server.tls.enabled = active.server.tls.enabled;
     merged->admin.enabled = active.admin.enabled;
     merged->admin.listen = active.admin.listen;
     merged->cache.l0 = active.cache.l0;

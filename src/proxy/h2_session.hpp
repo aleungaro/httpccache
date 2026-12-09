@@ -1,0 +1,165 @@
+#pragma once
+
+#include "net/reactor.hpp"
+#include "net/transport.hpp"
+#include "proxy/client_sink.hpp"
+#include "util/clock.hpp"
+#include "util/error.hpp"
+
+#include <nghttp2/nghttp2.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace httpccache::proxy {
+
+class Worker;
+class ClientConn;
+
+// Opt-in HTTP/2 ingress session (compiled when -DHTTPCCACHE_ENABLE_H2=ON, requires TLS).
+// Adopted into Worker::conns_ upon ALPN "h2" handoff. Owns the TLS transport and libnghttp2
+// session, enforces RFC 9113 & CVE-2023-44487 rapid-reset limits, and multiplexes concurrent
+// streams through the full L0/L1/L2/Singleflight/Upstream pipeline via stream-scoped virtual
+// ClientConn instances.
+class Http2ClientSession final : public ClientSession {
+public:
+    static constexpr size_t kMaxRstStreamsPerSec = 100;
+    static constexpr size_t kStreamBodyHighWater = 64 * 1024;
+    static constexpr size_t kStreamBodyLowWater = 16 * 1024;
+
+    Http2ClientSession(Worker& worker,
+                       uint64_t conn_id,
+                       std::unique_ptr<net::Transport> transport,
+                       std::string peer_ip);
+    ~Http2ClientSession() override;
+
+    Http2ClientSession(const Http2ClientSession&) = delete;
+    Http2ClientSession& operator=(const Http2ClientSession&) = delete;
+
+    // ClientSession overrides
+    [[nodiscard]] VoidResult start() override;
+    [[nodiscard]] bool is_idle() const noexcept override;
+    void mark_force_close() noexcept override;
+    void force_abort_now() noexcept override;
+    void on_coalesce_done(cache::CoalesceNotification notif) noexcept override;
+    void on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) noexcept override;
+    void on_pipelined_resume() noexcept override;
+    void on_timeout() noexcept override;
+    [[nodiscard]] MonotonicNs deadline_ns() const noexcept override { return deadline_ns_; }
+
+    struct StreamState;
+
+private:
+    struct Nghttp2SessionDeleter {
+        void operator()(nghttp2_session* s) const noexcept {
+            if (s) {
+                nghttp2_session_del(s);
+            }
+        }
+    };
+    using UniqueNghttp2Session = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter>;
+
+    void on_io_event(uint32_t events) noexcept;
+    void on_io_event_impl(uint32_t events);
+    void read_from_client();
+    void pump_writes();
+    void flush_outbound_buffer(size_t& written_this_tick);
+    void update_interest() noexcept;
+    void refresh_deadline() noexcept;
+    void dispatch_pending_streams();
+    void schedule_flush() noexcept;
+    void submit_local_error_response(int32_t stream_id, uint16_t status, std::string_view body);
+    void submit_parsed_response_headers(StreamState& st);
+    void notify_stream_body_ready(StreamState& st);
+    void notify_stream_backend_closed(StreamState& st, bool clean_eof);
+    void destroy_self() noexcept;
+
+    // libnghttp2 C callbacks
+    static int on_begin_headers_cb(nghttp2_session* session,
+                                   const nghttp2_frame* frame,
+                                   void* user_data);
+    static int on_header_cb(nghttp2_session* session,
+                            const nghttp2_frame* frame,
+                            const uint8_t* name,
+                            size_t namelen,
+                            const uint8_t* value,
+                            size_t valuelen,
+                            uint8_t flags,
+                            void* user_data);
+    static int on_invalid_header_cb(nghttp2_session* session,
+                                    const nghttp2_frame* frame,
+                                    const uint8_t* name,
+                                    size_t namelen,
+                                    const uint8_t* value,
+                                    size_t valuelen,
+                                    uint8_t flags,
+                                    void* user_data);
+    static int on_data_chunk_recv_cb(nghttp2_session* session,
+                                     uint8_t flags,
+                                     int32_t stream_id,
+                                     const uint8_t* data,
+                                     size_t len,
+                                     void* user_data);
+    static int on_frame_recv_cb(nghttp2_session* session,
+                                const nghttp2_frame* frame,
+                                void* user_data);
+    static int on_invalid_frame_recv_cb(nghttp2_session* session,
+                                        const nghttp2_frame* frame,
+                                        int lib_error_code,
+                                        void* user_data);
+    static int on_stream_close_cb(nghttp2_session* session,
+                                  int32_t stream_id,
+                                  uint32_t error_code,
+                                  void* user_data);
+    static ssize_t data_source_read_cb(nghttp2_session* session,
+                                       int32_t stream_id,
+                                       uint8_t* buf,
+                                       size_t length,
+                                       uint32_t* data_flags,
+                                       nghttp2_data_source* source,
+                                       void* user_data);
+
+    friend class H2StreamTransport;
+
+    Worker& worker_;
+    uint64_t conn_id_{0};
+    std::unique_ptr<net::Transport> transport_;
+    std::string peer_ip_;
+    net::FdToken fd_tok_{};
+
+    UniqueNghttp2Session session_;
+    std::unordered_map<int32_t, std::shared_ptr<StreamState>> streams_;
+
+    // Deferred post-callback queues to guarantee zero re-entrancy into nghttp2_session_mem_recv/send.
+    std::vector<int32_t> pending_ready_streams_;
+    std::vector<int32_t> pending_data_streams_;
+    std::vector<int32_t> pending_writable_streams_;
+    std::vector<std::shared_ptr<StreamState>> pending_closed_streams_;
+
+    // CVE-2023-44487 1-second rolling window for client RST_STREAM frames.
+    std::deque<MonotonicNs> rst_timestamps_;
+
+    // Outbound TLS write buffer for partial writes from nghttp2_session_mem_send.
+    std::vector<std::byte> out_buf_;
+    size_t out_off_{0};
+
+    MonotonicNs deadline_ns_{0};
+    bool want_read_for_write_{false};
+    bool want_write_for_read_{false};
+    bool client_eof_{false};
+    bool draining_{false};
+    bool goaway_sent_{false};
+    bool closing_after_flush_{false};
+    bool closed_{false};
+    bool in_nghttp2_cb_{false};
+    bool in_pump_writes_{false};
+    bool flush_deferred_{false};
+};
+
+} // namespace httpccache::proxy

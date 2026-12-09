@@ -26,6 +26,19 @@ enum class BalancerPolicy : uint8_t {
     RoundRobin = 1,
 };
 
+struct ServerTlsConfig {
+    bool enabled{false};
+    std::string cert_file{};
+    std::string key_file{};
+    std::string min_version{"1.3"}; // "1.2" or "1.3"
+    std::string client_ca_file{};
+    bool require_client_cert{false};
+    bool http2{true};
+    uint32_t max_concurrent_streams{128};
+
+    [[nodiscard]] bool operator==(const ServerTlsConfig&) const noexcept = default;
+};
+
 struct ServerConfig {
     EndpointAddr listen{.host = "0.0.0.0", .port = 8080};
     uint32_t workers{0}; // 0 = auto-detect hardware_concurrency()
@@ -39,6 +52,7 @@ struct ServerConfig {
     std::vector<CidrPrefix> trusted_proxies;
     std::vector<std::string> allowed_hosts;
     LogLevel log_level{LogLevel::Info};
+    ServerTlsConfig tls{};
 
     [[nodiscard]] bool operator==(const ServerConfig&) const noexcept = default;
 };
@@ -142,6 +156,12 @@ struct UpstreamConfig {
     uint32_t passive_fail_threshold{5};
     std::chrono::milliseconds passive_eject_duration{10'000};
     std::chrono::milliseconds dns_refresh_interval{30'000}; // 0 = disabled
+    bool tls{false};
+    std::string tls_sni{};
+    std::string tls_ca_file{};
+    bool tls_verify{true};
+    std::string tls_client_cert{};
+    std::string tls_client_key{};
 
     [[nodiscard]] bool operator==(const UpstreamConfig&) const noexcept = default;
 };

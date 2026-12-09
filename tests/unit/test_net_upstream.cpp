@@ -218,14 +218,14 @@ TEST(UpstreamPool, PeekStaleRejectionPurgeEpochAndBucketReclaim) {
     EXPECT_EQ(pool.total_idle(), 1u);
 
     auto got = pool.acquire_with_token("10.0.0.1:80");
-    ASSERT_TRUE(got.fd.valid());
+    ASSERT_TRUE(got.valid());
     EXPECT_EQ(pool.total_idle(), 0u);
     const uint64_t old_epoch = got.purge_epoch;
 
     // 2. Purge bumps epoch -> releasing socket checked out before purge is rejected!
     pool.purge_endpoint("10.0.0.1:80");
-    pool.release_with_token("10.0.0.1:80", std::move(got.fd), got.tok, 4,
-                            std::chrono::milliseconds(5000), old_epoch);
+    pool.release_transport_with_token("10.0.0.1:80", std::move(got.transport), got.tok, 4,
+                                      std::chrono::milliseconds(5000), old_epoch);
     EXPECT_EQ(pool.total_idle(), 0u);
 
     // 3. MSG_PEEK rejects sockets with unsolicited bytes or EOF
@@ -234,7 +234,7 @@ TEST(UpstreamPool, PeekStaleRejectionPurgeEpochAndBucketReclaim) {
     const char junk = 'X';
     EXPECT_EQ(::send(s2.get(), &junk, 1, MSG_NOSIGNAL), 1);
     auto stale = pool.acquire_with_token("10.0.0.1:80");
-    EXPECT_FALSE(stale.fd.valid());
+    EXPECT_FALSE(stale.valid());
     EXPECT_EQ(pool.total_idle(), 0u);
 
     // 4. GAP-LOW-18: prune_except reclaims dead buckets and allows reuse
@@ -734,4 +734,155 @@ TEST(DnsRefresher, LifecycleChangeDetectionAndTransientErrorRetention) {
                                  .count();
         EXPECT_LT(stop_ms, 200);
     }
+}
+
+namespace {
+
+class MockTlsTransport final : public Transport {
+public:
+    explicit MockTlsTransport(UniqueFd fd, std::string alpn = "http/1.1") noexcept
+        : inner_(std::move(fd)), alpn_(std::move(alpn)) {}
+
+    [[nodiscard]] int fd() const noexcept override { return inner_.fd(); }
+    void set_fd(UniqueFd fd) noexcept override { inner_.set_fd(std::move(fd)); }
+    [[nodiscard]] UniqueFd release_fd() noexcept override { return inner_.release_fd(); }
+
+    [[nodiscard]] IoResult handshake() noexcept override {
+        ++handshake_calls;
+        if (handshake_step == 0) {
+            ++handshake_step;
+            return IoResult::want_read();
+        }
+        if (handshake_step == 1) {
+            ++handshake_step;
+            return IoResult::want_write();
+        }
+        hs_done = true;
+        return IoResult::ok(0);
+    }
+
+    [[nodiscard]] bool handshake_done() const noexcept override { return hs_done; }
+    [[nodiscard]] std::string_view alpn_protocol() const noexcept override { return alpn_; }
+    [[nodiscard]] bool has_pending_read_bytes() const noexcept override {
+        return pending_read_bytes;
+    }
+    [[nodiscard]] bool is_idle_clean() const noexcept override {
+        if (!force_clean) return false;
+        return Transport::is_idle_clean();
+    }
+    [[nodiscard]] bool is_tls() const noexcept override { return true; }
+
+    [[nodiscard]] IoResult read(std::span<std::byte> dst) noexcept override {
+        if (next_read_want_write) {
+            next_read_want_write = false;
+            return IoResult::want_write();
+        }
+        return inner_.read(dst);
+    }
+
+    [[nodiscard]] IoResult writev(std::span<const struct iovec> iovs) noexcept override {
+        if (next_write_want_read) {
+            next_write_want_read = false;
+            return IoResult::want_read();
+        }
+        return inner_.writev(iovs);
+    }
+
+    void shutdown_write() noexcept override { inner_.shutdown_write(); }
+    void close() noexcept override { inner_.close(); }
+
+    int handshake_step{0};
+    int handshake_calls{0};
+    bool hs_done{false};
+    bool pending_read_bytes{false};
+    bool force_clean{true};
+    bool next_read_want_write{false};
+    bool next_write_want_read{false};
+
+private:
+    PlainTcpTransport inner_;
+    std::string alpn_;
+};
+
+} // namespace
+
+TEST(NetTransport, MockTlsHandshakeCrossInterestAndPoolReuse) {
+    FakeClock clk;
+    Reactor r(clk);
+    ASSERT_OK(r.init());
+    UpstreamPool pool(r);
+
+    // 1. Mock Transport handshake progression: WantRead -> WantWrite -> Ok + ALPN
+    auto [c1, s1] = make_socketpair_nb();
+    ASSERT_TRUE(c1.valid());
+    auto t1 = std::make_unique<MockTlsTransport>(std::move(c1), "h2");
+    EXPECT_TRUE(t1->is_tls());
+    EXPECT_FALSE(t1->handshake_done());
+    EXPECT_FALSE(t1->is_idle_clean()); // Handshake incomplete -> not idle clean!
+
+    EXPECT_EQ(t1->handshake().status, IoStatus::WantRead);
+    EXPECT_FALSE(t1->handshake_done());
+    EXPECT_EQ(t1->handshake().status, IoStatus::WantWrite);
+    EXPECT_FALSE(t1->handshake_done());
+    EXPECT_EQ(t1->handshake().status, IoStatus::Ok);
+    EXPECT_TRUE(t1->handshake_done());
+    EXPECT_EQ(t1->alpn_protocol(), "h2");
+    EXPECT_TRUE(t1->is_idle_clean());
+
+    // Cross-interest read WantWrite & writev WantRead
+    t1->next_read_want_write = true;
+    std::byte buf[8]{};
+    EXPECT_EQ(t1->read(buf).status, IoStatus::WantWrite);
+
+    t1->next_write_want_read = true;
+    const char msg[] = "hi";
+    struct iovec iv{.iov_base = const_cast<char*>(msg), .iov_len = 2};
+    EXPECT_EQ(t1->writev(std::span<const struct iovec>{&iv, 1}).status, IoStatus::WantRead);
+
+    // 2. UpstreamPool stores & returns the exact std::unique_ptr<Transport> (preserving TLS state!)
+    const Transport* raw_ptr = t1.get();
+    pool.release_transport_with_token("tls.example.com:443", std::move(t1), FdToken{}, 4,
+                                      std::chrono::seconds(30));
+    EXPECT_EQ(pool.total_idle(), 1u);
+
+    auto pooled = pool.acquire_with_token("tls.example.com:443");
+    ASSERT_TRUE(pooled.valid());
+    EXPECT_EQ(pooled.transport.get(), raw_ptr);
+    EXPECT_TRUE(pooled.transport->is_tls());
+    EXPECT_EQ(pooled.transport->alpn_protocol(), "h2");
+    EXPECT_EQ(pool.total_idle(), 0u);
+
+    // 3. Re-pool with pending_read_bytes=true -> default Transport::is_idle_clean() rejects!
+    auto* mock_ptr = static_cast<MockTlsTransport*>(pooled.transport.get());
+    mock_ptr->pending_read_bytes = true;
+    pool.release_transport_with_token("tls.example.com:443", std::move(pooled.transport),
+                                      pooled.tok, 4, std::chrono::seconds(30));
+    EXPECT_EQ(pool.total_idle(), 1u);
+    auto rejected = pool.acquire_with_token("tls.example.com:443");
+    EXPECT_FALSE(rejected.valid());
+    EXPECT_EQ(pool.total_idle(), 0u);
+
+    // 4. Custom is_idle_clean() == false rejects even on a quiet socket
+    auto [c2, s2] = make_socketpair_nb();
+    ASSERT_TRUE(c2.valid());
+    auto t2 = std::make_unique<MockTlsTransport>(std::move(c2));
+    t2->hs_done = true;
+    t2->force_clean = false;
+    pool.release_transport_with_token("tls.example.com:443", std::move(t2), FdToken{}, 4,
+                                      std::chrono::seconds(30));
+    EXPECT_EQ(pool.total_idle(), 1u);
+    auto rejected2 = pool.acquire_with_token("tls.example.com:443");
+    EXPECT_FALSE(rejected2.valid());
+    EXPECT_EQ(pool.total_idle(), 0u);
+
+    // 5. Backward-compatible UniqueFd acquire() extracts fd cleanly from pooled Transport
+    auto [c3, s3] = make_socketpair_nb();
+    const int expected_fd = c3.get();
+    pool.release("plain.example.com:80", std::move(c3), 4, std::chrono::seconds(30));
+    UniqueFd raw = pool.acquire("plain.example.com:80");
+    EXPECT_EQ(raw.get(), expected_fd);
+    EXPECT_EQ(pool.total_idle(), 0u);
+    (void)s1;
+    (void)s2;
+    (void)s3;
 }

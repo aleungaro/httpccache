@@ -8,12 +8,14 @@
 #include "http/parser.hpp"
 #include "net/reactor.hpp"
 #include "net/transport.hpp"
+#include "proxy/client_sink.hpp"
 #include "proxy/runtime_snapshot.hpp"
 #include "util/buffer.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -54,7 +56,7 @@ struct UpstreamTxn {
     uint64_t pool_purge_epoch{0};
     uint64_t get_inval_epoch{0};
     std::string backend_endpoint_key;
-    net::PlainTcpTransport upstream_io{UniqueFd{}};
+    std::unique_ptr<net::Transport> upstream_io;
     net::FdToken upstream_tok;
 
     MonotonicNs upstream_start_mono_ns{0};
@@ -62,7 +64,7 @@ struct UpstreamTxn {
     MonotonicNs stream_deadline_ns{0};
     uint64_t req_body_bytes_received{0};
     uint8_t interim_1xx_count{0};
-    uint8_t coalesce_retries_{0};  // PERF5-H1: bounded post-invalidation RetryLookup loop
+    uint8_t coalesce_retries_{0};   // PERF5-H1: bounded post-invalidation RetryLookup loop
     uint8_t epollerr_zero_reads{0}; // V161-HIGH-03: bound 0-byte WouldBlock retries under EPOLLERR
 
     bool head_revalidating_get{false};
@@ -78,7 +80,7 @@ struct UpstreamTxn {
     bool upstream_req_bytes_written{false};
     bool upstream_resp_bytes_received{false};
     bool upstream_req_body_done{false};
-    bool upstream_no_recycle{false}; // GAP-MED-06: forbid pooling after early upstream response
+    bool upstream_no_recycle{false};   // GAP-MED-06: forbid pooling after early upstream response
     bool upstream_err_deferred{false}; // V161-MED-03: upstream FD detached while client backpressured
     bool upstream_started_in_balancer{false};
     bool is_half_open_probe{false};
@@ -87,6 +89,11 @@ struct UpstreamTxn {
     bool client_headers_sent{false};
     bool pending_final_chunk{false};
     bool prelim_decision_valid{false};
+
+    // Transport cross-interest flags (TLS handshake, renegotiation & key updates in Wave B).
+    bool want_read_for_write{false};
+    bool want_write_for_read{false};
+    bool handshake_want_write{false};
 
     void reset_for_reuse() noexcept {
         stale_entry.reset();
@@ -102,6 +109,10 @@ struct UpstreamTxn {
         pool_purge_epoch = 0;
         get_inval_epoch = 0;
         backend_endpoint_key.clear();
+        if (upstream_io) {
+            upstream_io->close();
+            upstream_io.reset();
+        }
         upstream_start_mono_ns = 0;
         upstream_headers_mono_ns = 0;
         stream_deadline_ns = 0;
@@ -131,6 +142,9 @@ struct UpstreamTxn {
         client_headers_sent = false;
         pending_final_chunk = false;
         prelim_decision_valid = false;
+        want_read_for_write = false;
+        want_write_for_read = false;
+        handshake_want_write = false;
         // PERF3-M4: Retain <=32 KiB cache_body_buf capacity across misses to avoid malloc/free thrash.
         if (cache_body_buf.capacity() <= 32 * 1024) {
             cache_body_buf.clear();
@@ -187,6 +201,7 @@ public:
 private:
     enum class State : uint8_t {
         Connecting = 0,
+        TlsHandshake,
         Sending,
         ReadingHeaders,
         ReadingBody,
@@ -194,6 +209,7 @@ private:
     };
 
     void begin_fetch(bool is_retry);
+    void advance_handshake();
     void on_event(uint32_t events) noexcept;
     void on_event_impl(uint32_t events);
     void send_request();
@@ -233,7 +249,7 @@ private:
     uint32_t backend_id_{0};
     uint64_t pool_purge_epoch_{0};
     std::string backend_endpoint_key_;
-    net::PlainTcpTransport upstream_io_{UniqueFd{}};
+    std::unique_ptr<net::Transport> upstream_io_;
     net::FdToken upstream_tok_{};
 
     uint8_t interim_1xx_count_{0};
@@ -243,41 +259,75 @@ private:
     bool upstream_no_recycle_{false};
     bool upstream_started_in_balancer_{false};
     bool is_half_open_probe_{false};
+    bool want_read_for_write_{false};
+    bool want_write_for_read_{false};
+    bool handshake_want_write_{false};
 };
 
 // Per-client HTTP/1.1 keep-alive connection and active transaction state machine.
 // Owned exclusively by one Worker thread; never accessed from another thread.
-class ClientConn {
+// Implements ClientSession (for Worker lifecycle) and ClientSink (for shared cache/upstream seam).
+class ClientConn final : public ClientSession, public ClientSink {
 public:
     static constexpr size_t kLowWater = 16 * 1024;
     static constexpr size_t kHighWater = 64 * 1024;
 
+    // Zero-allocation PlainTcpTransport constructor (hot path for plain HTTP/1.1).
     ClientConn(Worker& worker, uint64_t conn_id, UniqueFd client_fd, std::string peer_ip);
-    ~ClientConn();
+    // Generic Transport constructor (Wave B TLS ingress, mock transports, etc.).
+    ClientConn(Worker& worker,
+               uint64_t conn_id,
+               std::unique_ptr<net::Transport> transport,
+               std::string peer_ip);
+    ~ClientConn() override;
 
     ClientConn(const ClientConn&) = delete;
     ClientConn& operator=(const ClientConn&) = delete;
 
-    [[nodiscard]] VoidResult start();
+    // ClientSession overrides
+    [[nodiscard]] VoidResult start() override;
+    [[nodiscard]] bool is_idle() const noexcept override;
+    void mark_force_close() noexcept override { force_close_after_txn_ = true; }
+    void force_abort_now() noexcept override;
+    void on_coalesce_done(cache::CoalesceNotification notif) noexcept override;
+    void on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) noexcept override;
+    void on_pipelined_resume() noexcept override;
+    void on_timeout() noexcept override;
+    [[nodiscard]] MonotonicNs deadline_ns() const noexcept override { return deadline_ns_; }
 
-    // True when no active transaction is running and no buffered request bytes exist.
-    [[nodiscard]] bool is_idle() const noexcept;
-    void mark_force_close() noexcept { force_close_after_txn_ = true; }
-    void force_abort_now() noexcept;
+    // ClientSink overrides
+    [[nodiscard]] std::string_view protocol_name() const noexcept override { return "http/1.1"; }
+    [[nodiscard]] bool is_stream_backpressured() const noexcept override {
+        return is_client_backpressured();
+    }
+    [[nodiscard]] bool is_stream_closed() const noexcept override {
+        return state_ == State::Closed || orphaned_;
+    }
+    void send_cached_response(CachedPayloadHandle handle,
+                              const CachedDeliveryMeta& meta) override;
+    bool send_interim_1xx(uint16_t status_code) override;
+    bool send_response_headers(const StreamResponseHeaders& headers) override;
+    bool send_response_body_chunk(std::span<const std::byte> data) override;
+    void finish_response() override;
+    void send_local_error(uint16_t status,
+                          std::string_view body,
+                          bool keep_alive = false,
+                          std::string_view cache_status = {}) override;
+    void abort_stream() noexcept override { destroy_self(); }
 
-    // Cross-thread async callbacks & worker sweep hooks (invoked on Worker's epoll thread).
-    void on_coalesce_done(cache::CoalesceNotification notif) noexcept;
-    void on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) noexcept;
-    void on_pipelined_resume() noexcept;
-    void on_timeout() noexcept;
-    [[nodiscard]] MonotonicNs deadline_ns() const noexcept { return deadline_ns_; }
+    // Virtual stream hooks (used by Http2ClientSession when custom_client_io_->fd() < 0).
+    void drive_virtual_read() noexcept;
+    void drive_virtual_write() noexcept;
+    void abort_virtual_client() noexcept;
 
 private:
     enum class State : uint8_t {
-        ReadingReqHeaders = 0,
+        TlsHandshake = 0,
+        ReadingReqHeaders,
         WaitingCoalesce,
         WaitingDiskRead,
         ConnectingUpstream,
+        UpstreamTlsHandshake,
         StreamingToUpstream,
         ReadingUpstreamHeaders,
         StreamingUpstreamBody,
@@ -299,9 +349,33 @@ private:
         UpstreamBody,
     };
 
-    using CachedPayloadHandle = std::variant<std::monostate,
-                                             cache::LocalResponsePtr,
-                                             std::shared_ptr<const cache::StoredResponse>>;
+    // Zero-overhead client transport helpers (direct non-virtual dispatch on PlainTcpTransport).
+    [[nodiscard]] net::Transport& client_io() noexcept {
+        return is_plain_tcp_ ? static_cast<net::Transport&>(plain_client_io_) : *custom_client_io_;
+    }
+    [[nodiscard]] const net::Transport& client_io() const noexcept {
+        return is_plain_tcp_ ? static_cast<const net::Transport&>(plain_client_io_)
+                             : *custom_client_io_;
+    }
+    [[nodiscard]] net::IoResult client_read(std::span<std::byte> dst) noexcept {
+        return is_plain_tcp_ ? plain_client_io_.read(dst) : custom_client_io_->read(dst);
+    }
+    [[nodiscard]] net::IoResult client_writev(std::span<const struct iovec> iovs) noexcept {
+        return is_plain_tcp_ ? plain_client_io_.writev(iovs) : custom_client_io_->writev(iovs);
+    }
+    [[nodiscard]] bool client_has_pending_read_bytes() const noexcept {
+        return !is_plain_tcp_ && custom_client_io_ && custom_client_io_->has_pending_read_bytes();
+    }
+    [[nodiscard]] bool is_virtual_stream() const noexcept {
+        return !is_plain_tcp_ && custom_client_io_ && custom_client_io_->fd() < 0;
+    }
+    void close_client_io() noexcept {
+        if (is_plain_tcp_) {
+            plain_client_io_.close();
+        } else if (custom_client_io_) {
+            custom_client_io_->close();
+        }
+    }
 
     [[nodiscard]] const RuntimeSnapshot& active_snap() const noexcept;
     void pin_snapshot() noexcept;
@@ -320,20 +394,18 @@ private:
     void abort_client_stall(uint16_t status_if_unsent);
     void pump_request_body_to_upstream();
 
-    // Client socket handlers
+    // Client socket & TLS handshake handlers (src/proxy/client_conn.cpp)
+    void advance_client_handshake();
     void on_client_event(uint32_t events) noexcept;
     void on_client_event_impl(uint32_t events);
-    void on_coalesce_done_impl(cache::CoalesceNotification notif);
-    void on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult result);
     void on_pipelined_resume_impl();
     void on_timeout_impl();
     void read_from_client();
     void flush_to_client();
     void update_client_interest() noexcept;
 
-    // Request dispatch & cache lookup
+    // Request dispatch & cached wire delivery (src/proxy/client_conn.cpp)
     void handle_parsed_request();
-    void try_serve_from_l0_or_l1();
     void serve_l0_fast_hit(cache::LocalResponsePtr l0_hit, int64_t age_s, int64_t ttl_s);
     void serve_cached_hit(CachedPayloadHandle handle,
                           bool is_l2_hit,
@@ -344,17 +416,16 @@ private:
                           std::optional<int64_t> precomputed_age_s = std::nullopt,
                           std::optional<int64_t> precomputed_ttl_s = std::nullopt,
                           std::string_view detail_override = {});
+
+    // Cache lookup, singleflight, L2 async read & SWR trigger (src/proxy/cache_handler.cpp)
+    void try_serve_from_l0_or_l1();
+    void on_coalesce_done_impl(cache::CoalesceNotification notif);
+    void on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult result);
     void launch_swr_revalidation(const cache::PrimaryKey& lookup_key,
                                  bool is_head_on_get,
                                  uint64_t observed_epoch,
                                  std::span<const std::string> known_vary_names,
                                  const std::shared_ptr<const cache::StoredResponse>& stale_entry);
-    void send_local_error(uint16_t status,
-                          std::string_view body,
-                          bool keep_alive = false,
-                          std::string_view cache_status = {});
-
-    // Singleflight & L2 helpers
     void enter_singleflight_or_fetch(const std::vector<std::string>& known_vary_names,
                                      uint64_t reval_vary_sig_hash);
     void start_l2_or_upstream();
@@ -364,13 +435,14 @@ private:
     void release_singleflight_error_if_leader();
     void release_singleflight_cached_if_leader(std::shared_ptr<const cache::StoredResponse> resp);
 
-    // Upstream connection & streaming
+    // Upstream connection, TLS handshake & streaming (src/proxy/upstream_exchange.cpp)
     struct UpstreamReadOutcome {
         size_t bytes{0};
         bool hit_would_block{false};
     };
 
     void start_upstream_fetch(bool is_retry);
+    void advance_upstream_handshake();
     void on_upstream_event(uint32_t events) noexcept;
     void on_upstream_event_impl(uint32_t events);
     void send_to_upstream();
@@ -383,7 +455,7 @@ private:
     void teardown_upstream(bool recycle_to_pool);
     void update_upstream_interest();
 
-    // Lifecycle & cleanup
+    // Lifecycle & cleanup (src/proxy/client_conn.cpp)
     void record_txn_latency() noexcept;
     void finish_transaction();
     void reset_transaction_state();
@@ -397,7 +469,8 @@ private:
     uint64_t conn_id_{0};
     std::string peer_ip_;
 
-    net::PlainTcpTransport client_io_;
+    net::PlainTcpTransport plain_client_io_{UniqueFd{}};
+    std::unique_ptr<net::Transport> custom_client_io_;
     net::FdToken client_tok_;
     IoBuffer client_read_buf_{kHighWater};
     IoBuffer client_write_buf_{kHighWater * 2};
@@ -405,6 +478,7 @@ private:
     // Hot transaction flags & state (packed into first cache lines)
     State state_{State::ReadingReqHeaders};
     TimerKind timer_kind_{TimerKind::None};
+    bool is_plain_tcp_{true};
     bool client_eof_{false};
     bool orphaned_{false};
     bool force_close_after_txn_{false};
@@ -415,6 +489,10 @@ private:
     bool using_inline_l0_wire_{false};
     bool peer_is_trusted_{false};
     bool client_interest_updated_{false};
+    bool client_want_read_for_write_{false};
+    bool client_want_write_for_read_{false};
+    bool client_handshake_want_write_{false};
+    bool virtual_read_scheduled_{false};
     uint32_t requests_served_{0};
 
     MonotonicNs deadline_ns_{0};

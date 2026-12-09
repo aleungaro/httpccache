@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <sys/uio.h>
 #ifdef HTTPCCACHE_FAULT_INJECTION
 #include <atomic>
@@ -25,9 +26,28 @@ struct IoResult {
     IoStatus status{IoStatus::Ok};
     size_t bytes{0};
     int err{0};
+
+    [[nodiscard]] static constexpr IoResult ok(size_t n = 0) noexcept {
+        return IoResult{.status = IoStatus::Ok, .bytes = n, .err = 0};
+    }
+    [[nodiscard]] static constexpr IoResult would_block() noexcept {
+        return IoResult{.status = IoStatus::WouldBlock, .bytes = 0, .err = 0};
+    }
+    [[nodiscard]] static constexpr IoResult want_read() noexcept {
+        return IoResult{.status = IoStatus::WantRead, .bytes = 0, .err = 0};
+    }
+    [[nodiscard]] static constexpr IoResult want_write() noexcept {
+        return IoResult{.status = IoStatus::WantWrite, .bytes = 0, .err = 0};
+    }
+    [[nodiscard]] static constexpr IoResult eof() noexcept {
+        return IoResult{.status = IoStatus::Eof, .bytes = 0, .err = 0};
+    }
+    [[nodiscard]] static constexpr IoResult error(int e) noexcept {
+        return IoResult{.status = IoStatus::Error, .bytes = 0, .err = e};
+    }
 };
 
-// Abstract transport seam (PlainTcpTransport in v1; cleanly supports TlsTransport in v2).
+// Abstract async transport seam (PlainTcpTransport zero-overhead default; TlsTransport in Wave B).
 class Transport {
 public:
     virtual ~Transport() = default;
@@ -37,19 +57,32 @@ public:
     [[nodiscard]] virtual IoResult writev(std::span<const struct iovec> iovs) noexcept = 0;
     virtual void shutdown_write() noexcept = 0;
     virtual void close() noexcept = 0;
+
+    // Async handshake, ALPN, buffered-read drain, and pool idle cleanliness hooks.
+    [[nodiscard]] virtual IoResult handshake() noexcept { return IoResult::ok(0); }
+    [[nodiscard]] virtual bool handshake_done() const noexcept { return true; }
+    [[nodiscard]] virtual std::string_view alpn_protocol() const noexcept { return "http/1.1"; }
+    [[nodiscard]] virtual bool has_pending_read_bytes() const noexcept { return false; }
+    [[nodiscard]] virtual bool is_idle_clean() const noexcept;
+    [[nodiscard]] virtual bool is_tls() const noexcept { return false; }
+    virtual void set_fd(UniqueFd fd) noexcept { (void)fd; }
+    [[nodiscard]] virtual UniqueFd release_fd() noexcept { return UniqueFd{}; }
 };
 
 class PlainTcpTransport final : public Transport {
 public:
+    PlainTcpTransport() noexcept = default;
     explicit PlainTcpTransport(UniqueFd fd) noexcept : fd_(std::move(fd)) {}
 
     [[nodiscard]] int fd() const noexcept override { return fd_.get(); }
-    [[nodiscard]] UniqueFd release_fd() noexcept { return std::move(fd_); }
+    void set_fd(UniqueFd fd) noexcept override { fd_ = std::move(fd); }
+    [[nodiscard]] UniqueFd release_fd() noexcept override { return std::move(fd_); }
 
     [[nodiscard]] IoResult read(std::span<std::byte> dst) noexcept override;
     [[nodiscard]] IoResult writev(std::span<const struct iovec> iovs) noexcept override;
     void shutdown_write() noexcept override;
     void close() noexcept override;
+    [[nodiscard]] bool is_idle_clean() const noexcept override;
 
 private:
     UniqueFd fd_;

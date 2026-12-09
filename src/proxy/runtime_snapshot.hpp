@@ -1,6 +1,9 @@
 #pragma once
 
 #include "config/config.hpp"
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_context.hpp"
+#endif
 #include "upstream/health.hpp"
 #include "upstream/router.hpp"
 #include "util/error.hpp"
@@ -24,11 +27,17 @@ struct RuntimeSnapshot {
     // PERF2-12: Pre-normalized allowed_hosts sets (0 per-request host parsing).
     std::vector<std::string> allowed_hosts_http;
     std::vector<std::string> allowed_hosts_https;
+    // Pre-built copy of cfg->server with default_scheme = "https" for TLS ingress (0 per-req alloc).
+    config::ServerConfig tls_server_cfg;
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::shared_ptr<const net::TlsServerContext> server_tls_ctx;
+#endif
 };
 
 [[nodiscard]] Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::shared_ptr<const config::Config> cfg,
-    const RuntimeSnapshot* prev = nullptr);
+    const RuntimeSnapshot* prev = nullptr,
+    std::vector<std::string> server_alpn_protocols = {"http/1.1"});
 
 [[nodiscard]] std::vector<upstream::ProbeTarget> build_probe_targets(
     const RuntimeSnapshot& snap);
