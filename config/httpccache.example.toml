@@ -3,9 +3,9 @@
 
 [server]
 listen = "0.0.0.0:8080"
-workers = 0                      # 0 = auto-detect hardware_concurrency()
+workers = 0                      # 0 = auto-detect CPUs (respects sched_getaffinity & cgroup v1/v2 quotas)
 reuseport = true
-cpu_affinity = true              # Pin workers to distinct physical cores first
+cpu_affinity = true              # Pin workers to distinct physical cores first (set false on shared/CFS hosts)
 backlog = 4096
 shutdown_grace = "15s"
 via_pseudonym = "httpccache"
@@ -100,7 +100,7 @@ passive_fail_threshold = 3
 passive_eject_duration = "10s"
 
 [[routes]]
-host = "*"                       # Lowercase hostname or "*" wildcard
+host = "*"                       # Exact lowercase host, "*.domain" subdomain wildcard, or "*" catch-all
 prefix = "/static/"
 upstream = "static_origin"
 strip_prefix = false

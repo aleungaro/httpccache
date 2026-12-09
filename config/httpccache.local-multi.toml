@@ -8,8 +8,9 @@
 
 [server]
 listen = "127.0.0.1:8080"
-workers = 2
+workers = 2                      # 0 = auto-detect CPUs (respects sched_getaffinity & cgroup v1/v2 quotas)
 reuseport = true
+cpu_affinity = true              # Pin workers to distinct physical cores first (set false on shared hosts)
 backlog = 2048
 shutdown_grace = "10s"
 via_pseudonym = "httpccache"
@@ -53,6 +54,7 @@ enabled = true
 max_bytes_per_worker = "4MiB"
 max_object_bytes = "64KiB"
 max_variants_per_key = 4
+max_entries_per_worker = 256     # Caps per-worker L0 clone RSS under Zipf/skewed workloads
 
 [cache.l1]
 max_bytes = "64MiB"
@@ -103,7 +105,7 @@ passive_fail_threshold = 2
 passive_eject_duration = "5s"
 
 [[routes]]
-host = "static.local"
+host = "static.local"            # Exact lowercase host, "*.domain" subdomain wildcard, or "*" catch-all
 prefix = "/"
 upstream = "static_pool"
 strip_prefix = false

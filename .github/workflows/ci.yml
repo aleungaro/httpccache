@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gcc-presets:
+    name: GCC (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - release
+          - debug
+          - asan-ubsan
+          - tsan
+          - gcc-analyzer
+          - coverage
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          g++ --version | head -n 1
+          cmake --version | head -n 1
+          python3 --version
+
+      - name: Configure (${{ matrix.preset }})
+        run: cmake --preset "${{ matrix.preset }}"
+
+      - name: Build (${{ matrix.preset }})
+        run: cmake --build --preset "${{ matrix.preset }}" -j "$(nproc)"
+
+      - name: Run CTest (${{ matrix.preset }})
+        run: |
+          if [ "${{ matrix.preset }}" = "tsan" ]; then
+            setarch "$(uname -m)" -R ctest --preset tsan --output-on-failure --parallel "$(nproc)"
+          else
+            ctest --preset "${{ matrix.preset }}" --output-on-failure --parallel "$(nproc)"
+          fi
+
+      - name: CLI & config validation smoke test
+        if: matrix.preset == 'release'
+        run: |
+          ./build/release/httpccache --version
+          ./build/release/httpccache --check-config config/httpccache.example.toml
+          ./build/release/httpccache --check-config config/httpccache.local-multi.toml
+          ./build/release/httpccache --check-config docker/httpccache.docker.toml
+
+      - name: Run 76-case black-box conformance suite (${{ matrix.preset }})
+        if: matrix.preset == 'release' || matrix.preset == 'asan-ubsan' || matrix.preset == 'tsan'
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          if [ "${{ matrix.preset }}" = "tsan" ]; then
+            setarch "$(uname -m)" -R python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
+          else
+            python3 tests/conformance/run_conformance.py --binary "build/${{ matrix.preset }}/httpccache"
+          fi
+
+  clang-cpp23:
+    name: Clang C++23 (Release + Conformance)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Clang C++23 toolchain
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang++ --version | head -n 1
+          cmake --version | head -n 1
+          python3 --version
+
+      - name: Configure (Clang C++23)
+        run: |
+          cmake -S . -B build/clang-release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHTTPCCACHE_BUILD_TESTS=ON \
+            -DHTTPCCACHE_BUILD_TOOLS=ON \
+            -DCMAKE_CXX_FLAGS="-O2 -DNDEBUG -Wno-unknown-warning-option"
+
+      - name: Build (Clang C++23)
+        run: cmake --build build/clang-release -j "$(nproc)"
+
+      - name: Run CTest (Clang C++23)
+        run: ctest --test-dir build/clang-release --output-on-failure --parallel "$(nproc)"
+
+      - name: Run 76-case black-box conformance suite (Clang C++23)
+        run: python3 tests/conformance/run_conformance.py --binary build/clang-release/httpccache

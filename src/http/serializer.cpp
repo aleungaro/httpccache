@@ -111,7 +111,16 @@ bool is_protected_end_to_end_header(std::string_view name) noexcept {
            ascii_iequals(name, "Content-Security-Policy") ||
            ascii_iequals(name, "Strict-Transport-Security") ||
            ascii_iequals(name, "X-Content-Type-Options") ||
+           ascii_iequals(name, "X-Frame-Options") ||
+           ascii_iequals(name, "Referrer-Policy") ||
+           ascii_iequals(name, "Permissions-Policy") ||
+           ascii_iequals(name, "Cross-Origin-Opener-Policy") ||
+           ascii_iequals(name, "Cross-Origin-Embedder-Policy") ||
+           ascii_iequals(name, "Cross-Origin-Resource-Policy") ||
            ascii_iequals(name, "Access-Control-Allow-Origin") ||
+           ascii_iequals(name, "Access-Control-Allow-Credentials") ||
+           ascii_iequals(name, "Access-Control-Allow-Methods") ||
+           ascii_iequals(name, "Access-Control-Allow-Headers") ||
            ascii_iequals(name, "WWW-Authenticate") ||
            ascii_iequals(name, "Via") || ascii_iequals(name, "X-Forwarded-For") ||
            ascii_iequals(name, "X-Forwarded-Proto") || ascii_iequals(name, "Authorization") ||

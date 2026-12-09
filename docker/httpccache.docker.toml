@@ -3,8 +3,9 @@
 
 [server]
 listen = "0.0.0.0:8080"
-workers = 2
+workers = 2                      # 0 = auto-detect CPUs (respects sched_getaffinity & cgroup v1/v2 quotas)
 reuseport = true
+cpu_affinity = true              # Pin workers to distinct physical cores first (set false under tight CFS shares)
 backlog = 2048
 shutdown_grace = "10s"
 via_pseudonym = "httpccache"
@@ -48,6 +49,7 @@ enabled = true
 max_bytes_per_worker = "4MiB"
 max_object_bytes = "64KiB"
 max_variants_per_key = 4
+max_entries_per_worker = 256     # Caps per-worker L0 clone RSS under Zipf/skewed workloads
 
 [cache.l1]
 max_bytes = "64MiB"
@@ -100,6 +102,8 @@ passive_fail_threshold = 2
 passive_eject_duration = "5s"
 
 # --- Multi-Host & Multi-Prefix Routes ---
+# Each route's `host` accepts an exact lowercase hostname ("static.local"),
+# a subdomain wildcard ("*.example.com"), or the catch-all wildcard ("*").
 
 # 1. Exact host match: Host: static.local -> static_pool
 [[routes]]

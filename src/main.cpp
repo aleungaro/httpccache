@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.6.12 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.6.13 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if (arg == "-c" || arg == "--config") {
@@ -162,6 +162,21 @@ int main(int argc, char** argv) {
     if (check_only) {
         std::printf("Configuration OK: %s\n", config_path.c_str());
         return 0;
+    }
+
+    // Apply configured log level early so startup warnings respect log_level / --log-level.
+    httpccache::Logger::instance().set_level(cfg_res->server.log_level);
+
+    if (cfg_res->server.allowed_hosts.empty()) {
+        for (const auto& r : cfg_res->routes) {
+            if (r.host == "*") {
+                httpccache::log_warn(
+                    "security",
+                    "wildcard route (host=\"*\") configured with empty server.allowed_hosts; "
+                    "set server.allowed_hosts to prevent arbitrary Host-header cache-key churn");
+                break;
+            }
+        }
     }
 
     // Block control signals & SIGPIPE BEFORE spawning any background/worker threads.

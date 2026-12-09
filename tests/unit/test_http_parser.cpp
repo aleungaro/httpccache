@@ -439,3 +439,69 @@ TEST(HttpParser, ConfirmationAuditV161ViaCommentChunkExtAndClientIpVary) {
         EXPECT_EQ(p.head().normalized_host_scheme, "http");
     }
 }
+
+TEST(Serializer, ProtectedSecurityAndCorsHeadersResistConnectionStripping) {
+    constexpr std::array<std::string_view, 9> kProtectedHeaders = {
+        "X-Frame-Options",
+        "Referrer-Policy",
+        "Permissions-Policy",
+        "Cross-Origin-Opener-Policy",
+        "Cross-Origin-Embedder-Policy",
+        "Cross-Origin-Resource-Policy",
+        "Access-Control-Allow-Credentials",
+        "Access-Control-Allow-Methods",
+        "Access-Control-Allow-Headers",
+    };
+
+    for (std::string_view hdr : kProtectedHeaders) {
+        EXPECT_TRUE(is_protected_end_to_end_header(hdr));
+    }
+    EXPECT_TRUE(is_protected_end_to_end_header("x-frame-options"));
+    EXPECT_TRUE(is_protected_end_to_end_header("CROSS-ORIGIN-OPENER-POLICY"));
+    EXPECT_FALSE(is_protected_end_to_end_header("X-Hop-Only"));
+
+    // Verify collect_connection_nominated() refuses to strip any of the 9 security/CORS headers,
+    // while still nominating unprotected hop-by-hop custom headers.
+    HttpParser p(HttpParser::Mode::Response);
+    constexpr std::string_view resp =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: X-Frame-Options, referrer-policy, Permissions-Policy, "
+        "Cross-Origin-Opener-Policy, Cross-Origin-Embedder-Policy, "
+        "Cross-Origin-Resource-Policy, Access-Control-Allow-Credentials, "
+        "Access-Control-Allow-Methods, Access-Control-Allow-Headers, X-Hop-Only\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Permissions-Policy: geolocation=()\r\n"
+        "Cross-Origin-Opener-Policy: same-origin\r\n"
+        "Cross-Origin-Embedder-Policy: require-corp\r\n"
+        "Cross-Origin-Resource-Policy: same-origin\r\n"
+        "Access-Control-Allow-Credentials: true\r\n"
+        "Access-Control-Allow-Methods: GET, HEAD\r\n"
+        "Access-Control-Allow-Headers: Content-Type\r\n"
+        "X-Hop-Only: strip-me\r\n"
+        "\r\n";
+
+    ASSERT_EQ(p.consume_head(as_bytes_sv(resp)).status, HttpParser::StepStatus::HeadComplete);
+
+    const auto nominated = collect_connection_nominated(p.head(), p.head_buf());
+    ASSERT_EQ(nominated.size(), 1u);
+    EXPECT_EQ(nominated[0], "x-hop-only");
+
+    const std::string serialized =
+        serialize_static_response_headers(p.head(), p.head_buf(), 2u, false, 200);
+    EXPECT_TRUE(serialized.find("X-Frame-Options: DENY\r\n") != std::string::npos);
+    EXPECT_TRUE(serialized.find("Referrer-Policy: no-referrer\r\n") != std::string::npos);
+    EXPECT_TRUE(serialized.find("Permissions-Policy: geolocation=()\r\n") != std::string::npos);
+    EXPECT_TRUE(serialized.find("Cross-Origin-Opener-Policy: same-origin\r\n") != std::string::npos);
+    EXPECT_TRUE(serialized.find("Cross-Origin-Embedder-Policy: require-corp\r\n") !=
+                std::string::npos);
+    EXPECT_TRUE(serialized.find("Cross-Origin-Resource-Policy: same-origin\r\n") !=
+                std::string::npos);
+    EXPECT_TRUE(serialized.find("Access-Control-Allow-Credentials: true\r\n") != std::string::npos);
+    EXPECT_TRUE(serialized.find("Access-Control-Allow-Methods: GET, HEAD\r\n") !=
+                std::string::npos);
+    EXPECT_TRUE(serialized.find("Access-Control-Allow-Headers: Content-Type\r\n") !=
+                std::string::npos);
+    EXPECT_TRUE(serialized.find("X-Hop-Only:") == std::string::npos);
+}

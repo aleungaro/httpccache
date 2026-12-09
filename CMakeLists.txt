@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 1.6.12
+    VERSION 1.6.13
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
     LANGUAGES CXX
 )
@@ -58,6 +58,24 @@ if(HTTPCCACHE_HARDENING)
             $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE>
             $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-D_FORTIFY_SOURCE=3>
         )
+        if(NOT CMAKE_CXX_FLAGS MATCHES "--coverage|-fprofile-arcs")
+            include(CheckCXXCompilerFlag)
+            check_cxx_compiler_flag("-ftrivial-auto-var-init=zero" HTTPCCACHE_HAS_TRIVIAL_AUTO_VAR_INIT)
+            if(HTTPCCACHE_HAS_TRIVIAL_AUTO_VAR_INIT)
+                target_compile_options(httpccache_warnings INTERFACE -ftrivial-auto-var-init=zero)
+            endif()
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+                check_cxx_compiler_flag("-fcf-protection=full" HTTPCCACHE_HAS_CF_PROTECTION)
+                if(HTTPCCACHE_HAS_CF_PROTECTION)
+                    target_compile_options(httpccache_warnings INTERFACE -fcf-protection=full)
+                endif()
+            elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+                check_cxx_compiler_flag("-mbranch-protection=standard" HTTPCCACHE_HAS_BRANCH_PROTECTION)
+                if(HTTPCCACHE_HAS_BRANCH_PROTECTION)
+                    target_compile_options(httpccache_warnings INTERFACE -mbranch-protection=standard)
+                endif()
+            endif()
+        endif()
     endif()
     target_link_options(httpccache_warnings INTERFACE
         -Wl,-z,relro,-z,now

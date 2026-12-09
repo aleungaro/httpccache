@@ -47,8 +47,15 @@ def parse_stats_line(stderr_text):
     out = {}
     for ln in stderr_text.splitlines():
         if "comp=stats" in ln:
-            for k, v in re.findall(r"([a-z0-9_]+)=(\d+)", ln):
-                out[k] = int(v)
+            parsed = {}
+            ts_match = re.search(r"(?:^|\s)ts=(\S+)", ln)
+            if ts_match:
+                parsed["ts"] = ts_match.group(1)
+            msg_match = re.search(r'msg="([^"]*)"', ln)
+            payload = msg_match.group(1) if msg_match else ln
+            for k, v in re.findall(r"(?:^|\s)([a-z0-9_]+)=(\d+)(?=\s|$)", payload):
+                parsed[k] = int(v)
+            out = parsed
     return out
 
 

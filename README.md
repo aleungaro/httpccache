@@ -49,6 +49,14 @@ flowchart LR
     Sig["signalfd Watcher\nSIGHUP / SIGUSR1 / SIGTERM"] -. "Immutable Snapshot / Drain" .-> Worker
 ```
 
+### Recommended Deployment Boundary
+
+`httpccache` (`v1.x`) is a plaintext **HTTP/1.1 internal caching reverse proxy / origin shield**, not a public internet edge proxy. Deploy it on a private network or loopback interface **behind a TLS / HTTP/2 / HTTP/3 edge terminator and WAF / rate-limiter** (e.g., nginx, Envoy, HAProxy, Caddy, or a cloud ALB/NLB):
+
+- **Transport & Edge Protection**: Terminate client TLS, HTTP/2, HTTP/3, DDoS/WAF filtering, and request rate limiting at the edge terminator; keep client-to-`httpccache` and `httpccache`-to-origin hops inside a trusted private network or service mesh.
+- **Trust & Host Hardening**: Configure `server.trusted_proxies` with the exact CIDR(s) of your front-end terminator (untrusted forwarding headers are stripped automatically) and populate `server.allowed_hosts` in production to prevent arbitrary `Host`-header cache-key churn.
+- **Scope**: Native TLS termination, upstream HTTPS/mTLS, and HTTP/2 multiplexing are intentionally outside the zero-dependency `v1.x` core (see [Roadmap](#roadmap-v2)).
+
 ---
 
 ## Benchmark Results (`v1.6`)
@@ -144,11 +152,11 @@ docker compose -f docker/docker-compose.yml up --build
 
 See [`config/httpccache.example.toml`](config/httpccache.example.toml) for a fully documented configuration covering:
 
-- `[server]` — `listen`, `workers` (`0` = auto hardware concurrency), `reuseport`, `cpu_affinity`, `backlog`, `shutdown_grace`, `log_level`
+- `[server]` — `listen`, `workers` (`0` = auto-detect effective CPUs via `min(hardware_concurrency, sched_getaffinity, cgroup v2 cpu.max / cgroup v1 cfs_quota_us)` across nested container cgroups), `reuseport`, `cpu_affinity`, `backlog`, `shutdown_grace`, `log_level`
 - `[limits]` — request line/header/body caps, per-worker connection limits, client header/body/write/idle timeouts
-- `[cache]`, `[cache.l0]`, `[cache.l1]`, `[cache.l2]` — budgets, S3-FIFO shard count, L0 object cap, optional L2 segmented ring log settings, `set_cookie_policy`, `Vary` bounds, singleflight limits
+- `[cache]`, `[cache.l0]`, `[cache.l1]`, `[cache.l2]` — budgets, S3-FIFO shard count, L0 object & entry caps (`max_entries_per_worker`), optional L2 segmented ring log settings, `set_cookie_policy`, `Vary` bounds, singleflight limits
 - `[[upstreams]]` — backend pools, `p2c_ewma` / `round_robin` balancing, active health probes, passive failure ejection
-- `[[routes]]` — `host` (`exact`, `*.wildcard`, `*`) and segment-boundary `prefix` routing with per-route cache overrides
+- `[[routes]]` — `host` (`exact`, `*.domain` subdomain wildcard, `*`) and segment-boundary `prefix` routing with `strip_prefix` and per-route `cache_enabled` override (per-route TTL overrides are planned for v1.7+)
 
 Unknown TOML keys and invalid invariants (such as `cache.max_object_bytes > shard_budget / 4`) are rejected at startup and during `SIGHUP` reload.
 
@@ -166,9 +174,9 @@ for preset in debug release asan-ubsan tsan gcc-analyzer; do
 done
 ```
 
-Covers 11 test targets: Layer 0 utilities, TOML config/hot-reload, RFC 9112 parser & dual-path (`consume_head` + `consume_head_zero_copy`) smuggling rejection, RFC 9111 caching policy, 64-shard S3-FIFO + L0 epoch invalidation + L2 CRC32C disk recovery + multi-threaded TSan L2 wrap stress, Singleflight coalescing/failover, `Reactor`/`TimerHeap`/`RouteTable`/`UpstreamPool`/`WorkerBalancer`/`HealthChecker` unit tests, 4 differential fuzzers (`HttpParser`, `TomlConfig`, `CachePolicy`, `L2Recovery`), deterministic partial-I/O fault-injecting `ClientConn` FSM fuzzer (zero production overhead), and live loopback proxy integration.
+Covers 12 test targets: Layer 0 utilities, TOML config/hot-reload, RFC 9112 parser & dual-path (`consume_head` + `consume_head_zero_copy`) smuggling rejection, RFC 9111 caching policy, 64-shard S3-FIFO + L0 epoch invalidation + L2 CRC32C disk recovery + multi-threaded TSan L2 wrap stress, randomized S3-FIFO/L0 property-based tests, Singleflight coalescing/failover, `Reactor`/`TimerHeap`/`RouteTable`/`UpstreamPool`/`WorkerBalancer`/`HealthChecker` unit tests, 4 differential fuzzers (`HttpParser`, `TomlConfig`, `CachePolicy`, `L2Recovery`), deterministic partial-I/O fault-injecting `ClientConn` FSM fuzzer (zero production overhead), and live loopback proxy integration.
 
-### 2. 74-Case Black-Box RFC 9111 & Security Conformance Suite
+### 2. 76-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T76`)
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
@@ -183,6 +191,8 @@ Exercises real sockets against a programmable mock origin across freshness (`s-m
 ## Project Layout
 
 ```text
+├── .github/workflows/
+│   └── ci.yml            # GCC 6-preset matrix, Clang C++23, and 76-case conformance CI
 ├── CMakeLists.txt
 ├── CMakePresets.json
 ├── Dockerfile            # Multi-stage Debian Trixie C++23 hardened image
@@ -213,7 +223,7 @@ Exercises real sockets against a programmable mock origin across freshness (`s-m
     ├── test_framework.hpp
     ├── unit/
     ├── integration/
-    └── conformance/      # 64-case black-box RFC 9111 + security + ops runner
+    └── conformance/      # 76-case black-box RFC 9111 + security + ops runner (T01-T76)
 ```
 
 ---

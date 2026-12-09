@@ -38,10 +38,11 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 1.2.0 (C++23, zero-dep Linux epoll)
+httpccache 1.6.13 (C++23, zero-dep Linux epoll)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit
+      --healthcheck <h:p>     TCP connect probe to <host:port> and exit (0=ok, 1=fail)
       --log-level <level>     Override log level (debug|info|warn|error)
       --version               Print version and exit
   -h, --help                  Show this help
@@ -154,7 +155,7 @@ What you should observe:
    - Request 4:
      - `comp=access msg="... status=200 cache=l0_hit ..."`
 
-> **Tip**: With `workers = 2` (or `0` for auto-detect), `SO_REUSEPORT` distributes new TCP connections across workers. Each worker promotes a hot key into its own thread-local L0 on its first L1 hit, and subsequent requests on that worker serve as `cache=l0_hit`.
+> **Tip**: With `workers = 2` (or `0` for container-aware auto-detection: `min(hardware_concurrency, sched_getaffinity, cgroup v2 cpu.max / cgroup v1 cpu.cfs_quota_us)` across nested cgroups), `SO_REUSEPORT` distributes new TCP connections across workers. Each worker promotes a hot key into its own thread-local L0 on its first L1 hit, and subsequent requests on that worker serve as `cache=l0_hit`.
 
 ---
 
@@ -279,7 +280,7 @@ Expected result:
 2. Stop `api-1` (`pkill -f "name api-1"`).
 3. Within ~4 seconds (`health_check_interval = 2s`, `health_fall = 2`), `httpccache` logs:
    ```text
-   comp=health msg="upstream=api_pool endpoint=127.0.0.1:9001 status=unhealthy"
+   comp=health msg="backend=127.0.0.1:9001 status=unhealthy"
    ```
    Even **before** the health check fires, any in-flight `GET` that hits `api-1` immediately fails over to `api-2` (`comp=upstream msg="... event=retry backend=127.0.0.1:9001 ..."`).
 4. Re-run the loop — 100% of responses succeed from `api-2` with zero client errors!
@@ -287,7 +288,7 @@ Expected result:
    ```bash
    python3 docker/demo_backend.py --host 127.0.0.1 --port 9001 --name api-1 &
    ```
-   Within ~2 seconds (`health_rise = 1`), `httpccache` logs `status=healthy` and brings `api-1` back into rotation.
+   Within ~2 seconds (`health_rise = 1`), `httpccache` logs `backend=127.0.0.1:9001 status=healthy` and brings `api-1` back into rotation.
 
 Clean up the background backends when done:
 
@@ -498,7 +499,7 @@ All logs are written to `stderr` as single-line logfmt records (`ts=... level=..
 | `access` | `debug` | Per-request trace: `worker`, `peer`, `method`, `host`, `uri`, `status`, `cache`, `upstream`, `backend`, `age_s`, `ttl_s`, `dur_us` |
 | `cache` | `debug` | `event=l0_promote` (L1 → L0 hot promotion) and `event=invalidate` (RFC 9111 §4.4 unsafe-method invalidations + key count) |
 | `upstream` | `debug` | `event=fetch` (`reused=0\|1`, `retry=0\|1`), `event=retry` (stale keep-alive / backend failover), `event=error` |
-| `health` | `info` / `warn` | Active probe state transitions (`status=healthy` / `status=unhealthy`) + idle-pool purges |
+| `health` | `info` / `warn` | Active probe state transitions (`backend=<endpoint_key> status=healthy\|unhealthy`) + idle-pool purges |
 | `reload` | `info` / `warn` | `SIGHUP` hot-reload summary (`live_changes`, `restart_ignored`, `log_level`) and warnings for restart-only fields |
 | `stats` | `info` | `SIGUSR1` and shutdown aggregated counter snapshot across all workers |
 | `l2` | `info` / `warn` | L2 disk ring-log startup recovery, segment initialization, or I/O warnings |
@@ -555,7 +556,7 @@ for preset in debug release asan-ubsan tsan gcc-analyzer; do
 done
 ```
 
-### 74-Case Black-Box RFC 9111 & Security Conformance Suite
+### 76-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T76`)
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
