@@ -48,11 +48,33 @@ RouteTable RouteTable::build(const config::Config& cfg) {
                 wit->entry.rules.push_back(std::move(rule));
             }
         } else {
-            // SEC-16: normalize configured route host identically to request Host authority.
+            // SEC-16 + V1611-LOW-02: normalize configured route host identically to request Host
+            // authority, and also index under the alternate scheme when trusted_proxies is set so
+            // trusted X-Forwarded-Proto switching across :80/:443 still matches port-qualified routes.
+            auto authority_has_port = [](std::string_view auth) noexcept {
+                if (auth.empty()) return false;
+                return (auth.front() == '[') ? (auth.find("]:") != std::string_view::npos)
+                                             : (auth.find(':') != std::string_view::npos);
+            };
             std::string norm_host;
             if (!http::HttpParser::validate_and_normalize_host(
                     r.host, cfg.server.default_scheme, norm_host)) {
                 norm_host = ascii_to_lower(r.host);
+            }
+            if (authority_has_port(norm_host)) {
+                rt.has_port_qualified_hosts_ = true;
+            }
+            if (!cfg.server.trusted_proxies.empty()) {
+                const std::string_view alt_scheme =
+                    (cfg.server.default_scheme == "https") ? "http" : "https";
+                std::string norm_alt;
+                if (http::HttpParser::validate_and_normalize_host(r.host, alt_scheme, norm_alt) &&
+                    norm_alt != norm_host) {
+                    if (authority_has_port(norm_alt)) {
+                        rt.has_port_qualified_hosts_ = true;
+                    }
+                    rt.hosts_[std::move(norm_alt)].rules.push_back(rule);
+                }
             }
             rt.hosts_[std::move(norm_host)].rules.push_back(std::move(rule));
         }
@@ -99,30 +121,36 @@ std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
 
 std::optional<RouteMatch> RouteTable::match(std::string_view normalized_authority,
                                             std::string_view path) const noexcept {
-    const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
-                             ? normalized_authority.find("]:")
-                             : normalized_authority.find(':');
-    const std::string_view host_only =
-        (colon != std::string_view::npos)
-            ? normalized_authority.substr(0, normalized_authority.front() == '[' ? colon + 1 : colon)
-            : normalized_authority;
+    // PERF-05 + PERF-V1612: Skip ':' scan and SipHash map probes entirely on wildcard-only tables!
+    if (!hosts_.empty() || !wildcard_hosts_.empty()) {
+        const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
+                                 ? normalized_authority.find("]:")
+                                 : normalized_authority.find(':');
+        const std::string_view host_only =
+            (colon != std::string_view::npos)
+                ? normalized_authority.substr(
+                      0, normalized_authority.front() == '[' ? colon + 1 : colon)
+                : normalized_authority;
 
-    // PERF-05: skip SipHash map probes entirely on wildcard-only route tables!
-    if (!hosts_.empty()) {
-        if (const auto it = hosts_.find(normalized_authority); it != hosts_.end()) {
-            if (auto m = match_entry(it->second, path)) return m;
-        }
-        if (colon != std::string_view::npos) {
-            if (const auto it = hosts_.find(host_only); it != hosts_.end()) {
-                if (auto m = match_entry(it->second, path)) return m;
+        if (!hosts_.empty()) {
+            // PERF-V1612: Skip guaranteed-miss authority probe when no port-qualified routes exist.
+            if (colon == std::string_view::npos || has_port_qualified_hosts_) {
+                if (const auto it = hosts_.find(normalized_authority); it != hosts_.end()) {
+                    if (auto m = match_entry(it->second, path)) return m;
+                }
+            }
+            if (colon != std::string_view::npos) {
+                if (const auto it = hosts_.find(host_only); it != hosts_.end()) {
+                    if (auto m = match_entry(it->second, path)) return m;
+                }
             }
         }
-    }
 
-    if (!wildcard_hosts_.empty() && !host_only.empty() && host_only.front() != '[') {
-        for (const auto& wc : wildcard_hosts_) {
-            if (host_only.size() > wc.suffix.size() && host_only.ends_with(wc.suffix)) {
-                if (auto m = match_entry(wc.entry, path)) return m;
+        if (!wildcard_hosts_.empty() && !host_only.empty() && host_only.front() != '[') {
+            for (const auto& wc : wildcard_hosts_) {
+                if (host_only.size() > wc.suffix.size() && host_only.ends_with(wc.suffix)) {
+                    if (auto m = match_entry(wc.entry, path)) return m;
+                }
             }
         }
     }

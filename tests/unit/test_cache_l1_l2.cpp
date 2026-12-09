@@ -784,7 +784,7 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
         // StoreStatus::EpochMismatch vs StoreStatus::Rejected
         const uint64_t wrong_ep = mgr.l1().current_epoch(key.hash) + 99;
         EXPECT_EQ(mgr.store_detailed(key, gzip_v2, wrong_ep), StoreStatus::EpochMismatch);
-        auto huge = make_stored(std::string(8192, 'H'), 300, clk);
+        auto huge = make_stored(std::string(8192, 'H'), 300, clk, vr_gzip);
         EXPECT_EQ(mgr.store_detailed(key, huge, std::nullopt), StoreStatus::Rejected);
 
         mgr.shutdown();
@@ -1196,6 +1196,46 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
             const auto body = lk.response->body_bytes();
             EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
                       "v2-fresh");
+
+            // V1611-LOW-01: High-water caller key.raw.capacity() must NOT inflate L1 charge or
+            // cause spurious StoreStatus::Rejected under tight shard budgets.
+            PrimaryKey bloated_key = build_primary_key(Method::Get, "http", "a.com", "/short");
+            bloated_key.raw.reserve(2 * 1024 * 1024); // Huge keep-alive high-water capacity!
+            auto small_v = make_stored("tiny", 300, clk);
+            EXPECT_EQ(mgr_p.store_detailed(bloated_key, small_v, std::nullopt, nullptr,
+                                           clk.now_mono_ns(), clk.now_wall_epoch_s()),
+                      StoreStatus::Stored);
+            EXPECT_LT(mgr_p.l1().total_bytes_used(), 256u * 1024u);
+
+            // V1611-LOW-03 (Proxy): Atomic invalidate_variant(expected_epoch) refuses stale epoch.
+            const uint64_t wrong_ep = mgr_p.l1().current_epoch(k_p.hash) + 42;
+            EXPECT_FALSE(mgr_p.l1().invalidate_variant(k_p, VaryRule{}, wrong_ep));
+            EXPECT_EQ(mgr_p.l1().lookup(k_p, req_p.head(), req_p.head_buf(), clk.now_mono_ns()).status,
+                      L1LookupResult::Status::Hit);
+
+            // V1611-LOW-02: Fresh store rejected by L1 (StoreStatus::Rejected) still invalidates
+            // older L2 variant and bumps epoch so stale V1 cannot survive in L2!
+            const PrimaryKey k_rej = build_primary_key(Method::Get, "http", "a.com", "/rej-l2");
+            auto v1_rej = make_stored("stale-in-l2", 300, clk);
+            ASSERT_EQ(mgr_p.l2()->try_enqueue_write_status(k_rej, v1_rej, std::nullopt,
+                                                           clk.now_wall_epoch_s(), /*put_seq=*/1),
+                      L2DiskCache::WriteStatus::Enqueued);
+            mgr_p.l2()->flush_writes_for_test();
+            const uint64_t ep_rej0 = mgr_p.l1().current_epoch(k_rej.hash);
+            auto oversized_v2 = make_stored(std::string(8192, 'X'), 300, clk); // > 4KiB max_object
+            EXPECT_EQ(mgr_p.store_detailed(k_rej, oversized_v2, ep_rej0, nullptr,
+                                           clk.now_mono_ns(), clk.now_wall_epoch_s()),
+                      StoreStatus::Rejected);
+            EXPECT_NE(mgr_p.l1().current_epoch(k_rej.hash), ep_rej0);
+            mgr_p.l2()->flush_writes_for_test();
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                if (mgr_p.l2()->try_enqueue_read(
+                        k_rej, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+                    EXPECT_FALSE(fut.get().hit);
+                }
+            }
 
             mgr_p.shutdown();
             std::filesystem::remove_all(dir_l2p);

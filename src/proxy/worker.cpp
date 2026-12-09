@@ -467,6 +467,9 @@ void Worker::run_timeout_sweep() {
                 }
             }
         }
+        // PERF-V1612: Reap closed connections between batches so mass idle expiration doesn't
+        // quadratically rescan already-closed entries in conns_.
+        reap_pending_closes();
         if (count < expired.size()) break;
     }
     if (!conns_.empty() || pool_.total_idle() > 0) {

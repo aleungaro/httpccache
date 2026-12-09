@@ -451,10 +451,11 @@ HttpParser::StepResult HttpParser::consume_head_zero_copy(std::span<const std::b
         return StepResult::need_more(consumed);
     }
 
-    return consume_head(in);
+    return consume_head(in, host_memo);
 }
 
-HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
+HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in,
+                                                HostMemoHint* host_memo) {
     if (state_ == State::Error) {
         return StepResult::err(last_error_);
     }
@@ -543,7 +544,7 @@ HttpParser::StepResult HttpParser::consume_head(std::span<const std::byte> in) {
                             "total headers exceed limit");
             }
             if (line_end == line_start) {
-                auto r = finalize_headers();
+                auto r = finalize_headers(host_memo);
                 r.consumed = consumed;
                 return r;
             }
@@ -1040,8 +1041,14 @@ HttpParser::StepResult HttpParser::finalize_headers(HostMemoHint* host_memo) {
                     head_.absolute_authority.view(active_head_view_), scheme, norm_abs)) {
                 return fail(ParseError::BadRequest, "invalid authority in absolute-form URI");
             }
-            if (!head_.normalized_host.empty() && head_.normalized_host != norm_abs) {
-                return fail(ParseError::BadRequest, "Host header mismatches absolute-form URI");
+            if (!head_.normalized_host.empty()) {
+                if (head_.normalized_host != norm_abs) {
+                    return fail(ParseError::BadRequest, "Host header mismatches absolute-form URI");
+                }
+            } else {
+                // V1611-LOW-01: Populate normalized_host for HTTP/1.0 absolute-form omitting Host.
+                head_.normalized_host = std::move(norm_abs);
+                head_.normalized_host_scheme = scheme;
             }
         }
     }

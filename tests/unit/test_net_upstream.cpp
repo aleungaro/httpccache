@@ -547,4 +547,61 @@ TEST(UpstreamHealth, Split12ByteBadStatusDnsIpResetAndHalfOpenCancel) {
         bhc.stop();
         stop_bad.store(true, std::memory_order_relaxed);
     }
+
+    // V1611-LOW-01: Alternating requests across two 2-backend Round-Robin clusters must NOT
+    // starve any backend (per-cluster RR counters, unaffected by other clusters).
+    {
+        ClusterInfo ca;
+        ca.cfg.name = "cluster_a";
+        ca.cfg.balancer = config::BalancerPolicy::RoundRobin;
+        for (int i = 0; i < 2; ++i) {
+            BackendInfo b;
+            b.endpoint_key = "127.0.0.1:" + std::to_string(9100 + i);
+            b.health = std::make_shared<SharedBackendHealth>();
+            ca.backends.push_back(std::move(b));
+        }
+        ClusterInfo cb;
+        cb.cfg.name = "cluster_b";
+        cb.cfg.balancer = config::BalancerPolicy::RoundRobin;
+        for (int i = 0; i < 2; ++i) {
+            BackendInfo b;
+            b.endpoint_key = "127.0.0.1:" + std::to_string(9200 + i);
+            b.health = std::make_shared<SharedBackendHealth>();
+            cb.backends.push_back(std::move(b));
+        }
+        WorkerBalancer wb;
+        size_t a_counts[2] = {0, 0};
+        size_t b_counts[2] = {0, 0};
+        for (int i = 0; i < 10; ++i) {
+            ++a_counts[wb.pick(ca, 1'000'000'000LL)];
+            ++b_counts[wb.pick(cb, 1'000'000'000LL)];
+        }
+        EXPECT_EQ(a_counts[0], 5u);
+        EXPECT_EQ(a_counts[1], 5u);
+        EXPECT_EQ(b_counts[0], 5u);
+        EXPECT_EQ(b_counts[1], 5u);
+    }
+
+    // V1611-LOW-02: Port-qualified exact route.host with trusted_proxies matches both :443
+    // (http default scheme) and port-stripped authority (https via X-Forwarded-Proto).
+    {
+        config::Config rcfg;
+        rcfg.server.default_scheme = "http";
+        auto cidr = config::parse_cidr("127.0.0.1/32");
+        ASSERT_OK(cidr);
+        rcfg.server.trusted_proxies.push_back(*cidr);
+        config::UpstreamConfig ucfg;
+        ucfg.name = "api";
+        rcfg.upstreams.push_back(ucfg);
+        rcfg.routes.push_back(config::RouteConfig{
+            .host = "api.example.com:443",
+            .prefix = "/v1",
+            .upstream = "api",
+            .strip_prefix = false,
+            .cache_enabled = true,
+        });
+        const auto rt = RouteTable::build(rcfg);
+        EXPECT_TRUE(rt.match("api.example.com:443", "/v1/items").has_value());
+        EXPECT_TRUE(rt.match("api.example.com", "/v1/items").has_value());
+    }
 }

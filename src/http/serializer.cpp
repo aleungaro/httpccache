@@ -465,21 +465,29 @@ std::string format_local_response(uint16_t status_code,
     const std::string_view reason = default_reason_phrase(status_code);
     std::string out;
     out.reserve(256 + (head_only ? 0 : body.size()));
-    out += std::format("HTTP/1.1 {} {}\r\n", status_code, reason);
+    out.append("HTTP/1.1 ");
+    append_int(out, status_code);
+    out.push_back(' ');
+    out.append(reason);
+    out.append("\r\n");
     const bool suppress_cl =
         (status_code == 204 || (status_code >= 100 && status_code <= 199));
     if (!body.empty() && !suppress_cl) {
-        out += "Content-Type: text/plain; charset=utf-8\r\n";
+        out.append("Content-Type: text/plain; charset=utf-8\r\n");
     }
     if (!suppress_cl) {
-        out += std::format("Content-Length: {}\r\n", body.size());
+        out.append("Content-Length: ");
+        append_int(out, body.size());
+        out.append("\r\n");
     }
     if (!cache_status.empty()) {
-        out += std::format("Cache-Status: {}\r\n", cache_status);
+        out.append("Cache-Status: ");
+        out.append(cache_status);
+        out.append("\r\n");
     }
-    out += keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+    out.append(keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
     if (!head_only && !suppress_cl) {
-        out += body;
+        out.append(body);
     }
     return out;
 }

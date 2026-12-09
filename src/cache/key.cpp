@@ -183,35 +183,42 @@ VoidResult normalize_request_target_into(NormalizedTarget& dst,
 
     dst.scheme.assign(server_cfg.default_scheme);
     if (trusted) {
-        const auto xfp_vals = req.all_headers(req_base, "X-Forwarded-Proto");
-        if (!xfp_vals.empty()) {
-            std::string chosen;
-            for (std::string_view raw_v : xfp_vals) {
-                size_t pos = 0;
-                while (pos < raw_v.size()) {
-                    const size_t comma = raw_v.find(',', pos);
-                    const std::string_view tok = trim_ows(
-                        comma == std::string_view::npos ? raw_v.substr(pos)
-                                                        : raw_v.substr(pos, comma - pos));
-                    if (!tok.empty()) {
-                        if (!ascii_iequals(tok, "http") && !ascii_iequals(tok, "https")) {
-                            return std::unexpected(
-                                Error::make(ErrorCode::ProtocolError, "invalid X-Forwarded-Proto"));
-                        }
-                        std::string lower = ascii_to_lower(tok);
-                        if (!chosen.empty() && chosen != lower) {
-                            return std::unexpected(Error::make(
-                                ErrorCode::ProtocolError, "conflicting X-Forwarded-Proto values"));
-                        }
-                        chosen = std::move(lower);
+        // PERF-V1612: Zero-allocation scan for X-Forwarded-Proto using string_view literals.
+        std::string_view chosen;
+        for (const auto& h : req.headers) {
+            const std::string_view hn = h.name.view(req_base);
+            if (hn.size() != 17 || !ascii_iequals(hn, "X-Forwarded-Proto")) {
+                continue;
+            }
+            const std::string_view raw_v = h.value.view(req_base);
+            size_t pos = 0;
+            while (pos < raw_v.size()) {
+                const size_t comma = raw_v.find(',', pos);
+                const std::string_view tok = trim_ows(
+                    comma == std::string_view::npos ? raw_v.substr(pos)
+                                                    : raw_v.substr(pos, comma - pos));
+                if (!tok.empty()) {
+                    std::string_view canon;
+                    if (ascii_iequals(tok, "http")) {
+                        canon = "http";
+                    } else if (ascii_iequals(tok, "https")) {
+                        canon = "https";
+                    } else {
+                        return std::unexpected(
+                            Error::make(ErrorCode::ProtocolError, "invalid X-Forwarded-Proto"));
                     }
-                    if (comma == std::string_view::npos) break;
-                    pos = comma + 1;
+                    if (!chosen.empty() && chosen != canon) {
+                        return std::unexpected(Error::make(
+                            ErrorCode::ProtocolError, "conflicting X-Forwarded-Proto values"));
+                    }
+                    chosen = canon;
                 }
+                if (comma == std::string_view::npos) break;
+                pos = comma + 1;
             }
-            if (!chosen.empty()) {
-                dst.scheme.assign(chosen);
-            }
+        }
+        if (!chosen.empty()) {
+            dst.scheme.assign(chosen);
         }
     }
 

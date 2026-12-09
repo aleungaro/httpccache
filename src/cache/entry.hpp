@@ -6,6 +6,7 @@
 #include "util/hash.hpp"
 #include "util/string_util.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -82,14 +83,111 @@ struct VaryRule {
         if (header_names.empty()) [[likely]] {
             return true;
         }
+        // PERF-V1612: Zero-allocation fast path for Vary matching on L0/L1 hot hits.
+        auto fast_match_single = [](std::string_view name_lower,
+                                    std::string_view raw_val,
+                                    std::string_view expected,
+                                    bool& matched_out) noexcept -> bool {
+            const std::string_view sv = trim_ows(raw_val);
+            if (name_lower == "accept-encoding") {
+                if (sv.find(';') != std::string_view::npos ||
+                    sv.find('"') != std::string_view::npos) {
+                    return false; // Fall back to full canonicalizer for q-values / quotes
+                }
+                bool has_br = false, has_zstd = false, has_gzip = false, has_deflate = false;
+                bool seen_identity = false;
+                size_t pos = 0;
+                while (pos < sv.size()) {
+                    const size_t comma = sv.find(',', pos);
+                    const std::string_view tok = trim_ows(
+                        comma == std::string_view::npos ? sv.substr(pos)
+                                                        : sv.substr(pos, comma - pos));
+                    if (!tok.empty()) {
+                        if (ascii_iequals(tok, "br")) has_br = true;
+                        else if (ascii_iequals(tok, "zstd")) has_zstd = true;
+                        else if (ascii_iequals(tok, "gzip") || ascii_iequals(tok, "x-gzip"))
+                            has_gzip = true;
+                        else if (ascii_iequals(tok, "deflate")) has_deflate = true;
+                        else if (ascii_iequals(tok, "identity")) seen_identity = true;
+                        else return false; // Unknown coding -> fallback
+                    }
+                    if (comma == std::string_view::npos) break;
+                    pos = comma + 1;
+                }
+                char buf[32];
+                size_t n = 0;
+                auto append_tok = [&](std::string_view t) noexcept {
+                    if (n > 0) {
+                        buf[n++] = ',';
+                        buf[n++] = ' ';
+                    }
+                    std::memcpy(buf + n, t.data(), t.size());
+                    n += t.size();
+                };
+                if (has_br) append_tok("br");
+                if (has_zstd) append_tok("zstd");
+                if (has_gzip) append_tok("gzip");
+                if (has_deflate) append_tok("deflate");
+                if (n == 0 && seen_identity) {
+                    append_tok("identity");
+                }
+                matched_out = (std::string_view(buf, n) == expected);
+                return true;
+            }
+            // Non-Accept-Encoding: if no tabs, no quotes, and no repeated spaces, trimmed sv is already canonical.
+            bool prev_sp = false;
+            for (char c : sv) {
+                if (c == '\t' || c == '"') return false;
+                if (c == ' ') {
+                    if (prev_sp) return false;
+                    prev_sp = true;
+                } else {
+                    prev_sp = false;
+                }
+            }
+            matched_out = (sv == expected);
+            return true;
+        };
+
         for (size_t i = 0; i < header_names.size(); ++i) {
-            const auto vals = req.all_headers(req_base, header_names[i]);
+            const std::string_view target = header_names[i];
+            std::array<std::string_view, 4> inline_vals{};
+            size_t inline_n = 0;
+            std::vector<std::string_view> overflow_vals;
+            for (const auto& h : req.headers) {
+                const std::string_view hn = h.name.view(req_base);
+                if (hn.size() == target.size() && ascii_iequals(hn, target)) {
+                    const std::string_view hv = h.value.view(req_base);
+                    if (overflow_vals.empty()) {
+                        if (inline_n < inline_vals.size()) {
+                            inline_vals[inline_n++] = hv;
+                            continue;
+                        }
+                        overflow_vals.reserve(8);
+                        overflow_vals.insert(overflow_vals.end(), inline_vals.begin(),
+                                             inline_vals.end());
+                    }
+                    overflow_vals.push_back(hv);
+                }
+            }
             const auto& expected = header_values[i];
-            if (vals.empty()) {
+            const size_t count = overflow_vals.empty() ? inline_n : overflow_vals.size();
+            if (count == 0) {
                 if (expected.has_value()) return false;
             } else {
                 if (!expected.has_value()) return false;
-                if (http::canonicalize_vary_value(header_names[i], vals) != *expected) {
+                if (count == 1) {
+                    bool fast_ok = false;
+                    if (fast_match_single(target, inline_vals[0], *expected, fast_ok)) {
+                        if (!fast_ok) return false;
+                        continue;
+                    }
+                }
+                const std::span<const std::string_view> vals =
+                    overflow_vals.empty()
+                        ? std::span<const std::string_view>{inline_vals.data(), inline_n}
+                        : std::span<const std::string_view>{overflow_vals};
+                if (http::canonicalize_vary_value(target, vals) != *expected) {
                     return false;
                 }
             }

@@ -528,9 +528,21 @@ void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
             }
         }
     }
+    std::unordered_map<std::string, uint64_t, TransparentStringHash, TransparentStringEqual>
+        new_rr_counters;
+    new_rr_counters.reserve(clusters.size());
+    for (const auto& cl : clusters) {
+        if (const auto it = cluster_rr_counters_.find(cl.cfg.name);
+            it != cluster_rr_counters_.end()) {
+            new_rr_counters.emplace(cl.cfg.name, it->second);
+        } else {
+            new_rr_counters.emplace(cl.cfg.name, 0u);
+        }
+    }
     dense_states_.swap(new_dense_states);
     dense_keys_.swap(new_dense_keys);
     key_to_dense_id_.swap(new_key_to_dense_id);
+    cluster_rr_counters_.swap(new_rr_counters);
     synced_snap_gen_ = snap_generation;
 }
 
@@ -594,8 +606,12 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     }
 
     size_t chosen = get_healthy(0);
-    if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin || healthy_count == 1) {
-        chosen = get_healthy(static_cast<size_t>(rr_counter_++ % healthy_count));
+    if (healthy_count == 1) {
+        chosen = get_healthy(0);
+    } else if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin) {
+        // V1611-LOW-01: Per-cluster RR counter avoids cross-cluster parity starvation.
+        uint64_t& rr = cluster_rr_counters_[cluster.cfg.name];
+        chosen = get_healthy(static_cast<size_t>(rr++ % healthy_count));
     } else {
         // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
         const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy_count);

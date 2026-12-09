@@ -1,6 +1,7 @@
 #include "cache/l1_s3fifo.hpp"
 
 #include <algorithm>
+#include <bit>
 
 namespace httpccache::cache {
 
@@ -327,7 +328,6 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
         return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0, .bumped_epoch = false};
     }
 
-    const size_t charge = sizeof(CacheEntry) + key.raw.capacity() + resp->total_charge_bytes();
     auto& shard = *shards_[shard_index(key.hash)];
 
     auto node = std::make_unique<CacheEntry>();
@@ -337,6 +337,9 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
     node->variant_fp = mix64(key.hash, resp->vary.vary_sig_hash);
     node->kind = EntryKind::Response;
     node->freq.store(0, std::memory_order_relaxed);
+    // V1611-LOW-01: Charge the stored copy's capacity (not caller's keep-alive high-water capacity).
+    const size_t charge =
+        sizeof(CacheEntry) + node->primary_key.capacity() + resp->total_charge_bytes();
     node->charge_bytes = charge;
     node->response = std::move(resp);
 
@@ -489,8 +492,6 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
     if (ttl_s <= 0) return;
 
     auto& shard = *shards_[shard_index(key.hash)];
-    // GAP-LOW-13: Charge PrimaryBucket + unordered_map node overhead for HitForMiss markers.
-    const size_t charge = sizeof(CacheEntry) + sizeof(PrimaryBucket) + 64 + key.raw.capacity();
 
     auto node = std::make_unique<CacheEntry>();
     node->primary_key = key.raw;
@@ -498,6 +499,9 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
     node->variant_fp = mix64(key.hash, 0x517CC1B727220A95ULL);
     node->kind = EntryKind::HitForMiss;
     node->hfm_expires_mono_ns = now_mono_ns + ttl_s * 1'000'000'000LL;
+    // GAP-LOW-13 + V1611-LOW-01: Charge PrimaryBucket + node overhead + stored copy's key capacity.
+    const size_t charge =
+        sizeof(CacheEntry) + sizeof(PrimaryBucket) + 64 + node->primary_key.capacity();
     node->charge_bytes = charge;
 
     SmallDropBuf deferred_drops;
@@ -566,12 +570,19 @@ void L1S3FifoCache::invalidate(const PrimaryKey& key) {
     }
 }
 
-void L1S3FifoCache::invalidate_variant(const PrimaryKey& key, const VaryRule& vary) {
+bool L1S3FifoCache::invalidate_variant(const PrimaryKey& key,
+                                       const VaryRule& vary,
+                                       std::optional<uint64_t> expected_epoch) {
     auto& shard = *shards_[shard_index(key.hash)];
     SmallDropBuf deferred_drops;
 
     {
         std::scoped_lock lk(shard.mu_);
+        auto& epoch_slot = inval_epochs_[key.hash & (kNumEpochSlots - 1)];
+        if (expected_epoch.has_value() &&
+            epoch_slot.epoch.load(std::memory_order_acquire) != *expected_epoch) {
+            return false;
+        }
         if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
@@ -594,9 +605,9 @@ void L1S3FifoCache::invalidate_variant(const PrimaryKey& key, const VaryRule& va
                 shard.primary_index.erase(it);
             }
         }
-        inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.fetch_add(
-            1, std::memory_order_release);
+        epoch_slot.epoch.fetch_add(1, std::memory_order_release);
     }
+    return true;
 }
 
 void L1S3FifoCache::set_max_bytes(uint64_t new_max_bytes,
@@ -635,12 +646,13 @@ void L1S3FifoCache::evict_until_within_budget(
     std::vector<L1DemoteCandidate>* demote_out,
     L1EvictionCounters* evict_out) {
     const size_t demote_start = demote_out ? demote_out->size() : 0;
-    std::vector<size_t> bumped_slots;
+    // PERF-V1612: Fixed 256-bit stack bitset eliminates heap allocation & sort under shard.mu_.
+    EpochBumpMask bumped_mask{};
     while (shard.small_bytes + shard.main_bytes > shard.budget_bytes) {
         if (shard.small_bytes > shard.small_budget_bytes && !shard.small.empty()) {
             evict_from_small(shard, deferred_drops, evict_out);
         } else if (!shard.main.empty()) {
-            evict_from_main(shard, now_mono_ns, deferred_drops, demote_out, evict_out, bumped_slots);
+            evict_from_main(shard, now_mono_ns, deferred_drops, demote_out, evict_out, bumped_mask);
         } else if (!shard.small.empty()) {
             evict_from_small(shard, deferred_drops, evict_out);
         } else {
@@ -651,20 +663,23 @@ void L1S3FifoCache::evict_until_within_budget(
     // Batch-bump each distinct L0-eligible evicted epoch slot ONCE after the eviction loop so
     // sibling Vary variants (or epoch-colliding keys) evicted together don't invalidate each other's
     // demote_out observed_epoch before L2 commits them!
-    if (!bumped_slots.empty()) {
-        std::sort(bumped_slots.begin(), bumped_slots.end());
-        bumped_slots.erase(std::unique(bumped_slots.begin(), bumped_slots.end()),
-                           bumped_slots.end());
-        for (size_t slot_idx : bumped_slots) {
+    bool any_bumped = false;
+    for (size_t word_i = 0; word_i < bumped_mask.size(); ++word_i) {
+        uint64_t w = bumped_mask[word_i];
+        while (w != 0) {
+            const size_t bit = static_cast<size_t>(std::countr_zero(w));
+            const size_t slot_idx = word_i * 64 + bit;
             inval_epochs_[slot_idx].epoch.fetch_add(1, std::memory_order_release);
+            any_bumped = true;
+            w &= (w - 1);
         }
-        if (demote_out) {
-            for (size_t i = demote_start; i < demote_out->size(); ++i) {
-                auto& cand = (*demote_out)[i];
-                const size_t slot_idx = static_cast<size_t>(cand.key.hash & (kNumEpochSlots - 1));
-                cand.observed_epoch =
-                    inval_epochs_[slot_idx].epoch.load(std::memory_order_acquire);
-            }
+    }
+    if (any_bumped && demote_out) {
+        for (size_t i = demote_start; i < demote_out->size(); ++i) {
+            auto& cand = (*demote_out)[i];
+            const size_t slot_idx = static_cast<size_t>(cand.key.hash & (kNumEpochSlots - 1));
+            cand.observed_epoch =
+                inval_epochs_[slot_idx].epoch.load(std::memory_order_acquire);
         }
     }
 }
@@ -705,7 +720,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
                                     SmallDropBuf& deferred_drops,
                                     std::vector<L1DemoteCandidate>* demote_out,
                                     L1EvictionCounters* evict_out,
-                                    std::vector<size_t>& bumped_epoch_slots) {
+                                    EpochBumpMask& bumped_epoch_mask) {
     CacheEntry* e = shard.main.pop_back();
     if (!e) return;
 
@@ -726,7 +741,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
         if (e->kind == EntryKind::Response && e->response && !e->response->requires_revalidation &&
             e->response->body_len <= opts_.l0_max_object_bytes &&
             e->response->static_hdr_len <= 8192 && e->response->is_fresh(now_mono_ns)) {
-            bumped_epoch_slots.push_back(slot_idx);
+            bumped_epoch_mask[slot_idx >> 6] |= (uint64_t{1} << (slot_idx & 63));
         }
         if (demote_out && e->kind == EntryKind::Response && e->response &&
             !e->response->requires_revalidation &&

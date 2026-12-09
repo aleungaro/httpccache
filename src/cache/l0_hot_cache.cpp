@@ -301,20 +301,21 @@ void L0HotCache::promote(const PrimaryKey& key, uint64_t snap_epoch, const Store
     }
 
     LocalResponsePtr local_resp(LocalResponse::clone_from(src), /*add_ref=*/false);
-    const size_t charge = sizeof(L0Entry) + key.raw.capacity() + local_resp->total_charge_bytes();
-    if (charge > opts_.budget_bytes) {
-        return;
-    }
 
     // Re-check epoch right before insertion for strict linearizability.
     if (inval_epochs_[e_idx].epoch.load(std::memory_order_acquire) != snap_epoch) {
         return;
     }
 
-    // V164-LOW-01: Allocate L0Entry + copy primary_key under unique_ptr BEFORE
-    // find_or_insert_slot() so std::bad_alloc cannot leak raw L0Entry* or leave a zombie slot.
+    // V164-LOW-01 + V1611-LOW-01: Allocate L0Entry + copy primary_key under unique_ptr BEFORE
+    // find_or_insert_slot(), charging the stored copy's capacity rather than caller's high-water.
     auto entry = std::make_unique<L0Entry>();
     entry->primary_key = key.raw;
+    const size_t charge =
+        sizeof(L0Entry) + entry->primary_key.capacity() + local_resp->total_charge_bytes();
+    if (charge > opts_.budget_bytes) {
+        return;
+    }
     entry->primary_hash = key.hash;
     entry->observed_epoch = snap_epoch;
     entry->epoch_idx = e_idx;

@@ -90,7 +90,8 @@ public:
     [[nodiscard]] std::string_view head_buf() const noexcept { return active_head_view_; }
 
     // Feed bytes until HeadComplete (or Error). Copies head bytes into owned head_buf_.
-    [[nodiscard]] StepResult consume_head(std::span<const std::byte> in);
+    [[nodiscard]] StepResult consume_head(std::span<const std::byte> in,
+                                          HostMemoHint* host_memo = nullptr);
 
     // PERF3-H3: Zero-copy fast path for callers (like ClientConn) that keep `in` alive until
     // synchronous completion or call materialize_head_buf() before consuming `in`.

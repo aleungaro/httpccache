@@ -47,17 +47,13 @@ http::ParserLimits make_parser_limits(const config::Config& cfg) noexcept {
 
 void invalidate_l1_and_l2_variant(cache::CacheManager& mgr,
                                   const cache::PrimaryKey& key,
-                                  const cache::VaryRule& vary) {
-    mgr.l1().invalidate_variant(key, vary);
-    if (auto* l2 = mgr.l2()) {
-        l2->invalidate(key);
+                                  const cache::VaryRule& vary,
+                                  std::optional<uint64_t> expected_epoch = std::nullopt) {
+    if (!mgr.l1().invalidate_variant(key, vary, expected_epoch)) {
+        return;
     }
-}
-
-void invalidate_l1_and_l2_all(cache::CacheManager& mgr, const cache::PrimaryKey& key) {
-    mgr.l1().invalidate(key);
     if (auto* l2 = mgr.l2()) {
-        l2->invalidate(key);
+        l2->invalidate_variant_before_seq(key, vary, UINT64_MAX, /*record_overwrite_fence=*/false);
     }
 }
 
@@ -890,14 +886,13 @@ void ClientConn::try_serve_from_l0_or_l1() {
     }
     if (try_l0_key(primary_key_)) return;
 
-    // Defer start_inval_epoch_ load until L0 miss (saves cross-core cache line read on L0 hits).
     // CONF-HIGH-02: For HEAD requests, mark HEAD seen (seq_cst) BEFORE loading start_inval_epoch_
     // (seq_cst) so concurrent POST invalidations can never skip HEAD even on HEAD-on-stale-GET.
+    // PERF-V1612: For GET requests, defer start_inval_epoch_ load past L1 lookup (avoids redundant
+    // cross-core inval_epochs_ atomic load on every L1 hit; Revalidate sets it from res.observed_epoch).
     if (req.method == http::Method::Head) {
         worker_.cache_mgr().l1().mark_head_entries_seen();
         start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
-    } else {
-        start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
     }
 
     // 2. Shared 64-shard S3-FIFO L1 cache.
@@ -971,6 +966,9 @@ void ClientConn::try_serve_from_l0_or_l1() {
     if (l1_res.status != cache::L1LookupResult::Status::HitForMiss &&
         handle_l1_hit(primary_key_, l1_res, /*is_head_on_get=*/false)) {
         return;
+    }
+    if (req.method != http::Method::Head) {
+        start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
     }
 
     // Complete L1 miss (including HitForMiss, V161-MED-04): check client only-if-cached before
@@ -1367,9 +1365,20 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
         struct iovec iov{};
         iov.iov_base = const_cast<std::byte*>(wire.data());
         iov.iov_len = wire.size();
-        const auto io = client_io_.writev(std::span<const struct iovec>{&iov, 1});
-        if (io.status == net::IoStatus::Ok && io.bytes == wire.size()) [[likely]] {
-            // 100% synchronous 1-syscall hit: zero std::variant, zero cached_handle_, zero flush!
+        auto io = client_io_.writev(std::span<const struct iovec>{&iov, 1});
+        size_t sent = (io.status == net::IoStatus::Ok) ? io.bytes : 0u;
+        // PERF-V1612: Single short-write retry on large (32-64 KiB) L0 inline hits before
+        // paying State::FlushingClient + epoll_ctl(MOD), matching flush_to_client() Path A0.
+        if (io.status == net::IoStatus::Ok && sent > 0 && sent < wire.size()) {
+            iov.iov_base = const_cast<std::byte*>(wire.data() + sent);
+            iov.iov_len = wire.size() - sent;
+            io = client_io_.writev(std::span<const struct iovec>{&iov, 1});
+            if (io.status == net::IoStatus::Ok) {
+                sent += io.bytes;
+            }
+        }
+        if (io.status == net::IoStatus::Ok && sent == wire.size()) [[likely]] {
+            // 100% synchronous hit: zero std::variant, zero cached_handle_, zero flush!
             finish_transaction();
             return;
         }
@@ -1377,7 +1386,6 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
             destroy_self();
             return;
         }
-        const size_t sent = (io.status == net::IoStatus::Ok) ? io.bytes : 0u;
         const uint16_t plen = lr.cached_prefix_len;
         const size_t body_limit = is_head ? lr.static_hdr_len : (lr.static_hdr_len + lr.body_len);
         if (sent < plen) {
@@ -2536,10 +2544,8 @@ void ClientConn::handle_upstream_headers() {
     if (!http::is_safe_method(req.method) && resp.status_code >= 200 && resp.status_code <= 399) {
         const bool include_head = worker_.cache_mgr().l1().has_seen_head_entries();
         size_t invalidated_count = 0;
-        // PERF4-M4: Zero-allocation fast path when Location and Content-Location are absent
-        // (reuses ClientConn::primary_key_ / get_key_ capacity directly, 0 vector/string allocs).
-        if (!resp.has_header(resp_base, "Location") &&
-            !resp.has_header(resp_base, "Content-Location")) [[likely]] {
+        // PERF4-M4 + PERF-V1612: O(1) bitmask fast path when Location and Content-Location are absent.
+        if (!resp.has_flag(http::kHdrLocation | http::kHdrContentLocation)) [[likely]] {
             cache::build_primary_key_into(primary_key_, http::Method::Get, target_.scheme,
                                           target_.normalized_authority, target_.target_uri);
             worker_.cache_mgr().invalidate_keys(
@@ -2580,25 +2586,20 @@ void ClientConn::handle_upstream_headers() {
             up_req_mono, resp_mono, resp_wall, cfg.cache, target_.peer_is_trusted);
 
         const cache::PrimaryKey& store_key = up.head_revalidating_get ? get_key_ : primary_key_;
-        uint64_t& reval_epoch = up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
+        const uint64_t reval_epoch =
+            up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
         bool stored_ok = false;
         if (merged.etag_mismatch || merged.should_evict || !merged.updated) {
-            invalidate_l1_and_l2_variant(worker_.cache_mgr(), store_key, up.stale_entry->vary);
+            invalidate_l1_and_l2_variant(
+                worker_.cache_mgr(), store_key, up.stale_entry->vary, reval_epoch);
             release_singleflight_pass_if_leader();
         } else {
             WorkerStats::inc(worker_.stats().revalidations_304);
-            // SEC2-HIGH-08 + SEC3-MED-01: Verify exact key's epoch BEFORE invalidating old Vary.
-            cache::StoreStatus store_st = cache::StoreStatus::EpochMismatch;
-            const uint64_t cur_ep = worker_.cache_mgr().l1().current_epoch(store_key.hash);
-            if (cur_ep == reval_epoch) {
-                if (merged.updated->vary != up.stale_entry->vary) {
-                    invalidate_l1_and_l2_variant(
-                        worker_.cache_mgr(), store_key, up.stale_entry->vary);
-                    reval_epoch = worker_.cache_mgr().l1().current_epoch(store_key.hash);
-                }
-                store_st = worker_.cache_mgr().store_detailed(
-                    store_key, merged.updated, reval_epoch, &worker_.stats(), resp_mono, resp_wall);
-            }
+            // V1611-MED-01: Never overwrite reval_epoch before store_detailed() — both L1
+            // put_detailed() and L2 invalidate_variant_before_seq() evict changed-Vary variants
+            // atomically while enforcing the original reval_epoch against concurrent POST/PUT/DELETE.
+            const cache::StoreStatus store_st = worker_.cache_mgr().store_detailed(
+                store_key, merged.updated, reval_epoch, &worker_.stats(), resp_mono, resp_wall);
             stored_ok = (store_st == cache::StoreStatus::Stored);
             if (stored_ok) {
                 release_singleflight_cached_if_leader(merged.updated);
@@ -2606,6 +2607,10 @@ void ClientConn::handle_upstream_headers() {
                 // PERF5-H1: Epoch raced with concurrent invalidation -> retry lookup instead of herd.
                 release_singleflight_retry_if_leader();
             } else {
+                // V1611-MED-02: Evict superseded stale entry atomically on StoreStatus::Rejected
+                // (symmetric to V1610-MED-02 in finish_upstream_response()).
+                invalidate_l1_and_l2_variant(
+                    worker_.cache_mgr(), store_key, up.stale_entry->vary, reval_epoch);
                 release_singleflight_pass_if_leader();
             }
         }
@@ -2638,13 +2643,6 @@ void ClientConn::handle_upstream_headers() {
         return;
     }
 
-    // SEC3-MED-01: Invalidate stale GET entry on ANY non-304, non-5xx HEAD-on-GET response
-    // (not just 200) so a fresh cacheable HEAD 301/404/410 isn't shadowed by stale GET 200!
-    if (up.head_revalidating_get && up.stale_entry && resp.status_code != 304 &&
-        resp.status_code < 500) {
-        invalidate_l1_and_l2_all(worker_.cache_mgr(), get_key_);
-    }
-
     const bool resp_already_complete =
         (up.resp_parser.state() == http::HttpParser::State::Complete);
     const size_t declared_len = resp.has_content_length ? static_cast<size_t>(resp.content_length) : 0;
@@ -2667,6 +2665,15 @@ void ClientConn::handle_upstream_headers() {
     } else {
         up.prelim_decision = cache::StoreDecision{};
         up.prelim_decision_valid = false;
+    }
+
+    // SEC3-MED-01 + V1611-LOW-01/LOW-02: Invalidate the superseded stale GET variant on ANY
+    // non-304 HEAD-on-GET response (<500 OR cacheable 5xx when cache_5xx=true), epoch-guarded
+    // and variant-scoped so sibling Vary entries and concurrent fresh GET refreshes stay intact!
+    if (up.head_revalidating_get && up.stale_entry && resp.status_code != 304 &&
+        (resp.status_code < 500 || up.prelim_decision.should_store)) {
+        invalidate_l1_and_l2_variant(
+            worker_.cache_mgr(), get_key_, up.stale_entry->vary, up.get_inval_epoch);
     }
 
     const bool can_buffer =
@@ -2975,17 +2982,16 @@ void ClientConn::finish_upstream_response() {
                 primary_key_, stored_resp, start_inval_epoch_, &worker_.stats(), resp_mono,
                 resp_wall);
         }
-        // V1610-MED-02: If a buffered non-304 revalidation response fails final storability or
-        // L1 budget/size checks (StoreStatus::Rejected), evict the superseded stale variant
-        // (matching the 304/non-buffered/overflow revalidation eviction paths).
+        // V1610-MED-02 + V1611-LOW-03: If a buffered non-304 revalidation response fails final
+        // storability or L1 budget/size checks (StoreStatus::Rejected), atomically evict the
+        // superseded stale variant under shard.mu_ using expected_epoch.
         if (up.stale_entry && store_st == cache::StoreStatus::Rejected) {
             const cache::PrimaryKey& stale_key =
                 up.head_revalidating_get ? get_key_ : primary_key_;
             const uint64_t expected_ep =
                 up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
-            if (worker_.cache_mgr().l1().current_epoch(stale_key.hash) == expected_ep) {
-                invalidate_l1_and_l2_variant(worker_.cache_mgr(), stale_key, up.stale_entry->vary);
-            }
+            invalidate_l1_and_l2_variant(
+                worker_.cache_mgr(), stale_key, up.stale_entry->vary, expected_ep);
         }
         const bool stored = (store_st == cache::StoreStatus::Stored);
 

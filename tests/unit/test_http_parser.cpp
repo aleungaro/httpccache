@@ -429,4 +429,13 @@ TEST(HttpParser, ConfirmationAuditV161ViaCommentChunkExtAndClientIpVary) {
     EXPECT_TRUE(is_proxy_rewritten_header("CF-Connecting-IP", /*peer_is_trusted=*/true));
     EXPECT_TRUE(is_proxy_rewritten_header("True-Client-IP", /*peer_is_trusted=*/true));
     EXPECT_TRUE(is_proxy_rewritten_header("Fastly-Client-IP", /*peer_is_trusted=*/true));
+
+    // V1611-LOW-01: HTTP/1.0 absolute-form request omitting Host populates normalized_host.
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        const std::string_view raw = "GET http://Example.COM:80/foo HTTP/1.0\r\n\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(raw)).status, HttpParser::StepStatus::HeadComplete);
+        EXPECT_EQ(p.head().normalized_host, "example.com");
+        EXPECT_EQ(p.head().normalized_host_scheme, "http");
+    }
 }

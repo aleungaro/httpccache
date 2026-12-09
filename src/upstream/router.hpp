@@ -54,6 +54,7 @@ private:
     std::unordered_map<std::string, HostEntry, TransparentStringHash, TransparentStringEqual> hosts_;
     std::vector<WildcardEntry> wildcard_hosts_;
     std::optional<HostEntry> default_host_;
+    bool has_port_qualified_hosts_{false};
 };
 
 } // namespace httpccache::upstream

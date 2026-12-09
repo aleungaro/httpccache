@@ -176,7 +176,9 @@ private:
         key_to_dense_id_;
     std::unordered_map<std::string, PassiveState, TransparentStringHash, TransparentStringEqual>
         states_;
-    uint64_t rr_counter_{0};
+    // V1611-LOW-01: Per-cluster Round-Robin counters prevent alternating multi-cluster starvation.
+    std::unordered_map<std::string, uint64_t, TransparentStringHash, TransparentStringEqual>
+        cluster_rr_counters_;
     uint64_t rng_state_{0x9e3779b97f4a7c15ULL};
 };
 

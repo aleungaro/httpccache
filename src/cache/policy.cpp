@@ -13,6 +13,42 @@ namespace httpccache::cache {
 
 namespace {
 
+// PERF3-M4 + PERF-V1612: Reusable stack-backed header slice vector (0 heap allocs for <=4 values).
+struct SmallSvVec {
+    std::array<std::string_view, 4> inline_buf{};
+    size_t inline_n{0};
+    std::vector<std::string_view> overflow;
+
+    void push_back(std::string_view sv) {
+        if (overflow.empty()) {
+            if (inline_n < inline_buf.size()) {
+                inline_buf[inline_n++] = sv;
+                return;
+            }
+            overflow.reserve(8);
+            overflow.insert(overflow.end(), inline_buf.begin(), inline_buf.end());
+        }
+        overflow.push_back(sv);
+    }
+    [[nodiscard]] bool empty() const noexcept { return inline_n == 0 && overflow.empty(); }
+    [[nodiscard]] std::span<const std::string_view> span() const noexcept {
+        if (!overflow.empty()) return overflow;
+        return {inline_buf.data(), inline_n};
+    }
+};
+
+void collect_headers_small(const http::ParsedHead& head,
+                           std::string_view base,
+                           std::string_view target,
+                           SmallSvVec& out) {
+    for (const auto& h : head.headers) {
+        const std::string_view n = h.name.view(base);
+        if (n.size() == target.size() && ascii_iequals(n, target)) {
+            out.push_back(h.value.view(base));
+        }
+    }
+}
+
 bool is_heuristically_cacheable_status(uint16_t status) noexcept {
     switch (status) {
         case 200:
@@ -173,8 +209,14 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     if (!cfg.enabled || !http::is_cacheable_method(req.method)) {
         return out;
     }
-    // 2. Bypass on Range / GET+body
-    if (classify_request_cache_mode(req, req_base) == RequestCacheMode::Bypass) {
+    // 2. Bypass on Range / GET+body (PERF-V1612: avoid duplicate request Cache-Control parse;
+    //    req_cc.no_store is checked in step 5 below after single-pass header collection).
+    if (req.has_flag(http::kHdrRange) && req.has_header(req_base, "Range")) {
+        return out;
+    }
+    if (req.method == http::Method::Get &&
+        ((req.has_content_length && req.content_length > 0) ||
+         req.framing == http::BodyFraming::Chunked)) {
         return out;
     }
     // 3. Complete & bounded & not close-delimited
@@ -191,29 +233,6 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
 
     // PERF3-M4 + PERF4-M3: Single-pass stack-backed header extraction (0 heap allocs for <=4
     // values per header family on cacheable misses).
-    struct SmallSvVec {
-        std::array<std::string_view, 4> inline_buf{};
-        size_t inline_n{0};
-        std::vector<std::string_view> overflow;
-
-        void push_back(std::string_view sv) {
-            if (overflow.empty()) {
-                if (inline_n < inline_buf.size()) {
-                    inline_buf[inline_n++] = sv;
-                    return;
-                }
-                overflow.reserve(8);
-                overflow.insert(overflow.end(), inline_buf.begin(), inline_buf.end());
-            }
-            overflow.push_back(sv);
-        }
-        [[nodiscard]] bool empty() const noexcept { return inline_n == 0 && overflow.empty(); }
-        [[nodiscard]] std::span<const std::string_view> span() const noexcept {
-            if (!overflow.empty()) return overflow;
-            return {inline_buf.data(), inline_n};
-        }
-    };
-
     SmallSvVec req_cc_vals;
     bool req_has_auth = false;
     bool req_has_cookie = false;
@@ -475,10 +494,11 @@ ReuseAction evaluate_reuse(const http::ParsedHead& req,
                                                       : ReuseAction::Revalidate;
     }
 
-    const auto cc_hdrs = req.has_flag(http::kHdrCacheControl)
-                             ? req.all_headers(req_base, "Cache-Control")
-                             : std::vector<std::string_view>{};
-    const auto req_cc = http::parse_cache_control(cc_hdrs);
+    SmallSvVec cc_hdrs;
+    if (req.has_flag(http::kHdrCacheControl)) {
+        collect_headers_small(req, req_base, "Cache-Control", cc_hdrs);
+    }
+    const auto req_cc = http::parse_cache_control(cc_hdrs.span());
 
     if (req_cc.no_store) {
         return ReuseAction::Bypass;
@@ -492,7 +512,9 @@ ReuseAction evaluate_reuse(const http::ParsedHead& req,
             return only_if_cached ? ReuseAction::OnlyIfCachedMiss : ReuseAction::Revalidate;
         }
         if (cc_hdrs.empty() && req.has_flag(http::kHdrPragma)) {
-            for (std::string_view p : req.all_headers(req_base, "Pragma")) {
+            SmallSvVec pragma_hdrs;
+            collect_headers_small(req, req_base, "Pragma", pragma_hdrs);
+            for (std::string_view p : pragma_hdrs.span()) {
                 size_t pos = 0;
                 while (pos < p.size()) {
                     const size_t comma = p.find(',', pos);
@@ -579,11 +601,12 @@ ClientConditionalAction evaluate_client_conditionals(
 
     // Step 1: If-Match (strong comparison; sole '*' matches any representation even without ETag,
     // mixed '*' + entity-tag rejected by if_match_matches() per RFC 9110 §13.1.1).
-    const auto if_match = req.has_flag(http::kHdrIfMatch)
-                              ? req.all_headers(req_base, "If-Match")
-                              : std::vector<std::string_view>{};
+    SmallSvVec if_match;
+    if (req.has_flag(http::kHdrIfMatch)) {
+        collect_headers_small(req, req_base, "If-Match", if_match);
+    }
     if (!if_match.empty()) {
-        if (!http::if_match_matches(if_match, stored_etag)) {
+        if (!http::if_match_matches(if_match.span(), stored_etag)) {
             return ClientConditionalAction::Return412;
         }
     } else if (req.has_flag(http::kHdrIfUnmodifiedSince)) {
@@ -597,11 +620,12 @@ ClientConditionalAction evaluate_client_conditionals(
     }
 
     // Step 3: If-None-Match (weak comparison; sole '*' matches any representation even without ETag)
-    const auto if_none_match = req.has_flag(http::kHdrIfNoneMatch)
-                                   ? req.all_headers(req_base, "If-None-Match")
-                                   : std::vector<std::string_view>{};
+    SmallSvVec if_none_match;
+    if (req.has_flag(http::kHdrIfNoneMatch)) {
+        collect_headers_small(req, req_base, "If-None-Match", if_none_match);
+    }
     if (!if_none_match.empty()) {
-        if (http::if_none_match_matches(if_none_match, stored_etag)) {
+        if (http::if_none_match_matches(if_none_match.span(), stored_etag)) {
             return http::is_cacheable_method(req.method) ? ClientConditionalAction::Return304
                                                          : ClientConditionalAction::Return412;
         }

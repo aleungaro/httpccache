@@ -122,13 +122,10 @@ void TimerHeap::cancel(TimerHandle& handle) noexcept {
 
 void TimerHeap::fire_expired(MonotonicNs now_ns) {
     if (tfd_.valid()) {
+        // PERF-V1612: A single successful read() on a Linux timerfd atomically resets the
+        // expiration counter to 0; avoid an unconditional 2nd EAGAIN syscall per timer tick.
         uint64_t expirations = 0;
-        while (true) {
-            const ssize_t n = ::read(tfd_.get(), &expirations, sizeof(expirations));
-            if (n > 0) continue;
-            if (n < 0 && errno == EINTR) continue;
-            break;
-        }
+        while (::read(tfd_.get(), &expirations, sizeof(expirations)) < 0 && errno == EINTR) {}
     }
     armed_deadline_ns_ = 0;
 

@@ -173,7 +173,11 @@ public:
     void invalidate(const PrimaryKey& key);
 
     // Evict a single matching variant (e.g., 304 added no-store) and bump invalidation epoch.
-    void invalidate_variant(const PrimaryKey& key, const VaryRule& vary);
+    // When expected_epoch is set, verifies the epoch atomically under shard.mu_ and returns false
+    // without mutating L1/epoch if a concurrent write/invalidation already advanced the epoch.
+    bool invalidate_variant(const PrimaryKey& key,
+                            const VaryRule& vary,
+                            std::optional<uint64_t> expected_epoch = std::nullopt);
     // V1610-HIGH-02: Bump key epoch under owning shard lock without evicting L1 entries.
     void bump_epoch(uint64_t primary_hash);
 
@@ -392,12 +396,13 @@ private:
     void evict_from_small(Shard& shard,
                           SmallDropBuf& deferred_drops,
                           L1EvictionCounters* evict_out);
+    using EpochBumpMask = std::array<uint64_t, kNumEpochSlots / 64>;
     void evict_from_main(Shard& shard,
                          MonotonicNs now_mono_ns,
                          SmallDropBuf& deferred_drops,
                          std::vector<L1DemoteCandidate>* demote_out,
                          L1EvictionCounters* evict_out,
-                         std::vector<size_t>& bumped_epoch_slots);
+                         EpochBumpMask& bumped_epoch_mask);
 
     L1Options opts_;
     std::atomic<uint32_t> live_max_variants_{8};

@@ -241,9 +241,15 @@ bool match_etag_list(std::span<const std::string_view> header_values,
             if (item == "*") {
                 continue; // Invalid inside a comma-separated list
             }
-            if (strong ? etag_strong_match(item, stored_etag)
-                       : etag_weak_match(item, stored_etag)) {
-                return true;
+            // PERF-V1612: Compare against already-parsed *stored instead of re-parsing stored_etag.
+            if (const auto pa = parse_etag(item); pa.has_value()) {
+                if (strong) {
+                    if (!pa->weak && !stored->weak && pa->opaque_tag == stored->opaque_tag) {
+                        return true;
+                    }
+                } else if (pa->opaque_tag == stored->opaque_tag) {
+                    return true;
+                }
             }
         }
     }

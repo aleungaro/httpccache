@@ -397,8 +397,9 @@ private:
     std::jthread writer_thread_;
     std::vector<std::jthread> reader_threads_;
 
+    // PERF-V1612: Isolate writer-thread writes_completed_ from worker-thread counters to avoid false sharing.
     alignas(64) std::atomic<uint64_t> writes_completed_{0};
-    std::atomic<uint64_t> writes_deduped_{0};
+    alignas(64) std::atomic<uint64_t> writes_deduped_{0};
     std::atomic<uint64_t> write_drops_{0};
     std::atomic<uint64_t> read_sheds_{0};
 };

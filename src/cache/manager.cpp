@@ -79,7 +79,9 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
 
     L1EvictionCounters evicts{};
     const uint64_t src_l2_gen = resp ? resp->l2_generation : 0;
-    const VaryRule resp_vary = (l2_ && resp && src_l2_gen == 0) ? resp->vary : VaryRule{};
+    // PERF-V1612: Hold a shared_ptr ref instead of deep-copying resp->vary on every fresh L2-enabled store.
+    std::shared_ptr<const StoredResponse> resp_ref_for_l2 =
+        (l2_ && resp && src_l2_gen == 0) ? resp : nullptr;
     const MonotonicNs ts = now_mono_ns > 0 ? now_mono_ns : clock_.now_mono_ns();
     // V1610-HIGH-02: If a fresh upstream write (l2_generation == 0) targets a key resident in L2,
     // bump inval_epochs_ atomically inside l1_.put_detailed() so in-flight L2 reads of stale V1
@@ -101,12 +103,23 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
         // Variant-scoped, reverse-pipeline sequence-ordered invalidation when a fresh upstream
         // response overwrites L1, excluding this thread's own demotes when checking for concurrent
         // stack-local demoters.
-        if (put_res.status == StoreStatus::Stored && src_l2_gen == 0) {
+        if (put_res.status == StoreStatus::Stored && resp_ref_for_l2) {
             const bool has_other_demotes = l1_.has_other_inflight_demotes(demotes.size());
             const bool l2_superseded = l2_->invalidate_variant_before_seq(
-                key, resp_vary, put_res.put_seq, has_other_demotes);
+                key, resp_ref_for_l2->vary, put_res.put_seq, has_other_demotes);
             if (l2_superseded && !put_res.bumped_epoch) {
                 l1_.bump_epoch(key.hash);
+            }
+        } else if (put_res.status == StoreStatus::Rejected && resp_ref_for_l2) {
+            // V1611-LOW-02: If a fresh cacheable response was rejected by L1 (e.g. charge > shard
+            // budget after SIGHUP shrink), still invalidate any older L2 variant so stale V1 cannot
+            // survive in L2 (guarded by expected_epoch if present).
+            if (!expected_epoch.has_value() || l1_.current_epoch(key.hash) == *expected_epoch) {
+                const bool l2_superseded = l2_->invalidate_variant_before_seq(
+                    key, resp_ref_for_l2->vary, UINT64_MAX, /*record_overwrite_fence=*/false);
+                if (l2_superseded || force_bump_epoch) {
+                    l1_.bump_epoch(key.hash);
+                }
             }
         }
         const int64_t wall =

@@ -265,14 +265,21 @@ void UpstreamPool::sweep_expired(MonotonicNs now_ns) {
     if (total_idle_ == 0) return;
     for (auto& b : buckets_) {
         auto& entries = b.entries;
-        for (size_t i = 0; i < entries.size();) {
-            if (entries[i].expire_mono_ns > 0 && now_ns >= entries[i].expire_mono_ns) {
-                teardown_entry(entries[i]);
-                entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
+        // PERF-V1612: Single-pass O(N) two-pointer compaction instead of repeated erase(begin+i).
+        size_t write_i = 0;
+        for (size_t read_i = 0; read_i < entries.size(); ++read_i) {
+            if (entries[read_i].expire_mono_ns > 0 && now_ns >= entries[read_i].expire_mono_ns) {
+                teardown_entry(entries[read_i]);
                 --total_idle_;
             } else {
-                ++i;
+                if (write_i != read_i) {
+                    entries[write_i] = std::move(entries[read_i]);
+                }
+                ++write_i;
             }
+        }
+        if (write_i < entries.size()) {
+            entries.resize(write_i);
         }
     }
 }
