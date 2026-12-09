@@ -245,6 +245,14 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
 
     httpccache_add_test(
+        NAME test_cache_properties
+        SOURCES tests/unit/test_cache_properties.cpp
+        LIBS httpccache_cache
+        LABELS unit property
+        TIMEOUT 60
+    )
+
+    httpccache_add_test(
         NAME test_singleflight
         SOURCES tests/unit/test_singleflight.cpp
         LIBS httpccache_cache

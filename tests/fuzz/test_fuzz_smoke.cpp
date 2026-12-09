@@ -94,22 +94,33 @@ TEST(FuzzSmoke, TomlConfigParserAndValidators) {
 }
 
 TEST(FuzzSmoke, CachePolicyKeyAnd304Merge) {
-    std::string seed =
+    const std::string req_s =
         "GET /items?b=2&a=1 HTTP/1.1\r\nHost: Example.COM.\r\nAccept-Encoding: gzip, br;q=0\r\n"
-        "If-None-Match: \"v1\"\r\n\r\n"
+        "If-None-Match: \"v1\"\r\n\r\n";
+    const std::string resp_s =
         "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60, must-understand\r\n"
         "ETag: \"v1\"\r\nVary: Accept-Encoding\r\nContent-Length: 16\r\n\r\n";
+    const std::string r304_s =
+        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nSet-Cookie: sid=1\r\n"
+        "Last-Modified: short\r\nX-Next: 0123456789abcdef0123456789abcdef\r\n"
+        "Expires: 0\r\n\r\n";
+    const std::string payload = req_s + resp_s + r304_s;
 
     uint64_t rng = 0xDEADBEEF42424242ULL;
-    auto base = to_u8(seed);
-    for (int i = 0; i < 300; ++i) {
+    auto base = to_u8(payload);
+    for (int i = 0; i < 360; ++i) {
         auto m = base;
-        m.insert(m.begin(), static_cast<uint8_t>(seed.find("HTTP/1.1 200") + 1));
-        if (i > 0) {
+        if (i >= 12) {
             const int flips = 1 + static_cast<int>(next_rng(rng) % 3);
             for (int f = 0; f < flips; ++f) mutate(m, rng);
         }
-        ASSERT_TRUE(httpccache::fuzz::fuzz_cache_policy_key_one(m));
+        std::vector<uint8_t> framed;
+        framed.reserve(3 + m.size());
+        framed.push_back(static_cast<uint8_t>(static_cast<unsigned>(i) & 0x0Fu)); // Cycle flags & SetCookiePolicy
+        framed.push_back(static_cast<uint8_t>(req_s.size()));
+        framed.push_back(static_cast<uint8_t>(resp_s.size()));
+        framed.insert(framed.end(), m.begin(), m.end());
+        ASSERT_TRUE(httpccache::fuzz::fuzz_cache_policy_key_one(framed));
     }
 }
 
