@@ -94,6 +94,8 @@ private:
     Worker::AlpnHandoffHandler alpn_handoff_handler_;
 
     std::atomic<bool> draining_{false};
+    std::atomic<bool> last_reload_success_{true};
+    std::atomic<uint64_t> reload_total_{0};
     uint16_t bound_port_{0};
     bool started_{false};
     bool stopped_{false};

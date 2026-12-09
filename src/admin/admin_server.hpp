@@ -2,6 +2,9 @@
 
 #include "config/config.hpp"
 #include "net/reactor.hpp"
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_context.hpp"
+#endif
 #include "proxy/admin_hooks.hpp"
 #include "util/error.hpp"
 #include "util/unique_fd.hpp"
@@ -45,6 +48,11 @@ public:
 
 private:
     struct AdminConn;
+    enum class AuthStatus : uint8_t {
+        Ok = 0,
+        Disabled,
+        Unauthorized,
+    };
 
     void run_loop();
     void shutdown_connections() noexcept;
@@ -52,6 +60,7 @@ private:
     void on_accept();
     void close_conn(AdminConn& conn) noexcept;
     void on_conn_event(AdminConn& conn, uint32_t events);
+    void on_conn_handshake(AdminConn& conn);
     void on_conn_read(AdminConn& conn);
     void on_conn_write(AdminConn& conn);
     void flush_interim_write(AdminConn& conn);
@@ -67,6 +76,8 @@ private:
     void handle_metrics(AdminConn& conn, bool head_only);
     void handle_purge(AdminConn& conn);
 
+    [[nodiscard]] bool try_consume_rate_limit() noexcept;
+    [[nodiscard]] AuthStatus verify_bearer_auth(const AdminConn& conn) const;
     [[nodiscard]] std::string copy_auth_token() const;
     [[nodiscard]] std::string format_prometheus_metrics() const;
 
@@ -75,6 +86,15 @@ private:
 
     mutable std::mutex auth_mu_;
     std::string auth_token_;
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::shared_ptr<const net::TlsServerContext> tls_ctx_;
+#endif
+
+    // Single-threaded token-bucket rate limiter for POST /purge and failed auth attempts.
+    bool rate_limiter_initialized_{false};
+    double rate_limiter_tokens_{0.0};
+    std::chrono::steady_clock::time_point rate_limiter_last_refill_{};
 
     std::unique_ptr<net::Reactor> reactor_;
     UniqueFd listen_fd_;

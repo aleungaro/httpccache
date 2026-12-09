@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -140,13 +141,28 @@ public:
     // V200-HIGH-02: Virtual multiplexed stream sessions (e.g. HTTP/2 streams) are tracked
     // separately from physical connections so they never exhaust max_connections_per_worker
     // or distort active_connections gauges.
+    [[nodiscard]] bool can_adopt_virtual_session(bool allow_during_drain = false) const noexcept;
     [[nodiscard]] bool adopt_virtual_session(uint64_t conn_id,
-                                             std::unique_ptr<ClientSession> session);
+                                             std::unique_ptr<ClientSession> session,
+                                             bool allow_during_drain = false);
     [[nodiscard]] bool accept_client_transport(std::unique_ptr<net::Transport> transport,
                                                std::string peer_ip);
     [[nodiscard]] bool handoff_alpn_transport(std::string_view alpn_protocol,
                                               std::unique_ptr<net::Transport> transport,
-                                              std::string peer_ip);
+                                              std::string peer_ip,
+                                              uint64_t from_conn_id = 0);
+
+    // v2.1.0: Liveness heartbeat timestamp (monotonic ms, updated on every epoll tick).
+    [[nodiscard]] int64_t last_heartbeat_ms() const noexcept {
+        return last_heartbeat_ms_.load(std::memory_order_relaxed);
+    }
+    // v2.1.0: Fast per-worker SplitMix64 generator for 16-hex-char X-Request-Id values.
+    [[nodiscard]] uint64_t next_request_id_u64() noexcept {
+        uint64_t z = (req_id_rng_state_ += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
 
     // Accessors used by ClientConn / ClientSession on this worker's own thread only.
     [[nodiscard]] uint16_t id() const noexcept { return worker_id_; }
@@ -194,6 +210,8 @@ public:
     void close_bg_reval(uint64_t reval_id) noexcept;
     void sync_connection_gauges() noexcept {
         WorkerStats::set_gauge(stats_.active_connections, static_cast<int64_t>(conns_.size()));
+        WorkerStats::set_gauge(stats_.active_h2_streams,
+                               static_cast<int64_t>(virtual_conns_.size()));
         WorkerStats::set_gauge(stats_.idle_pool_connections,
                                static_cast<int64_t>(pool_.total_idle()));
     }
@@ -228,6 +246,19 @@ public:
 #endif
 
 private:
+    struct IpKey {
+        uint8_t family{0};
+        std::array<uint8_t, 16> bytes{};
+        [[nodiscard]] bool operator==(const IpKey&) const noexcept = default;
+    };
+    struct IpKeyHash {
+        [[nodiscard]] size_t operator()(const IpKey& k) const noexcept;
+    };
+
+    [[nodiscard]] static bool parse_ip_key(std::string_view ip, IpKey& out) noexcept;
+    [[nodiscard]] bool try_acquire_ip_slot(uint64_t conn_id, std::string_view peer_ip);
+    void release_conn_ip(uint64_t conn_id) noexcept;
+
     void run_thread();
     void drain_inbox();
     void handle_event(WorkerEvent& ev) noexcept;
@@ -267,8 +298,12 @@ private:
     std::array<uint16_t, 2048> l2_promo_tags_{}; // 4 KiB per-worker 2-hit L2->L1 admission filter
 
     uint64_t next_conn_id_{1};
+    uint64_t req_id_rng_state_{0};
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> conns_;
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> virtual_conns_;
+    std::unordered_map<IpKey, uint32_t, IpKeyHash> ip_conn_counts_;
+    std::unordered_map<uint64_t, IpKey> conn_ip_keys_;
+    std::optional<std::pair<uint64_t, IpKey>> active_alpn_handoff_;
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 
     uint64_t next_bg_reval_id_{1};
@@ -278,6 +313,7 @@ private:
     bool draining_{false};
     std::atomic<bool> drain_requested_{false};
     std::atomic<MonotonicNs> drain_deadline_ns_{0};
+    std::atomic<int64_t> last_heartbeat_ms_{0};
     net::TimerHandle drain_timer_;
     net::TimerHandle sweep_timer_;
     std::jthread thread_;

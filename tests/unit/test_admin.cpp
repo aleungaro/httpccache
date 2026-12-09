@@ -2,23 +2,37 @@
 
 #include "admin/admin_server.hpp"
 #include "proxy/admin_hooks.hpp"
+#include "util/logger.hpp"
 #include "util/stats.hpp"
 #include "util/unique_fd.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#endif
 
 using namespace httpccache;
 
@@ -868,3 +882,743 @@ TEST(Stats, LatencyHistogramAndV170CountersAggregate) {
     EXPECT_EQ(snap.active_connections, 10);
     EXPECT_EQ(snap.idle_pool_connections, 10);
 }
+
+TEST(AdminServer, V210ExpandedPrometheusMetrics) {
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+
+    StatsSnapshot snap;
+    snap.requests_total = 200;
+    snap.status_2xx = 150;
+    snap.status_3xx = 20;
+    snap.status_4xx = 18;
+    snap.status_5xx = 12;
+    snap.status_502 = 7;
+    snap.status_504 = 4;
+    snap.status_429 = 5;
+
+    snap.hit_latency_buckets[0] = 10; // <= 0.0005s
+    snap.hit_latency_buckets[2] = 5;  // <= 0.002s
+    snap.hit_latency_buckets[11] = 1; // +Inf
+    snap.hit_latency_sum_us = 1'234'567;
+
+    snap.miss_latency_buckets[4] = 3;  // <= 0.01s
+    snap.miss_latency_buckets[10] = 2; // <= 1s
+    snap.miss_latency_buckets[11] = 4; // +Inf
+    snap.miss_latency_sum_us = 9'000'042;
+
+    snap.active_h2_streams = 33;
+    snap.h2_stream_cap_rejects = 8;
+    snap.per_ip_conn_rejects = 14;
+    snap.h2_goaway_sent = 6;
+    snap.h2_rst_streams = 9;
+    snap.tls_handshake_errors = 11;
+
+    snap.route_stats[0] = {.requests = 100, .hits = 80, .errors_5xx = 2};
+    snap.route_stats[1] = {.requests = 50, .hits = 10, .errors_5xx = 5};
+    snap.route_stats[2] = {.requests = 25, .hits = 15, .errors_5xx = 1}; // duplicate route name
+    snap.upstream_stats[0] = {.requests = 70, .hits = 0, .errors_5xx = 6};
+    snap.upstream_stats[1] = {.requests = 30, .hits = 0, .errors_5xx = 3};
+
+    proxy::AdminL2Stats l2;
+    l2.io_errors = 4;
+    l2.crc_errors = 2;
+    l2.tombstone_drops = 3;
+    l2.tag_index_bytes = 65536;
+    l2.tag_index_sheds = 9;
+
+    std::atomic<bool> reload_ok{true};
+    std::atomic<uint64_t> reload_total{3};
+
+    proxy::AdminHooks hooks;
+    hooks.aggregate_stats = [&]() { return snap; };
+    hooks.l2_stats = [&]() { return l2; };
+    hooks.tls_cert_not_after_epoch = []() { return int64_t{1900000000}; };
+    hooks.config_reload_success = [&]() { return reload_ok.load(std::memory_order_acquire); };
+    hooks.config_reload_total = [&]() { return reload_total.load(std::memory_order_acquire); };
+    hooks.route_names = []() {
+        return std::vector<std::string>{
+            "api.example.com/v1",
+            "edge\"q\\s\nnl",
+            "api.example.com/v1", // duplicate -> aggregated cleanly
+        };
+    };
+    hooks.upstream_names = []() {
+        return std::vector<std::string>{
+            "origin_primary",
+            "origin\"bk\\1\n2",
+        };
+    };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    const auto r = send_raw_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_EQ(r.status, 200);
+
+    // Status classes & specific status counters
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_total{status_class=\"2xx\"} 150"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_total{status_class=\"3xx\"} 20"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_total{status_class=\"4xx\"} 18"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_total{status_class=\"5xx\"} 12"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_502_total 7"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_504_total 4"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_responses_429_total 5"));
+
+    // Split hit/miss latency histograms
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"hit\",le=\"0.0005\"} 10"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"hit\",le=\"0.001\"} 10"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"hit\",le=\"0.002\"} 15"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"hit\",le=\"+Inf\"} 16"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_sum{outcome=\"hit\"} 1.234567"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_count{outcome=\"hit\"} 16"));
+
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"0.005\"} 0"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"0.01\"} 3"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"1\"} 5"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"+Inf\"} 9"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_sum{outcome=\"miss\"} 9.000042"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_count{outcome=\"miss\"} 9"));
+
+    // Per-route (deduplicated & escaped) and per-upstream (escaped)
+    EXPECT_TRUE(has_line(r.body, "httpccache_route_requests_total{route=\"api.example.com/v1\"} 125"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_route_hits_total{route=\"api.example.com/v1\"} 95"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_route_errors_5xx_total{route=\"api.example.com/v1\"} 3"));
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_route_requests_total{route=\"edge\\\"q\\\\s\\nnl\"} 50"));
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_route_hits_total{route=\"edge\\\"q\\\\s\\nnl\"} 10"));
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_route_errors_5xx_total{route=\"edge\\\"q\\\\s\\nnl\"} 5"));
+
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_upstream_requests_total{upstream=\"origin_primary\"} 70"));
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_upstream_errors_5xx_total{upstream=\"origin_primary\"} 6"));
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_upstream_requests_total{upstream=\"origin\\\"bk\\\\1\\n2\"} 30"));
+    EXPECT_TRUE(has_line(
+        r.body, "httpccache_upstream_errors_5xx_total{upstream=\"origin\\\"bk\\\\1\\n2\"} 3"));
+
+    // H2 / TLS / abuse
+    EXPECT_TRUE(has_line(r.body, "httpccache_active_h2_streams 33"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_h2_stream_cap_rejects_total 8"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_per_ip_conn_rejects_total 14"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_h2_goaway_sent_total 6"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_h2_rst_streams_total 9"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_tls_handshake_errors_total 11"));
+
+    // L2 observability
+    EXPECT_TRUE(has_line(r.body, "httpccache_l2_io_errors_total 4"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_l2_crc_errors_total 2"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_l2_tombstone_drops_total 3"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_l2_tag_index_bytes 65536"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_l2_tag_index_sheds_total 9"));
+
+    // Logger drops, TLS cert expiry, config reload
+    const std::string exp_drop_norm = std::format(
+        "httpccache_logger_dropped_total{{priority=\"normal\"}} {}",
+        Logger::instance().dropped_normal_total());
+    const std::string exp_drop_prio = std::format(
+        "httpccache_logger_dropped_total{{priority=\"priority\"}} {}",
+        Logger::instance().dropped_priority_total());
+    EXPECT_TRUE(has_line(r.body, exp_drop_norm));
+    EXPECT_TRUE(has_line(r.body, exp_drop_prio));
+    EXPECT_TRUE(has_line(r.body, "httpccache_tls_cert_not_after_seconds 1900000000"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_config_reload_success 1"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_config_reload_total 3"));
+
+    // Flip reload_ok to false and confirm gauge updates to 0
+    reload_ok.store(false, std::memory_order_release);
+    reload_total.store(4, std::memory_order_release);
+    const auto r2 = send_raw_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_EQ(r2.status, 200);
+    EXPECT_TRUE(has_line(r2.body, "httpccache_config_reload_success 0"));
+    EXPECT_TRUE(has_line(r2.body, "httpccache_config_reload_total 4"));
+
+    srv.stop();
+}
+
+TEST(AdminServer, V210MetricsAuthRateLimitAndAuditLogs) {
+    struct LogSinkGuard {
+        std::FILE* fp{nullptr};
+        LogLevel prev_lvl{LogLevel::Info};
+        explicit LogSinkGuard(std::FILE* f) : fp(f), prev_lvl(Logger::instance().level()) {
+            Logger::instance().set_level(LogLevel::Info);
+            Logger::instance().set_sink_for_test(fp, /*allow_async=*/false);
+        }
+        ~LogSinkGuard() {
+            Logger::instance().set_sink_for_test(nullptr, false);
+            Logger::instance().set_level(prev_lvl);
+            if (fp != nullptr) {
+                std::fclose(fp);
+            }
+        }
+        std::string read_all() const {
+            if (!fp) return {};
+            std::fflush(fp);
+            std::rewind(fp);
+            std::string out;
+            char buf[512];
+            while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+                out.append(buf, n);
+            }
+            return out;
+        }
+    };
+
+    std::FILE* tmp_log = std::tmpfile();
+    ASSERT_TRUE(tmp_log != nullptr);
+    LogSinkGuard log_guard(tmp_log);
+
+    const std::string kSecret = "super-secret-v210-bearer-token";
+
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = kSecret;
+    cfg.require_metrics_auth = true;
+    cfg.purge_rate_limit_per_sec = 3;
+
+    proxy::AdminHooks hooks;
+    hooks.purge_tag = [](std::string_view) -> uint64_t { return 2; };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    // 1. GET /metrics with valid token -> 200 OK (does not consume purge rate-limit tokens)
+    {
+        const auto r = send_raw_request(
+            port,
+            std::format("GET /metrics HTTP/1.1\r\nHost: localhost\r\n"
+                        "Authorization: Bearer {}\r\n\r\n",
+                        kSecret));
+        EXPECT_EQ(r.status, 200);
+        EXPECT_NE(r.body.find("httpccache_requests_total"), std::string::npos);
+
+        const auto rh = send_raw_request(
+            port,
+            std::format("HEAD /metrics HTTP/1.1\r\nHost: localhost\r\n"
+                        "Authorization: Bearer {}\r\n\r\n",
+                        kSecret));
+        EXPECT_EQ(rh.status, 200);
+        EXPECT_TRUE(rh.body.empty());
+    }
+
+    // 2. GET /metrics without token -> 401 Unauthorized (consumes 1 rate-limit token: 2 left)
+    {
+        const auto r = send_raw_request(
+            port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        EXPECT_EQ(r.status, 401);
+        EXPECT_NE(r.headers.find("WWW-Authenticate: Bearer"), std::string::npos);
+    }
+
+    // 3. Two valid POST /purge requests consume remaining 2 tokens -> 200 OK
+    for (int i = 0; i < 2; ++i) {
+        const auto r = send_raw_request(
+            port,
+            std::format("POST /purge?tag=t{} HTTP/1.1\r\nHost: localhost\r\n"
+                        "Authorization: Bearer {}\r\n\r\n",
+                        i, kSecret));
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":2}\n");
+    }
+
+    // 4. Next POST /purge exceeds burst=3 -> 429 Too Many Requests + Retry-After: 1
+    {
+        const auto r = send_raw_request(
+            port,
+            std::format("POST /purge?tag=overflow HTTP/1.1\r\nHost: localhost\r\n"
+                        "Authorization: Bearer {}\r\n\r\n",
+                        kSecret));
+        EXPECT_EQ(r.status, 429);
+        EXPECT_NE(r.headers.find("Too Many Requests"), std::string::npos);
+        EXPECT_NE(r.headers.find("Retry-After: 1"), std::string::npos);
+    }
+
+    // 5. Failed auth on /metrics while bucket is empty -> 429 Too Many Requests + Retry-After: 1
+    {
+        const auto r = send_raw_request(
+            port,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n");
+        EXPECT_EQ(r.status, 429);
+        EXPECT_NE(r.headers.find("Retry-After: 1"), std::string::npos);
+    }
+
+    // 6. Clearing token with require_metrics_auth=true (and unlimited rate limit) -> 403 fail-closed
+    srv.stop();
+
+    cfg.auth_token = "";
+    cfg.purge_rate_limit_per_sec = 0; // unlimited
+    proxy::AdminHooks hooks2;
+    hooks2.purge_tag = [](std::string_view) -> uint64_t { return 1; };
+    admin::AdminServer srv2(cfg, std::move(hooks2));
+    ASSERT_OK(srv2.start());
+    const uint16_t port2 = srv2.bound_port();
+    {
+        const auto r = send_raw_request(
+            port2,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer anything\r\n\r\n");
+        EXPECT_EQ(r.status, 403);
+    }
+    // Unlimited rate limit allows > 10 purges in a row without 429
+    srv2.update_auth_token(kSecret);
+    for (int i = 0; i < 10; ++i) {
+        const auto r = send_raw_request(
+            port2,
+            std::format("POST /purge?tag=unlim{} HTTP/1.1\r\nHost: localhost\r\n"
+                        "Authorization: Bearer {}\r\n\r\n",
+                        i, kSecret));
+        EXPECT_EQ(r.status, 200);
+    }
+    srv2.stop();
+
+    // 7. Verify structured admin_audit logs were emitted and NEVER contain the bearer token
+    const std::string logs = log_guard.read_all();
+    EXPECT_NE(logs.find("comp=admin_audit"), std::string::npos);
+    EXPECT_NE(logs.find("peer=127.0.0.1"), std::string::npos);
+    EXPECT_NE(logs.find("action=purge result=ok"), std::string::npos);
+    EXPECT_NE(logs.find("action=metrics result=auth_failed"), std::string::npos);
+    EXPECT_NE(logs.find("action=purge result=rate_limited"), std::string::npos);
+    EXPECT_EQ(logs.find(kSecret), std::string::npos);
+}
+
+TEST(AdminServer, V210HealthzWorkersAndReadyzPartialClusterOutage) {
+    std::atomic<bool> workers_ok{true};
+    std::atomic<bool> all_clusters_ok{true};
+    std::atomic<bool> any_backend_ok{true};
+
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+
+    proxy::AdminHooks hooks;
+    hooks.workers_healthy = [&]() { return workers_ok.load(std::memory_order_acquire); };
+    hooks.all_clusters_healthy = [&]() { return all_clusters_ok.load(std::memory_order_acquire); };
+    hooks.has_healthy_backend = [&]() { return any_backend_ok.load(std::memory_order_acquire); };
+    hooks.is_draining = []() { return false; };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    // Healthy workers -> /healthz 200
+    EXPECT_EQ(send_raw_request(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").status, 200);
+
+    // Stalled/unhealthy worker -> /healthz 503
+    workers_ok.store(false, std::memory_order_release);
+    {
+        const auto r = send_raw_request(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        EXPECT_EQ(r.status, 503);
+        const auto rh = send_raw_request(port, "HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        EXPECT_EQ(rh.status, 503);
+        EXPECT_TRUE(rh.body.empty());
+    }
+    workers_ok.store(true, std::memory_order_release);
+    EXPECT_EQ(send_raw_request(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").status, 200);
+
+    // /readyz prefers all_clusters_healthy over has_healthy_backend:
+    // partial cluster outage (has_healthy_backend=true, all_clusters_healthy=false) -> 503!
+    EXPECT_EQ(send_raw_request(port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status, 200);
+    all_clusters_ok.store(false, std::memory_order_release);
+    any_backend_ok.store(true, std::memory_order_release);
+    EXPECT_EQ(send_raw_request(port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status, 503);
+    srv.stop();
+
+    // Also verify backend_health fallback returns 503 on partial-cluster outage (cluster A up, B down)
+    proxy::AdminHooks fallback_hooks;
+    fallback_hooks.backend_health = []() {
+        return std::vector<proxy::BackendHealthMetric>{
+            {.cluster = "cluster_a", .backend = "10.0.0.1:80", .up = true},
+            {.cluster = "cluster_b", .backend = "10.0.0.2:80", .up = false},
+        };
+    };
+    admin::AdminServer srv2(cfg, std::move(fallback_hooks));
+    ASSERT_OK(srv2.start());
+    EXPECT_EQ(
+        send_raw_request(srv2.bound_port(), "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status,
+        503);
+    srv2.stop();
+}
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+
+namespace {
+
+struct AdminTlsCertBundle {
+    std::unique_ptr<EVP_PKEY, decltype([](EVP_PKEY* k) { EVP_PKEY_free(k); })> key;
+    std::unique_ptr<X509, decltype([](X509* x) { X509_free(x); })> cert;
+    std::string cert_path;
+    std::string key_path;
+};
+
+bool admin_add_x509_ext(X509* issuer, X509* subject, int nid, const char* value) {
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, issuer, subject, nullptr, nullptr, 0);
+    X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, &v3ctx, nid, value);
+    if (!ext) return false;
+    const int rc = X509_add_ext(subject, ext, -1);
+    X509_EXTENSION_free(ext);
+    return rc == 1;
+}
+
+bool make_admin_test_cert(const std::string& dir,
+                          const std::string& stem,
+                          const char* cn,
+                          long serial,
+                          bool is_ca,
+                          const char* san,
+                          const char* eku,
+                          const AdminTlsCertBundle* issuer,
+                          AdminTlsCertBundle& out) {
+    out.key.reset(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"));
+    out.cert.reset(X509_new());
+    if (!out.key || !out.cert) return false;
+
+    if (X509_set_version(out.cert.get(), 2) != 1) return false;
+    if (ASN1_INTEGER_set(X509_get_serialNumber(out.cert.get()), serial) != 1) return false;
+    if (!X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), -60L)) return false;
+    if (!X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), 86400L)) return false;
+    if (X509_set_pubkey(out.cert.get(), out.key.get()) != 1) return false;
+
+    std::unique_ptr<X509_NAME, decltype([](X509_NAME* n) { X509_NAME_free(n); })> subj(
+        X509_NAME_new());
+    if (!subj) return false;
+    if (X509_NAME_add_entry_by_txt(subj.get(), "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(cn), -1, -1, 0) != 1) {
+        return false;
+    }
+    if (X509_set_subject_name(out.cert.get(), subj.get()) != 1) return false;
+
+    X509* issuer_cert = issuer ? issuer->cert.get() : out.cert.get();
+    EVP_PKEY* issuer_key = issuer ? issuer->key.get() : out.key.get();
+    if (X509_set_issuer_name(out.cert.get(), X509_get_subject_name(issuer_cert)) != 1) {
+        return false;
+    }
+
+    if (is_ca) {
+        if (!admin_add_x509_ext(issuer_cert, out.cert.get(), NID_basic_constraints,
+                                "critical,CA:TRUE")) {
+            return false;
+        }
+        if (!admin_add_x509_ext(issuer_cert, out.cert.get(), NID_key_usage,
+                                "critical,keyCertSign,cRLSign")) {
+            return false;
+        }
+    } else {
+        if (!admin_add_x509_ext(issuer_cert, out.cert.get(), NID_basic_constraints,
+                                "critical,CA:FALSE")) {
+            return false;
+        }
+        if (!admin_add_x509_ext(issuer_cert, out.cert.get(), NID_key_usage,
+                                "critical,digitalSignature")) {
+            return false;
+        }
+        if (san && !admin_add_x509_ext(issuer_cert, out.cert.get(), NID_subject_alt_name, san)) {
+            return false;
+        }
+        if (eku && !admin_add_x509_ext(issuer_cert, out.cert.get(), NID_ext_key_usage, eku)) {
+            return false;
+        }
+    }
+
+    if (X509_sign(out.cert.get(), issuer_key, EVP_sha256()) <= 0) return false;
+
+    out.cert_path = dir + "/" + stem + ".crt";
+    out.key_path = dir + "/" + stem + ".key";
+    {
+        std::unique_ptr<BIO, decltype([](BIO* b) { BIO_free_all(b); })> bio(
+            BIO_new_file(out.cert_path.c_str(), "wb"));
+        if (!bio || PEM_write_bio_X509(bio.get(), out.cert.get()) != 1) return false;
+    }
+    {
+        std::unique_ptr<BIO, decltype([](BIO* b) { BIO_free_all(b); })> bio(
+            BIO_new_file(out.key_path.c_str(), "wb"));
+        if (!bio || PEM_write_bio_PrivateKey(bio.get(), out.key.get(), nullptr, nullptr, 0,
+                                             nullptr, nullptr) != 1) {
+            return false;
+        }
+    }
+    return ::chmod(out.key_path.c_str(), 0600) == 0;
+}
+
+[[nodiscard]] RawHttpResponse send_tls_request(uint16_t port,
+                                               const std::string& ca_file,
+                                               const std::string& client_cert,
+                                               const std::string& client_key,
+                                               std::string_view req,
+                                               bool& handshake_ok) {
+    handshake_ok = false;
+    RawHttpResponse resp;
+
+    std::unique_ptr<SSL_CTX, decltype([](SSL_CTX* c) { SSL_CTX_free(c); })> ctx(
+        SSL_CTX_new(TLS_client_method()));
+    if (!ctx) return resp;
+    if (SSL_CTX_load_verify_locations(ctx.get(), ca_file.c_str(), nullptr) != 1) {
+        return resp;
+    }
+    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+
+    if (!client_cert.empty() && !client_key.empty()) {
+        if (SSL_CTX_use_certificate_chain_file(ctx.get(), client_cert.c_str()) != 1) return resp;
+        if (SSL_CTX_use_PrivateKey_file(ctx.get(), client_key.c_str(), SSL_FILETYPE_PEM) != 1) {
+            return resp;
+        }
+    }
+
+    UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) return resp;
+
+    struct timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    if (::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr) != 1) return resp;
+    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0) {
+        return resp;
+    }
+
+    std::unique_ptr<SSL, decltype([](SSL* s) { SSL_free(s); })> ssl(SSL_new(ctx.get()));
+    if (!ssl) return resp;
+    if (SSL_set_fd(ssl.get(), fd.get()) != 1) return resp;
+    if (SSL_connect(ssl.get()) != 1) {
+        ERR_clear_error();
+        return resp;
+    }
+    handshake_ok = true;
+
+    size_t sent = 0;
+    while (sent < req.size()) {
+        const int n = SSL_write(ssl.get(), req.data() + sent,
+                                static_cast<int>(req.size() - sent));
+        if (n <= 0) {
+            ERR_clear_error();
+            return resp;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    char buf[4096];
+    while (true) {
+        const int n = SSL_read(ssl.get(), buf, static_cast<int>(sizeof(buf)));
+        if (n > 0) {
+            resp.raw.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        ERR_clear_error();
+        break;
+    }
+
+    const size_t sep = resp.raw.find("\r\n\r\n");
+    if (sep != std::string::npos) {
+        resp.headers = resp.raw.substr(0, sep);
+        resp.body = resp.raw.substr(sep + 4);
+    } else {
+        resp.headers = resp.raw;
+    }
+
+    const size_t sp1 = resp.headers.find(' ');
+    if (sp1 != std::string::npos && sp1 + 4 <= resp.headers.size()) {
+        const std::string_view code_sv = std::string_view(resp.headers).substr(sp1 + 1, 3);
+        if (code_sv[0] >= '0' && code_sv[0] <= '9' &&
+            code_sv[1] >= '0' && code_sv[1] <= '9' &&
+            code_sv[2] >= '0' && code_sv[2] <= '9') {
+            resp.status = (code_sv[0] - '0') * 100 + (code_sv[1] - '0') * 10 + (code_sv[2] - '0');
+        }
+    }
+    return resp;
+}
+
+} // namespace
+
+TEST(AdminServer, V210AdminTlsAndMtlsHandshakeWithAuthenticatedPurge) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / std::format("httpccache_admin_tls_{}", ::getpid());
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(fs::create_directories(tmp_dir, ec));
+
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(p, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    AdminTlsCertBundle ca;
+    AdminTlsCertBundle rogue_ca;
+    AdminTlsCertBundle server_cert;
+    AdminTlsCertBundle client_cert;
+    AdminTlsCertBundle rogue_client;
+
+    const std::string dir_str = tmp_dir.string();
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "ca", "AdminTestCA", 1, true, nullptr, nullptr,
+                                     nullptr, ca));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "rogue_ca", "RogueCA", 2, true, nullptr, nullptr,
+                                     nullptr, rogue_ca));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "server", "localhost", 10, false,
+                                     "DNS:localhost,IP:127.0.0.1", "serverAuth", &ca, server_cert));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "client", "admin-client", 20, false,
+                                     "DNS:admin-client", "clientAuth", &ca, client_cert));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "rogue_client", "rogue-client", 21, false,
+                                     "DNS:rogue-client", "clientAuth", &rogue_ca, rogue_client));
+
+    // Part A: TLS server-only mode + authenticated /purge and /metrics
+    {
+        std::atomic<uint64_t> purged_tags{0};
+        config::AdminConfig cfg;
+        cfg.enabled = true;
+        cfg.listen = {.host = "127.0.0.1", .port = 0};
+        cfg.auth_token = "tls-admin-secret";
+        cfg.require_metrics_auth = true;
+        cfg.tls_enabled = true;
+        cfg.tls_cert_file = server_cert.cert_path;
+        cfg.tls_key_file = server_cert.key_path;
+
+        proxy::AdminHooks hooks;
+        hooks.purge_tag = [&](std::string_view tag) -> uint64_t {
+            if (tag == "tls-tag") {
+                purged_tags.fetch_add(1, std::memory_order_relaxed);
+                return 3;
+            }
+            return 0;
+        };
+
+        admin::AdminServer srv(cfg, std::move(hooks));
+        ASSERT_OK(srv.start());
+        const uint16_t port = srv.bound_port();
+
+        bool hs_ok = false;
+        const auto r_purge = send_tls_request(
+            port, ca.cert_path, "", "",
+            "POST /purge?tag=tls-tag HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer tls-admin-secret\r\n\r\n",
+            hs_ok);
+        ASSERT_TRUE(hs_ok);
+        EXPECT_EQ(r_purge.status, 200);
+        EXPECT_EQ(r_purge.body, "{\"purged\":3}\n");
+        EXPECT_EQ(purged_tags.load(std::memory_order_relaxed), 1u);
+
+        const auto r_metrics = send_tls_request(
+            port, ca.cert_path, "", "",
+            "GET /metrics HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer tls-admin-secret\r\n\r\n",
+            hs_ok);
+        ASSERT_TRUE(hs_ok);
+        EXPECT_EQ(r_metrics.status, 200);
+        EXPECT_NE(r_metrics.body.find("httpccache_requests_total"), std::string::npos);
+
+        // Plaintext HTTP against TLS port is rejected cleanly
+        const auto r_plain = send_raw_request(
+            port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        EXPECT_EQ(r_plain.status, 0);
+
+        srv.stop();
+    }
+
+    // Part B: mTLS mode (tls_client_ca_file enforces verified client certificate)
+    {
+        config::AdminConfig cfg;
+        cfg.enabled = true;
+        cfg.listen = {.host = "127.0.0.1", .port = 0};
+        cfg.auth_token = "mtls-admin-secret";
+        cfg.tls_enabled = true;
+        cfg.tls_cert_file = server_cert.cert_path;
+        cfg.tls_key_file = server_cert.key_path;
+        cfg.tls_client_ca_file = ca.cert_path;
+
+        proxy::AdminHooks hooks;
+        hooks.purge_tag = [](std::string_view) -> uint64_t { return 5; };
+
+        admin::AdminServer srv(cfg, std::move(hooks));
+        ASSERT_OK(srv.start());
+        const uint16_t port = srv.bound_port();
+
+        // Missing client cert -> TLS handshake / read fails (no HTTP 200)
+        bool hs_no_cert = false;
+        const auto r_no_cert = send_tls_request(
+            port, ca.cert_path, "", "",
+            "POST /purge?tag=mtls HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer mtls-admin-secret\r\n\r\n",
+            hs_no_cert);
+        EXPECT_EQ(r_no_cert.status, 0);
+
+        // Untrusted client cert -> rejected (no HTTP 200)
+        bool hs_rogue = false;
+        const auto r_rogue = send_tls_request(
+            port, ca.cert_path, rogue_client.cert_path, rogue_client.key_path,
+            "POST /purge?tag=mtls HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer mtls-admin-secret\r\n\r\n",
+            hs_rogue);
+        EXPECT_EQ(r_rogue.status, 0);
+
+        // Trusted client cert + valid Bearer token -> 200 OK
+        bool hs_valid = false;
+        const auto r_ok = send_tls_request(
+            port, ca.cert_path, client_cert.cert_path, client_cert.key_path,
+            "POST /purge?tag=mtls HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer mtls-admin-secret\r\n\r\n",
+            hs_valid);
+        ASSERT_TRUE(hs_valid);
+        EXPECT_EQ(r_ok.status, 200);
+        EXPECT_EQ(r_ok.body, "{\"purged\":5}\n");
+
+        srv.stop();
+    }
+}
+
+#else
+
+TEST(AdminServer, V210AdminTlsRejectedWithoutTlsBuild) {
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.tls_enabled = true;
+    cfg.tls_cert_file = "/nonexistent/cert.pem";
+    cfg.tls_key_file = "/nonexistent/key.pem";
+
+    admin::AdminServer srv(cfg, proxy::AdminHooks{});
+    EXPECT_FALSE(srv.start().has_value());
+}
+
+#endif // HTTPCCACHE_ENABLE_TLS

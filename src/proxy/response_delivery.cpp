@@ -14,14 +14,73 @@ namespace httpccache::proxy {
 
 using namespace detail;
 
+void ClientConn::append_observability_headers(std::string& dst,
+                                              bool emit_server_timing,
+                                              std::string_view st_desc,
+                                              bool emit_req_id) const {
+    if (emit_server_timing) {
+        const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+        const uint64_t dur_us =
+            (req_start_mono_ns_ > 0 && now_ns > req_start_mono_ns_)
+                ? static_cast<uint64_t>((now_ns - req_start_mono_ns_) / 1000LL)
+                : 0ULL;
+        const uint64_t ms_whole = dur_us / 1000ULL;
+        const uint64_t ms_tenth = (dur_us % 1000ULL) / 100ULL;
+        dst.append("Server-Timing: cache;desc=");
+        dst.append(st_desc);
+        dst.append(";dur=");
+        char num_buf[24];
+        if (const auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), ms_whole);
+            ec == std::errc{}) {
+            dst.append(num_buf, static_cast<size_t>(p - num_buf));
+        }
+        dst.push_back('.');
+        dst.push_back(static_cast<char>('0' + ms_tenth));
+        dst.append("\r\n");
+    }
+    if (emit_req_id && req_id_len_ > 0) {
+        dst.append("X-Request-Id: ");
+        dst.append(req_id_view());
+        dst.append("\r\n");
+    }
+}
+
+void ClientConn::insert_observability_headers_before_body(std::string& raw,
+                                                          bool emit_server_timing,
+                                                          std::string_view st_desc,
+                                                          bool emit_req_id) const {
+    if (!emit_server_timing && !(emit_req_id && req_id_len_ > 0)) {
+        return;
+    }
+    const size_t pos = raw.find("\r\n\r\n");
+    if (pos == std::string::npos) {
+        return;
+    }
+    std::string extra;
+    extra.reserve(128);
+    append_observability_headers(extra, emit_server_timing, st_desc, emit_req_id);
+    if (!extra.empty()) {
+        raw.insert(pos + 2, extra);
+    }
+}
+
 void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
                                    int64_t age_s,
                                    int64_t ttl_s) {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
+    if (client_sent_req_id_ || cfg.server.access_log) [[unlikely]] {
+        serve_cached_hit(std::move(l0_hit), false, false, {}, std::nullopt, false, age_s, ttl_s);
+        return;
+    }
     const bool is_head = (req_parser_.head().method == http::Method::Head);
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     const auto& lr = *l0_hit;
+
+    resp_status_ = lr.status_code;
+    resp_is_cache_hit_ = true;
+    access_cache_label_ = "l0_hit";
+    resp_bytes_sent_ = is_head ? 0u : lr.body_len;
 
     bool valid_inline = lr.cached_prefix_len > 0 &&
                         now_ns >= lr.cached_prefix_sec_start_ns &&
@@ -47,6 +106,9 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
             .keep_alive = true,
             .client_minor_version = 1,
         });
+        if (cfg.cache.cache_status_header) {
+            dynamic_prefix_.append("Server-Timing: cache;desc=HIT;dur=0.0\r\n");
+        }
         // PERF3-H1 + SEC4-INFO-01: Single-threaded detach invariant — any suspended connection
         // already detached mid-prefix bytes into dynamic_prefix_ before yielding to epoll, so
         // mutating lr's inline prefix headroom here is always safe even while refcount > 2.
@@ -188,24 +250,35 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
         handle);
 
     const auto cond = cache::evaluate_client_conditionals(req, req_base, status_code, etag, lm_s);
-    if (debug_log_enabled()) [[unlikely]] {
-        const bool is_l0 = std::holds_alternative<cache::LocalResponsePtr>(handle);
-        std::string_view tier = "l1_hit";
-        if (fwd_reason == "stale" && fwd_status == 304) {
-            tier = "reval_304";
-        } else if (collapsed_waiter) {
-            tier = "coalesced";
-        } else if (!fwd_reason.empty()) {
-            tier = stored_flag ? "miss_stored" : "miss";
-        } else if (is_l2_hit) {
-            tier = "l2_hit";
-        } else if (is_l0) {
-            tier = "l0_hit";
-        }
-        const uint16_t eff_status =
-            (cond == cache::ClientConditionalAction::Return412)
-                ? 412u
-                : (cond == cache::ClientConditionalAction::Return304 ? 304u : status_code);
+    const bool is_head = (req.method == http::Method::Head);
+    const bool pure_hit = fwd_reason.empty();
+    const bool is_l0 = std::holds_alternative<cache::LocalResponsePtr>(handle);
+    std::string_view tier = "l1_hit";
+    if (detail_override == "stale-while-revalidate") {
+        tier = "swr_hit";
+    } else if (detail_override == "stale-if-error") {
+        tier = "sie_hit";
+    } else if (fwd_reason == "stale" && fwd_status == 304) {
+        tier = "reval_304";
+    } else if (collapsed_waiter) {
+        tier = "coalesced";
+    } else if (!fwd_reason.empty()) {
+        tier = stored_flag ? "miss_stored" : "miss";
+    } else if (is_l2_hit) {
+        tier = "l2_hit";
+    } else if (is_l0) {
+        tier = "l0_hit";
+    }
+    const uint16_t eff_status =
+        (cond == cache::ClientConditionalAction::Return412)
+            ? 412u
+            : (cond == cache::ClientConditionalAction::Return304 ? 304u : status_code);
+    resp_status_ = eff_status;
+    resp_is_cache_hit_ = pure_hit;
+    access_cache_label_ = tier;
+    resp_bytes_sent_ = (is_head || eff_status == 304 || eff_status == 412) ? 0u : body_len;
+
+    if (debug_log_enabled() && !cfg.server.access_log) [[unlikely]] {
         const auto& clusters = snap.clusters;
         const std::string_view up_name =
             (cluster_idx_ < clusters.size()) ? std::string_view(clusters[cluster_idx_].cfg.name)
@@ -224,6 +297,11 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                   format_safe_log_uri(target_.target_uri), eff_status, tier,
                   up_name, ep, age_s, ttl_s, dur_us);
     }
+
+    const bool emit_st = cfg.cache.cache_status_header || cfg.server.access_log;
+    const bool emit_rid = client_sent_req_id_ || cfg.server.access_log;
+    const std::string_view st_desc =
+        (pure_hit || detail_override == "stale-if-error") ? "HIT" : "MISS";
 
     const std::string_view eff_detail =
         detail_override.empty() ? (is_l2_hit ? std::string_view("l2-hit") : std::string_view{})
@@ -248,9 +326,10 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
             return;
         }
         build_via_header_into(via_scratch_, upstream_via, cfg.server.via_pseudonym);
-        const std::string raw304 = cache::format_cached_304_response(
+        std::string raw304 = cache::format_cached_304_response(
             stored_hdrs_wire, age_s, via_scratch_, cs_scratch_, keep_alive_client_,
             req.minor_version);
+        insert_observability_headers_before_body(raw304, emit_st, st_desc, emit_rid);
         // SEC3-HIGH-02: Preserve any buffered interim 100 Continue bytes by appending rather than clearing!
         if (!client_write_buf_.append(raw304)) {
             destroy_self();
@@ -264,8 +343,6 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
         return;
     }
 
-    const bool is_head = (req.method == http::Method::Head);
-    const bool pure_hit = fwd_reason.empty();
     using_inline_l0_wire_ = false;
     inline_wire_ptr_ = nullptr;
     inline_prefix_len_ = 0;
@@ -273,7 +350,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     // PERF2-01 + SEC2-CRIT-01 + PERF2-10: Inline 256B prefix headroom in LocalResponse::storage!
     if (auto* l0_ptr = std::get_if<cache::LocalResponsePtr>(&handle);
         l0_ptr && *l0_ptr && pure_hit && keep_alive_client_ && req.minor_version == 1 && !is_l2_hit &&
-        detail_override.empty()) {
+        detail_override.empty() && !emit_rid && !cfg.server.access_log) {
         const auto& lr = **l0_ptr;
         const bool valid_inline =
             lr.cached_prefix_len > 0 &&
@@ -310,6 +387,9 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                 .keep_alive = true,
                 .client_minor_version = 1,
             });
+            if (cfg.cache.cache_status_header) {
+                dynamic_prefix_.append("Server-Timing: cache;desc=HIT;dur=0.0\r\n");
+            }
 
             if (lr.write_inline_prefix(dynamic_prefix_)) {
                 const int64_t resident_s =
@@ -362,6 +442,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
             .keep_alive = keep_alive_client_,
             .client_minor_version = req.minor_version,
         });
+        append_observability_headers(dynamic_prefix_, emit_st, st_desc, emit_rid);
         cached_handle_ = std::move(handle);
         active_prefix_view_ = dynamic_prefix_;
         prefix_off_ = 0;
@@ -470,6 +551,7 @@ bool ClientConn::send_response_headers(const StreamResponseHeaders& hdrs) {
 bool ClientConn::send_response_body_chunk(std::span<const std::byte> data) {
     if (orphaned_ || state_ == State::Closed) return false;
     if (data.empty()) return true;
+    resp_bytes_sent_ += data.size();
     const bool chunked = up_ && up_->stream_chunked_to_client;
     const size_t needed = chunked ? (data.size() + 26) : data.size();
     if (up_ && (!up_->pending_body_buf.empty() || client_write_buf_.remaining_capacity() < needed)) {
@@ -518,7 +600,16 @@ void ClientConn::send_local_error(uint16_t status,
         destroy_self();
         return;
     }
-    if (debug_log_enabled()) [[unlikely]] {
+    const auto& cfg = *active_snap().cfg;
+    const bool head_only = (req_parser_.head().method == http::Method::Head);
+    resp_status_ = status;
+    resp_is_cache_hit_ = false;
+    access_cache_label_ = "local_error";
+    resp_bytes_sent_ = head_only ? 0u : body.size();
+    if (cfg.server.access_log && req_id_len_ == 0) {
+        ensure_req_id_generated();
+    }
+    if (debug_log_enabled() && !cfg.server.access_log) [[unlikely]] {
         const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
         const int64_t dur_us = req_start_mono_ns_ > 0
                                    ? std::max<int64_t>(0, (now_ns - req_start_mono_ns_) / 1000LL)
@@ -534,9 +625,11 @@ void ClientConn::send_local_error(uint16_t status,
     }
     keep_alive_client_ = keep_alive;
     // SEC4-HIGH-02: Omit local error body bytes on HEAD responses per RFC 9112 §6.3 Rule 1.
-    const bool head_only = (req_parser_.head().method == http::Method::Head);
-    const std::string raw =
+    std::string raw =
         http::format_local_response(status, body, keep_alive, cache_status, head_only);
+    insert_observability_headers_before_body(
+        raw, cfg.cache.cache_status_header || cfg.server.access_log, "MISS",
+        client_sent_req_id_ || cfg.server.access_log);
     // SEC3-HIGH-02: Never discard buffered partial 100 Continue bytes; append cleanly or close.
     if (!client_write_buf_.append(raw)) {
         destroy_self();

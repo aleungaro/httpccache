@@ -485,6 +485,7 @@ void Http2ClientSession::submit_calm_goaway(nghttp2_session* session, std::strin
         (void)nghttp2_submit_goaway(
             session, NGHTTP2_FLAG_NONE, last_id, NGHTTP2_ENHANCE_YOUR_CALM,
             reinterpret_cast<const uint8_t*>(reason.data()), reason.size());
+        WorkerStats::inc(worker_.stats().h2_goaway_sent);
         WorkerStats::inc(worker_.stats().client_errors);
         try {
             log_warn("h2", "worker={} conn={} peer={} goaway_enhance_your_calm reason={}",
@@ -494,7 +495,26 @@ void Http2ClientSession::submit_calm_goaway(nghttp2_session* session, std::strin
     }
 }
 
+void Http2ClientSession::enter_drain_phase2() noexcept {
+    if (closed_ || drain_phase_ != DrainPhase::ShutdownNotice) {
+        return;
+    }
+    drain_phase_ = DrainPhase::FinalGoaway;
+    goaway_phase1_deadline_ns_ = 0;
+    if (!goaway_sent_ && session_) {
+        goaway_sent_ = true;
+        const int32_t last_id = nghttp2_session_get_last_proc_stream_id(session_.get());
+        (void)nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, last_id, NGHTTP2_NO_ERROR,
+                                    nullptr, 0);
+        WorkerStats::inc(worker_.stats().h2_goaway_sent);
+    }
+    if (streams_.empty()) {
+        closing_after_flush_ = true;
+    }
+}
+
 bool Http2ClientSession::record_abnormal_reset(nghttp2_session* session) {
+    WorkerStats::inc(worker_.stats().h2_rst_streams);
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     while (!rst_timestamps_.empty() &&
            (now_ns - rst_timestamps_.front()) >= 1'000'000'000LL) {
@@ -668,6 +688,10 @@ bool Http2ClientSession::is_idle() const noexcept {
     if (closed_) {
         return true;
     }
+    // RFC 9113 §6.8: Never immediately drop an H2 connection during Phase 1 GOAWAY grace!
+    if (drain_phase_ == DrainPhase::ShutdownNotice) {
+        return false;
+    }
     const bool has_out = (out_off_ < out_buf_.size()) ||
                          (session_ && nghttp2_session_want_write(session_.get()) != 0);
     return streams_.empty() && !has_out;
@@ -678,17 +702,19 @@ void Http2ClientSession::mark_force_close() noexcept {
         return;
     }
     draining_ = true;
-    if (!goaway_sent_ && session_) {
-        goaway_sent_ = true;
-        const int32_t last_id = nghttp2_session_get_last_proc_stream_id(session_.get());
-        (void)nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, last_id, NGHTTP2_NO_ERROR,
-                                    nullptr, 0);
-    }
-    if (streams_.empty()) {
+    if (drain_phase_ == DrainPhase::None && !goaway_sent_ && session_) {
+        // RFC 9113 §6.8 Phase 1: submit GOAWAY(2^31-1, NO_ERROR) + PING and allow 1-RTT / 250ms
+        // grace window before submitting Phase 2 final GOAWAY(last_proc_stream_id, NO_ERROR).
+        drain_phase_ = DrainPhase::ShutdownNotice;
+        goaway_phase1_deadline_ns_ = worker_.reactor().cached_mono_ns() + kGoawayPhase1GraceNs;
+        (void)nghttp2_submit_shutdown_notice(session_.get());
+        (void)nghttp2_submit_ping(session_.get(), NGHTTP2_FLAG_NONE, kDrainPingOpaque.data());
+        WorkerStats::inc(worker_.stats().h2_goaway_sent);
+    } else if (drain_phase_ != DrainPhase::ShutdownNotice && streams_.empty()) {
         closing_after_flush_ = true;
     }
     try {
-        // Flush GOAWAY synchronously if possible without mutating Worker::conns_ directly.
+        // Flush GOAWAY/PING synchronously if possible without mutating Worker::conns_ directly.
         size_t written = 0;
         if (!in_pump_writes_) {
             in_pump_writes_ = true;
@@ -710,6 +736,7 @@ void Http2ClientSession::mark_force_close() noexcept {
             }
             in_pump_writes_ = false;
         }
+        refresh_deadline();
         update_interest();
     } catch (...) {
         in_pump_writes_ = false;
@@ -723,6 +750,8 @@ void Http2ClientSession::force_abort_now() noexcept {
     closed_ = true;
     deadline_ns_ = 0;
     settings_ack_deadline_ns_ = 0;
+    goaway_phase1_deadline_ns_ = 0;
+    drain_phase_ = DrainPhase::None;
 
     std::vector<ClientConn*> to_abort;
     to_abort.reserve(streams_.size());
@@ -800,6 +829,16 @@ void Http2ClientSession::on_timeout() noexcept {
         return;
     }
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    if (drain_phase_ == DrainPhase::ShutdownNotice && goaway_phase1_deadline_ns_ > 0 &&
+        now_ns >= goaway_phase1_deadline_ns_) {
+        enter_drain_phase2();
+        try {
+            pump_writes();
+        } catch (...) {
+            destroy_self();
+        }
+        return;
+    }
     if (!settings_acked_ && settings_ack_deadline_ns_ > 0 && now_ns >= settings_ack_deadline_ns_) {
         settings_ack_deadline_ns_ = 0;
         if (!goaway_sent_ && session_) {
@@ -808,6 +847,7 @@ void Http2ClientSession::on_timeout() noexcept {
             const int32_t last_id = nghttp2_session_get_last_proc_stream_id(session_.get());
             (void)nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, last_id,
                                         NGHTTP2_SETTINGS_TIMEOUT, nullptr, 0);
+            WorkerStats::inc(worker_.stats().h2_goaway_sent);
             WorkerStats::inc(worker_.stats().client_errors);
             try {
                 pump_writes();
@@ -828,6 +868,7 @@ void Http2ClientSession::on_timeout() noexcept {
         const int32_t last_id = nghttp2_session_get_last_proc_stream_id(session_.get());
         (void)nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, last_id, NGHTTP2_NO_ERROR,
                                     nullptr, 0);
+        WorkerStats::inc(worker_.stats().h2_goaway_sent);
         try {
             pump_writes();
         } catch (...) {
@@ -935,6 +976,7 @@ void Http2ClientSession::read_from_client() {
                         nghttp2_session_get_last_proc_stream_id(session_.get());
                     (void)nghttp2_submit_goaway(session_.get(), NGHTTP2_FLAG_NONE, last_id,
                                                 NGHTTP2_PROTOCOL_ERROR, nullptr, 0);
+                    WorkerStats::inc(worker_.stats().h2_goaway_sent);
                     break;
                 }
                 destroy_self();
@@ -1032,10 +1074,18 @@ void Http2ClientSession::dispatch_pending_streams() {
             st->virtual_conn_id = vcid;
             st->virtual_conn = vraw;
 
-            // V200-HIGH-02: Track virtual H2 stream ClientConns outside physical conns_.
-            if (!worker_.adopt_virtual_session(vcid, std::move(vconn))) {
+            // V200-HIGH-02 + v2.1.0: Track virtual H2 stream ClientConns outside physical conns_
+            // and enforce per-worker max_total_h2_streams cap with REFUSED_STREAM.
+            const bool allow_drain = (drain_phase_ == DrainPhase::ShutdownNotice);
+            if (!worker_.adopt_virtual_session(vcid, std::move(vconn), allow_drain)) {
                 st->virtual_conn = nullptr;
-                submit_local_error_response(sid, 503, "Service Unavailable\n");
+                st->rejected_local = true;
+                st->reset_counted = true;
+                if (session_) {
+                    (void)nghttp2_submit_rst_stream(
+                        session_.get(), NGHTTP2_FLAG_NONE, sid, NGHTTP2_REFUSED_STREAM);
+                    schedule_flush();
+                }
                 continue;
             }
             vraw->drive_virtual_read();
@@ -1280,7 +1330,7 @@ void Http2ClientSession::pump_writes() {
         (out_off_ < out_buf_.size()) || (session_ && nghttp2_session_want_write(session_.get()) != 0);
     if (!has_pending_write) {
         if (closing_after_flush_ ||
-            (draining_ && streams_.empty()) ||
+            (draining_ && drain_phase_ != DrainPhase::ShutdownNotice && streams_.empty()) ||
             (client_eof_ && streams_.empty()) ||
             (session_ && nghttp2_session_want_read(session_.get()) == 0)) {
             destroy_self();
@@ -1349,6 +1399,10 @@ void Http2ClientSession::refresh_deadline() noexcept {
     if (!settings_acked_ && settings_ack_deadline_ns_ > 0) {
         deadline_ns_ = (deadline_ns_ > 0) ? std::min(deadline_ns_, settings_ack_deadline_ns_)
                                           : settings_ack_deadline_ns_;
+    }
+    if (drain_phase_ == DrainPhase::ShutdownNotice && goaway_phase1_deadline_ns_ > 0) {
+        deadline_ns_ = (deadline_ns_ > 0) ? std::min(deadline_ns_, goaway_phase1_deadline_ns_)
+                                          : goaway_phase1_deadline_ns_;
     }
 }
 
@@ -1452,6 +1506,7 @@ void Http2ClientSession::submit_parsed_response_headers(StreamState& st) {
         rv = nghttp2_submit_response(session_.get(), st.stream_id, nva.data(), nva.size(), &prd);
     }
     if (rv != 0) {
+        WorkerStats::inc(worker_.stats().h2_rst_streams);
         (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
                                         NGHTTP2_INTERNAL_ERROR);
     }
@@ -1473,12 +1528,16 @@ void Http2ClientSession::notify_stream_backend_closed(StreamState& st, bool clea
         return;
     }
     if (!st.resp_headers_submitted) {
+        st.reset_counted = true;
+        WorkerStats::inc(worker_.stats().h2_rst_streams);
         (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
                                         NGHTTP2_INTERNAL_ERROR);
         schedule_flush();
         return;
     }
     if (!clean_eof) {
+        st.reset_counted = true;
+        WorkerStats::inc(worker_.stats().h2_rst_streams);
         (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
                                         NGHTTP2_INTERNAL_ERROR);
         schedule_flush();
@@ -1523,7 +1582,8 @@ int Http2ClientSession::on_begin_headers_cb(nghttp2_session* session,
     if (frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_REQUEST) {
         return 0;
     }
-    if (self->draining_ || self->closing_after_flush_ || self->goaway_sent_) {
+    if (self->closing_after_flush_ || self->goaway_sent_ ||
+        (self->draining_ && self->drain_phase_ != DrainPhase::ShutdownNotice)) {
         (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
                                         NGHTTP2_REFUSED_STREAM);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -1538,6 +1598,15 @@ int Http2ClientSession::on_begin_headers_cb(nghttp2_session* session,
         if (self->record_abnormal_reset(session)) {
             return NGHTTP2_ERR_CALLBACK_FAILURE;
         }
+        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    }
+
+    // v2.1.0: Enforce per-worker total virtual H2 stream cap across all H2 connections.
+    const bool allow_drain = (self->drain_phase_ == DrainPhase::ShutdownNotice);
+    if (!self->worker_.can_adopt_virtual_session(allow_drain)) {
+        WorkerStats::inc(self->worker_.stats().h2_stream_cap_rejects);
+        (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
+                                        NGHTTP2_REFUSED_STREAM);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
 
@@ -1835,7 +1904,15 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         return 0;
     }
 
-    if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) == 0u) {
+    if (frame->hd.type == NGHTTP2_PING) {
+        if ((frame->hd.flags & NGHTTP2_FLAG_ACK) != 0u) {
+            if (self->drain_phase_ == DrainPhase::ShutdownNotice &&
+                std::memcmp(frame->ping.opaque_data, kDrainPingOpaque.data(),
+                            kDrainPingOpaque.size()) == 0) {
+                self->enter_drain_phase2();
+            }
+            return 0;
+        }
         if (self->record_control_frame(session, "ping flood")) {
             return NGHTTP2_ERR_CALLBACK_FAILURE;
         }
@@ -2035,7 +2112,8 @@ int Http2ClientSession::on_stream_close_cb(nghttp2_session* session,
             }
         }
     }
-    if (self->draining_ && self->streams_.empty()) {
+    if (self->draining_ && self->drain_phase_ != DrainPhase::ShutdownNotice &&
+        self->streams_.empty()) {
         self->closing_after_flush_ = true;
     }
     // V200-HIGH-04: MadeYouReset defense — count ALL abnormal stream closes (including

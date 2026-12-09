@@ -578,6 +578,69 @@ VoidResult Server::start() {
             }
             return evicted;
         };
+        hooks.l2_stats = [this]() -> AdminL2Stats {
+            AdminL2Stats out;
+            if (!cache_mgr_) return out;
+            const auto st = cache_mgr_->l2_stats();
+            out.io_errors = st.io_errors;
+            out.crc_errors = st.crc_errors;
+            out.tombstone_drops = st.tombstone_drops;
+            out.tag_index_bytes = st.tag_index_bytes;
+            out.tag_index_sheds = st.tag_index_sheds;
+            return out;
+        };
+        hooks.tls_cert_not_after_epoch = [this]() -> int64_t {
+#ifdef HTTPCCACHE_ENABLE_TLS
+            auto snap_now = load_active_snapshot();
+            if (snap_now && snap_now->server_tls_ctx) {
+                return snap_now->server_tls_ctx->cert_not_after_epoch();
+            }
+#endif
+            return 0;
+        };
+        hooks.config_reload_success = [this]() -> bool {
+            return last_reload_success_.load(std::memory_order_acquire);
+        };
+        hooks.config_reload_total = [this]() -> uint64_t {
+            return reload_total_.load(std::memory_order_relaxed);
+        };
+        hooks.workers_healthy = [this]() -> bool {
+            if (workers_.empty()) return true;
+            const int64_t now_ms =
+                SystemClock::instance().now_mono().time_since_epoch().count() / 1'000'000LL;
+            constexpr int64_t kMaxStaleMs = 15'000;
+            for (const auto& w : workers_) {
+                const int64_t hb = w->last_heartbeat_ms();
+                if (hb <= 0 || (now_ms - hb) > kMaxStaleMs) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        hooks.all_clusters_healthy = [this]() -> bool {
+            auto snap_now = load_active_snapshot();
+            if (!snap_now) return true;
+            for (const auto& cluster : snap_now->clusters) {
+                if (cluster.backends.empty()) continue;
+                bool cluster_ok = false;
+                for (const auto& b : cluster.backends) {
+                    if (!b.health || b.health->active_healthy.load(std::memory_order_acquire)) {
+                        cluster_ok = true;
+                        break;
+                    }
+                }
+                if (!cluster_ok) return false;
+            }
+            return true;
+        };
+        hooks.route_names = [this]() -> std::vector<std::string> {
+            auto snap_now = load_active_snapshot();
+            return snap_now ? snap_now->route_names : std::vector<std::string>{};
+        };
+        hooks.upstream_names = [this]() -> std::vector<std::string> {
+            auto snap_now = load_active_snapshot();
+            return snap_now ? snap_now->upstream_names : std::vector<std::string>{};
+        };
 
         admin_server_ = std::make_unique<admin::AdminServer>(initial_cfg->admin, std::move(hooks));
         if (auto r = admin_server_->start(); !r) {
@@ -807,6 +870,10 @@ VoidResult Server::run_signal_loop() {
 
             try {
                 if (res->error) {
+                    if (res->from_file) {
+                        reload_total_.fetch_add(1, std::memory_order_relaxed);
+                        last_reload_success_.store(false, std::memory_order_release);
+                    }
                     log_error("server", "{} reload rejected: {}",
                               res->from_file ? "SIGHUP" : "DNS", res->error->format());
                 } else if (res->new_snap) {
@@ -830,6 +897,8 @@ VoidResult Server::run_signal_loop() {
                             dns_refresher_->update_config(
                                 res->new_snap->cfg, extract_dns_baselines(*res->new_snap));
                         }
+                        reload_total_.fetch_add(1, std::memory_order_relaxed);
+                        last_reload_success_.store(true, std::memory_order_release);
                     }
                     if (health_checker_) {
                         health_checker_->update_targets(std::move(res->probe_targets));
@@ -955,12 +1024,17 @@ VoidResult Server::run_signal_loop() {
 
 VoidResult Server::reload_from_file(std::string_view path) {
     auto parsed = config::load_config_file(path);
-    if (!parsed) return std::unexpected(parsed.error());
+    if (!parsed) {
+        reload_total_.fetch_add(1, std::memory_order_relaxed);
+        last_reload_success_.store(false, std::memory_order_release);
+        return std::unexpected(parsed.error());
+    }
     return reload_from_config(*parsed);
 }
 
 VoidResult Server::reload_from_config(const config::Config& candidate) {
     std::scoped_lock apply_lk(reload_apply_mu_);
+    reload_total_.fetch_add(1, std::memory_order_relaxed);
     auto base_snap = load_active_snapshot();
     // SEC2-MED-08 + V162-LOW-03: Preserve CLI --log-level override across reload unless the
     // operator edited server.log_level, deferring state mutation until validation & snapshot succeed.
@@ -980,7 +1054,10 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
     }
 
     auto plan = config::merge_for_hot_reload(*base_snap->cfg, adjusted);
-    if (!plan) return std::unexpected(plan.error());
+    if (!plan) {
+        last_reload_success_.store(false, std::memory_order_release);
+        return std::unexpected(plan.error());
+    }
 
     for (const auto& field : plan->diff.restart_required) {
         log_warn("reload", "field={} requires restart; keeping active value", field);
@@ -989,7 +1066,10 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
     auto new_snap = build_runtime_snapshot(
         plan->effective, base_snap.get(),
         resolve_server_alpn(*plan->effective, tls_alpn_protocols_));
-    if (!new_snap) return std::unexpected(new_snap.error());
+    if (!new_snap) {
+        last_reload_success_.store(false, std::memory_order_release);
+        return std::unexpected(new_snap.error());
+    }
 
     // V166-LOW-02: Build probe targets before mutating logger/cache live state.
     std::vector<upstream::ProbeTarget> probe_targets;
@@ -1016,6 +1096,7 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
 
     auto published = std::move(*new_snap);
     store_active_snapshot(published);
+    last_reload_success_.store(true, std::memory_order_release);
     for (auto& w : workers_) {
         w->post(EvReloadSnapshot{.snapshot = published});
     }

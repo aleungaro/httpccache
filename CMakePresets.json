@@ -99,6 +99,14 @@
       }
     },
     {
+      "name": "tsan-tls",
+      "inherits": "tsan",
+      "displayName": "ThreadSanitizer + OpenSSL TLS",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON"
+      }
+    },
+    {
       "name": "debug-h2",
       "inherits": "debug",
       "displayName": "Debug + OpenSSL TLS + nghttp2 HTTP/2",
@@ -120,6 +128,15 @@
       "name": "asan-h2",
       "inherits": "asan-ubsan",
       "displayName": "ASan + UBSan + OpenSSL TLS + nghttp2 HTTP/2",
+      "cacheVariables": {
+        "HTTPCCACHE_ENABLE_TLS": "ON",
+        "HTTPCCACHE_ENABLE_H2": "ON"
+      }
+    },
+    {
+      "name": "tsan-h2",
+      "inherits": "tsan",
+      "displayName": "ThreadSanitizer + OpenSSL TLS + nghttp2 HTTP/2",
       "cacheVariables": {
         "HTTPCCACHE_ENABLE_TLS": "ON",
         "HTTPCCACHE_ENABLE_H2": "ON"
@@ -173,6 +190,11 @@
       "jobs": 12
     },
     {
+      "name": "tsan-tls",
+      "configurePreset": "tsan-tls",
+      "jobs": 12
+    },
+    {
       "name": "debug-h2",
       "configurePreset": "debug-h2",
       "jobs": 12
@@ -185,6 +207,11 @@
     {
       "name": "asan-h2",
       "configurePreset": "asan-h2",
+      "jobs": 12
+    },
+    {
+      "name": "tsan-h2",
+      "configurePreset": "tsan-h2",
       "jobs": 12
     }
   ],
@@ -255,6 +282,15 @@
       }
     },
     {
+      "name": "tsan-tls",
+      "configurePreset": "tsan-tls",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
+      }
+    },
+    {
       "name": "debug-h2",
       "configurePreset": "debug-h2",
       "output": { "outputOnFailure": true },
@@ -274,6 +310,15 @@
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=1:strict_string_checks=1:check_initialization_order=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    },
+    {
+      "name": "tsan-h2",
+      "configurePreset": "tsan-h2",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 12 },
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"
       }
     }
   ]

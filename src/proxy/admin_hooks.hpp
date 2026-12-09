@@ -27,6 +27,14 @@ struct BackendHealthMetric {
     bool up{false};
 };
 
+struct AdminL2Stats {
+    uint64_t io_errors{0};
+    uint64_t crc_errors{0};
+    uint64_t tombstone_drops{0};
+    uint64_t tag_index_bytes{0};
+    uint64_t tag_index_sheds{0};
+};
+
 // Pure callback interface passed from Server to AdminServer so httpccache_admin
 // compiles and unit-tests with zero dependency on Server or CacheManager.
 struct AdminHooks {
@@ -43,6 +51,16 @@ struct AdminHooks {
     std::function<uint64_t(std::string_view tag)> purge_tag{};
     // Called once per valid HTTP POST /purge request so purge_requests counts requests, not tags.
     std::function<void()> record_purge_request{};
+
+    // v2.1.0 observability & liveness/readiness hooks (all optional; default empty).
+    std::function<AdminL2Stats()> l2_stats{};
+    std::function<int64_t()> tls_cert_not_after_epoch{};
+    std::function<bool()> config_reload_success{};
+    std::function<uint64_t()> config_reload_total{};
+    std::function<bool()> workers_healthy{};
+    std::function<bool()> all_clusters_healthy{};
+    std::function<std::vector<std::string>()> route_names{};
+    std::function<std::vector<std::string>()> upstream_names{};
 };
 
 } // namespace httpccache::proxy

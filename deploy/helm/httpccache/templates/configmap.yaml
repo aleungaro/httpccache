@@ -1,0 +1,173 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "httpccache.fullname" . }}-config
+  labels:
+    {{- include "httpccache.labels" . | nindent 4 }}
+data:
+  httpccache.toml: |
+{{- if .Values.config.rawToml }}
+{{ .Values.config.rawToml | indent 4 }}
+{{- else }}
+    # Managed by Helm ({{ include "httpccache.chart" . }})
+    [server]
+    listen = {{ .Values.config.server.listen | quote }}
+    workers = {{ .Values.config.server.workers }}
+    reuseport = {{ .Values.config.server.reuseport }}
+    cpu_affinity = {{ .Values.config.server.cpuAffinity }}
+    backlog = {{ .Values.config.server.backlog }}
+    shutdown_grace = {{ .Values.config.server.shutdownGrace | quote }}
+    via_pseudonym = {{ .Values.config.server.viaPseudonym | quote }}
+    max_via_hops = {{ .Values.config.server.maxViaHops }}
+    default_scheme = {{ .Values.config.server.defaultScheme | quote }}
+    trusted_proxies = [{{- range $i, $cidr := .Values.config.server.trustedProxies }}{{ if $i }}, {{ end }}{{ $cidr | quote }}{{- end }}]
+    allowed_hosts = [{{- range $i, $h := .Values.config.server.allowedHosts }}{{ if $i }}, {{ end }}{{ $h | quote }}{{- end }}]
+    log_level = {{ .Values.config.server.logLevel | quote }}
+    access_log = {{ .Values.config.server.accessLog }}
+    disable_core_dumps = {{ .Values.config.server.disableCoreDumps }}
+    max_total_h2_streams = {{ .Values.config.server.maxTotalH2Streams }}
+    max_connections_per_ip = {{ .Values.config.server.maxConnectionsPerIp }}
+
+    [server.tls]
+    enabled = {{ .Values.tls.ingress.enabled }}
+{{- if .Values.tls.ingress.enabled }}
+    cert_file = "/etc/httpccache/tls/tls.crt"
+    key_file = "/etc/httpccache/tls/tls.key"
+    min_version = {{ .Values.tls.ingress.minVersion | quote }}
+{{- if .Values.tls.ingress.clientCaSecretName }}
+    client_ca_file = "/etc/httpccache/tls-ca/ca.crt"
+    require_client_cert = {{ .Values.tls.ingress.requireClientCert }}
+{{- end }}
+    http2 = {{ .Values.tls.ingress.http2 }}
+    max_concurrent_streams = {{ .Values.tls.ingress.maxConcurrentStreams }}
+    session_tickets = {{ .Values.tls.ingress.sessionTickets }}
+{{- end }}
+
+    [admin]
+    enabled = {{ .Values.admin.enabled }}
+    listen = {{ .Values.admin.listen | quote }}
+{{- if .Values.admin.authTokenSecretName }}
+    auth_token_file = "/etc/httpccache/secrets/{{ .Values.admin.authTokenSecretKey }}"
+{{- else }}
+    auth_token = ""
+{{- end }}
+    require_metrics_auth = {{ .Values.admin.requireMetricsAuth }}
+    purge_rate_limit_per_sec = {{ .Values.admin.purgeRateLimitPerSec }}
+{{- if .Values.admin.tls.enabled }}
+    tls_enabled = true
+    tls_cert_file = "/etc/httpccache/admin-tls/tls.crt"
+    tls_key_file = "/etc/httpccache/admin-tls/tls.key"
+{{- if .Values.admin.tls.clientCaSecretName }}
+    tls_client_ca_file = "/etc/httpccache/admin-tls-ca/ca.crt"
+{{- end }}
+{{- end }}
+
+    [limits]
+    max_request_line_bytes = {{ .Values.config.limits.maxRequestLineBytes | quote }}
+    max_header_bytes = {{ .Values.config.limits.maxHeaderBytes | quote }}
+    max_headers_count = {{ .Values.config.limits.maxHeadersCount }}
+    max_request_body_bytes = {{ .Values.config.limits.maxRequestBodyBytes | quote }}
+    max_connections_per_worker = {{ .Values.config.limits.maxConnectionsPerWorker }}
+    max_requests_per_connection = {{ .Values.config.limits.maxRequestsPerConnection }}
+    client_header_timeout = {{ .Values.config.limits.clientHeaderTimeout | quote }}
+    client_body_timeout = {{ .Values.config.limits.clientBodyTimeout | quote }}
+    client_write_timeout = {{ .Values.config.limits.clientWriteTimeout | quote }}
+    client_idle_timeout = {{ .Values.config.limits.clientIdleTimeout | quote }}
+
+    [cache]
+    enabled = {{ .Values.config.cache.enabled }}
+    max_object_bytes = {{ .Values.config.cache.maxObjectBytes | quote }}
+    heuristic_freshness_enabled = {{ .Values.config.cache.heuristicFreshnessEnabled }}
+    heuristic_max_ttl = {{ .Values.config.cache.heuristicMaxTtl | quote }}
+    set_cookie_policy = {{ .Values.config.cache.setCookiePolicy | quote }}
+    respect_client_cache_control = {{ .Values.config.cache.respectClientCacheControl }}
+    cache_5xx = {{ .Values.config.cache.cache5xx }}
+    reject_dot_segments = {{ .Values.config.cache.rejectDotSegments }}
+    cache_status_header = {{ .Values.config.cache.cacheStatusHeader }}
+    max_vary_fields = {{ .Values.config.cache.maxVaryFields }}
+    max_variants_per_key = {{ .Values.config.cache.maxVariantsPerKey }}
+    singleflight_wait_timeout = {{ .Values.config.cache.singleflightWaitTimeout | quote }}
+    orphan_fetch_timeout = {{ .Values.config.cache.orphanFetchTimeout | quote }}
+    max_waiters_per_flight = {{ .Values.config.cache.maxWaitersPerFlight }}
+    max_inflight_fetch_bytes = {{ .Values.config.cache.maxInflightFetchBytes | quote }}
+    stale_while_revalidate_enabled = {{ .Values.config.cache.staleWhileRevalidateEnabled }}
+    stale_if_error_enabled = {{ .Values.config.cache.staleIfErrorEnabled }}
+    max_tags_per_object = {{ .Values.config.cache.maxTagsPerObject }}
+    max_tag_length = {{ .Values.config.cache.maxTagLength }}
+
+    [cache.l0]
+    enabled = {{ .Values.config.cache.l0.enabled }}
+    max_bytes_per_worker = {{ .Values.config.cache.l0.maxBytesPerWorker | quote }}
+    max_object_bytes = {{ .Values.config.cache.l0.maxObjectBytes | quote }}
+    max_variants_per_key = {{ .Values.config.cache.l0.maxVariantsPerKey }}
+    max_entries_per_worker = {{ .Values.config.cache.l0.maxEntriesPerWorker }}
+
+    [cache.l1]
+    max_bytes = {{ .Values.config.cache.l1.maxBytes | quote }}
+    shards = {{ .Values.config.cache.l1.shards }}
+
+    [cache.l2]
+    enabled = {{ .Values.l2.enabled }}
+    dir = {{ .Values.l2.dir | quote }}
+    dir_mode = {{ .Values.l2.dirMode | quote }}
+    max_bytes = {{ .Values.l2.maxBytes | quote }}
+    segment_size = {{ .Values.l2.segmentSize | quote }}
+    min_ttl = {{ .Values.l2.minTtl | quote }}
+    reader_threads = {{ .Values.l2.readerThreads }}
+    max_pending_write_bytes = {{ .Values.l2.maxPendingWriteBytes | quote }}
+    max_index_entries = {{ .Values.l2.maxIndexEntries }}
+    max_tag_index_bytes = {{ .Values.l2.maxTagIndexBytes | quote }}
+{{- range .Values.config.upstreams }}
+
+    [[upstreams]]
+    name = {{ .name | quote }}
+    servers = [{{- range $i, $s := .servers }}{{ if $i }}, {{ end }}{{ $s | quote }}{{- end }}]
+    balancer = {{ default "p2c_ewma" .balancer | quote }}
+    connect_timeout = {{ default "3s" .connectTimeout | quote }}
+    header_timeout = {{ default "15s" .headerTimeout | quote }}
+    body_timeout = {{ default "30s" .bodyTimeout | quote }}
+    pool_max_idle_per_worker = {{ default 64 .poolMaxIdlePerWorker }}
+    pool_idle_timeout = {{ default "60s" .poolIdleTimeout | quote }}
+    health_check_path = {{ default "/healthz" .healthCheckPath | quote }}
+    health_check_interval = {{ default "5s" .healthCheckInterval | quote }}
+    health_check_timeout = {{ default "2s" .healthCheckTimeout | quote }}
+    health_fall = {{ default 3 .healthFall }}
+    health_rise = {{ default 2 .healthRise }}
+    passive_fail_threshold = {{ default 5 .passiveFailThreshold }}
+    passive_eject_duration = {{ default "10s" .passiveEjectDuration | quote }}
+    dns_refresh_interval = {{ default "30s" .dnsRefreshInterval | quote }}
+    tls = {{ default false .tls }}
+{{- if .tlsSni }}
+    tls_sni = {{ .tlsSni | quote }}
+{{- end }}
+{{- if .tlsCaFile }}
+    tls_ca_file = {{ .tlsCaFile | quote }}
+{{- end }}
+    tls_verify = {{ if hasKey . "tlsVerify" }}{{ .tlsVerify }}{{ else }}true{{ end }}
+{{- if .tlsClientCert }}
+    tls_client_cert = {{ .tlsClientCert | quote }}
+{{- end }}
+{{- if .tlsClientKey }}
+    tls_client_key = {{ .tlsClientKey | quote }}
+{{- end }}
+{{- end }}
+{{- range .Values.config.routes }}
+
+    [[routes]]
+    host = {{ default "*" .host | quote }}
+    prefix = {{ default "/" .prefix | quote }}
+    upstream = {{ .upstream | quote }}
+    strip_prefix = {{ default false .stripPrefix }}
+    cache_enabled = {{ if hasKey . "cacheEnabled" }}{{ .cacheEnabled }}{{ else }}true{{ end }}
+    allow_ttl_synthesis_with_cookie = {{ default false .allowTtlSynthesisWithCookie }}
+{{- if .defaultTtl }}
+    default_ttl = {{ .defaultTtl | quote }}
+{{- end }}
+{{- if .minTtl }}
+    min_ttl = {{ .minTtl | quote }}
+{{- end }}
+{{- if .maxTtl }}
+    max_ttl = {{ .maxTtl | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

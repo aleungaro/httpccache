@@ -8,6 +8,7 @@
 
 #include <nghttp2/nghttp2.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -39,6 +40,9 @@ public:
     static constexpr uint32_t kStreamInitialWindow = 128 * 1024;
     static constexpr int32_t kConnLocalWindow = 512 * 1024;
     static constexpr MonotonicNs kSettingsAckTimeoutNs = 5'000'000'000LL;
+    static constexpr MonotonicNs kGoawayPhase1GraceNs = 250'000'000LL;
+    static constexpr std::array<uint8_t, 8> kDrainPingOpaque = {'h', 't', 't', 'p',
+                                                                'c', 'd', 'r', 'n'};
 
     Http2ClientSession(Worker& worker,
                        uint64_t conn_id,
@@ -93,6 +97,7 @@ private:
     [[nodiscard]] bool record_abnormal_reset(nghttp2_session* session);
     [[nodiscard]] bool record_control_frame(nghttp2_session* session, std::string_view reason);
     void submit_calm_goaway(nghttp2_session* session, std::string_view reason);
+    void enter_drain_phase2() noexcept;
     void destroy_self() noexcept;
 
     // libnghttp2 C callbacks
@@ -170,9 +175,17 @@ private:
     std::vector<std::byte> out_buf_;
     size_t out_off_{0};
 
+    enum class DrainPhase : uint8_t {
+        None = 0,
+        ShutdownNotice = 1, // RFC 9113 §6.8 Phase 1: GOAWAY(2^31-1) + PING grace window
+        FinalGoaway = 2,    // RFC 9113 §6.8 Phase 2: GOAWAY(last_proc_stream_id)
+    };
+
     MonotonicNs deadline_ns_{0};
     MonotonicNs settings_ack_deadline_ns_{0};
+    MonotonicNs goaway_phase1_deadline_ns_{0};
     uint64_t trusted_snap_gen_{0};
+    DrainPhase drain_phase_{DrainPhase::None};
     bool peer_is_trusted_{false};
     bool settings_acked_{false};
     bool want_read_for_write_{false};

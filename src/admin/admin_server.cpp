@@ -4,10 +4,15 @@
 #include "http/serializer.hpp"
 #include "net/socket.hpp"
 #include "net/transport.hpp"
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_transport.hpp"
+#include <openssl/crypto.h>
+#endif
 #include "util/hash.hpp"
 #include "util/logger.hpp"
 #include "util/string_util.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
@@ -43,8 +48,30 @@ static_assert(kLatencyBucketLabels.size() + 1 == kLatencyBucketCount);
     if (status == 401) {
         return "Unauthorized";
     }
+    if (status == 429) {
+        return "Too Many Requests";
+    }
     return http::default_reason_phrase(status);
 }
+
+void secure_zero_string(std::string& s) noexcept {
+    if (!s.empty()) {
+#ifdef HTTPCCACHE_ENABLE_TLS
+        OPENSSL_cleanse(s.data(), s.size());
+#else
+        volatile char* p = s.data();
+        for (size_t i = 0; i < s.size(); ++i) {
+            p[i] = '\0';
+        }
+#endif
+    }
+    s.clear();
+}
+
+struct ZeroizeStringGuard {
+    std::string& str;
+    ~ZeroizeStringGuard() noexcept { secure_zero_string(str); }
+};
 
 // Constant-time byte comparison that prevents timing side channels on bearer token verification.
 [[nodiscard]] bool constant_time_equals(std::string_view provided,
@@ -186,13 +213,15 @@ struct PairViewHash {
 
 struct AdminServer::AdminConn {
     enum class State : uint8_t {
-        ReadingHead = 0,
+        TlsHandshake = 0,
+        ReadingHead,
         ReadingBody,
         Writing,
     };
 
     uint64_t id{0};
-    net::PlainTcpTransport transport;
+    std::unique_ptr<net::Transport> transport;
+    std::string peer_ip;
     net::FdToken fd_tok{};
     net::TimerHandle timeout_timer{};
     http::HttpParser parser;
@@ -201,21 +230,34 @@ struct AdminServer::AdminConn {
     std::string write_buf;
     size_t write_offset{0};
     bool sent_100_continue{false};
+    bool read_wants_write{false};
+    bool write_wants_read{false};
     bool closed{false};
 
-    AdminConn(uint64_t conn_id, UniqueFd fd)
+    AdminConn(uint64_t conn_id, std::unique_ptr<net::Transport> tr, std::string peer)
         : id(conn_id),
-          transport(std::move(fd)),
-          parser(http::HttpParser::Mode::Request, make_admin_parser_limits()) {}
+          transport(std::move(tr)),
+          peer_ip(std::move(peer)),
+          parser(http::HttpParser::Mode::Request, make_admin_parser_limits()),
+          state(transport && !transport->handshake_done() ? State::TlsHandshake
+                                                          : State::ReadingHead) {}
 };
 
 AdminServer::AdminServer(config::AdminConfig cfg, proxy::AdminHooks hooks)
     : cfg_(std::move(cfg)),
       hooks_(std::move(hooks)),
-      auth_token_(cfg_.auth_token) {}
+      auth_token_(cfg_.auth_token) {
+    // Wipe duplicate copy in cfg_ immediately so only auth_token_ holds secret material.
+    secure_zero_string(cfg_.auth_token);
+}
 
 AdminServer::~AdminServer() {
     stop();
+    {
+        std::scoped_lock lk(auth_mu_);
+        secure_zero_string(auth_token_);
+    }
+    secure_zero_string(cfg_.auth_token);
 }
 
 VoidResult AdminServer::start() {
@@ -230,6 +272,9 @@ VoidResult AdminServer::start() {
             if (!armed) return;
             self.shutdown_connections();
             self.reactor_.reset();
+#ifdef HTTPCCACHE_ENABLE_TLS
+            self.tls_ctx_.reset();
+#endif
             self.bound_port_.store(0, std::memory_order_release);
             self.stop_requested_.store(false, std::memory_order_release);
             self.started_ = false;
@@ -241,6 +286,32 @@ VoidResult AdminServer::start() {
     closed_ids_.reserve(kMaxConnections * 2);
     conns_.clear();
     active_conn_count_ = 0;
+    rate_limiter_initialized_ = false;
+    rate_limiter_tokens_ = 0.0;
+
+    if (cfg_.tls_enabled) {
+#ifdef HTTPCCACHE_ENABLE_TLS
+        config::ServerTlsConfig tls_cfg;
+        tls_cfg.enabled = true;
+        tls_cfg.cert_file = cfg_.tls_cert_file;
+        tls_cfg.key_file = cfg_.tls_key_file;
+        tls_cfg.min_version = "1.3";
+        tls_cfg.client_ca_file = cfg_.tls_client_ca_file;
+        tls_cfg.require_client_cert = !cfg_.tls_client_ca_file.empty();
+        tls_cfg.http2 = false;
+        tls_cfg.session_tickets = false;
+
+        auto ctx = net::TlsServerContext::create(tls_cfg, {"http/1.1"});
+        if (!ctx) {
+            return std::unexpected(std::move(ctx.error()));
+        }
+        tls_ctx_ = std::move(*ctx);
+#else
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            "admin.tls_enabled=true requires a build with HTTPCCACHE_ENABLE_TLS=ON"));
+#endif
+    }
 
     reactor_ = std::make_unique<net::Reactor>();
     if (auto r = reactor_->init(); !r) {
@@ -275,7 +346,8 @@ VoidResult AdminServer::start() {
     started_ = true;
     guard.armed = false;
 
-    log_info("admin", "admin_server started listen={}:{}", cfg_.listen.host, port);
+    log_info("admin", "admin_server started listen={}:{} tls={}",
+             cfg_.listen.host, port, cfg_.tls_enabled ? "on" : "off");
     return {};
 }
 
@@ -295,12 +367,16 @@ void AdminServer::stop() noexcept {
     }
     shutdown_connections();
     reactor_.reset();
+#ifdef HTTPCCACHE_ENABLE_TLS
+    tls_ctx_.reset();
+#endif
     bound_port_.store(0, std::memory_order_release);
     started_ = false;
 }
 
 void AdminServer::update_auth_token(std::string_view token) {
     std::scoped_lock lk(auth_mu_);
+    secure_zero_string(auth_token_);
     auth_token_.assign(token);
 }
 
@@ -342,7 +418,9 @@ void AdminServer::shutdown_connections() noexcept {
             reactor_->cancel_timer(conn->timeout_timer);
             reactor_->remove_fd(conn->fd_tok);
         }
-        conn->transport.close();
+        if (conn->transport) {
+            conn->transport->close();
+        }
     }
     conns_.clear();
     closed_ids_.clear();
@@ -371,7 +449,9 @@ void AdminServer::close_conn(AdminConn& conn) noexcept {
         reactor_->cancel_timer(conn.timeout_timer);
         reactor_->remove_fd(conn.fd_tok);
     }
-    conn.transport.close();
+    if (conn.transport) {
+        conn.transport->close();
+    }
     if (closed_ids_.size() < closed_ids_.capacity()) {
         closed_ids_.push_back(conn.id);
     } else {
@@ -421,12 +501,29 @@ void AdminServer::on_accept() {
             continue; // UniqueFd closes immediately on scope exit
         }
 
+        std::unique_ptr<net::Transport> transport;
+#ifdef HTTPCCACHE_ENABLE_TLS
+        if (tls_ctx_) {
+            auto tls = net::TlsTransport::create_server(std::move(*acc), tls_ctx_);
+            if (!tls) {
+                log_warn("admin", "admin_tls_create_failed peer={} error={}",
+                         peer_ip, tls.error().message);
+                continue;
+            }
+            transport = std::move(*tls);
+        } else {
+            transport = std::make_unique<net::PlainTcpTransport>(std::move(*acc));
+        }
+#else
+        transport = std::make_unique<net::PlainTcpTransport>(std::move(*acc));
+#endif
+
         const uint64_t id = next_conn_id_++;
-        auto conn = std::make_unique<AdminConn>(id, std::move(*acc));
+        auto conn = std::make_unique<AdminConn>(id, std::move(transport), peer_ip);
         AdminConn* raw = conn.get();
 
         auto tok = reactor_->add_fd(
-            raw->transport.fd(), EPOLLIN,
+            raw->transport->fd(), EPOLLIN,
             [this, raw](uint32_t ev) { on_conn_event(*raw, ev); });
         if (!tok) {
             log_warn("admin", "admin_add_fd_failed error={}", tok.error().message);
@@ -446,9 +543,33 @@ void AdminServer::on_accept() {
         } catch (...) {
             reactor_->cancel_timer(raw->timeout_timer);
             reactor_->remove_fd(raw->fd_tok);
-            raw->transport.close();
+            raw->transport->close();
             break;
         }
+    }
+}
+
+void AdminServer::on_conn_handshake(AdminConn& conn) {
+    const net::IoResult hr = conn.transport->handshake();
+    switch (hr.status) {
+        case net::IoStatus::Ok:
+            conn.state = AdminConn::State::ReadingHead;
+            reactor_->mod_fd(conn.fd_tok, EPOLLIN);
+            on_conn_read(conn);
+            return;
+        case net::IoStatus::WouldBlock:
+        case net::IoStatus::WantRead:
+            reactor_->mod_fd(conn.fd_tok, EPOLLIN);
+            return;
+        case net::IoStatus::WantWrite:
+            reactor_->mod_fd(conn.fd_tok, EPOLLOUT);
+            return;
+        case net::IoStatus::Eof:
+        case net::IoStatus::Error:
+            log_warn("admin", "admin_tls_handshake_failed peer={}",
+                     conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip});
+            close_conn(conn);
+            return;
     }
 }
 
@@ -457,30 +578,56 @@ void AdminServer::on_conn_event(AdminConn& conn, uint32_t events) {
         return;
     }
 
-    if (conn.state == AdminConn::State::Writing) {
-        if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
+    if (conn.state == AdminConn::State::TlsHandshake) {
+        if ((events & EPOLLERR) != 0u ||
+            ((events & EPOLLHUP) != 0u && (events & EPOLLIN) == 0u)) {
+            log_warn("admin", "admin_tls_handshake_failed peer={}",
+                     conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip});
             close_conn(conn);
             return;
         }
-        if ((events & EPOLLOUT) != 0u) {
+        on_conn_handshake(conn);
+        return;
+    }
+
+    if (conn.state == AdminConn::State::Writing) {
+        if ((events & EPOLLERR) != 0u ||
+            ((events & EPOLLHUP) != 0u && !conn.write_wants_read)) {
+            close_conn(conn);
+            return;
+        }
+        if ((events & EPOLLOUT) != 0u ||
+            (conn.write_wants_read && (events & EPOLLIN) != 0u)) {
+            conn.write_wants_read = false;
             on_conn_write(conn);
         }
         return;
     }
 
-    if (!conn.write_buf.empty() && (events & EPOLLOUT) != 0u) {
+    if (!conn.write_buf.empty() &&
+        ((events & EPOLLOUT) != 0u ||
+         (conn.write_wants_read && (events & EPOLLIN) != 0u))) {
+        conn.write_wants_read = false;
         flush_interim_write(conn);
         if (conn.closed) {
             return;
         }
     }
 
-    if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0u) {
+    if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0u ||
+        (conn.read_wants_write && (events & EPOLLOUT) != 0u)) {
+        conn.read_wants_write = false;
         on_conn_read(conn);
-        if (!conn.closed && conn.state != AdminConn::State::Writing &&
-            (events & (EPOLLERR | EPOLLHUP)) != 0u) {
-            close_conn(conn);
-        }
+    }
+
+    if (!conn.closed && conn.state != AdminConn::State::Writing && !conn.read_wants_write &&
+        conn.transport->has_pending_read_bytes()) {
+        on_conn_read(conn);
+    }
+
+    if (!conn.closed && conn.state != AdminConn::State::Writing &&
+        (events & (EPOLLERR | EPOLLHUP)) != 0u) {
+        close_conn(conn);
     }
 }
 
@@ -488,13 +635,23 @@ void AdminServer::on_conn_read(AdminConn& conn) {
     std::array<std::byte, 4096> buf{};
 
     while (!conn.closed && conn.state != AdminConn::State::Writing) {
-        const net::IoResult rd = conn.transport.read(buf);
+        const net::IoResult rd = conn.transport->read(buf);
         switch (rd.status) {
             case net::IoStatus::Ok:
                 break;
             case net::IoStatus::WouldBlock:
-            case net::IoStatus::WantRead:
+            case net::IoStatus::WantRead: {
+                conn.read_wants_write = false;
+                uint32_t mask = EPOLLIN;
+                if (!conn.write_buf.empty() && !conn.write_wants_read) {
+                    mask |= EPOLLOUT;
+                }
+                reactor_->mod_fd(conn.fd_tok, mask);
+                return;
+            }
             case net::IoStatus::WantWrite:
+                conn.read_wants_write = true;
+                reactor_->mod_fd(conn.fd_tok, EPOLLOUT);
                 return;
             case net::IoStatus::Eof:
             case net::IoStatus::Error:
@@ -601,19 +758,24 @@ void AdminServer::on_conn_write(AdminConn& conn) {
         iv.iov_base = conn.write_buf.data() + conn.write_offset;
         iv.iov_len = conn.write_buf.size() - conn.write_offset;
 
-        const net::IoResult wr = conn.transport.writev(std::span<const struct iovec>{&iv, 1});
+        const net::IoResult wr = conn.transport->writev(std::span<const struct iovec>{&iv, 1});
         switch (wr.status) {
             case net::IoStatus::Ok:
                 conn.write_offset += wr.bytes;
                 if (wr.bytes == 0) {
+                    conn.write_wants_read = false;
                     reactor_->mod_fd(conn.fd_tok, EPOLLOUT);
                     return;
                 }
                 break;
             case net::IoStatus::WouldBlock:
             case net::IoStatus::WantWrite:
-            case net::IoStatus::WantRead:
+                conn.write_wants_read = false;
                 reactor_->mod_fd(conn.fd_tok, EPOLLOUT);
+                return;
+            case net::IoStatus::WantRead:
+                conn.write_wants_read = true;
+                reactor_->mod_fd(conn.fd_tok, EPOLLIN);
                 return;
             case net::IoStatus::Eof:
             case net::IoStatus::Error:
@@ -623,7 +785,7 @@ void AdminServer::on_conn_write(AdminConn& conn) {
     }
 
     if (!conn.closed && conn.write_offset >= conn.write_buf.size()) {
-        conn.transport.shutdown_write();
+        conn.transport->shutdown_write();
         close_conn(conn);
     }
 }
@@ -634,19 +796,24 @@ void AdminServer::flush_interim_write(AdminConn& conn) {
         iv.iov_base = conn.write_buf.data() + conn.write_offset;
         iv.iov_len = conn.write_buf.size() - conn.write_offset;
 
-        const net::IoResult wr = conn.transport.writev(std::span<const struct iovec>{&iv, 1});
+        const net::IoResult wr = conn.transport->writev(std::span<const struct iovec>{&iv, 1});
         switch (wr.status) {
             case net::IoStatus::Ok:
                 conn.write_offset += wr.bytes;
                 if (wr.bytes == 0) {
+                    conn.write_wants_read = false;
                     reactor_->mod_fd(conn.fd_tok, EPOLLIN | EPOLLOUT);
                     return;
                 }
                 break;
             case net::IoStatus::WouldBlock:
             case net::IoStatus::WantWrite:
-            case net::IoStatus::WantRead:
+                conn.write_wants_read = false;
                 reactor_->mod_fd(conn.fd_tok, EPOLLIN | EPOLLOUT);
+                return;
+            case net::IoStatus::WantRead:
+                conn.write_wants_read = true;
+                reactor_->mod_fd(conn.fd_tok, EPOLLIN);
                 return;
             case net::IoStatus::Eof:
             case net::IoStatus::Error:
@@ -656,9 +823,10 @@ void AdminServer::flush_interim_write(AdminConn& conn) {
     }
 
     if (!conn.closed) {
+        conn.write_wants_read = false;
         conn.write_buf.clear();
         conn.write_offset = 0;
-        reactor_->mod_fd(conn.fd_tok, EPOLLIN);
+        reactor_->mod_fd(conn.fd_tok, conn.read_wants_write ? EPOLLOUT : EPOLLIN);
     }
 }
 
@@ -744,7 +912,64 @@ void AdminServer::dispatch_request(AdminConn& conn) {
     send_response(conn, 404, "text/plain; charset=utf-8", "not found\n", is_head);
 }
 
+bool AdminServer::try_consume_rate_limit() noexcept {
+    if (cfg_.purge_rate_limit_per_sec == 0) {
+        return true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const double cap = static_cast<double>(cfg_.purge_rate_limit_per_sec);
+    if (!rate_limiter_initialized_) {
+        rate_limiter_tokens_ = cap;
+        rate_limiter_last_refill_ = now;
+        rate_limiter_initialized_ = true;
+    } else {
+        const double elapsed_s =
+            std::chrono::duration<double>(now - rate_limiter_last_refill_).count();
+        if (elapsed_s > 0.0) {
+            rate_limiter_tokens_ = std::min(cap, rate_limiter_tokens_ + elapsed_s * cap);
+            rate_limiter_last_refill_ = now;
+        }
+    }
+    if (rate_limiter_tokens_ < 1.0) {
+        return false;
+    }
+    rate_limiter_tokens_ -= 1.0;
+    return true;
+}
+
+AdminServer::AuthStatus AdminServer::verify_bearer_auth(const AdminConn& conn) const {
+    std::string expected_token = copy_auth_token();
+    ZeroizeStringGuard expected_guard{expected_token};
+    if (expected_token.empty()) {
+        return AuthStatus::Disabled;
+    }
+
+    const auto& head = conn.parser.head();
+    const std::string_view base = conn.parser.head_buf();
+
+    const auto auth_headers = head.all_headers(base, "Authorization");
+    if (auth_headers.size() != 1) {
+        return AuthStatus::Unauthorized;
+    }
+
+    const std::string_view auth_val = trim_ows(auth_headers[0]);
+    constexpr std::string_view kBearerPrefix = "Bearer ";
+    if (!ascii_istarts_with(auth_val, kBearerPrefix)) {
+        return AuthStatus::Unauthorized;
+    }
+
+    const std::string_view provided_token = auth_val.substr(kBearerPrefix.size());
+    if (!constant_time_equals(provided_token, expected_token)) {
+        return AuthStatus::Unauthorized;
+    }
+    return AuthStatus::Ok;
+}
+
 void AdminServer::handle_healthz(AdminConn& conn, bool head_only) {
+    if (hooks_.workers_healthy && !hooks_.workers_healthy()) {
+        send_response(conn, 503, "text/plain; charset=utf-8", "unhealthy workers\n", head_only);
+        return;
+    }
     send_response(conn, 200, "text/plain; charset=utf-8", "ok\n", head_only);
 }
 
@@ -755,8 +980,14 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
         return;
     }
 
-    // #61 PERF-02: Prefer zero-alloc has_healthy_backend() fast path when provided.
-    if (hooks_.has_healthy_backend) {
+    if (hooks_.all_clusters_healthy) {
+        if (!hooks_.all_clusters_healthy()) {
+            send_response(conn, 503, "text/plain; charset=utf-8", "unhealthy upstream cluster\n",
+                          head_only);
+            return;
+        }
+    } else if (hooks_.has_healthy_backend) {
+        // #61 PERF-02: Zero-alloc fallback fast path when all_clusters_healthy is unset.
         if (!hooks_.has_healthy_backend()) {
             send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
                           head_only);
@@ -765,17 +996,21 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
     } else if (hooks_.backend_health) {
         const std::vector<proxy::BackendHealthMetric> backends = hooks_.backend_health();
         if (!backends.empty()) {
-            bool any_up = false;
+            std::unordered_map<std::string_view, bool> cluster_up;
+            cluster_up.reserve(backends.size());
             for (const auto& b : backends) {
+                auto& up = cluster_up[b.cluster];
                 if (b.up) {
-                    any_up = true;
-                    break;
+                    up = true;
                 }
             }
-            if (!any_up) {
-                send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
-                              head_only);
-                return;
+            for (const auto& [cluster, up] : cluster_up) {
+                (void)cluster;
+                if (!up) {
+                    send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
+                                  head_only);
+                    return;
+                }
             }
         }
     }
@@ -784,6 +1019,30 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
 }
 
 void AdminServer::handle_metrics(AdminConn& conn, bool head_only) {
+    if (cfg_.require_metrics_auth) {
+        const std::string_view peer =
+            conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip};
+        const AuthStatus auth = verify_bearer_auth(conn);
+        if (auth != AuthStatus::Ok) {
+            if (!try_consume_rate_limit()) {
+                log_warn("admin_audit", "action=metrics result=rate_limited peer={}", peer);
+                send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
+                              head_only, "Retry-After: 1\r\n");
+                return;
+            }
+            if (auth == AuthStatus::Disabled) {
+                log_warn("admin_audit", "action=metrics result=auth_disabled peer={}", peer);
+                send_response(conn, 403, "text/plain; charset=utf-8",
+                              "metrics auth required: auth_token not configured\n", head_only);
+                return;
+            }
+            log_warn("admin_audit", "action=metrics result=auth_failed peer={}", peer);
+            send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n", head_only,
+                          "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
+            return;
+        }
+    }
+
     const std::string body = format_prometheus_metrics();
     send_response(conn, 200, "text/plain; version=0.0.4; charset=utf-8", body, head_only);
 }
@@ -962,44 +1221,283 @@ std::string AdminServer::format_prometheus_metrics() const {
         out.push_back('\n');
     }
 
+    // v2.1.0 response status-class counters & specific error codes.
+    emit("# HELP httpccache_responses_total Total HTTP responses sent by status class.\n"
+         "# TYPE httpccache_responses_total counter\n");
+    std::format_to(std::back_inserter(out),
+                   "httpccache_responses_total{{status_class=\"2xx\"}} {}\n"
+                   "httpccache_responses_total{{status_class=\"3xx\"}} {}\n"
+                   "httpccache_responses_total{{status_class=\"4xx\"}} {}\n"
+                   "httpccache_responses_total{{status_class=\"5xx\"}} {}\n",
+                   stats.status_2xx, stats.status_3xx, stats.status_4xx, stats.status_5xx);
+
+    emit("# HELP httpccache_responses_502_total Total 502 Bad Gateway responses sent.\n"
+         "# TYPE httpccache_responses_502_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_responses_502_total {}\n",
+                   stats.status_502);
+
+    emit("# HELP httpccache_responses_504_total Total 504 Gateway Timeout responses sent.\n"
+         "# TYPE httpccache_responses_504_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_responses_504_total {}\n",
+                   stats.status_504);
+
+    emit("# HELP httpccache_responses_429_total Total 429 Too Many Requests responses sent.\n"
+         "# TYPE httpccache_responses_429_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_responses_429_total {}\n",
+                   stats.status_429);
+
+    // v2.1.0 split hit vs miss request latency histograms.
+    emit("# HELP httpccache_request_duration_by_outcome_seconds "
+         "Request handling latency in seconds split by cache outcome.\n"
+         "# TYPE httpccache_request_duration_by_outcome_seconds histogram\n");
+    auto emit_outcome_histogram = [&](std::string_view outcome,
+                                      const std::array<uint64_t, kLatencyBucketCount>& buckets,
+                                      uint64_t sum_us) {
+        uint64_t cum = 0;
+        for (size_t i = 0; i < kLatencyBucketLabels.size(); ++i) {
+            cum += buckets[i];
+            std::format_to(
+                std::back_inserter(out),
+                "httpccache_request_duration_by_outcome_seconds_bucket{{outcome=\"{}\",le=\"{}\"}} {}\n",
+                outcome, kLatencyBucketLabels[i], cum);
+        }
+        cum += buckets[kLatencyBucketLabels.size()];
+        const uint64_t secs = sum_us / 1'000'000ULL;
+        const uint64_t rem_us = sum_us % 1'000'000ULL;
+        std::format_to(
+            std::back_inserter(out),
+            "httpccache_request_duration_by_outcome_seconds_bucket{{outcome=\"{}\",le=\"+Inf\"}} {}\n"
+            "httpccache_request_duration_by_outcome_seconds_sum{{outcome=\"{}\"}} {}.{:06d}\n"
+            "httpccache_request_duration_by_outcome_seconds_count{{outcome=\"{}\"}} {}\n",
+            outcome, cum, outcome, secs, rem_us, outcome, cum);
+    };
+    emit_outcome_histogram("hit", stats.hit_latency_buckets, stats.hit_latency_sum_us);
+    emit_outcome_histogram("miss", stats.miss_latency_buckets, stats.miss_latency_sum_us);
+
+    // v2.1.0 per-route & per-upstream counters (deduplicated & label-escaped).
+    if (hooks_.route_names) {
+        const std::vector<std::string> route_names = hooks_.route_names();
+        const size_t route_count = std::min(route_names.size(), kMaxMetricRoutes);
+        if (route_count > 0) {
+            struct RouteAgg {
+                std::string_view name;
+                EntityStatsSnapshot agg;
+            };
+            std::vector<RouteAgg> routes;
+            routes.reserve(route_count);
+            std::unordered_map<std::string_view, size_t> route_idx_map;
+            route_idx_map.reserve(route_count);
+            for (size_t i = 0; i < route_count; ++i) {
+                const std::string_view name = route_names[i];
+                auto [it, inserted] = route_idx_map.emplace(name, routes.size());
+                if (inserted) {
+                    routes.push_back(RouteAgg{.name = name, .agg = stats.route_stats[i]});
+                } else {
+                    auto& dst = routes[it->second].agg;
+                    dst.requests += stats.route_stats[i].requests;
+                    dst.hits += stats.route_stats[i].hits;
+                    dst.errors_5xx += stats.route_stats[i].errors_5xx;
+                }
+            }
+
+            emit("# HELP httpccache_route_requests_total Total HTTP requests handled per route.\n"
+                 "# TYPE httpccache_route_requests_total counter\n");
+            for (const auto& r : routes) {
+                out.append("httpccache_route_requests_total{route=\"");
+                append_escaped_prom_label(out, r.name);
+                std::format_to(std::back_inserter(out), "\"}} {}\n", r.agg.requests);
+            }
+
+            emit("# HELP httpccache_route_hits_total Total cache hits per route.\n"
+                 "# TYPE httpccache_route_hits_total counter\n");
+            for (const auto& r : routes) {
+                out.append("httpccache_route_hits_total{route=\"");
+                append_escaped_prom_label(out, r.name);
+                std::format_to(std::back_inserter(out), "\"}} {}\n", r.agg.hits);
+            }
+
+            emit("# HELP httpccache_route_errors_5xx_total Total 5xx responses per route.\n"
+                 "# TYPE httpccache_route_errors_5xx_total counter\n");
+            for (const auto& r : routes) {
+                out.append("httpccache_route_errors_5xx_total{route=\"");
+                append_escaped_prom_label(out, r.name);
+                std::format_to(std::back_inserter(out), "\"}} {}\n", r.agg.errors_5xx);
+            }
+        }
+    }
+
+    if (hooks_.upstream_names) {
+        const std::vector<std::string> upstream_names = hooks_.upstream_names();
+        const size_t upstream_count = std::min(upstream_names.size(), kMaxMetricUpstreams);
+        if (upstream_count > 0) {
+            struct UpstreamAgg {
+                std::string_view name;
+                EntityStatsSnapshot agg;
+            };
+            std::vector<UpstreamAgg> upstreams;
+            upstreams.reserve(upstream_count);
+            std::unordered_map<std::string_view, size_t> upstream_idx_map;
+            upstream_idx_map.reserve(upstream_count);
+            for (size_t i = 0; i < upstream_count; ++i) {
+                const std::string_view name = upstream_names[i];
+                auto [it, inserted] = upstream_idx_map.emplace(name, upstreams.size());
+                if (inserted) {
+                    upstreams.push_back(UpstreamAgg{.name = name, .agg = stats.upstream_stats[i]});
+                } else {
+                    auto& dst = upstreams[it->second].agg;
+                    dst.requests += stats.upstream_stats[i].requests;
+                    dst.hits += stats.upstream_stats[i].hits;
+                    dst.errors_5xx += stats.upstream_stats[i].errors_5xx;
+                }
+            }
+
+            emit("# HELP httpccache_upstream_requests_total Total requests dispatched per upstream.\n"
+                 "# TYPE httpccache_upstream_requests_total counter\n");
+            for (const auto& u : upstreams) {
+                out.append("httpccache_upstream_requests_total{upstream=\"");
+                append_escaped_prom_label(out, u.name);
+                std::format_to(std::back_inserter(out), "\"}} {}\n", u.agg.requests);
+            }
+
+            emit("# HELP httpccache_upstream_errors_5xx_total Total 5xx responses per upstream.\n"
+                 "# TYPE httpccache_upstream_errors_5xx_total counter\n");
+            for (const auto& u : upstreams) {
+                out.append("httpccache_upstream_errors_5xx_total{upstream=\"");
+                append_escaped_prom_label(out, u.name);
+                std::format_to(std::back_inserter(out), "\"}} {}\n", u.agg.errors_5xx);
+            }
+        }
+    }
+
+    // v2.1.0 H2 / TLS / abuse counters & gauges.
+    emit("# HELP httpccache_active_h2_streams Current active HTTP/2 streams.\n"
+         "# TYPE httpccache_active_h2_streams gauge\n");
+    std::format_to(std::back_inserter(out), "httpccache_active_h2_streams {}\n",
+                   stats.active_h2_streams);
+
+    emit("# HELP httpccache_h2_stream_cap_rejects_total Total HTTP/2 streams rejected at worker cap.\n"
+         "# TYPE httpccache_h2_stream_cap_rejects_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_h2_stream_cap_rejects_total {}\n",
+                   stats.h2_stream_cap_rejects);
+
+    emit("# HELP httpccache_per_ip_conn_rejects_total Total connections rejected by per-IP cap.\n"
+         "# TYPE httpccache_per_ip_conn_rejects_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_per_ip_conn_rejects_total {}\n",
+                   stats.per_ip_conn_rejects);
+
+    emit("# HELP httpccache_h2_goaway_sent_total Total HTTP/2 GOAWAY frames sent.\n"
+         "# TYPE httpccache_h2_goaway_sent_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_h2_goaway_sent_total {}\n",
+                   stats.h2_goaway_sent);
+
+    emit("# HELP httpccache_h2_rst_streams_total Total HTTP/2 abnormal RST_STREAM events.\n"
+         "# TYPE httpccache_h2_rst_streams_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_h2_rst_streams_total {}\n",
+                   stats.h2_rst_streams);
+
+    emit("# HELP httpccache_tls_handshake_errors_total Total TLS handshake errors.\n"
+         "# TYPE httpccache_tls_handshake_errors_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_tls_handshake_errors_total {}\n",
+                   stats.tls_handshake_errors);
+
+    // v2.1.0 L2 observability (when l2_stats hook is installed).
+    if (hooks_.l2_stats) {
+        const proxy::AdminL2Stats l2 = hooks_.l2_stats();
+        emit("# HELP httpccache_l2_io_errors_total Total L2 disk I/O errors.\n"
+             "# TYPE httpccache_l2_io_errors_total counter\n");
+        std::format_to(std::back_inserter(out), "httpccache_l2_io_errors_total {}\n",
+                       l2.io_errors);
+
+        emit("# HELP httpccache_l2_crc_errors_total Total L2 disk CRC32C/integrity errors.\n"
+             "# TYPE httpccache_l2_crc_errors_total counter\n");
+        std::format_to(std::back_inserter(out), "httpccache_l2_crc_errors_total {}\n",
+                       l2.crc_errors);
+
+        emit("# HELP httpccache_l2_tombstone_drops_total Total dropped L2 purge tombstones.\n"
+             "# TYPE httpccache_l2_tombstone_drops_total counter\n");
+        std::format_to(std::back_inserter(out), "httpccache_l2_tombstone_drops_total {}\n",
+                       l2.tombstone_drops);
+
+        emit("# HELP httpccache_l2_tag_index_bytes Current L2 surrogate-key tag index bytes.\n"
+             "# TYPE httpccache_l2_tag_index_bytes gauge\n");
+        std::format_to(std::back_inserter(out), "httpccache_l2_tag_index_bytes {}\n",
+                       l2.tag_index_bytes);
+
+        emit("# HELP httpccache_l2_tag_index_sheds_total Total L2 tag-index insertions shed at cap.\n"
+             "# TYPE httpccache_l2_tag_index_sheds_total counter\n");
+        std::format_to(std::back_inserter(out), "httpccache_l2_tag_index_sheds_total {}\n",
+                       l2.tag_index_sheds);
+    }
+
+    // v2.1.0 logger drops, TLS cert expiry, and SIGHUP config reload status.
+    const auto& logger = Logger::instance();
+    emit("# HELP httpccache_logger_dropped_total Total log lines dropped by async logger queue.\n"
+         "# TYPE httpccache_logger_dropped_total counter\n");
+    std::format_to(std::back_inserter(out),
+                   "httpccache_logger_dropped_total{{priority=\"normal\"}} {}\n"
+                   "httpccache_logger_dropped_total{{priority=\"priority\"}} {}\n",
+                   logger.dropped_normal_total(), logger.dropped_priority_total());
+
+    const int64_t cert_not_after =
+        hooks_.tls_cert_not_after_epoch ? hooks_.tls_cert_not_after_epoch() : int64_t{0};
+    emit("# HELP httpccache_tls_cert_not_after_seconds Leaf TLS certificate expiration Unix timestamp.\n"
+         "# TYPE httpccache_tls_cert_not_after_seconds gauge\n");
+    std::format_to(std::back_inserter(out), "httpccache_tls_cert_not_after_seconds {}\n",
+                   cert_not_after);
+
+    const bool reload_ok =
+        hooks_.config_reload_success ? hooks_.config_reload_success() : true;
+    emit("# HELP httpccache_config_reload_success Whether the last config reload succeeded (1=ok, 0=failed).\n"
+         "# TYPE httpccache_config_reload_success gauge\n");
+    std::format_to(std::back_inserter(out), "httpccache_config_reload_success {}\n",
+                   reload_ok ? 1 : 0);
+
+    const uint64_t reload_total =
+        hooks_.config_reload_total ? hooks_.config_reload_total() : uint64_t{0};
+    emit("# HELP httpccache_config_reload_total Total config reload attempts.\n"
+         "# TYPE httpccache_config_reload_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_config_reload_total {}\n",
+                   reload_total);
+
     return out;
 }
 
 void AdminServer::handle_purge(AdminConn& conn) {
-    // 1. Fail-closed bearer token authentication.
-    const std::string expected_token = copy_auth_token();
-    if (expected_token.empty()) {
+    const std::string_view peer =
+        conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip};
+
+    // 1. Token-bucket rate limiter on POST /purge (caps both valid purges and auth brute-force).
+    if (!try_consume_rate_limit()) {
+        log_warn("admin_audit", "action=purge result=rate_limited peer={}", peer);
+        send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
+                      false, "Retry-After: 1\r\n");
+        return;
+    }
+
+    // 2. Fail-closed bearer token authentication (constant-time comparison; never logs token).
+    const AuthStatus auth = verify_bearer_auth(conn);
+    if (auth == AuthStatus::Disabled) {
+        log_warn("admin_audit", "action=purge result=auth_disabled peer={}", peer);
         send_response(conn, 403, "text/plain; charset=utf-8",
                       "purge disabled: auth_token not configured\n");
+        return;
+    }
+    if (auth == AuthStatus::Unauthorized) {
+        log_warn("admin_audit", "action=purge result=auth_failed peer={}", peer);
+        send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n",
+                      false, "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
         return;
     }
 
     const auto& head = conn.parser.head();
     const std::string_view base = conn.parser.head_buf();
 
-    const auto auth_headers = head.all_headers(base, "Authorization");
-    if (auth_headers.size() != 1) {
-        send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n",
-                      false, "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
-        return;
-    }
+    auto reject_bad_purge = [&](std::string_view reason, std::string_view body) {
+        log_warn("admin_audit", "action=purge result=bad_request peer={} reason={}", peer, reason);
+        send_response(conn, 400, "text/plain; charset=utf-8", body);
+    };
 
-    const std::string_view auth_val = trim_ows(auth_headers[0]);
-    constexpr std::string_view kBearerPrefix = "Bearer ";
-    if (!ascii_istarts_with(auth_val, kBearerPrefix)) {
-        send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n",
-                      false, "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
-        return;
-    }
-
-    const std::string_view provided_token = auth_val.substr(kBearerPrefix.size());
-    if (!constant_time_equals(provided_token, expected_token)) {
-        send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n",
-                      false, "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
-        return;
-    }
-
-    // 2. Extract purge target from headers (X-Purge-Host + X-Purge-URI [+ X-Purge-Scheme],
+    // 3. Extract purge target from headers (X-Purge-Host + X-Purge-URI [+ X-Purge-Scheme],
     //    Surrogate-Key) or query params (?host=...&uri=...[&scheme=...], ?tag=...).
     std::optional<std::string> host_param;
     std::optional<std::string> uri_param;
@@ -1011,14 +1509,13 @@ void AdminServer::handle_purge(AdminConn& conn) {
     const auto x_uris = head.all_headers(base, "X-Purge-URI");
     const auto x_schemes = head.all_headers(base, "X-Purge-Scheme");
     if (x_hosts.size() > 1 || x_uris.size() > 1 || x_schemes.size() > 1) {
-        send_response(conn, 400, "text/plain; charset=utf-8",
-                      "duplicate purge headers\n");
+        reject_bad_purge("duplicate_headers", "duplicate purge headers\n");
         return;
     }
     if (x_hosts.size() == 1) {
         const std::string_view v = trim_ows(x_hosts[0]);
         if (v.empty() || contains_control_chars(v)) {
-            send_response(conn, 400, "text/plain; charset=utf-8", "invalid X-Purge-Host\n");
+            reject_bad_purge("invalid_host_header", "invalid X-Purge-Host\n");
             return;
         }
         host_param = std::string(v);
@@ -1026,7 +1523,7 @@ void AdminServer::handle_purge(AdminConn& conn) {
     if (x_uris.size() == 1) {
         const std::string_view v = trim_ows(x_uris[0]);
         if (v.empty() || contains_control_chars(v)) {
-            send_response(conn, 400, "text/plain; charset=utf-8", "invalid X-Purge-URI\n");
+            reject_bad_purge("invalid_uri_header", "invalid X-Purge-URI\n");
             return;
         }
         uri_param = std::string(v);
@@ -1035,8 +1532,8 @@ void AdminServer::handle_purge(AdminConn& conn) {
         const std::string_view v = trim_ows(x_schemes[0]);
         auto norm_scheme = normalize_purge_scheme(v);
         if (!norm_scheme) {
-            send_response(conn, 400, "text/plain; charset=utf-8",
-                          "invalid X-Purge-Scheme: expected http or https\n");
+            reject_bad_purge("invalid_scheme_header",
+                             "invalid X-Purge-Scheme: expected http or https\n");
             return;
         }
         scheme_param = std::move(*norm_scheme);
@@ -1047,13 +1544,12 @@ void AdminServer::handle_purge(AdminConn& conn) {
         for (char c : sk) {
             const auto uc = static_cast<unsigned char>(c);
             if ((uc < 0x20u && c != '\t') || uc == 0x7Fu) {
-                send_response(conn, 400, "text/plain; charset=utf-8", "invalid Surrogate-Key\n");
+                reject_bad_purge("invalid_surrogate_key", "invalid Surrogate-Key\n");
                 return;
             }
         }
         if (!append_unique_whitespace_tokens(sk, tag_params, seen_tags)) {
-            send_response(conn, 400, "text/plain; charset=utf-8",
-                          "too many purge tags (max 128)\n");
+            reject_bad_purge("too_many_tags", "too many purge tags (max 128)\n");
             return;
         }
     }
@@ -1077,59 +1573,56 @@ void AdminServer::handle_purge(AdminConn& conn) {
                     const std::string_view raw_val = pair.substr(eq + 1);
                     if (key == "host") {
                         if (host_param.has_value()) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "duplicate or conflicting host parameter\n");
+                            reject_bad_purge("duplicate_host",
+                                             "duplicate or conflicting host parameter\n");
                             return;
                         }
                         auto decoded = percent_decode_param(raw_val);
                         if (!decoded || decoded->empty()) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "invalid host query parameter\n");
+                            reject_bad_purge("invalid_host_query",
+                                             "invalid host query parameter\n");
                             return;
                         }
                         host_param = std::move(*decoded);
                     } else if (key == "uri") {
                         if (uri_param.has_value()) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "duplicate or conflicting uri parameter\n");
+                            reject_bad_purge("duplicate_uri",
+                                             "duplicate or conflicting uri parameter\n");
                             return;
                         }
                         auto decoded = percent_decode_param(raw_val);
                         if (!decoded || decoded->empty()) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "invalid uri query parameter\n");
+                            reject_bad_purge("invalid_uri_query", "invalid uri query parameter\n");
                             return;
                         }
                         uri_param = std::move(*decoded);
                     } else if (key == "scheme") {
                         if (scheme_param.has_value()) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "duplicate or conflicting scheme parameter\n");
+                            reject_bad_purge("duplicate_scheme",
+                                             "duplicate or conflicting scheme parameter\n");
                             return;
                         }
                         auto decoded = percent_decode_param(raw_val);
                         auto norm_scheme = decoded ? normalize_purge_scheme(*decoded) : std::nullopt;
                         if (!norm_scheme) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "invalid scheme query parameter: expected http or https\n");
+                            reject_bad_purge("invalid_scheme_query",
+                                             "invalid scheme query parameter: expected http or https\n");
                             return;
                         }
                         scheme_param = std::move(*norm_scheme);
                     } else if (key == "tag") {
                         if (saw_header_tag) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "conflicting Surrogate-Key header and tag query parameter\n");
+                            reject_bad_purge("conflicting_tag",
+                                             "conflicting Surrogate-Key header and tag query parameter\n");
                             return;
                         }
                         auto decoded = percent_decode_param(raw_val);
                         if (!decoded || decoded->empty()) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "invalid tag query parameter\n");
+                            reject_bad_purge("invalid_tag_query", "invalid tag query parameter\n");
                             return;
                         }
                         if (!append_unique_whitespace_tokens(*decoded, tag_params, seen_tags)) {
-                            send_response(conn, 400, "text/plain; charset=utf-8",
-                                          "too many purge tags (max 128)\n");
+                            reject_bad_purge("too_many_tags", "too many purge tags (max 128)\n");
                             return;
                         }
                     }
@@ -1149,27 +1642,27 @@ void AdminServer::handle_purge(AdminConn& conn) {
 
     // Reject partial URI specification (host without uri, uri without host, or scheme without URI).
     if (has_host != has_uri) {
-        send_response(conn, 400, "text/plain; charset=utf-8",
-                      "both host and uri are required for URI purge\n");
+        reject_bad_purge("partial_uri", "both host and uri are required for URI purge\n");
         return;
     }
     if (has_scheme && !has_host) {
-        send_response(conn, 400, "text/plain; charset=utf-8",
-                      "scheme parameter requires host and uri\n");
+        reject_bad_purge("scheme_without_uri", "scheme parameter requires host and uri\n");
         return;
     }
 
     if (!has_host && !has_tags) {
-        send_response(conn, 400, "text/plain; charset=utf-8",
-                      "missing purge target: provide X-Purge-Host+X-Purge-URI, Surrogate-Key, "
-                      "or query params (?host=&uri= / ?tag=)\n");
+        reject_bad_purge(
+            "missing_target",
+            "missing purge target: provide X-Purge-Host+X-Purge-URI, Surrogate-Key, "
+            "or query params (?host=&uri= / ?tag=)\n");
         return;
     }
 
     if (has_host && has_uri) {
         if (!is_valid_origin_form_uri(*uri_param)) {
-            send_response(conn, 400, "text/plain; charset=utf-8",
-                          "invalid purge URI: must be origin-form starting with '/' without whitespace\n");
+            reject_bad_purge(
+                "invalid_uri",
+                "invalid purge URI: must be origin-form starting with '/' without whitespace\n");
             return;
         }
         std::string norm_host_check;
@@ -1177,7 +1670,7 @@ void AdminServer::handle_purge(AdminConn& conn) {
             has_scheme ? std::string_view{*scheme_param} : std::string_view{"http"};
         if (!http::HttpParser::validate_and_normalize_host(
                 *host_param, validation_scheme, norm_host_check)) {
-            send_response(conn, 400, "text/plain; charset=utf-8", "invalid purge host\n");
+            reject_bad_purge("invalid_host", "invalid purge host\n");
             return;
         }
     }
@@ -1197,6 +1690,13 @@ void AdminServer::handle_purge(AdminConn& conn) {
             total_purged += hooks_.purge_tag(tag);
         }
     }
+
+    log_info("admin_audit", "action=purge result=ok peer={} host={} uri={} tags={} purged={}",
+             peer,
+             has_host ? format_logfmt_value(*host_param) : std::string("-"),
+             has_uri ? format_safe_log_uri(*uri_param) : std::string("-"),
+             tag_params.size(),
+             total_purged);
 
     send_response(conn, 200, "application/json",
                   std::format("{{\"purged\":{}}}\n", total_purged));

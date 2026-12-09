@@ -8,11 +8,15 @@
 #include "upstream/health.hpp"
 #include "upstream/router.hpp"
 #include "util/error.hpp"
+#include "util/hash.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -29,6 +33,35 @@ struct RuntimeSnapshot {
     // PERF2-12: Pre-normalized allowed_hosts sets (0 per-request host parsing).
     std::vector<std::string> allowed_hosts_http;
     std::vector<std::string> allowed_hosts_https;
+    // v2.1.0: Bounded route & upstream names for /metrics labels and access logs.
+    std::vector<std::string> route_names;
+    std::vector<std::string> upstream_names;
+
+    struct RouteMeta {
+        size_t route_idx{0};
+        bool allow_ttl_synthesis_with_cookie{false};
+    };
+    struct RouteMetaRule {
+        std::string path_prefix{};
+        size_t route_idx{0};
+        bool allow_ttl_synthesis_with_cookie{false};
+    };
+    struct RouteMetaHost {
+        std::vector<RouteMetaRule> rules;
+    };
+    struct RouteMetaWildcard {
+        std::string suffix;
+        RouteMetaHost entry;
+    };
+    std::unordered_map<std::string, RouteMetaHost, TransparentStringHash, TransparentStringEqual>
+        route_meta_hosts;
+    std::vector<RouteMetaWildcard> route_meta_wildcards;
+    std::optional<RouteMetaHost> route_meta_default;
+    bool route_meta_has_port_hosts{false};
+
+    [[nodiscard]] std::optional<RouteMeta> match_route_meta(
+        std::string_view normalized_authority, std::string_view path) const noexcept;
+
     // Pre-built copy of cfg->server with default_scheme = "https" for TLS ingress (0 per-req alloc).
     config::ServerConfig tls_server_cfg;
 #ifdef HTTPCCACHE_ENABLE_TLS

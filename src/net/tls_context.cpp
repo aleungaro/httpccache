@@ -2,20 +2,27 @@
 
 #ifdef HTTPCCACHE_ENABLE_TLS
 
+#include "util/unique_fd.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <format>
 #include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -25,6 +32,190 @@ namespace {
 
 constexpr const char* kModernTls12Ciphers =
     "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20";
+
+// Reject world-accessible (0007) and group-writable (0020) private keys; allow 0600/0640/0400/0440.
+constexpr mode_t kForbiddenPrivateKeyModeBits = S_IRWXO | S_IWGRP;
+constexpr size_t kMaxPrivateKeyFileBytes = 256 * 1024;
+
+struct BufferCleanseGuard {
+    void* ptr{nullptr};
+    size_t len{0};
+    ~BufferCleanseGuard() noexcept {
+        if (ptr != nullptr && len > 0) {
+            OPENSSL_cleanse(ptr, len);
+        }
+    }
+};
+
+struct BioDeleter {
+    void operator()(BIO* b) const noexcept {
+        if (b != nullptr) {
+            (void)BIO_free(b);
+        }
+    }
+};
+
+struct EvpPkeyDeleter {
+    void operator()(EVP_PKEY* k) const noexcept {
+        if (k != nullptr) {
+            EVP_PKEY_free(k);
+        }
+    }
+};
+
+int no_passphrase_cb(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) noexcept {
+    return -1;
+}
+
+[[nodiscard]] Result<std::pair<UniqueFd, struct stat>> open_validated_private_key_fd(
+    std::string_view path) {
+    if (path.empty()) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, "TLS private key path must not be empty"));
+    }
+    if (path.find('\0') != std::string_view::npos) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, "TLS private key path contains NUL byte"));
+    }
+    const std::string path_str(path);
+
+    // Follow symlinks (so Kubernetes Secret ..data/ mounts work cleanly), use O_NONBLOCK so
+    // opening a FIFO never blocks before fstat() rejects non-regular files.
+    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
+        const int err = errno;
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to open TLS private key '{}': {}", path_str, std::strerror(err))));
+    }
+
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        const int err = errno;
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to stat TLS private key '{}': {}", path_str, std::strerror(err))));
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("TLS private key '{}' must be a regular file", path_str)));
+    }
+
+    const mode_t perms = st.st_mode & 07777;
+    if ((perms & kForbiddenPrivateKeyModeBits) != 0) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("TLS private key '{}' has insecure permissions 0{:04o}; "
+                        "rejecting group-writable or world-accessible key (use 0600 or 0640)",
+                        path_str, static_cast<unsigned int>(perms))));
+    }
+
+    return std::make_pair(std::move(fd), st);
+}
+
+[[nodiscard]] VoidResult load_validated_private_key(SSL_CTX* ctx,
+                                                    std::string_view path,
+                                                    std::string_view label) {
+    auto opened = open_validated_private_key_fd(path);
+    if (!opened) {
+        return std::unexpected(std::move(opened.error()));
+    }
+    UniqueFd& fd = opened->first;
+    const struct stat& st = opened->second;
+
+    if (st.st_size > static_cast<off_t>(kMaxPrivateKeyFileBytes)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' exceeds maximum size of {} bytes",
+                        label, path, kMaxPrivateKeyFileBytes)));
+    }
+
+    const size_t expected_size = st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0u;
+    const size_t buf_cap =
+        std::min<size_t>(std::max<size_t>(expected_size + 1, 4096u), kMaxPrivateKeyFileBytes + 1);
+    std::vector<unsigned char> key_buf(buf_cap);
+    BufferCleanseGuard key_guard{key_buf.data(), key_buf.size()};
+
+    size_t total = 0;
+    while (total < key_buf.size()) {
+        const ssize_t n = ::read(fd.get(), key_buf.data() + total, key_buf.size() - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            const int err = errno;
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to read {} '{}': {}", label, path, std::strerror(err))));
+        }
+        break;
+    }
+
+    if (total == 0) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError, std::format("{} '{}' is empty", label, path)));
+    }
+    if (total > kMaxPrivateKeyFileBytes) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' exceeds maximum size of {} bytes",
+                        label, path, kMaxPrivateKeyFileBytes)));
+    }
+
+    std::unique_ptr<BIO, BioDeleter> bio(
+        BIO_new_mem_buf(key_buf.data(), static_cast<int>(total)));
+    if (!bio) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to allocate BIO for {} '{}': {}",
+                        label, path, format_openssl_errors())));
+    }
+
+    std::unique_ptr<EVP_PKEY, EvpPkeyDeleter> pkey(
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, &no_passphrase_cb, nullptr));
+    if (!pkey) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to load {} '{}': {}", label, path, format_openssl_errors())));
+    }
+
+    if (SSL_CTX_use_PrivateKey(ctx, pkey.get()) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to apply {} '{}': {}", label, path, format_openssl_errors())));
+    }
+
+    return {};
+}
+
+[[nodiscard]] int64_t extract_cert_not_after_epoch(const SSL_CTX* ctx) noexcept {
+    if (ctx == nullptr) {
+        return 0;
+    }
+    const X509* leaf = SSL_CTX_get0_certificate(ctx);
+    if (leaf == nullptr) {
+        return 0;
+    }
+    const ASN1_TIME* not_after = X509_get0_notAfter(leaf);
+    if (not_after == nullptr) {
+        return 0;
+    }
+    struct tm tm_utc{};
+    if (ASN1_TIME_to_tm(not_after, &tm_utc) != 1) {
+        return 0;
+    }
+    const time_t epoch = ::timegm(&tm_utc);
+    if (epoch <= 0) {
+        return 0;
+    }
+    return static_cast<int64_t>(epoch);
+}
 
 void ensure_openssl_initialized() noexcept {
     // #61 MED-04: Disable OpenSSL's atexit() handler so detached DNS/reload threads on SIGTERM
@@ -55,34 +246,48 @@ void hash_string(EVP_MD_CTX* md, std::string_view sv) noexcept {
     hash_bytes(md, sv.data(), sv.size());
 }
 
-void hash_file_contents(EVP_MD_CTX* md, const std::string& path) noexcept {
+void hash_file_contents(EVP_MD_CTX* md,
+                        const std::string& path,
+                        bool is_private_key = false) noexcept {
     hash_string(md, path);
     if (path.empty()) {
         return;
     }
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
+    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
         const uint8_t missing = 0;
         hash_bytes(md, &missing, sizeof(missing));
         return;
     }
+
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        const uint8_t invalid = 0;
+        hash_bytes(md, &invalid, sizeof(invalid));
+        return;
+    }
+    if (is_private_key && ((st.st_mode & kForbiddenPrivateKeyModeBits) != 0)) {
+        const uint8_t insecure = 0;
+        hash_bytes(md, &insecure, sizeof(insecure));
+        return;
+    }
+
     const uint8_t present = 1;
     hash_bytes(md, &present, sizeof(present));
 
-    struct stat st{};
-    if (::fstat(fd, &st) == 0) {
-        const uint64_t size_u64 = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
-        hash_bytes(md, &size_u64, sizeof(size_u64));
-    }
+    const uint64_t size_u64 = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+    hash_bytes(md, &size_u64, sizeof(size_u64));
 
     // Stream file bytes (up to 4 MiB safety cap) so in-place cert/CA rotation changes fingerprint
-    // even within the same inode or filesystem mtime granularity.
+    // even within the same inode or filesystem mtime granularity. Cleanse the stack buffer on
+    // every exit path so private-key PEM bytes never linger on the stack.
     constexpr size_t kMaxHashedFileBytes = 4 * 1024 * 1024;
-    std::array<unsigned char, 4096> buf;
+    std::array<unsigned char, 4096> buf{};
+    BufferCleanseGuard cleanse_guard{buf.data(), buf.size()};
     size_t total = 0;
     while (total < kMaxHashedFileBytes) {
         const size_t want = std::min(buf.size(), kMaxHashedFileBytes - total);
-        const ssize_t n = ::read(fd, buf.data(), want);
+        const ssize_t n = ::read(fd.get(), buf.data(), want);
         if (n > 0) {
             hash_bytes(md, buf.data(), static_cast<size_t>(n));
             total += static_cast<size_t>(n);
@@ -93,7 +298,6 @@ void hash_file_contents(EVP_MD_CTX* md, const std::string& path) noexcept {
         }
         break;
     }
-    (void)::close(fd);
 }
 
 [[nodiscard]] uint64_t compute_client_tls_fingerprint(
@@ -110,12 +314,12 @@ void hash_file_contents(EVP_MD_CTX* md, const std::string& path) noexcept {
     hash_string(md.get(), cfg.tls_sni);
 
     if (cfg.tls_verify) {
-        hash_file_contents(md.get(), cfg.tls_ca_file);
+        hash_file_contents(md.get(), cfg.tls_ca_file, /*is_private_key=*/false);
     } else {
         hash_string(md.get(), "");
     }
-    hash_file_contents(md.get(), cfg.tls_client_cert);
-    hash_file_contents(md.get(), cfg.tls_client_key);
+    hash_file_contents(md.get(), cfg.tls_client_cert, /*is_private_key=*/false);
+    hash_file_contents(md.get(), cfg.tls_client_key, /*is_private_key=*/true);
 
     const uint64_t alpn_count = static_cast<uint64_t>(alpn_protocols.size());
     hash_bytes(md.get(), &alpn_count, sizeof(alpn_count));
@@ -124,6 +328,7 @@ void hash_file_contents(EVP_MD_CTX* md, const std::string& path) noexcept {
     }
 
     unsigned char digest[EVP_MAX_MD_SIZE]{};
+    BufferCleanseGuard digest_guard{digest, sizeof(digest)};
     unsigned int digest_len = 0;
     if (EVP_DigestFinal_ex(md.get(), digest, &digest_len) != 1 || digest_len < sizeof(uint64_t)) {
         return fallback_seq.fetch_add(1, std::memory_order_relaxed);
@@ -171,6 +376,14 @@ Result<std::vector<unsigned char>> encode_alpn_wire(const std::vector<std::strin
         }
     }
     return wire;
+}
+
+VoidResult validate_private_key_file(std::string_view path) {
+    auto opened = open_validated_private_key_fd(path);
+    if (!opened) {
+        return std::unexpected(std::move(opened.error()));
+    }
+    return {};
 }
 
 TlsServerContext::~TlsServerContext() noexcept {
@@ -241,10 +454,16 @@ Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
                         cfg.min_version, format_openssl_errors())));
     }
 
-    (void)SSL_CTX_set_options(
-        obj->ctx_,
-        static_cast<uint64_t>(SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE |
-                              SSL_OP_NO_RENEGOTIATION));
+    uint64_t tls_opts = static_cast<uint64_t>(SSL_OP_NO_COMPRESSION |
+                                              SSL_OP_CIPHER_SERVER_PREFERENCE |
+                                              SSL_OP_NO_RENEGOTIATION);
+    if (!cfg.session_tickets) {
+        tls_opts |= static_cast<uint64_t>(SSL_OP_NO_TICKET);
+    }
+    (void)SSL_CTX_set_options(obj->ctx_, tls_opts);
+    if (!cfg.session_tickets) {
+        (void)SSL_CTX_set_num_tickets(obj->ctx_, 0);
+    }
     (void)SSL_CTX_set_mode(
         obj->ctx_,
         static_cast<long>(SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
@@ -280,11 +499,11 @@ Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
             std::format("failed to load server TLS cert '{}': {}",
                         cfg.cert_file, format_openssl_errors())));
     }
-    if (SSL_CTX_use_PrivateKey_file(obj->ctx_, cfg.key_file.c_str(), SSL_FILETYPE_PEM) != 1) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("failed to load server TLS private key '{}': {}",
-                        cfg.key_file, format_openssl_errors())));
+    obj->cert_not_after_epoch_ = extract_cert_not_after_epoch(obj->ctx_);
+
+    if (auto r = load_validated_private_key(obj->ctx_, cfg.key_file, "server TLS private key");
+        !r) {
+        return std::unexpected(std::move(r.error()));
     }
     if (SSL_CTX_check_private_key(obj->ctx_) != 1) {
         return std::unexpected(Error::make(
@@ -402,12 +621,11 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
                 std::format("failed to load upstream '{}' tls_client_cert '{}': {}",
                             cfg.name, cfg.tls_client_cert, format_openssl_errors())));
         }
-        if (SSL_CTX_use_PrivateKey_file(
-                obj->ctx_, cfg.tls_client_key.c_str(), SSL_FILETYPE_PEM) != 1) {
-            return std::unexpected(Error::make(
-                ErrorCode::ConfigError,
-                std::format("failed to load upstream '{}' tls_client_key '{}': {}",
-                            cfg.name, cfg.tls_client_key, format_openssl_errors())));
+        if (auto r = load_validated_private_key(
+                obj->ctx_, cfg.tls_client_key,
+                std::format("upstream '{}' tls_client_key", cfg.name));
+            !r) {
+            return std::unexpected(std::move(r.error()));
         }
         if (SSL_CTX_check_private_key(obj->ctx_) != 1) {
             return std::unexpected(Error::make(
@@ -415,6 +633,11 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
                 std::format("upstream '{}' tls_client_key does not match tls_client_cert: {}",
                             cfg.name, format_openssl_errors())));
         }
+    } else if (!cfg.tls_client_key.empty()) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("upstream '{}' tls_client_key requires non-empty tls_client_cert",
+                        cfg.name)));
     }
 
     if (!alpn_protocols.empty()) {

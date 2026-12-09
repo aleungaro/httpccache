@@ -35,6 +35,7 @@ struct ServerTlsConfig {
     bool require_client_cert{false};
     bool http2{true};
     uint32_t max_concurrent_streams{128};
+    bool session_tickets{false};
 
     [[nodiscard]] bool operator==(const ServerTlsConfig&) const noexcept = default;
 };
@@ -52,6 +53,10 @@ struct ServerConfig {
     std::vector<CidrPrefix> trusted_proxies;
     std::vector<std::string> allowed_hosts;
     LogLevel log_level{LogLevel::Info};
+    uint32_t max_total_h2_streams{4096};
+    uint32_t max_connections_per_ip{0}; // 0 = unlimited
+    bool access_log{false};
+    bool disable_core_dumps{true};
     ServerTlsConfig tls{};
 
     [[nodiscard]] bool operator==(const ServerConfig&) const noexcept = default;
@@ -61,6 +66,14 @@ struct AdminConfig {
     bool enabled{false};
     EndpointAddr listen{.host = "127.0.0.1", .port = 9090};
     std::string auth_token{};
+    std::string auth_token_file{};
+    bool auth_token_loaded_from_file{false};
+    bool require_metrics_auth{false};
+    uint32_t purge_rate_limit_per_sec{100}; // 0 = unlimited
+    bool tls_enabled{false};
+    std::string tls_cert_file{};
+    std::string tls_key_file{};
+    std::string tls_client_ca_file{};
 
     [[nodiscard]] bool operator==(const AdminConfig&) const noexcept = default;
 };
@@ -106,6 +119,7 @@ struct CacheL2Config {
     uint32_t reader_threads{4};
     uint64_t max_pending_write_bytes{64ULL * 1024 * 1024};
     uint64_t max_index_entries{1'000'000};
+    uint64_t max_tag_index_bytes{64ULL * 1024 * 1024};
     uint32_t dir_mode{0700};
 
     [[nodiscard]] bool operator==(const CacheL2Config&) const noexcept = default;
@@ -175,6 +189,7 @@ struct RouteConfig {
     std::optional<std::chrono::milliseconds> default_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
+    bool allow_ttl_synthesis_with_cookie{false};
 
     [[nodiscard]] bool operator==(const RouteConfig&) const noexcept = default;
 };
@@ -195,5 +210,9 @@ struct Config {
 [[nodiscard]] Result<Config> load_config_file(std::string_view path);
 [[nodiscard]] Result<Config> build_config(const TomlTable& root);
 [[nodiscard]] VoidResult validate_config(const Config& cfg);
+
+// Load an admin bearer token from a file with O_NOFOLLOW, regular-file, and permission
+// checks (rejecting world bits 0007 and group-write 0020), trimming trailing CR/LF.
+[[nodiscard]] Result<std::string> load_admin_auth_token_file(std::string_view path);
 
 } // namespace httpccache::config

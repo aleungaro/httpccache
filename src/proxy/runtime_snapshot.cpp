@@ -3,7 +3,10 @@
 #include "http/parser.hpp"
 #include "net/socket.hpp"
 #include "util/hash.hpp"
+#include "util/stats.hpp"
+#include "util/string_util.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <format>
@@ -215,6 +218,107 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     snap->routes = upstream::RouteTable::build(*cfg);
     snap->clusters.reserve(cfg->upstreams.size());
 
+    // v2.1.0: Pre-build bounded route & upstream label tables and route metadata mirror
+    // (mirrors RouteTable::build() exact host/wildcard/longest-prefix precedence, 0 hot-path alloc).
+    {
+        const size_t n_up = std::min(cfg->upstreams.size(), kMaxMetricUpstreams);
+        snap->upstream_names.reserve(n_up);
+        for (size_t i = 0; i < n_up; ++i) {
+            snap->upstream_names.push_back(cfg->upstreams[i].name);
+        }
+
+        const size_t n_rt = std::min(cfg->routes.size(), kMaxMetricRoutes);
+        snap->route_names.reserve(n_rt);
+        for (size_t i = 0; i < n_rt; ++i) {
+            snap->route_names.push_back(cfg->routes[i].host + cfg->routes[i].prefix);
+        }
+
+        std::unordered_set<std::string_view> valid_upstreams;
+        valid_upstreams.reserve(cfg->upstreams.size());
+        for (const auto& u : cfg->upstreams) {
+            valid_upstreams.insert(u.name);
+        }
+        const std::string_view effective_scheme =
+            cfg->server.tls.enabled ? std::string_view{"https"}
+                                    : std::string_view{cfg->server.default_scheme};
+        auto authority_has_port = [](std::string_view auth) noexcept {
+            if (auth.empty()) return false;
+            return (auth.front() == '[') ? (auth.find("]:") != std::string_view::npos)
+                                         : (auth.find(':') != std::string_view::npos);
+        };
+        for (size_t i = 0; i < cfg->routes.size(); ++i) {
+            const auto& r = cfg->routes[i];
+            if (!valid_upstreams.contains(r.upstream)) continue;
+            RuntimeSnapshot::RouteMetaRule rule{
+                .path_prefix = r.prefix,
+                .route_idx = i,
+                .allow_ttl_synthesis_with_cookie = r.allow_ttl_synthesis_with_cookie,
+            };
+            if (r.host == "*") {
+                if (!snap->route_meta_default) snap->route_meta_default.emplace();
+                snap->route_meta_default->rules.push_back(std::move(rule));
+            } else if (r.host.starts_with("*.") && r.host.size() > 2) {
+                std::string norm_base;
+                if (!http::HttpParser::validate_and_normalize_host(
+                        r.host.substr(2), effective_scheme, norm_base)) {
+                    norm_base = ascii_to_lower(r.host.substr(2));
+                }
+                std::string suffix;
+                suffix.reserve(norm_base.size() + 1);
+                suffix.push_back('.');
+                suffix.append(norm_base);
+                auto wit = std::find_if(
+                    snap->route_meta_wildcards.begin(), snap->route_meta_wildcards.end(),
+                    [&](const RuntimeSnapshot::RouteMetaWildcard& w) { return w.suffix == suffix; });
+                if (wit == snap->route_meta_wildcards.end()) {
+                    snap->route_meta_wildcards.push_back(
+                        RuntimeSnapshot::RouteMetaWildcard{.suffix = std::move(suffix), .entry = {}});
+                    snap->route_meta_wildcards.back().entry.rules.push_back(std::move(rule));
+                } else {
+                    wit->entry.rules.push_back(std::move(rule));
+                }
+            } else {
+                std::string norm_host;
+                if (!http::HttpParser::validate_and_normalize_host(
+                        r.host, effective_scheme, norm_host)) {
+                    norm_host = ascii_to_lower(r.host);
+                }
+                if (authority_has_port(norm_host)) {
+                    snap->route_meta_has_port_hosts = true;
+                }
+                if (!cfg->server.trusted_proxies.empty()) {
+                    const std::string_view alt_scheme =
+                        (effective_scheme == "https") ? "http" : "https";
+                    std::string norm_alt;
+                    if (http::HttpParser::validate_and_normalize_host(
+                            r.host, alt_scheme, norm_alt) &&
+                        norm_alt != norm_host) {
+                        if (authority_has_port(norm_alt)) {
+                            snap->route_meta_has_port_hosts = true;
+                        }
+                        snap->route_meta_hosts[std::move(norm_alt)].rules.push_back(rule);
+                    }
+                }
+                snap->route_meta_hosts[std::move(norm_host)].rules.push_back(std::move(rule));
+            }
+        }
+        auto sort_rules = [](RuntimeSnapshot::RouteMetaHost& he) {
+            std::stable_sort(he.rules.begin(), he.rules.end(),
+                             [](const RuntimeSnapshot::RouteMetaRule& a,
+                                const RuntimeSnapshot::RouteMetaRule& b) {
+                                 return a.path_prefix.size() > b.path_prefix.size();
+                             });
+        };
+        for (auto& [_, he] : snap->route_meta_hosts) sort_rules(he);
+        for (auto& wc : snap->route_meta_wildcards) sort_rules(wc.entry);
+        std::stable_sort(snap->route_meta_wildcards.begin(), snap->route_meta_wildcards.end(),
+                         [](const RuntimeSnapshot::RouteMetaWildcard& a,
+                            const RuntimeSnapshot::RouteMetaWildcard& b) {
+                             return a.suffix.size() > b.suffix.size();
+                         });
+        if (snap->route_meta_default) sort_rules(*snap->route_meta_default);
+    }
+
     // PERF2-12 + CONF-MED-09: Pre-normalize allowed_hosts (including *.domain wildcards) once.
     if (!cfg->server.allowed_hosts.empty()) {
         snap->allowed_hosts_http.reserve(cfg->server.allowed_hosts.size());
@@ -400,6 +504,68 @@ std::vector<upstream::ProbeTarget> build_probe_targets(const RuntimeSnapshot& sn
         }
     }
     return out;
+}
+
+std::optional<RuntimeSnapshot::RouteMeta> RuntimeSnapshot::match_route_meta(
+    std::string_view normalized_authority,
+    std::string_view path) const noexcept {
+    auto match_entry = [](const RouteMetaHost& entry,
+                          std::string_view p) noexcept -> std::optional<RouteMeta> {
+        for (const auto& r : entry.rules) {
+            if (!p.starts_with(r.path_prefix)) {
+                continue;
+            }
+            const bool boundary_ok = (r.path_prefix == "/") || (r.path_prefix.back() == '/') ||
+                                     (p.size() == r.path_prefix.size()) ||
+                                     (p[r.path_prefix.size()] == '/');
+            if (boundary_ok) {
+                return RouteMeta{
+                    .route_idx = r.route_idx,
+                    .allow_ttl_synthesis_with_cookie = r.allow_ttl_synthesis_with_cookie,
+                };
+            }
+        }
+        return std::nullopt;
+    };
+
+    if (!route_meta_hosts.empty() || !route_meta_wildcards.empty()) {
+        const size_t colon = (!normalized_authority.empty() && normalized_authority.front() == '[')
+                                 ? normalized_authority.find("]:")
+                                 : normalized_authority.find(':');
+        const std::string_view host_only =
+            (colon != std::string_view::npos)
+                ? normalized_authority.substr(
+                      0, normalized_authority.front() == '[' ? colon + 1 : colon)
+                : normalized_authority;
+
+        if (!route_meta_hosts.empty()) {
+            if (colon == std::string_view::npos || route_meta_has_port_hosts) {
+                if (const auto it = route_meta_hosts.find(normalized_authority);
+                    it != route_meta_hosts.end()) {
+                    if (auto m = match_entry(it->second, path)) return m;
+                }
+            }
+            if (colon != std::string_view::npos) {
+                if (const auto it = route_meta_hosts.find(host_only);
+                    it != route_meta_hosts.end()) {
+                    if (auto m = match_entry(it->second, path)) return m;
+                }
+            }
+        }
+
+        if (!route_meta_wildcards.empty() && !host_only.empty() && host_only.front() != '[') {
+            for (const auto& wc : route_meta_wildcards) {
+                if (host_only.size() > wc.suffix.size() && host_only.ends_with(wc.suffix)) {
+                    if (auto m = match_entry(wc.entry, path)) return m;
+                }
+            }
+        }
+    }
+
+    if (route_meta_default) {
+        return match_entry(*route_meta_default, path);
+    }
+    return std::nullopt;
 }
 
 } // namespace httpccache::proxy

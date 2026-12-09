@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "httpccache.fullname" . }}
+  labels:
+    {{- include "httpccache.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "httpccache.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: {{ if .Values.tls.ingress.enabled }}https{{ else }}http{{ end }}
+      port: {{ .Values.service.port }}
+      targetPort: {{ if .Values.tls.ingress.enabled }}https{{ else }}http{{ end }}
+      protocol: TCP
+    {{- if and .Values.admin.enabled .Values.service.exposeAdminPort }}
+    - name: admin
+      port: {{ .Values.service.adminPort }}
+      targetPort: admin
+      protocol: TCP
+    {{- end }}
+{{- if eq .Values.workloadType "StatefulSet" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "httpccache.fullname" . }}-headless
+  labels:
+    {{- include "httpccache.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    {{- include "httpccache.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: {{ if .Values.tls.ingress.enabled }}https{{ else }}http{{ end }}
+      port: {{ .Values.service.port }}
+      targetPort: {{ if .Values.tls.ingress.enabled }}https{{ else }}http{{ end }}
+      protocol: TCP
+{{- end }}

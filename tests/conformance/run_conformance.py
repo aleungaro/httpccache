@@ -1763,6 +1763,238 @@ def run_suite(binary_path):
             pr.send_signal(signal.SIGTERM)
             pr.communicate(timeout=10)
 
+    def run_t82():
+        # v2.1.0: Expanded Prometheus /metrics (split hit/miss histograms, status classes,
+        # logger dropped counter, config_reload_success)
+        cfg_82 = os.path.join(tmpdir, "t82_metrics.toml")
+        p_82 = pick_free_port()
+        a_82 = pick_free_port()
+        with open(cfg_82, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_82}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_82}"\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_82],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_82) and wait_port_ready(a_82)
+            state.reset()
+            state.set_route("/m82-ok", {"headers": [("Cache-Control", "max-age=60")], "body": "ok-82"})
+            state.set_route("/m82-nf", {"status": 404, "headers": [("Cache-Control", "no-store")], "body": "nf"})
+
+            st1, _, b1, _ = raw_request(p_82, b"GET /m82-ok HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"ok-82"
+            st2, h2, b2, _ = raw_request(p_82, b"GET /m82-ok HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200 and b2 == b"ok-82" and "hit" in hdr(h2, "cache-status")
+            st3, _, _, _ = raw_request(p_82, b"GET /m82-nf HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st3 == 404
+
+            # Trigger SIGHUP reload so config_reload_success is exercised live
+            pr.send_signal(signal.SIGHUP)
+            time.sleep(0.15)
+
+            sm, _, bm, _ = raw_request(a_82, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert sm == 200, f"metrics status {sm}"
+            text = bm.decode("utf-8")
+            for required in [
+                'httpccache_request_duration_by_outcome_seconds_bucket{outcome="hit",',
+                'httpccache_request_duration_by_outcome_seconds_bucket{outcome="miss",',
+                'httpccache_responses_total{status_class="2xx"} ',
+                'httpccache_responses_total{status_class="4xx"} ',
+                'httpccache_responses_total{status_class="5xx"} ',
+                'httpccache_logger_dropped_total',
+                'httpccache_config_reload_success 1\n',
+            ]:
+                assert required in text, f"missing {required!r} in /metrics:\n{text}"
+
+            m_hit = re.search(r'httpccache_request_duration_by_outcome_seconds_count\{outcome="hit"\}\s+(\d+)', text)
+            m_miss = re.search(r'httpccache_request_duration_by_outcome_seconds_count\{outcome="miss"\}\s+(\d+)', text)
+            m_2xx = re.search(r'httpccache_responses_total\{status_class="2xx"\}\s+(\d+)', text)
+            m_4xx = re.search(r'httpccache_responses_total\{status_class="4xx"\}\s+(\d+)', text)
+            assert m_hit and int(m_hit.group(1)) >= 1, f"hit count missing/0 in /metrics"
+            assert m_miss and int(m_miss.group(1)) >= 2, f"miss count missing/<2 in /metrics"
+            assert m_2xx and int(m_2xx.group(1)) >= 2, f"2xx count missing/<2 in /metrics"
+            assert m_4xx and int(m_4xx.group(1)) >= 1, f"4xx count missing/0 in /metrics"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t83():
+        # v2.1.0: admin.require_metrics_auth + admin.auth_token_file (0600) + purge_rate_limit_per_sec 429
+        tok_path = os.path.join(tmpdir, "t83_admin.tok")
+        with open(tok_path, "w", encoding="utf-8") as f:
+            f.write("file-secret-token-t83\n")
+        os.chmod(tok_path, 0o600)
+
+        bad_tok_path = os.path.join(tmpdir, "t83_bad_mode.tok")
+        with open(bad_tok_path, "w", encoding="utf-8") as f:
+            f.write("world-readable-tok\n")
+        os.chmod(bad_tok_path, 0o644)
+
+        cfg_83_bad = os.path.join(tmpdir, "t83_bad.toml")
+        with open(cfg_83_bad, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:0"\nworkers = 1\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:0"\nauth_token_file = "{bad_tok_path}"\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        chk = subprocess.run([binary_path, "--check-config", cfg_83_bad],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert chk.returncode != 0, "world-readable auth_token_file (0644) must be rejected"
+
+        cfg_83 = os.path.join(tmpdir, "t83_admin_sec.toml")
+        p_83 = pick_free_port()
+        a_83 = pick_free_port()
+        with open(cfg_83, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_83}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_83}"\n'
+                f'auth_token_file = "{tok_path}"\nrequire_metrics_auth = true\n'
+                f'purge_rate_limit_per_sec = 4\n'
+                f'[cache]\nenabled = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_83],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_83) and wait_port_ready(a_83)
+            # Probes remain accessible without auth
+            sh, _, _, _ = raw_request(a_83, b"GET /healthz HTTP/1.1\r\nHost: admin\r\n\r\n")
+            sr, _, _, _ = raw_request(a_83, b"GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert sh == 200 and sr == 200, f"probes failed: healthz={sh} readyz={sr}"
+
+            # /metrics requires Bearer token from auth_token_file
+            sm_noauth, _, _, _ = raw_request(a_83, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert sm_noauth == 401, f"expected 401 without auth on /metrics, got {sm_noauth}"
+            sm_bad, _, _, _ = raw_request(
+                a_83, b"GET /metrics HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer wrong-tok\r\n\r\n")
+            assert sm_bad == 401, f"expected 401 with bad auth on /metrics, got {sm_bad}"
+            sm_ok, _, bm_ok, _ = raw_request(
+                a_83,
+                b"GET /metrics HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer file-secret-token-t83\r\n\r\n")
+            assert sm_ok == 200 and b"httpccache_requests_total" in bm_ok, f"metrics auth ok failed: {sm_ok}"
+
+            # Burst POST /purge exceeds purge_rate_limit_per_sec = 2 -> 429 Too Many Requests
+            statuses = []
+            saw_retry_after = False
+            for _ in range(10):
+                sp, hp, _, _ = raw_request(
+                    a_83,
+                    b"POST /purge HTTP/1.1\r\nHost: admin\r\n"
+                    b"Authorization: Bearer file-secret-token-t83\r\n"
+                    b"X-Purge-Host: a.com\r\nX-Purge-URI: /t83\r\nContent-Length: 0\r\n\r\n")
+                statuses.append(sp)
+                if sp == 429 and "retry-after" in hp:
+                    saw_retry_after = True
+            assert 200 in statuses, f"expected at least one 200 purge, got {statuses}"
+            assert 429 in statuses, f"expected 429 from purge rate limit, got {statuses}"
+            assert saw_retry_after, "expected Retry-After header on 429 response"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t84():
+        # v2.1.0: WCD guard — route.default_ttl must NOT cache responses to Cookie-bearing requests
+        # unless allow_ttl_synthesis_with_cookie = true
+        cfg_84 = os.path.join(tmpdir, "t84_wcd.toml")
+        p_84 = pick_free_port()
+        with open(cfg_84, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_84}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/wcd-safe/"\nupstream = "u"\ndefault_ttl = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/wcd-optin/"\nupstream = "u"\ndefault_ttl = "60s"\n'
+                f'allow_ttl_synthesis_with_cookie = true\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_84],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_84)
+            state.reset()
+            state.set_route("/wcd-safe/profile", {"headers": [], "body": "private-profile"})
+            state.set_route("/wcd-safe/public", {"headers": [], "body": "public-asset"})
+            state.set_route("/wcd-optin/page", {"headers": [], "body": "optin-cached"})
+
+            # 1. Cookie present + default allow_ttl_synthesis_with_cookie=false -> MUST NOT cache
+            s1, h1, b1, _ = raw_request(
+                p_84, b"GET /wcd-safe/profile HTTP/1.1\r\nHost: a.com\r\nCookie: sid=user1\r\n\r\n")
+            s2, h2, b2, _ = raw_request(
+                p_84, b"GET /wcd-safe/profile HTTP/1.1\r\nHost: a.com\r\nCookie: sid=user2\r\n\r\n")
+            assert s1 == 200 and s2 == 200 and b1 == b2 == b"private-profile"
+            assert "hit" not in hdr(h2, "cache-status"), f"WCD leak! got {hdr(h2, 'cache-status')}"
+            assert len(state.get_log("/wcd-safe/profile")) == 2, "cookie request was cached by default_ttl!"
+
+            # 2. No Cookie on same route -> default_ttl DOES cache
+            sp1, _, bp1, _ = raw_request(p_84, b"GET /wcd-safe/public HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            sp2, hp2, bp2, _ = raw_request(p_84, b"GET /wcd-safe/public HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert sp1 == 200 and sp2 == 200 and bp1 == bp2 == b"public-asset"
+            assert "hit" in hdr(hp2, "cache-status"), hdr(hp2, "cache-status")
+            assert len(state.get_log("/wcd-safe/public")) == 1
+
+            # 3. Cookie present + allow_ttl_synthesis_with_cookie=true -> DOES cache
+            so1, _, bo1, _ = raw_request(
+                p_84, b"GET /wcd-optin/page HTTP/1.1\r\nHost: a.com\r\nCookie: theme=dark\r\n\r\n")
+            so2, ho2, bo2, _ = raw_request(
+                p_84, b"GET /wcd-optin/page HTTP/1.1\r\nHost: a.com\r\nCookie: theme=light\r\n\r\n")
+            assert so1 == 200 and so2 == 200 and bo1 == bo2 == b"optin-cached"
+            assert "hit" in hdr(ho2, "cache-status"), hdr(ho2, "cache-status")
+            assert len(state.get_log("/wcd-optin/page")) == 1
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t85():
+        # v2.1.0: server.access_log=true emits comp=access at log_level="info" with req_id + X-Request-Id
+        cfg_85 = os.path.join(tmpdir, "t85_access_log.toml")
+        p_85 = pick_free_port()
+        with open(cfg_85, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_85}"\nworkers = 1\nreuseport = false\n'
+                f'log_level = "info"\naccess_log = true\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_85],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_85)
+            state.reset()
+            state.set_route("/t85-explicit", {"headers": [("Cache-Control", "max-age=60")], "body": "a85"})
+            state.set_route("/t85-auto", {"headers": [("Cache-Control", "no-store")], "body": "b85"})
+
+            st1, h1, b1, _ = raw_request(
+                p_85,
+                b"GET /t85-explicit HTTP/1.1\r\nHost: a.com\r\nX-Request-Id: req-t85-corr-42\r\n\r\n")
+            assert st1 == 200 and b1 == b"a85"
+            assert hdr(h1, "x-request-id") == "req-t85-corr-42", f"expected echoed X-Request-Id, got {h1}"
+
+            st2, h2, b2, _ = raw_request(p_85, b"GET /t85-auto HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200 and b2 == b"b85"
+            auto_rid = hdr(h2, "x-request-id")
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            _, err_out = pr.communicate(timeout=10)
+
+        access_lines = [ln for ln in err_out.splitlines() if "level=info" in ln and "comp=access" in ln]
+        assert len(access_lines) >= 2, f"expected >=2 info-level comp=access lines, got:\n{err_out}"
+        explicit_match = any("req_id=req-t85-corr-42" in ln and "/t85-explicit" in ln for ln in access_lines)
+        assert explicit_match, f"missing req_id=req-t85-corr-42 for /t85-explicit in:\n{err_out}"
+        auto_match = False
+        for ln in access_lines:
+            if "/t85-auto" in ln:
+                m = re.search(r'req_id=([^\s"]+)', ln)
+                if m and len(m.group(1)) > 0 and (not auto_rid or m.group(1) == auto_rid):
+                    auto_match = True
+        assert auto_match, f"missing non-empty req_id for /t85-auto (echoed={auto_rid!r}) in:\n{err_out}"
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
@@ -1773,6 +2005,10 @@ def run_suite(binary_path):
         ("T79", "v1.7.0: RFC 5861 stale-while-revalidate background refresh & stale-if-error 503 fallback", run_t79),
         ("T80", "v1.7.0: RFC 9213 CDN-Cache-Control / Surrogate-Control + route default_ttl + header strip", run_t80),
         ("T81", "v1.7.0: 504 Gateway Timeout on upstream header timeout + upstream_timeouts metric", run_t81),
+        ("T82", "v2.1.0: Expanded Prometheus /metrics (split hit/miss histograms, status classes, logger drops, reload)", run_t82),
+        ("T83", "v2.1.0: Admin require_metrics_auth + auth_token_file (0600) + purge_rate_limit_per_sec 429", run_t83),
+        ("T84", "v2.1.0: WCD guard — route default_ttl blocks Cookie caching unless allow_ttl_synthesis_with_cookie=true", run_t84),
+        ("T85", "v2.1.0: server.access_log=true emits comp=access at info level with req_id + X-Request-Id correlation", run_t85),
     ]:
         try:
             fn()

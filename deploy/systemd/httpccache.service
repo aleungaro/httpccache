@@ -1,0 +1,78 @@
+# Hardened systemd unit for httpccache (v2.1.0)
+#
+# Install steps:
+#   sudo groupadd --system httpccache
+#   sudo useradd --system --gid httpccache --no-create-home --shell /usr/sbin/nologin httpccache
+#   sudo install -d -o root -g httpccache -m 0750 /etc/httpccache
+#   sudo install -d -o httpccache -g httpccache -m 0700 /var/cache/httpccache
+#   sudo install -o root -g httpccache -m 0640 config/httpccache.example.toml /etc/httpccache/httpccache.toml
+#   sudo install -m 0644 deploy/systemd/httpccache.service /etc/systemd/system/httpccache.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now httpccache
+#
+# Zero-downtime config & TLS certificate reload:
+#   sudo systemctl reload httpccache
+#
+# Note: If binding privileged ports (:80 / :443), uncomment CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# and AmbientCapabilities=CAP_NET_BIND_SERVICE below.
+
+[Unit]
+Description=httpccache C++23 HTTP/1.1 & TLS 1.3/HTTP/2 Caching Reverse Proxy
+Documentation=https://github.com/aleungaro/httpccache
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=httpccache
+Group=httpccache
+# Alternative stateless mode (no persistent /etc/httpccache private keys):
+# DynamicUser=yes
+# CacheDirectory=httpccache
+# CacheDirectoryMode=0700
+
+ExecStartPre=/usr/local/bin/httpccache --check-config /etc/httpccache/httpccache.toml
+ExecStart=/usr/local/bin/httpccache --config /etc/httpccache/httpccache.toml
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=2s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+
+# File descriptor & core dump limits
+LimitNOFILE=1048576
+LimitCORE=0
+UMask=0027
+
+# Filesystem & kernel sandboxing
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# L2 disk ring-log cache directory (0700 owned by httpccache:httpccache)
+ReadWritePaths=/var/cache/httpccache
+
+[Install]
+WantedBy=multi-user.target

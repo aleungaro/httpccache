@@ -361,6 +361,9 @@ void ClientConn::on_timeout_impl() {
         case TimerKind::ClientHeader:
         case TimerKind::OrphanFetch:
         case TimerKind::None:
+            if (state_ == State::TlsHandshake) {
+                WorkerStats::inc(worker_.stats().tls_handshake_errors);
+            }
             destroy_self();
             return;
     }
@@ -379,7 +382,7 @@ void ClientConn::advance_client_handshake() {
             worker_.reactor().remove_fd(client_tok_);
             auto handed = std::move(custom_client_io_);
             std::string peer = std::move(peer_ip_);
-            (void)worker_.handoff_alpn_transport(alpn, std::move(handed), std::move(peer));
+            (void)worker_.handoff_alpn_transport(alpn, std::move(handed), std::move(peer), conn_id_);
             // Old ClientConn no longer owns the transport; reap itself cleanly.
             destroy_self();
             return;
@@ -407,6 +410,7 @@ void ClientConn::advance_client_handshake() {
         return;
     }
 
+    WorkerStats::inc(worker_.stats().tls_handshake_errors);
     WorkerStats::inc(worker_.stats().client_errors);
     destroy_self();
 }
@@ -523,12 +527,16 @@ void ClientConn::on_client_event_impl(uint32_t events) {
 
     // SEC2-HIGH-01: Immediate teardown/orphan on socket error or full hangup (EPOLLHUP).
     if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
+        if (state_ == State::TlsHandshake) {
+            WorkerStats::inc(worker_.stats().tls_handshake_errors);
+        }
         close_client_side_or_orphan();
         return;
     }
 
     if (state_ == State::TlsHandshake) {
         if ((events & EPOLLRDHUP) != 0u && (events & (EPOLLIN | EPOLLOUT)) == 0u) {
+            WorkerStats::inc(worker_.stats().tls_handshake_errors);
             destroy_self();
             return;
         }
@@ -784,15 +792,92 @@ void ClientConn::read_from_client() {
     // keep delivering the response instead of aborting on client_eof_!
 }
 
+void ClientConn::ensure_req_id_generated() noexcept {
+    if (req_id_len_ > 0) return;
+    static constexpr char kHex[] = "0123456789abcdef";
+    const uint64_t v = worker_.next_request_id_u64();
+    for (int i = 0; i < 16; ++i) {
+        req_id_buf_[static_cast<size_t>(i)] = kHex[(v >> ((15 - i) * 4)) & 0xFU];
+    }
+    req_id_len_ = 16;
+}
+
+void ClientConn::extract_or_generate_trace_ids(const http::ParsedHead& req,
+                                               std::string_view req_base,
+                                               bool generate_if_absent) noexcept {
+    req_id_len_ = 0;
+    traceparent_len_ = 0;
+    client_sent_req_id_ = false;
+
+    auto is_safe_req_id_char = [](unsigned char c) noexcept {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c == '-' || c == '_' || c == '.' || c == ':' || c == '/';
+    };
+    auto is_safe_traceparent_char = [](unsigned char c) noexcept {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+               c == '-';
+    };
+
+    for (const auto& h : req.headers) {
+        if (!client_sent_req_id_ && h.name.len == 12 &&
+            ascii_iequals(h.name.view(req_base), "X-Request-Id")) {
+            const std::string_view val = trim_ows(h.value.view(req_base));
+            if (!val.empty()) {
+                const size_t lim = std::min<size_t>(val.size(), req_id_buf_.size());
+                bool ok = true;
+                for (size_t i = 0; i < lim; ++i) {
+                    if (!is_safe_req_id_char(static_cast<unsigned char>(val[i]))) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    std::memcpy(req_id_buf_.data(), val.data(), lim);
+                    req_id_len_ = static_cast<uint8_t>(lim);
+                    client_sent_req_id_ = true;
+                }
+            }
+        } else if (traceparent_len_ == 0 && h.name.len == 11 &&
+                   ascii_iequals(h.name.view(req_base), "traceparent")) {
+            const std::string_view val = trim_ows(h.value.view(req_base));
+            if (!val.empty() && val.size() <= traceparent_buf_.size()) {
+                bool ok = true;
+                for (char c : val) {
+                    if (!is_safe_traceparent_char(static_cast<unsigned char>(c))) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    std::memcpy(traceparent_buf_.data(), val.data(), val.size());
+                    traceparent_len_ = static_cast<uint8_t>(val.size());
+                }
+            }
+        }
+    }
+
+    if (!client_sent_req_id_ && generate_if_absent) {
+        ensure_req_id_generated();
+    }
+}
+
 void ClientConn::handle_parsed_request() {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
     refresh_peer_trusted_if_needed(snap);
     req_start_mono_ns_ = worker_.reactor().cached_mono_ns();
+    has_route_ = false;
+    route_idx_ = 0;
+    resp_status_ = 0;
+    resp_is_cache_hit_ = false;
+    txn_metrics_recorded_ = false;
+    resp_bytes_sent_ = 0;
+    access_cache_label_ = "none";
     WorkerStats::inc(worker_.stats().requests_total);
 
     const auto& req = req_parser_.head();
     const std::string_view req_base = req_parser_.head_buf();
+    extract_or_generate_trace_ids(req, req_base, cfg.server.access_log);
 
     // GAP-MED-05: Preserve buffered pipelined requests even when client half-closed (SHUT_WR),
     // only counting trailing bytes as pipelined when the current request has no body.
@@ -851,6 +936,7 @@ void ClientConn::handle_parsed_request() {
     }
 
     cluster_idx_ = route->cluster_idx;
+    has_route_ = true;
     route_cache_enabled_ = cfg.cache.enabled && route->cache_enabled;
     route_strip_prefix_ = route->strip_prefix;
     // GAP-LOW-09: Defer prefix use off L0/L1 hit path (zero UpstreamTxn touch on hits).
@@ -858,6 +944,16 @@ void ClientConn::handle_parsed_request() {
     route_ttl_.default_ttl_s = ms_to_seconds_opt(route->default_ttl);
     route_ttl_.min_ttl_s = ms_to_seconds_opt(route->min_ttl);
     route_ttl_.max_ttl_s = ms_to_seconds_opt(route->max_ttl);
+    if (cfg.routes.size() == 1) [[likely]] {
+        route_idx_ = 0;
+        route_ttl_.allow_ttl_synthesis_with_cookie = cfg.routes[0].allow_ttl_synthesis_with_cookie;
+    } else if (const auto meta = snap.match_route_meta(target_.normalized_authority, norm_path)) {
+        route_idx_ = meta->route_idx;
+        route_ttl_.allow_ttl_synthesis_with_cookie = meta->allow_ttl_synthesis_with_cookie;
+    } else {
+        route_idx_ = 0;
+        route_ttl_.allow_ttl_synthesis_with_cookie = false;
+    }
 
     req_cache_mode_ = route_cache_enabled_
                           ? cache::classify_request_cache_mode(req, req_base)
@@ -902,14 +998,68 @@ void ClientConn::handle_parsed_request() {
     try_serve_from_l0_or_l1();
 }
 
+void ClientConn::emit_access_log(uint64_t dur_us) const {
+    const auto& snap = active_snap();
+    if (!snap.cfg->server.access_log || resp_status_ == 0 || !log_enabled(LogLevel::Info)) {
+        return;
+    }
+    const std::string_view method_sv = http::to_string(req_parser_.head().method);
+    const std::string_view path_raw =
+        target_.target_uri.empty() ? std::string_view("-") : std::string_view(target_.target_uri);
+    const std::string_view route_sv =
+        (has_route_ && route_idx_ < snap.route_names.size())
+            ? std::string_view(snap.route_names[route_idx_])
+            : std::string_view("-");
+    const std::string_view upstream_sv =
+        (has_route_ && cluster_idx_ < snap.clusters.size())
+            ? std::string_view(snap.clusters[cluster_idx_].cfg.name)
+            : std::string_view("-");
+    const std::string_view rid = req_id_len_ > 0 ? req_id_view() : std::string_view("-");
+    const std::string_view peer_sv = peer_ip_.empty() ? std::string_view("-") : std::string_view(peer_ip_);
+
+    try {
+        if (traceparent_len_ > 0) {
+            log_info("access",
+                     "req_id={} traceparent={} method={} path={} status={} cache={} dur_us={} "
+                     "bytes={} peer_ip={} route={} upstream={}",
+                     rid, traceparent_view(), method_sv, format_safe_log_uri(path_raw),
+                     resp_status_, access_cache_label_, dur_us, resp_bytes_sent_, peer_sv,
+                     format_logfmt_value(route_sv), format_logfmt_value(upstream_sv));
+        } else {
+            log_info("access",
+                     "req_id={} method={} path={} status={} cache={} dur_us={} bytes={} "
+                     "peer_ip={} route={} upstream={}",
+                     rid, method_sv, format_safe_log_uri(path_raw), resp_status_,
+                     access_cache_label_, dur_us, resp_bytes_sent_, peer_sv,
+                     format_logfmt_value(route_sv), format_logfmt_value(upstream_sv));
+        }
+    } catch (...) {
+    }
+}
+
 void ClientConn::record_txn_latency() noexcept {
-    if (req_start_mono_ns_ > 0) {
+    if (txn_metrics_recorded_) {
+        return;
+    }
+    if (req_start_mono_ns_ > 0 || resp_status_ != 0) {
+        txn_metrics_recorded_ = true;
         const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
-        const uint64_t dur_us =
-            now_ns > req_start_mono_ns_
-                ? static_cast<uint64_t>((now_ns - req_start_mono_ns_) / 1000LL)
+        const uint64_t dur_ns =
+            (req_start_mono_ns_ > 0 && now_ns > req_start_mono_ns_)
+                ? static_cast<uint64_t>(now_ns - req_start_mono_ns_)
                 : 0ULL;
-        worker_.stats().record_latency_us(dur_us);
+        if (req_start_mono_ns_ > 0) {
+            worker_.stats().record_latency_ns(dur_ns, resp_is_cache_hit_);
+        }
+        if (resp_status_ != 0) {
+            worker_.stats().record_status(resp_status_);
+            if (has_route_) {
+                worker_.stats().record_route_request(route_idx_, resp_is_cache_hit_, resp_status_);
+                worker_.stats().record_upstream_request(cluster_idx_, resp_is_cache_hit_,
+                                                        resp_status_);
+            }
+            emit_access_log(dur_ns / 1000ULL);
+        }
         req_start_mono_ns_ = 0;
     }
 }
@@ -975,6 +1125,16 @@ void ClientConn::reset_transaction_state() {
 
     // SEC2-MED-10: Clear prior request metadata so failed keep-alive req #2 never logs req #1!
     req_start_mono_ns_ = 0;
+    has_route_ = false;
+    route_idx_ = 0;
+    resp_status_ = 0;
+    resp_is_cache_hit_ = false;
+    txn_metrics_recorded_ = false;
+    client_sent_req_id_ = false;
+    req_id_len_ = 0;
+    traceparent_len_ = 0;
+    resp_bytes_sent_ = 0;
+    access_cache_label_ = "none";
     target_.scheme.clear();
     target_.normalized_authority.clear();
     target_.target_uri.clear();

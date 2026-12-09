@@ -1,7 +1,9 @@
 #include "test_framework.hpp"
 #include "fuzz_targets.hpp"
 
+#include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -108,15 +110,15 @@ TEST(FuzzSmoke, CachePolicyKeyAnd304Merge) {
 
     uint64_t rng = 0xDEADBEEF42424242ULL;
     auto base = to_u8(payload);
-    for (int i = 0; i < 360; ++i) {
+    for (int i = 0; i < 240; ++i) {
         auto m = base;
-        if (i >= 12) {
+        if (i >= 16) {
             const int flips = 1 + static_cast<int>(next_rng(rng) % 3);
             for (int f = 0; f < flips; ++f) mutate(m, rng);
         }
         std::vector<uint8_t> framed;
         framed.reserve(3 + m.size());
-        framed.push_back(static_cast<uint8_t>(static_cast<unsigned>(i) & 0x0Fu)); // Cycle flags & SetCookiePolicy
+        framed.push_back(static_cast<uint8_t>(static_cast<unsigned>(i) & 0xFFu));
         framed.push_back(static_cast<uint8_t>(req_s.size()));
         framed.push_back(static_cast<uint8_t>(resp_s.size()));
         framed.insert(framed.end(), m.begin(), m.end());
@@ -124,17 +126,141 @@ TEST(FuzzSmoke, CachePolicyKeyAnd304Merge) {
     }
 }
 
+TEST(FuzzSmoke, CdnSurrogateAndWcdCookiePolicy) {
+    // 1. Direct RFC 8941 CDN-Cache-Control / Surrogate-Control / Surrogate-Key header mutations
+    const std::vector<std::string_view> hdr_seeds = {
+        "max-age=60;foo=bar, stale-while-revalidate=30, stale-if-error=120",
+        "max-age=99999999999999999999, no-store;p=\"v\\\"q\", private=?0",
+        "public, max-age=10, no-store-remote, must-revalidate",
+        "tag-1 tag-2   tag-1\tproduct/42 category:shoes",
+        "max-age=(1 2), bad=\"unterminated",
+    };
+    uint64_t rng = 0x51A7E2026C0001ULL;
+    for (auto s : hdr_seeds) {
+        auto buf = to_u8(s);
+        ASSERT_TRUE(httpccache::fuzz::fuzz_cache_policy_key_one(buf));
+        for (int i = 0; i < 40; ++i) {
+            auto m = buf;
+            const int flips = 1 + static_cast<int>(next_rng(rng) % 3);
+            for (int f = 0; f < flips; ++f) mutate(m, rng);
+            ASSERT_TRUE(httpccache::fuzz::fuzz_cache_policy_key_one(m));
+        }
+    }
+
+    // 2. Cookie-vs-route-TTL WCD guard + CDN-Cache-Control/Surrogate-Key end-to-end policy fuzzing
+    const std::string req_cookie =
+        "GET /profile HTTP/1.1\r\nHost: app.example.com\r\nCookie: sid=secret123\r\n\r\n";
+    const std::string resp_no_cc =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 16\r\n\r\n";
+    const std::string resp_cdn =
+        "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nCDN-Cache-Control: max-age=45;a=1\r\n"
+        "Surrogate-Control: max-age=15, stale-while-revalidate=10\r\n"
+        "Surrogate-Key: k1 k2 k1 k3\r\nContent-Length: 16\r\n\r\n";
+    const std::string r304 =
+        "HTTP/1.1 304 Not Modified\r\nCDN-Cache-Control: max-age=30\r\nSurrogate-Key: k4\r\n\r\n";
+
+    for (const auto& resp : {resp_no_cc, resp_cdn}) {
+        const std::string payload = req_cookie + resp + r304;
+        auto base = to_u8(payload);
+        for (int i = 0; i < 64; ++i) {
+            auto m = base;
+            if (i >= 16) {
+                const int flips = 1 + static_cast<int>(next_rng(rng) % 3);
+                for (int f = 0; f < flips; ++f) mutate(m, rng);
+            }
+            // Cycle all RouteTtlOverrides bits (default/min/max + allow_ttl_synthesis_with_cookie)
+            const uint8_t flags = static_cast<uint8_t>((i & 0x0F) << 4);
+            std::vector<uint8_t> framed;
+            framed.reserve(3 + m.size());
+            framed.push_back(flags);
+            framed.push_back(static_cast<uint8_t>(req_cookie.size()));
+            framed.push_back(static_cast<uint8_t>(resp.size()));
+            framed.insert(framed.end(), m.begin(), m.end());
+            ASSERT_TRUE(httpccache::fuzz::fuzz_cache_policy_key_one(framed));
+        }
+    }
+}
+
 TEST(FuzzSmoke, L2SegmentRecoveryCorruptedRecords) {
     uint64_t rng = 0xF00DCAFE99887766ULL;
-    for (int i = 0; i < 24; ++i) {
-        const size_t len = static_cast<size_t>(next_rng(rng) % 512);
+    // Exercise all 4 L2 recovery modes: raw record, v4 RecordHeader+meta, v4 Tombstone+vary,
+    // and truncated/malformed segment files.
+    for (int i = 0; i < 32; ++i) {
+        const size_t len = (i < 4) ? static_cast<size_t>(i * 12) : static_cast<size_t>(16 + (next_rng(rng) % 384));
         std::vector<uint8_t> buf(len);
         for (size_t j = 0; j < len; ++j) {
             buf[j] = static_cast<uint8_t>(next_rng(rng));
         }
-        if (!buf.empty() && (i % 2) == 0) {
-            buf[0] |= 1u; // Trigger valid record header CRC path
+        if (!buf.empty()) {
+            const uint8_t mode = static_cast<uint8_t>(i & 3);
+            buf[0] = static_cast<uint8_t>((buf[0] & 0x0Fu) | (mode << 4u));
+            if (mode == 0 && (i % 4) == 0) {
+                buf[0] |= 1u; // Valid record header CRC path
+            }
         }
         ASSERT_TRUE(httpccache::fuzz::fuzz_l2_recovery_one(buf));
     }
 }
+
+TEST(FuzzSmoke, AdminRequestAndPurgeTargetParsing) {
+    const std::vector<std::string_view> seeds = {
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9090\r\n\r\n",
+        "GET /metrics HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer secret-tok\r\n\r\n",
+        "POST /purge?host=Example.COM%3A80&uri=%2Fv1%2Fitems%3Fp%3D1&scheme=https HTTP/1.1\r\n"
+        "Host: admin\r\nAuthorization: Bearer tok\r\nContent-Length: 0\r\n\r\n",
+        "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer tok\r\n"
+        "X-Purge-Host: [::1]:8080\r\nX-Purge-URI: /a/b\r\nSurrogate-Key: k1 k2  k3\tk1\r\n\r\n",
+        "POST /purge?host=a.com&uri=%2Fbad%00%0d%0a&scheme=ftp HTTP/1.1\r\nHost: admin\r\n\r\n",
+    };
+
+    uint64_t rng = 0xAD1117F00D210001ULL;
+    for (auto s : seeds) {
+        auto buf = to_u8(s);
+        ASSERT_TRUE(httpccache::fuzz::fuzz_admin_request_one(buf));
+        for (int i = 0; i < 80; ++i) {
+            auto m = buf;
+            const int flips = 1 + static_cast<int>(next_rng(rng) % 4);
+            for (int f = 0; f < flips; ++f) mutate(m, rng);
+            ASSERT_TRUE(httpccache::fuzz::fuzz_admin_request_one(m));
+        }
+    }
+}
+
+#ifdef HTTPCCACHE_ENABLE_H2
+TEST(FuzzSmoke, H2Nghttp2SessionFrameFuzz) {
+    // Pre-encoded HTTP/2 frames (lead byte 0x01 prepends the 24-byte H2 client preface):
+    // 1. Empty SETTINGS frame (len=0, type=4, flags=0, stream=0) +
+    //    HEADERS frame on stream 1 (END_STREAM|END_HEADERS, HPACK indexed :method GET, :path /, :scheme https, :authority localhost)
+    const std::vector<uint8_t> valid_get = {
+        0x01,
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x0E, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01,
+        0x82, 0x84, 0x87, 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't',
+    };
+    // 2. SETTINGS + HEADERS (without END_HEADERS) + multiple CONTINUATION frames + RST_STREAM
+    const std::vector<uint8_t> cont_rst = {
+        0x01,
+        0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01, 0x82, 0x84, 0x87,
+        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x09, 0x04, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x04, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08,
+    };
+
+    ASSERT_TRUE(httpccache::fuzz::fuzz_h2_frames_one(valid_get));
+    ASSERT_TRUE(httpccache::fuzz::fuzz_h2_frames_one(cont_rst));
+
+    uint64_t rng = 0x483246555A5A2100ULL;
+    for (const auto& seed : {valid_get, cont_rst}) {
+        for (int i = 0; i < 80; ++i) {
+            auto m = seed;
+            const int flips = 1 + static_cast<int>(next_rng(rng) % 4);
+            for (int f = 0; f < flips; ++f) mutate(m, rng);
+            if (!m.empty() && (i % 4) != 0) {
+                m[0] |= 1u; // Keep valid preface on most mutations to reach HPACK & frame FSM
+            }
+            ASSERT_TRUE(httpccache::fuzz::fuzz_h2_frames_one(m));
+        }
+    }
+}
+#endif

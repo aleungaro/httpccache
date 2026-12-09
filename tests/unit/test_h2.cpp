@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -107,6 +108,9 @@ bool write_pem_pair(const CertBundle& b) {
                 1) {
             return false;
         }
+    }
+    if (::chmod(b.key_path.c_str(), 0600) != 0) {
+        return false;
     }
     return true;
 }
@@ -238,13 +242,12 @@ public:
 
     void stop() {
         running_.store(false, std::memory_order_release);
-        if (listen_fd_ >= 0) {
-            ::shutdown(listen_fd_, SHUT_RDWR);
-            ::close(listen_fd_);
-            listen_fd_ = -1;
-        }
         if (thread_.joinable()) {
             thread_.join();
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
         }
     }
 
@@ -723,6 +726,9 @@ public:
     [[nodiscard]] const H2Response& response(int32_t sid) const { return responses_.at(sid); }
     [[nodiscard]] bool got_goaway() const noexcept { return got_goaway_; }
     [[nodiscard]] uint32_t goaway_error_code() const noexcept { return goaway_error_code_; }
+    [[nodiscard]] const std::vector<int32_t>& goaway_last_stream_ids() const noexcept {
+        return goaway_last_stream_ids_;
+    }
     [[nodiscard]] bool peer_closed() const noexcept { return peer_closed_; }
 
     void close() {
@@ -837,6 +843,7 @@ private:
         if (frame->hd.type == NGHTTP2_GOAWAY) {
             self->got_goaway_ = true;
             self->goaway_error_code_ = frame->goaway.error_code;
+            self->goaway_last_stream_ids_.push_back(frame->goaway.last_stream_id);
         } else if (frame->hd.type == NGHTTP2_RST_STREAM) {
             auto& resp = self->responses_[frame->hd.stream_id];
             resp.got_rst = true;
@@ -869,6 +876,7 @@ private:
     std::unordered_map<int32_t, std::unique_ptr<UploadState>> uploads_;
     bool got_goaway_{false};
     uint32_t goaway_error_code_{0};
+    std::vector<int32_t> goaway_last_stream_ids_;
     bool peer_closed_{false};
 };
 
@@ -1309,7 +1317,134 @@ TEST(Http2, MadeYouResetServerInitiatedErrorsTriggerGoaway) {
         client.pump_until([&]() { return client.got_goaway() || client.peer_closed(); }, 5000));
     EXPECT_TRUE(client.got_goaway());
     EXPECT_EQ(client.goaway_error_code(), static_cast<uint32_t>(NGHTTP2_ENHANCE_YOUR_CALM));
+    EXPECT_GE(server.stats_snapshot().h2_rst_streams, 100ULL);
+    EXPECT_GE(server.stats_snapshot().h2_goaway_sent, 1ULL);
 
     client.close();
     server.shutdown_gracefully();
+}
+
+TEST(Http2, MaxTotalH2StreamsCapRefusesExcessStreamsAndTracksGauge) {
+    // v2.1.0: Per-worker max_total_h2_streams enforces a hard RSS cap across all H2 connections,
+    // rejecting excess streams with NGHTTP2_REFUSED_STREAM and incrementing h2_stream_cap_rejects.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+    origin.set_delay_ms(150);
+
+    auto cfg = make_tls_h2_config(origin.port(), pki, /*enable_h2=*/true, /*max_streams=*/16);
+    cfg.server.max_total_h2_streams = 2;
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    H2TestClient c1;
+    H2TestClient c2;
+    ASSERT_TRUE(c1.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_TRUE(c2.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(c1.negotiated_alpn(), "h2");
+    ASSERT_EQ(c2.negotiated_alpn(), "h2");
+
+    // Submit 2 concurrent streams on c1 (filling the worker cap of 2) and 3 on c2.
+    const int32_t s1 = c1.submit_request("GET", "/cap-a1");
+    const int32_t s2 = c1.submit_request("GET", "/cap-a2");
+    ASSERT_TRUE(s1 > 0 && s2 > 0);
+    ASSERT_TRUE(c1.flush_send());
+
+    // Wait until worker adopts c1's 2 virtual streams before c2 fires.
+    for (int i = 0; i < 40 && server.stats_snapshot().active_h2_streams < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(server.stats_snapshot().active_h2_streams, 2LL);
+
+    std::vector<int32_t> c2_sids;
+    for (int i = 0; i < 3; ++i) {
+        const int32_t sid = c2.submit_request("GET", std::format("/cap-b{}", i));
+        ASSERT_TRUE(sid > 0);
+        c2_sids.push_back(sid);
+    }
+    ASSERT_TRUE(c2.flush_send());
+
+    ASSERT_TRUE(c2.pump_until([&]() {
+        for (int32_t sid : c2_sids) {
+            if (!c2.response(sid).closed) return false;
+        }
+        return true;
+    }, 5000));
+    ASSERT_TRUE(c1.pump_until([&]() {
+        return c1.response(s1).closed && c1.response(s2).closed;
+    }, 5000));
+
+    EXPECT_EQ(c1.response(s1).status, 200);
+    EXPECT_EQ(c1.response(s2).status, 200);
+
+    int refused = 0;
+    for (int32_t sid : c2_sids) {
+        const auto& r = c2.response(sid);
+        if (r.got_rst && r.rst_error_code == static_cast<uint32_t>(NGHTTP2_REFUSED_STREAM)) {
+            ++refused;
+        }
+    }
+    EXPECT_EQ(refused, 3);
+
+    const StatsSnapshot snap = server.stats_snapshot();
+    EXPECT_GE(snap.h2_stream_cap_rejects, 3ULL);
+    EXPECT_EQ(snap.active_h2_streams, 0LL);
+
+    c1.close();
+    c2.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, TwoPhaseGoawayGracefulDrainCompletesInflightAndSendsBothGoaways) {
+    // v2.1.0 RFC 9113 §6.8: Graceful shutdown sends Phase 1 GOAWAY(2^31-1) + PING, waits for
+    // PING ACK (or 250ms grace), then sends Phase 2 GOAWAY(last_proc_stream_id) while allowing
+    // in-flight streams to complete cleanly.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+    origin.set_delay_ms(150);
+
+    auto cfg = make_tls_h2_config(origin.port(), pki);
+    cfg.server.shutdown_grace = std::chrono::milliseconds(3000);
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    const int32_t sid = client.submit_request("GET", "/drain-inflight");
+    ASSERT_TRUE(sid > 0);
+    ASSERT_TRUE(client.flush_send());
+
+    // Give the worker a moment to adopt the stream and dial origin, then initiate graceful drain.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    std::thread drain_thr([&]() { server.shutdown_gracefully(); });
+
+    ASSERT_TRUE(client.pump_until(
+        [&]() { return client.response(sid).closed && client.peer_closed(); }, 5000));
+    drain_thr.join();
+
+    EXPECT_EQ(client.response(sid).status, 200);
+    EXPECT_FALSE(client.response(sid).got_rst);
+    EXPECT_TRUE(client.got_goaway());
+    EXPECT_EQ(client.goaway_error_code(), static_cast<uint32_t>(NGHTTP2_NO_ERROR));
+
+    const auto& ids = client.goaway_last_stream_ids();
+    ASSERT_GE(ids.size(), 2u);
+    EXPECT_EQ(ids.front(), static_cast<int32_t>(0x7fffffff));
+    EXPECT_GE(ids.back(), sid);
+    EXPECT_LT(ids.back(), static_cast<int32_t>(0x7fffffff));
+
+    EXPECT_GE(server.stats_snapshot().h2_goaway_sent, 2ULL);
+
+    client.close();
 }

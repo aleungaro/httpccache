@@ -12,6 +12,7 @@
 #include "proxy/runtime_snapshot.hpp"
 #include "util/buffer.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -475,6 +476,25 @@ private:
     void update_upstream_interest();
 
     // Lifecycle & cleanup (src/proxy/client_conn.cpp)
+    [[nodiscard]] std::string_view req_id_view() const noexcept {
+        return {req_id_buf_.data(), req_id_len_};
+    }
+    [[nodiscard]] std::string_view traceparent_view() const noexcept {
+        return {traceparent_buf_.data(), traceparent_len_};
+    }
+    void extract_or_generate_trace_ids(const http::ParsedHead& req,
+                                       std::string_view req_base,
+                                       bool generate_if_absent) noexcept;
+    void ensure_req_id_generated() noexcept;
+    void append_observability_headers(std::string& dst,
+                                      bool emit_server_timing,
+                                      std::string_view st_desc,
+                                      bool emit_req_id) const;
+    void insert_observability_headers_before_body(std::string& raw,
+                                                  bool emit_server_timing,
+                                                  std::string_view st_desc,
+                                                  bool emit_req_id) const;
+    void emit_access_log(uint64_t dur_us) const;
     void record_txn_latency() noexcept;
     void finish_transaction();
     void reset_transaction_state();
@@ -512,6 +532,13 @@ private:
     bool client_want_write_for_read_{false};
     bool client_handshake_want_write_{false};
     bool client_read_deferred_{false};
+    bool has_route_{false};
+    bool resp_is_cache_hit_{false};
+    bool txn_metrics_recorded_{false};
+    bool client_sent_req_id_{false};
+    uint16_t resp_status_{0};
+    uint8_t req_id_len_{0};
+    uint8_t traceparent_len_{0};
     uint32_t requests_served_{0};
 
     MonotonicNs deadline_ns_{0};
@@ -539,6 +566,11 @@ private:
     http::HttpParser req_parser_;
     cache::NormalizedTarget target_;
     size_t cluster_idx_{0};
+    size_t route_idx_{0};
+    uint64_t resp_bytes_sent_{0};
+    std::string_view access_cache_label_{"none"};
+    std::array<char, 64> req_id_buf_{};
+    std::array<char, 64> traceparent_buf_{};
     std::string_view route_matched_prefix_; // GAP-LOW-09: zero-alloc view into pinned snap.routes
     cache::RouteTtlOverrides route_ttl_{};
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};

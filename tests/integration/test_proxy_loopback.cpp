@@ -10,6 +10,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -1210,4 +1211,278 @@ TEST(ProxyLoopback, V201HeadSwrCoalesceSieProtectionWaiter504AndDualSchemePurge)
 
     server.shutdown_gracefully();
     origin.stop();
+}
+
+TEST(ProxyLoopback, V210PerIpCapAccessLogTracingServerTimingAndWcdCookieGuard) {
+    // v2.1.0 end-to-end integration test covering:
+    // 1. max_connections_per_ip cap & per_ip_conn_rejects metric + clean slot release
+    // 2. server.access_log=true emitting comp=access at LogLevel::Info with req_id/traceparent
+    // 3. X-Request-Id echo/generation, traceparent forwarding, Server-Timing header
+    // 4. Split hit/miss latency histograms, status-class counters, per-route/upstream counters
+    // 5. WCD cookie-bearing route.default_ttl protection (allow_ttl_synthesis_with_cookie=false vs true)
+    // 6. Server AdminHooks wiring (/healthz, /readyz, /metrics)
+    std::atomic<int> safe_hits{0};
+    std::atomic<int> allow_hits{0};
+    std::atomic<int> trace_hits{0};
+    std::mutex tp_mu;
+    std::string observed_traceparent;
+
+    MockOrigin origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view uri = req.path.view(base);
+        if (uri == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (uri == "/trace-item") {
+            const int n = trace_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (auto tp = req.find_header(base, "traceparent")) {
+                std::scoped_lock lk(tp_mu);
+                observed_traceparent.assign(*tp);
+            }
+            const std::string b = std::format("trace-v{}", n);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\n\r\n{}",
+                b.size(), b);
+        }
+        if (uri == "/bypass-item") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 6\r\n\r\nbypass";
+        }
+        if (uri.starts_with("/wcd-safe")) {
+            const int n = safe_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::string b = std::format("safe-{}", n);
+            // Intentionally omit Cache-Control so only route.default_ttl could synthesize a TTL.
+            return std::format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", b.size(), b);
+        }
+        if (uri.starts_with("/wcd-allow")) {
+            const int n = allow_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::string b = std::format("allow-{}", n);
+            return std::format("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}", b.size(), b);
+        }
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    std::FILE* log_fp = std::tmpfile();
+    ASSERT_TRUE(log_fp != nullptr);
+    struct LogSinkGuard {
+        std::FILE* fp;
+        ~LogSinkGuard() {
+            Logger::instance().set_sink_for_test(nullptr);
+            if (fp) std::fclose(fp);
+        }
+    } log_guard{log_fp};
+    Logger::instance().set_sink_for_test(log_fp, /*allow_async=*/false);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Info;
+    cfg->server.access_log = true;
+    cfg->server.max_connections_per_ip = 2;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+
+    cfg->admin.enabled = true;
+    cfg->admin.listen = config::EndpointAddr{"127.0.0.1", 0};
+
+    cfg->cache.l0.enabled = true;
+    cfg->cache.l1.shards = 4;
+    cfg->cache.l1.max_bytes = 8ULL * 1024 * 1024;
+    cfg->cache.max_object_bytes = 256 * 1024;
+    cfg->cache.cache_status_header = true;
+
+    config::UpstreamConfig up;
+    up.name = "origin";
+    up.servers.push_back(config::EndpointAddr{"127.0.0.1", origin_port});
+    up.header_timeout = std::chrono::milliseconds(2000);
+    up.body_timeout = std::chrono::milliseconds(2000);
+    up.health_check_path = "/healthz";
+    up.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(up);
+
+    // Route 0: /wcd-safe (default_ttl=60s, allow_ttl_synthesis_with_cookie=false)
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "app.local",
+        .prefix = "/wcd-safe",
+        .upstream = "origin",
+        .cache_enabled = true,
+        .default_ttl = std::chrono::milliseconds(60'000),
+        .allow_ttl_synthesis_with_cookie = false,
+    });
+    // Route 1: /wcd-allow (default_ttl=60s, allow_ttl_synthesis_with_cookie=true)
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "app.local",
+        .prefix = "/wcd-allow",
+        .upstream = "origin",
+        .cache_enabled = true,
+        .default_ttl = std::chrono::milliseconds(60'000),
+        .allow_ttl_synthesis_with_cookie = true,
+    });
+    // Route 2: catch-all /
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "app.local",
+        .prefix = "/",
+        .upstream = "origin",
+        .cache_enabled = true,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    const uint16_t admin_port = server.admin_bound_port();
+
+    auto admin_req = [&](std::string_view raw) -> SimpleResponse {
+        TestClient ac;
+        if (!ac.connect_to(admin_port)) return {};
+        return ac.request(raw);
+    };
+
+    // 1. Per-IP connection cap (max_connections_per_ip = 2)
+    {
+        TestClient c1;
+        ASSERT_TRUE(c1.connect_to(proxy_port));
+        // Send a keep-alive request on c1 so it is guaranteed accepted by the worker.
+        ASSERT_EQ(c1.request("GET /bypass-item HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 200u);
+        {
+            TestClient c2;
+            ASSERT_TRUE(c2.connect_to(proxy_port));
+            ASSERT_EQ(c2.request("GET /bypass-item HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 200u);
+
+            // 3rd simultaneous connection from 127.0.0.1 must be immediately closed by worker.
+            TestClient c3;
+            if (c3.connect_to(proxy_port)) {
+                const auto r3 = c3.request("GET /bypass-item HTTP/1.1\r\nHost: app.local\r\n\r\n");
+                EXPECT_EQ(r3.status, 0u);
+            }
+            // Poll briefly for per_ip_conn_rejects increment.
+            for (int i = 0; i < 40 && server.stats_snapshot().per_ip_conn_rejects == 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_GE(server.stats_snapshot().per_ip_conn_rejects, 1ULL);
+        }
+        // c2 closed -> wait briefly for worker reap -> new connection succeeds!
+        for (int i = 0; i < 40 && server.stats_snapshot().active_connections >= 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        TestClient c4;
+        ASSERT_TRUE(c4.connect_to(proxy_port));
+        ASSERT_EQ(c4.request("GET /bypass-item HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 200u);
+    }
+    for (int i = 0; i < 40 && server.stats_snapshot().active_connections > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    // 2. X-Request-Id, traceparent forwarding, Server-Timing & access_log at Info level
+    std::string generated_req_id;
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const std::string tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        const auto r_miss = c.request(
+            "GET /trace-item HTTP/1.1\r\nHost: app.local\r\n"
+            "X-Request-Id: req-custom-42\r\n"
+            "traceparent: " + tp + "\r\n\r\n");
+        ASSERT_EQ(r_miss.status, 200u);
+        EXPECT_EQ(r_miss.body, "trace-v1");
+        EXPECT_EQ(r_miss.header("X-Request-Id"), "req-custom-42");
+        EXPECT_TRUE(r_miss.header("Server-Timing").find("cache;desc=MISS;dur=") !=
+                    std::string::npos);
+        {
+            std::scoped_lock lk(tp_mu);
+            EXPECT_EQ(observed_traceparent, tp);
+        }
+
+        // Second request without X-Request-Id -> cache HIT + generated 16-hex X-Request-Id!
+        const auto r_hit = c.request("GET /trace-item HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_hit.status, 200u);
+        EXPECT_EQ(r_hit.body, "trace-v1");
+        generated_req_id = r_hit.header("X-Request-Id");
+        EXPECT_EQ(generated_req_id.size(), 16u);
+        EXPECT_TRUE(r_hit.header("Server-Timing").find("cache;desc=HIT;dur=") !=
+                    std::string::npos);
+    }
+
+    // 3. WCD cookie-bearing route.default_ttl protection end-to-end
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        // /wcd-safe with Cookie -> MUST NOT synthesize TTL (not cached!)
+        const auto s_c1 = c.request(
+            "GET /wcd-safe/profile HTTP/1.1\r\nHost: app.local\r\nCookie: sid=secret\r\n\r\n");
+        const auto s_c2 = c.request(
+            "GET /wcd-safe/profile HTTP/1.1\r\nHost: app.local\r\nCookie: sid=secret\r\n\r\n");
+        ASSERT_EQ(s_c1.status, 200u);
+        ASSERT_EQ(s_c2.status, 200u);
+        EXPECT_NE(s_c1.body, s_c2.body);
+        EXPECT_TRUE(s_c1.header("Cache-Status").find("stored") == std::string::npos);
+
+        // /wcd-safe WITHOUT Cookie -> default_ttl DOES cache!
+        const auto s_nc1 = c.request("GET /wcd-safe/public HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto s_nc2 = c.request("GET /wcd-safe/public HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(s_nc1.status, 200u);
+        ASSERT_EQ(s_nc2.status, 200u);
+        EXPECT_EQ(s_nc1.body, s_nc2.body);
+        EXPECT_TRUE(s_nc2.header("Cache-Status").find("hit") != std::string::npos);
+
+        // /wcd-allow with Cookie (allow_ttl_synthesis_with_cookie=true) -> DOES cache!
+        const auto a_c1 = c.request(
+            "GET /wcd-allow/item HTTP/1.1\r\nHost: app.local\r\nCookie: sid=optin\r\n\r\n");
+        const auto a_c2 = c.request(
+            "GET /wcd-allow/item HTTP/1.1\r\nHost: app.local\r\nCookie: sid=optin\r\n\r\n");
+        ASSERT_EQ(a_c1.status, 200u);
+        ASSERT_EQ(a_c2.status, 200u);
+        EXPECT_EQ(a_c1.body, a_c2.body);
+        EXPECT_TRUE(a_c2.header("Cache-Status").find("hit") != std::string::npos);
+    }
+
+    // 4. Verify Admin /healthz, /readyz, and expanded /metrics hooks wired in Server
+    {
+        EXPECT_EQ(admin_req("GET /healthz HTTP/1.1\r\nHost: admin\r\n\r\n").status, 200u);
+        EXPECT_EQ(admin_req("GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n").status, 200u);
+        const auto m = admin_req("GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n");
+        ASSERT_EQ(m.status, 200u);
+        EXPECT_TRUE(m.body.find("httpccache_per_ip_conn_rejects_total ") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_responses_total{status_class=\"2xx\"} ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_request_duration_by_outcome_seconds_count{outcome=\"hit\"} ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_request_duration_by_outcome_seconds_count{outcome=\"miss\"} ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_route_requests_total{route=\"app.local/wcd-safe\"} ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_upstream_requests_total{upstream=\"origin\"} ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_config_reload_success 1\n") != std::string::npos);
+    }
+
+    // 5. Verify split hit/miss latency, status classes, and per-route/upstream counters
+    const StatsSnapshot stats = server.stats_snapshot();
+    EXPECT_GE(stats.hit_latency_count, 3ULL);
+    EXPECT_GE(stats.miss_latency_count, 6ULL);
+    EXPECT_GE(stats.status_2xx, 9ULL);
+    EXPECT_GE(stats.route_stats[0].requests, 4ULL); // /wcd-safe
+    EXPECT_GE(stats.route_stats[1].requests, 2ULL); // /wcd-allow
+    EXPECT_GE(stats.route_stats[2].requests, 5ULL); // /
+    EXPECT_GE(stats.upstream_stats[0].requests, 11ULL);
+
+    server.shutdown_gracefully();
+    origin.stop();
+
+    // 6. Inspect captured log file for Info-level comp=access records with req_id & traceparent
+    std::fflush(log_fp);
+    std::rewind(log_fp);
+    std::string log_contents;
+    char buf[4096];
+    while (const size_t n = std::fread(buf, 1, sizeof(buf), log_fp)) {
+        log_contents.append(buf, n);
+    }
+    EXPECT_TRUE(log_contents.find("level=info comp=access msg=\"req_id=req-custom-42") !=
+                std::string::npos);
+    EXPECT_TRUE(log_contents.find("traceparent=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") !=
+                std::string::npos);
+    EXPECT_TRUE(log_contents.find("req_id=" + generated_req_id) != std::string::npos);
+    EXPECT_TRUE(log_contents.find("peer_ip=127.0.0.1") != std::string::npos);
+    EXPECT_TRUE(log_contents.find("upstream=origin") != std::string::npos);
 }

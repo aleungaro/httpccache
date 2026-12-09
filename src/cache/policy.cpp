@@ -341,7 +341,9 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
                     break;
             }
         }
-    } else if (cfg.heuristic_freshness_enabled) {
+    } else if (cfg.heuristic_freshness_enabled ||
+               (!route_ttl.allow_ttl_synthesis_with_cookie &&
+                (route_ttl.default_ttl_s.has_value() || route_ttl.min_ttl_s.has_value()))) {
         req_has_cookie = req.has_header(req_base, "Cookie");
     }
 
@@ -451,10 +453,12 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     const bool has_explicit_freshness =
         active_cc.s_maxage.has_value() || active_cc.max_age.has_value() || !expires_vals.empty();
 
-    // LOW-13: Do not synthesize fresh TTL via RouteTtlOverrides::{default_ttl_s, min_ttl_s}
-    // for Authorization responses unless public or s-maxage is explicitly set.
+    // LOW-13 + v2.1.0 WCD guard: Do not synthesize fresh TTL via RouteTtlOverrides::{default_ttl_s,
+    // min_ttl_s} for Authorization responses unless public or s-maxage is explicitly set, nor for
+    // Cookie-bearing requests unless route.allow_ttl_synthesis_with_cookie is explicitly true.
     const bool allow_route_ttl_synthesis =
-        !req_has_auth || active_cc.is_public || active_cc.s_maxage.has_value();
+        (!req_has_auth || active_cc.is_public || active_cc.s_maxage.has_value()) &&
+        (!req_has_cookie || route_ttl.allow_ttl_synthesis_with_cookie);
 
     int64_t freshness_s = 0;
     bool used_route_default = false;
@@ -1109,8 +1113,10 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     const int64_t date_ref = date_s.value_or(resp_wall_s);
     const bool has_explicit_freshness =
         active_cc.s_maxage.has_value() || active_cc.max_age.has_value() || !expires_vals.empty();
+    const bool req_has_cookie = req.has_header(req_base, "Cookie");
     const bool allow_route_ttl_synthesis =
-        !req_has_auth || active_cc.is_public || active_cc.s_maxage.has_value();
+        (!req_has_auth || active_cc.is_public || active_cc.s_maxage.has_value()) &&
+        (!req_has_cookie || route_ttl.allow_ttl_synthesis_with_cookie);
     int64_t freshness_s = 0;
     bool used_route_default = false;
     bool used_heuristic = false;
@@ -1136,7 +1142,7 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         used_route_default = true;
     } else if (cfg.heuristic_freshness_enabled &&
                is_heuristically_cacheable_status(existing.status_code) &&
-               !req.has_header(req_base, "Cookie") && !req_has_auth) {
+               !req_has_cookie && !req_has_auth) {
         // GAP-LOW-15: Preserve heuristic freshness fallback on 304 when enabled.
         const auto lm_epoch = lm_val ? http::parse_http_date(*lm_val) : existing.last_modified_epoch_s;
         if (lm_epoch && *lm_epoch <= date_ref) {

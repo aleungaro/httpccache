@@ -1,0 +1,239 @@
+{{- $isStatefulSet := eq .Values.workloadType "StatefulSet" -}}
+apiVersion: apps/v1
+kind: {{ if $isStatefulSet }}StatefulSet{{ else }}Deployment{{ end }}
+metadata:
+  name: {{ include "httpccache.fullname" . }}
+  labels:
+    {{- include "httpccache.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+{{- if $isStatefulSet }}
+  serviceName: {{ include "httpccache.fullname" . }}-headless
+  podManagementPolicy: Parallel
+{{- else }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+{{- end }}
+  selector:
+    matchLabels:
+      {{- include "httpccache.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "httpccache.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.serviceAccount.name }}
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- end }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: httpccache
+          image: {{ include "httpccache.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--config"
+            - "/etc/httpccache/httpccache.toml"
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: {{ if .Values.tls.ingress.enabled }}https{{ else }}http{{ end }}
+              containerPort: {{ include "httpccache.containerPort" . }}
+              protocol: TCP
+            {{- if .Values.admin.enabled }}
+            - name: admin
+              containerPort: {{ include "httpccache.adminContainerPort" . }}
+              protocol: TCP
+            {{- end }}
+          livenessProbe:
+            {{- if .Values.admin.enabled }}
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: admin
+              scheme: {{ if .Values.admin.tls.enabled }}HTTPS{{ else }}HTTP{{ end }}
+            {{- else }}
+            exec:
+              command:
+                - "/usr/local/bin/httpccache"
+                - "--healthcheck"
+                - "127.0.0.1:{{ include "httpccache.containerPort" . }}"
+            {{- end }}
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            {{- if .Values.admin.enabled }}
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: admin
+              scheme: {{ if .Values.admin.tls.enabled }}HTTPS{{ else }}HTTP{{ end }}
+            {{- else }}
+            exec:
+              command:
+                - "/usr/local/bin/httpccache"
+                - "--healthcheck"
+                - "127.0.0.1:{{ include "httpccache.containerPort" . }}"
+            {{- end }}
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/httpccache/httpccache.toml
+              subPath: httpccache.toml
+              readOnly: true
+            - name: l2-cache
+              mountPath: {{ .Values.l2.dir }}
+            {{- if .Values.tls.ingress.enabled }}
+            - name: ingress-tls
+              mountPath: /etc/httpccache/tls
+              readOnly: true
+            {{- if .Values.tls.ingress.clientCaSecretName }}
+            - name: ingress-tls-ca
+              mountPath: /etc/httpccache/tls-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- if .Values.tls.upstream.caSecretName }}
+            - name: upstream-ca
+              mountPath: /etc/httpccache/upstream-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.upstream.clientCertSecretName }}
+            - name: upstream-mtls
+              mountPath: /etc/httpccache/upstream-mtls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.admin.authTokenSecretName }}
+            - name: admin-token
+              mountPath: /etc/httpccache/secrets
+              readOnly: true
+            {{- end }}
+            {{- if .Values.admin.tls.enabled }}
+            - name: admin-tls
+              mountPath: /etc/httpccache/admin-tls
+              readOnly: true
+            {{- if .Values.admin.tls.clientCaSecretName }}
+            - name: admin-tls-ca
+              mountPath: /etc/httpccache/admin-tls-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "httpccache.fullname" . }}-config
+        {{- if not (and $isStatefulSet .Values.l2.persistence.enabled) }}
+        - name: l2-cache
+          {{- if and .Values.l2.persistence.enabled .Values.l2.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.l2.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- if .Values.tls.ingress.enabled }}
+        - name: ingress-tls
+          secret:
+            secretName: {{ required "tls.ingress.secretName is required when tls.ingress.enabled=true" .Values.tls.ingress.secretName }}
+            # 0440 (288): readable by fsGroup 10001; no world-readable or group-writable bits.
+            defaultMode: 288
+        {{- if .Values.tls.ingress.clientCaSecretName }}
+        - name: ingress-tls-ca
+          secret:
+            secretName: {{ .Values.tls.ingress.clientCaSecretName }}
+            defaultMode: 288
+        {{- end }}
+        {{- end }}
+        {{- if .Values.tls.upstream.caSecretName }}
+        - name: upstream-ca
+          secret:
+            secretName: {{ .Values.tls.upstream.caSecretName }}
+            defaultMode: 288
+        {{- end }}
+        {{- if .Values.tls.upstream.clientCertSecretName }}
+        - name: upstream-mtls
+          secret:
+            secretName: {{ .Values.tls.upstream.clientCertSecretName }}
+            defaultMode: 288
+        {{- end }}
+        {{- if .Values.admin.authTokenSecretName }}
+        - name: admin-token
+          secret:
+            secretName: {{ .Values.admin.authTokenSecretName }}
+            defaultMode: 288
+        {{- end }}
+        {{- if .Values.admin.tls.enabled }}
+        - name: admin-tls
+          secret:
+            secretName: {{ required "admin.tls.secretName is required when admin.tls.enabled=true" .Values.admin.tls.secretName }}
+            defaultMode: 288
+        {{- if .Values.admin.tls.clientCaSecretName }}
+        - name: admin-tls-ca
+          secret:
+            secretName: {{ .Values.admin.tls.clientCaSecretName }}
+            defaultMode: 288
+        {{- end }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if and $isStatefulSet .Values.l2.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: l2-cache
+        labels:
+          {{- include "httpccache.labels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.l2.persistence.accessModes | nindent 10 }}
+        {{- if .Values.l2.persistence.storageClass }}
+        storageClassName: {{ .Values.l2.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.l2.persistence.size }}
+{{- end }}

@@ -140,6 +140,7 @@ CacheManager::CacheManager(const config::CacheConfig& cfg, IClock& clock)
       clock_(clock),
       l1_(make_l1_options(cfg), inval_epochs_),
       coalesce_(cfg.max_waiters_per_flight),
+      reject_dot_segments_(cfg.reject_dot_segments),
       max_inflight_fetch_bytes_(cfg.max_inflight_fetch_bytes) {
     if (cfg_.l2.enabled) {
         l2_ = std::make_unique<L2DiskCache>(cfg_.l2, clock_, &inval_epochs_);
@@ -310,7 +311,7 @@ uint64_t CacheManager::purge_uri(std::string_view scheme,
     }
     // MED-12: Canonicalize target_uri identically to live request target normalization.
     const std::string canon_uri =
-        canonicalize_purge_target_uri(target_uri, !cfg_.reject_dot_segments);
+        canonicalize_purge_target_uri(target_uri, !reject_dot_segments_.load(std::memory_order_relaxed));
     const PrimaryKey get_key =
         build_primary_key(http::Method::Get, scheme, normalized_authority, canon_uri);
     const PrimaryKey head_key =
@@ -360,6 +361,7 @@ void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
         }
     }
     coalesce_.set_max_waiters(cfg.max_waiters_per_flight);
+    reject_dot_segments_.store(cfg.reject_dot_segments, std::memory_order_relaxed);
     max_inflight_fetch_bytes_.store(cfg.max_inflight_fetch_bytes, std::memory_order_relaxed);
 }
 

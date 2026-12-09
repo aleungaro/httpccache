@@ -36,7 +36,14 @@ public:
     [[nodiscard]] L1S3FifoCache& l1() noexcept { return l1_; }
     [[nodiscard]] CoalesceTable& coalesce() noexcept { return coalesce_; }
     [[nodiscard]] L2DiskCache* l2() noexcept { return l2_.get(); }
+    [[nodiscard]] const L2DiskCache* l2() const noexcept { return l2_.get(); }
+    [[nodiscard]] L2DiskCache::Stats l2_stats() const noexcept {
+        return l2_ ? l2_->stats() : L2DiskCache::Stats{};
+    }
     [[nodiscard]] const InvalEpochTable& inval_epochs() const noexcept { return inval_epochs_; }
+    [[nodiscard]] bool reject_dot_segments() const noexcept {
+        return reject_dot_segments_.load(std::memory_order_relaxed);
+    }
 
     // Store a response into L1 and asynchronously demote any evicted fresh Main entries to L2.
     [[nodiscard]] StoreStatus store_detailed(const PrimaryKey& key,
@@ -88,6 +95,7 @@ private:
     CoalesceTable coalesce_;
     std::unique_ptr<L2DiskCache> l2_;
 
+    std::atomic<bool> reject_dot_segments_;
     std::atomic<uint64_t> max_inflight_fetch_bytes_;
     alignas(64) std::atomic<uint64_t> inflight_fetch_bytes_{0};
 };

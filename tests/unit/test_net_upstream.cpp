@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1238,6 +1239,9 @@ TEST(TlsContext, ClientContentFingerprintDetectsInPlaceRotationAndHardening) {
             }
             if (cf) (void)std::fclose(cf);
             if (kf) (void)std::fclose(kf);
+            if (ok) {
+                ok = (::chmod(key_path.c_str(), 0600) == 0);
+            }
         }
         X509_free(x);
         EVP_PKEY_free(pkey);

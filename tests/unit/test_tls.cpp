@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -98,6 +100,9 @@ bool write_pem_pair(const CertBundle& b) {
                 1) {
             return false;
         }
+    }
+    if (::chmod(b.key_path.c_str(), 0600) != 0) {
+        return false;
     }
     return true;
 }
@@ -324,7 +329,6 @@ struct TestOrigin {
             auto cfd = net::accept_nonblocking(listen_fd.get(), peer);
             if (!cfd || !cfd->valid()) continue;
 
-            accepted_conns.fetch_add(1, std::memory_order_relaxed);
             int raw_fd = cfd->release();
             std::scoped_lock lk(threads_mu);
             conn_threads.emplace_back([this, raw_fd]() { handle_conn(UniqueFd(raw_fd)); });
@@ -433,6 +437,7 @@ struct TestOrigin {
 
         std::string buf;
         char tmp[4096];
+        bool counted_app_conn = false;
         while (!stop.load(std::memory_order_acquire)) {
             size_t end_pos = buf.find("\r\n\r\n");
             while (end_pos == std::string::npos) {
@@ -472,13 +477,16 @@ struct TestOrigin {
             const std::string req_body = buf.substr(0, content_len);
             buf.erase(0, content_len);
 
-            {
-                std::scoped_lock lk(req_mu);
-                last_request_head = req_head;
-            }
-
             const bool is_health = req_head.starts_with("GET /healthz ");
             if (!is_health) {
+                if (!counted_app_conn) {
+                    counted_app_conn = true;
+                    accepted_conns.fetch_add(1, std::memory_order_relaxed);
+                }
+                {
+                    std::scoped_lock lk(req_mu);
+                    last_request_head = req_head;
+                }
                 const uint32_t seq = requests_handled.fetch_add(1, std::memory_order_relaxed) + 1;
                 std::string body;
                 std::string cc = response_cache_control;
@@ -1151,6 +1159,7 @@ TEST(TlsUpstream, InPlaceCertRotationPurgesPooledTlsSockets) {
     const std::string active_key = (pki.dir / "active_client.key").string();
     fs::copy_file(pki.client1.cert_path, active_cert, fs::copy_options::overwrite_existing);
     fs::copy_file(pki.client1.key_path, active_key, fs::copy_options::overwrite_existing);
+    ASSERT_EQ(::chmod(active_key.c_str(), 0600), 0);
 
     auto cfg = make_base_config(mtls_origin.port);
     cfg.upstreams[0].tls = true;
@@ -1174,6 +1183,7 @@ TEST(TlsUpstream, InPlaceCertRotationPurgesPooledTlsSockets) {
     // 2. Overwrite active_client.{crt,key} IN PLACE with untrusted client2 cert and hot-reload!
     fs::copy_file(pki.client2.cert_path, active_cert, fs::copy_options::overwrite_existing);
     fs::copy_file(pki.client2.key_path, active_key, fs::copy_options::overwrite_existing);
+    ASSERT_EQ(::chmod(active_key.c_str(), 0600), 0);
     ASSERT_OK(server.reload_from_config(cfg));
 
     // Poll briefly for worker to process EvReloadSnapshot & purge the stale pooled mTLS socket.
@@ -1262,4 +1272,135 @@ TEST(TlsIngress, Large128KiBUploadAndHttpsDownloadNoSslPendingDeadlock) {
     EXPECT_EQ(cache_hit.raw_response.substr(ch_end + 4), payload);
 
     server.shutdown_gracefully();
+}
+
+TEST(TlsContext, CertNotAfterEpochReturnsFutureTimestamp) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    config::ServerTlsConfig scfg;
+    scfg.enabled = true;
+    scfg.cert_file = pki.server1.cert_path;
+    scfg.key_file = pki.server1.key_path;
+    scfg.min_version = "1.3";
+
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    auto ctx = net::TlsServerContext::create(scfg);
+    ASSERT_OK(ctx);
+
+    const int64_t not_after = (*ctx)->cert_not_after_epoch();
+    // EphemeralPki issues certs with notAfter = now + 86400s.
+    EXPECT_GT(not_after, now + 80'000);
+    EXPECT_LT(not_after, now + 90'000);
+}
+
+TEST(TlsContext, PrivateKeyPermissionsAndKubernetesSymlinkValidation) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    const fs::path server_key_copy = pki.dir / "perm_server.key";
+    fs::copy_file(pki.server1.key_path, server_key_copy, fs::copy_options::overwrite_existing);
+
+    const fs::path client_key_copy = pki.dir / "perm_client.key";
+    fs::copy_file(pki.client1.key_path, client_key_copy, fs::copy_options::overwrite_existing);
+
+    config::ServerTlsConfig scfg;
+    scfg.enabled = true;
+    scfg.cert_file = pki.server1.cert_path;
+    scfg.key_file = server_key_copy.string();
+    scfg.min_version = "1.3";
+
+    config::UpstreamConfig ucfg;
+    ucfg.name = "mtls_perm_check";
+    ucfg.tls = true;
+    ucfg.tls_verify = true;
+    ucfg.tls_ca_file = pki.ca1.cert_path;
+    ucfg.tls_client_cert = pki.client1.cert_path;
+    ucfg.tls_client_key = client_key_copy.string();
+
+    // World-readable (0644) must be rejected for both server and upstream client keys.
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0644), 0);
+    ASSERT_EQ(::chmod(client_key_copy.c_str(), 0644), 0);
+    EXPECT_ERR(net::validate_private_key_file(server_key_copy.string()));
+    EXPECT_ERR(net::TlsServerContext::create(scfg));
+    EXPECT_ERR(net::TlsClientContext::create(ucfg));
+
+    // Group-writable (0660) must be rejected for both server and upstream client keys.
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0660), 0);
+    ASSERT_EQ(::chmod(client_key_copy.c_str(), 0660), 0);
+    EXPECT_ERR(net::validate_private_key_file(server_key_copy.string()));
+    EXPECT_ERR(net::TlsServerContext::create(scfg));
+    EXPECT_ERR(net::TlsClientContext::create(ucfg));
+
+    // Strict 0600 must succeed.
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0600), 0);
+    ASSERT_EQ(::chmod(client_key_copy.c_str(), 0600), 0);
+    EXPECT_OK(net::validate_private_key_file(server_key_copy.string()));
+    EXPECT_OK(net::TlsServerContext::create(scfg));
+    EXPECT_OK(net::TlsClientContext::create(ucfg));
+
+    // Group-readable 0640 must also succeed (e.g., shared TLS group / K8s fsGroup).
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0640), 0);
+    ASSERT_EQ(::chmod(client_key_copy.c_str(), 0640), 0);
+    EXPECT_OK(net::validate_private_key_file(server_key_copy.string()));
+    EXPECT_OK(net::TlsServerContext::create(scfg));
+    EXPECT_OK(net::TlsClientContext::create(ucfg));
+
+    // Read-only 0400 and 0440 (K8s Secret defaultMode) must also succeed.
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0400), 0);
+    EXPECT_OK(net::validate_private_key_file(server_key_copy.string()));
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0440), 0);
+    EXPECT_OK(net::validate_private_key_file(server_key_copy.string()));
+    ASSERT_EQ(::chmod(server_key_copy.c_str(), 0600), 0);
+
+    // Non-regular files (directories and FIFOs) must be rejected cleanly without blocking.
+    EXPECT_ERR(net::validate_private_key_file(pki.dir.string()));
+    const fs::path fifo_path = pki.dir / "not_a_key.fifo";
+    ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+    EXPECT_ERR(net::validate_private_key_file(fifo_path.string()));
+    scfg.key_file = fifo_path.string();
+    EXPECT_ERR(net::TlsServerContext::create(scfg));
+
+    // Kubernetes Secret ..data/ double-symlink layout: allowed when target is regular 0600/0640,
+    // rejected when target is world-readable (0644).
+    const fs::path k8s_dir = pki.dir / "k8s_secret";
+    const fs::path k8s_ts = k8s_dir / "..2026_12_09";
+    fs::create_directories(k8s_ts);
+    const fs::path k8s_target = k8s_ts / "tls.key";
+    fs::copy_file(pki.server1.key_path, k8s_target, fs::copy_options::overwrite_existing);
+    ASSERT_EQ(::chmod(k8s_target.c_str(), 0640), 0);
+    fs::create_directory_symlink("..2026_12_09", k8s_dir / "..data");
+    const fs::path k8s_key_link = k8s_dir / "tls.key";
+    fs::create_symlink("..data/tls.key", k8s_key_link);
+
+    scfg.key_file = k8s_key_link.string();
+    EXPECT_OK(net::TlsServerContext::create(scfg));
+
+    ASSERT_EQ(::chmod(k8s_target.c_str(), 0644), 0);
+    EXPECT_ERR(net::TlsServerContext::create(scfg));
+}
+
+TEST(TlsContext, SessionTicketsToggleControlsSslOpNoTicket) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    config::ServerTlsConfig scfg;
+    scfg.enabled = true;
+    scfg.cert_file = pki.server1.cert_path;
+    scfg.key_file = pki.server1.key_path;
+    scfg.min_version = "1.3";
+
+    // Default session_tickets == false -> sets SSL_OP_NO_TICKET and 0 TLS 1.3 tickets.
+    EXPECT_FALSE(scfg.session_tickets);
+    auto ctx_no_tickets = net::TlsServerContext::create(scfg);
+    ASSERT_OK(ctx_no_tickets);
+    EXPECT_NE(SSL_CTX_get_options((*ctx_no_tickets)->native_handle()) & SSL_OP_NO_TICKET, 0u);
+    EXPECT_EQ(SSL_CTX_get_num_tickets((*ctx_no_tickets)->native_handle()), 0u);
+
+    // Explicit session_tickets == true -> clears SSL_OP_NO_TICKET and permits tickets.
+    scfg.session_tickets = true;
+    auto ctx_with_tickets = net::TlsServerContext::create(scfg);
+    ASSERT_OK(ctx_with_tickets);
+    EXPECT_EQ(SSL_CTX_get_options((*ctx_with_tickets)->native_handle()) & SSL_OP_NO_TICKET, 0u);
+    EXPECT_GT(SSL_CTX_get_num_tickets((*ctx_with_tickets)->native_handle()), 0u);
 }

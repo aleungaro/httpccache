@@ -49,20 +49,91 @@ jobs:
       - name: Run CTest (${{ matrix.preset }})
         run: |
           if [ "${{ matrix.preset }}" = "tsan" ]; then
-            setarch "$(uname -m)" -R ctest --preset tsan --output-on-failure --parallel "$(nproc)"
+            setarch x86_64 -R ctest --preset tsan --output-on-failure --parallel "$(nproc)"
           else
             ctest --preset "${{ matrix.preset }}" --output-on-failure --parallel "$(nproc)"
           fi
 
-      - name: CLI & config validation smoke test
+      - name: Summarize gcov line coverage
+        if: matrix.preset == 'coverage'
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          gcda_files = []
+          for root, _, files in os.walk("build/coverage/CMakeFiles"):
+              for fn in files:
+                  if fn.endswith(".gcda") and "test" not in root:
+                      gcda_files.append(os.path.join(root, fn))
+
+          if not gcda_files:
+              print("No .gcda files found under build/coverage/CMakeFiles", file=sys.stderr)
+              sys.exit(1)
+
+          out = subprocess.check_output(
+              ["gcov", "-n", "-o", ".", *gcda_files],
+              text=True,
+              stderr=subprocess.DEVNULL,
+          )
+          file_re = re.compile(r"^File '(.+)'$")
+          cov_re = re.compile(r"^Lines executed:([0-9.]+)% of (\d+)$")
+
+          stats = {}
+          cur = None
+          for line in out.splitlines():
+              m = file_re.match(line)
+              if m:
+                  cur = m.group(1)
+                  continue
+              m = cov_re.match(line)
+              if m and cur and "/src/" in cur:
+                  rel = cur[cur.index("src/"):]
+                  pct = float(m.group(1))
+                  total = int(m.group(2))
+                  executed = int(round(pct * total / 100.0))
+                  prev = stats.get(rel)
+                  if prev is None or total > prev[1] or (total == prev[1] and executed > prev[0]):
+                      stats[rel] = (executed, total)
+
+          tot_exec = sum(v[0] for v in stats.values())
+          tot_lines = sum(v[1] for v in stats.values())
+          overall = (100.0 * tot_exec / tot_lines) if tot_lines else 0.0
+
+          lines = [
+              "### gcov Line Coverage Summary",
+              "",
+              f"**Total (`src/`):** {tot_exec}/{tot_lines} lines ({overall:.2f}%)",
+              "",
+              "| File | Executed | Total | Coverage |",
+              "| :--- | ---: | ---: | ---: |",
+          ]
+          for path in sorted(stats):
+              ex, tot = stats[path]
+              pct = (100.0 * ex / tot) if tot else 0.0
+              lines.append(f"| `{path}` | {ex} | {tot} | {pct:.1f}% |")
+
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write(report)
+          PY
+
+      - name: CLI, config & CPack install smoke test
         if: matrix.preset == 'release'
         run: |
           ./build/release/httpccache --version
           ./build/release/httpccache --check-config config/httpccache.example.toml
           ./build/release/httpccache --check-config config/httpccache.local-multi.toml
           ./build/release/httpccache --check-config docker/httpccache.docker.toml
+          cmake --install build/release --prefix /tmp/httpccache-stage
+          test -x /tmp/httpccache-stage/bin/httpccache
+          test -f /tmp/httpccache-stage/etc/httpccache/httpccache.example.toml
+          cpack --config build/release/CPackConfig.cmake -G TGZ -B /tmp/httpccache-pkg
+          ls -lh /tmp/httpccache-pkg/*.tar.gz
 
-      - name: Run 81-case black-box conformance suite (${{ matrix.preset }})
+      - name: Run 85-case black-box conformance suite (${{ matrix.preset }})
         if: matrix.preset == 'release' || matrix.preset == 'asan-ubsan' || matrix.preset == 'tsan'
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
@@ -70,26 +141,27 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           if [ "${{ matrix.preset }}" = "tsan" ]; then
-            setarch "$(uname -m)" -R python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
+            setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
           else
             python3 tests/conformance/run_conformance.py --binary "build/${{ matrix.preset }}/httpccache"
           fi
 
   clang-cpp23:
-    name: Clang C++23 (Release + Conformance)
+    name: Clang C++23 (Release + clang-tidy + Conformance)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Ensure Clang C++23 toolchain
+      - name: Ensure Clang C++23 & clang-tidy toolchain
         run: |
-          if ! command -v clang++ >/dev/null 2>&1; then
+          if ! command -v clang++ >/dev/null 2>&1 || ! command -v clang-tidy >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang
+            sudo apt-get install -y --no-install-recommends clang clang-tidy
           fi
           clang++ --version | head -n 1
+          clang-tidy --version | head -n 2
           cmake --version | head -n 1
           python3 --version
 
@@ -105,16 +177,44 @@ jobs:
       - name: Build (Clang C++23)
         run: cmake --build build/clang-release -j "$(nproc)"
 
+      - name: Run clang-tidy static checks
+        run: |
+          python3 -c '
+          import json, os
+          db = json.load(open("build/clang-release/compile_commands.json"))
+          seen = set()
+          for e in db:
+              f = os.path.relpath(e["file"])
+              if f.startswith("src/") and f.endswith(".cpp") and f not in seen:
+                  seen.add(f)
+                  print(f)
+          ' | sort | xargs -P "$(nproc)" -I{} \
+            clang-tidy -p build/clang-release \
+              --quiet \
+              --header-filter='^.*/src/.*' \
+              --extra-arg=-Wno-unknown-warning-option \
+              -checks='-*,bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,bugprone-suspicious-string-compare,performance-unnecessary-copy-initialization' \
+              --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop' \
+              {}
+
       - name: Run CTest (Clang C++23)
         run: ctest --test-dir build/clang-release --output-on-failure --parallel "$(nproc)"
 
-      - name: Run 81-case black-box conformance suite (Clang C++23)
+      - name: Run 85-case black-box conformance suite (Clang C++23)
         run: python3 tests/conformance/run_conformance.py --binary build/clang-release/httpccache
 
   tls-h2:
-    name: OpenSSL TLS + HTTP/2 (release-h2 + asan-h2)
+    name: TLS & HTTP/2 (${{ matrix.preset }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - release-tls
+          - release-h2
+          - asan-h2
+          - tsan-h2
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -122,27 +222,97 @@ jobs:
       - name: Install OpenSSL & nghttp2 dev packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev libnghttp2-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libssl-dev libnghttp2-dev pkg-config openssl
           g++ --version | head -n 1
           cmake --version | head -n 1
           pkg-config --modversion openssl libnghttp2
 
-      - name: Configure & Build (release-h2)
+      - name: Configure (${{ matrix.preset }})
+        run: cmake --preset "${{ matrix.preset }}"
+
+      - name: Build (${{ matrix.preset }})
         run: |
-          cmake --preset release-h2
-          cmake --build --preset release-h2 -j "$(nproc)"
-          ./build/release-h2/httpccache --version
+          cmake --build --preset "${{ matrix.preset }}" -j "$(nproc)"
+          "./build/${{ matrix.preset }}/httpccache" --version
 
-      - name: Run CTest (release-h2)
-        run: ctest --preset release-h2 --output-on-failure --parallel "$(nproc)"
-
-      - name: Configure & Build (asan-h2)
-        run: |
-          cmake --preset asan-h2
-          cmake --build --preset asan-h2 -j "$(nproc)"
-
-      - name: Run CTest (asan-h2)
+      - name: Run CTest (${{ matrix.preset }})
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --preset asan-h2 --output-on-failure --parallel "$(nproc)"
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          if [ "${{ matrix.preset }}" = "tsan-h2" ]; then
+            setarch x86_64 -R ctest --preset tsan-h2 --output-on-failure --parallel "$(nproc)"
+          else
+            ctest --preset "${{ matrix.preset }}" --output-on-failure --parallel "$(nproc)"
+          fi
+
+      - name: TLS 1.3 + HTTP/2 live ALPN smoke check
+        if: matrix.preset == 'release-h2'
+        run: |
+          python3 - <<'PY'
+          import os, signal, socket, ssl, subprocess, tempfile, time
+
+          def free_port():
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1", 0))
+                  return s.getsockname()[1]
+
+          with tempfile.TemporaryDirectory(prefix="httpccache_h2_smoke_") as td:
+              cert = os.path.join(td, "server.crt")
+              key = os.path.join(td, "server.key")
+              subprocess.check_call([
+                  "openssl", "req", "-x509", "-newkey", "ec",
+                  "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                  "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                  "-keyout", key, "-out", cert,
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              os.chmod(key, 0o600)
+
+              p_port = free_port()
+              a_port = free_port()
+              u_port = free_port()
+              cfg = os.path.join(td, "h2.toml")
+              with open(cfg, "w", encoding="utf-8") as f:
+                  f.write(
+                      f'[server]\nlisten = "127.0.0.1:{p_port}"\nworkers = 1\nreuseport = false\n'
+                      f'[server.tls]\nenabled = true\ncert_file = "{cert}"\nkey_file = "{key}"\n'
+                      f'min_version = "1.3"\nhttp2 = true\nmax_concurrent_streams = 64\n'
+                      f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_port}"\n'
+                      f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{u_port}"]\nhealth_check_interval = "60s"\n'
+                      f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+                  )
+
+              bin_path = "./build/release-h2/httpccache"
+              ver = subprocess.check_output([bin_path, "--version"], text=True)
+              assert "+tls+h2" in ver, f"unexpected --version: {ver}"
+              subprocess.check_call([bin_path, "--check-config", cfg])
+
+              proc = subprocess.Popen([bin_path, "--config", cfg], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+              try:
+                  deadline = time.monotonic() + 5.0
+                  while time.monotonic() < deadline:
+                      try:
+                          with socket.create_connection(("127.0.0.1", p_port), timeout=0.2):
+                              break
+                      except OSError:
+                          time.sleep(0.05)
+
+                  ctx = ssl.create_default_context()
+                  ctx.check_hostname = False
+                  ctx.verify_mode = ssl.CERT_NONE
+                  ctx.set_alpn_protocols(["h2", "http/1.1"])
+                  with socket.create_connection(("127.0.0.1", p_port), timeout=3.0) as raw:
+                      with ctx.wrap_socket(raw, server_hostname="localhost") as tls_sock:
+                          assert tls_sock.version() == "TLSv1.3", f"got {tls_sock.version()}"
+                          assert tls_sock.selected_alpn_protocol() == "h2", f"got {tls_sock.selected_alpn_protocol()}"
+
+                  with socket.create_connection(("127.0.0.1", a_port), timeout=3.0) as a_sock:
+                      a_sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                      resp = a_sock.recv(4096)
+                      assert b"200 OK" in resp, f"admin /healthz failed: {resp!r}"
+                  print("TLS 1.3 + ALPN h2 + Admin /healthz smoke check PASSED")
+              finally:
+                  proc.send_signal(signal.SIGTERM)
+                  proc.communicate(timeout=10)
+          PY

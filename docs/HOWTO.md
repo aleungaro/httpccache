@@ -6,9 +6,13 @@ This guide walks through building, running, testing, and debugging **httpccache*
 2. [Local Quick Start (Single Endpoint)](#2-local-quick-start-single-endpoint)
 3. [Multi-Endpoint, Multi-Host Routing, Load Balancing & Failover (Local)](#3-multi-endpoint-multi-host-routing-load-balancing--failover-local)
 4. [Testing L2 Disk Persistence Across Restarts](#4-testing-l2-disk-persistence-across-restarts)
-5. [Docker & Docker Compose Environment](#5-docker--docker-compose-environment)
-6. [Debug Logging, Observability & Live Operations](#6-debug-logging-observability--live-operations)
-7. [Automated Test, Conformance & Benchmark Suites](#7-automated-test-conformance--benchmark-suites)
+5. [Admin Plane (`/healthz`, `/readyz`, `/metrics`, `/purge`)](#5-admin-plane-healthz-readyz-metrics-purge)
+6. [Native TLS 1.3, mTLS & HTTP/2 Walkthrough](#6-native-tls-13-mtls--http2-walkthrough)
+7. [Production Deployment (Docker, Kubernetes/Helm & `systemd`)](#7-production-deployment-docker-kuberneteshelm--systemd)
+8. [Debug Logging, Access Logs, Observability & Live Operations](#8-debug-logging-access-logs-observability--live-operations)
+9. [Automated Test, Conformance & Benchmark Suites](#9-automated-test-conformance--benchmark-suites)
+
+> **On-Call Operations & Incident Response**: See [`docs/RUNBOOK.md`](RUNBOOK.md) for L2 `ENOSPC`/CRC recovery, emergency purge procedures, `SIGHUP` cert rotation, and production hardening checklists.
 
 ---
 
@@ -38,10 +42,10 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 2.0.0 (C++23, zero-dep Linux epoll)
+httpccache 2.1.0 (C++23, zero-dep Linux epoll)
 # Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
-# httpccache 2.0.0+tls (C++23, Linux epoll, OpenSSL TLS)
-# httpccache 2.0.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 2.1.0+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 2.1.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit
@@ -359,14 +363,185 @@ sed -e 's/enabled = false/enabled = true/' \
 
 ---
 
-## 5. Docker & Docker Compose Environment
+## 5. Admin Plane (`/healthz`, `/readyz`, `/metrics`, `/purge`)
 
-The repository includes:
-- [`Dockerfile`](../Dockerfile) — multi-stage `debian:trixie-slim` build (C++23 + Full RELRO / explicit PIE / `_FORTIFY_SOURCE=3` hardening, non-root `uid=10001` minimal runtime image shipping only `/usr/local/bin/httpccache`; optional `--target tools` stage adds `bench_origin` and `loadgen`).
-- [`docker/docker-compose.yml`](../docker/docker-compose.yml) — launches `httpccache` bound to `127.0.0.1:8080` in front of 3 hardened non-root, read-only container backends (`api-1`, `api-2`, `static-app`, `cap_drop: ALL`, memory/PID limits) with a persistent `l2-cache` volume.
-- [`docker/httpccache.docker.toml`](../docker/httpccache.docker.toml) — multi-endpoint Docker Compose config using container DNS names (`api-1:9001`, `api-2:9002`, `static-app:9003`), explicit `allowed_hosts`, and production-safe `log_level = "info"` (pass `--log-level debug` or edit TOML + `SIGHUP` to trace requests live).
+The optional `[admin]` listener exposes operational probes, Prometheus 0.0.4 SLIs, and fail-closed Bearer-authenticated cache purging on a separate socket (and optionally over HTTPS/mTLS when built with `-DHTTPCCACHE_ENABLE_TLS=ON`).
 
-### Option A — Full Multi-Endpoint Docker Compose Stack (Recommended)
+### Step 5.1 — Create a File-Backed Admin Token & Config
+
+Store the Bearer token in a strict-mode file (`0600` or `0440` — world-readable or group-writable files are rejected at startup):
+
+```bash
+umask 077
+printf '%s\n' "dev-admin-secret-token" > /tmp/httpccache-admin.tok
+chmod 0600 /tmp/httpccache-admin.tok
+
+cat > /tmp/httpccache-admin.toml <<'EOF'
+[server]
+listen = "127.0.0.1:8080"
+workers = 2
+log_level = "info"
+access_log = true
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+auth_token_file = "/tmp/httpccache-admin.tok"
+require_metrics_auth = true
+purge_rate_limit_per_sec = 100
+
+[cache]
+enabled = true
+cache_status_header = true
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9001"]
+health_check_path = "/healthz"
+health_check_interval = "5s"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+EOF
+
+./build/release/httpccache --check-config /tmp/httpccache-admin.toml
+```
+
+### Step 5.2 — Probe Liveness/Readiness, Scrape `/metrics`, and Run `POST /purge`
+
+With `docker/demo_backend.py` running on `127.0.0.1:9001` and `httpccache --config /tmp/httpccache-admin.toml`:
+
+```bash
+TOKEN="$(cat /tmp/httpccache-admin.tok)"
+
+# Liveness & readiness probes (always accessible without Bearer auth)
+curl -fsS http://127.0.0.1:9090/healthz   # 200 ok (503 if a worker heartbeat stalls)
+curl -fsS http://127.0.0.1:9090/readyz    # 200 ready (503 during SIGTERM drain or cluster outage)
+
+# Scrape Prometheus /metrics (401 without Bearer token when require_metrics_auth = true)
+curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:9090/metrics \
+  | grep -E 'httpccache_(responses_total|request_duration_by_outcome|config_reload_success|logger_dropped)'
+
+# Exact URI purge (all Vary variants across L0 + L1 + L2)
+curl -fsS -X POST http://127.0.0.1:9090/purge \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "X-Purge-Host: 127.0.0.1:8080" \
+  -H "X-Purge-URI: /api/items"
+# -> {"purged":1}
+
+# O(K) Surrogate-Key tag purge (up to 128 tags per request; returns 429 when rate limit exceeded)
+curl -fsS -X POST http://127.0.0.1:9090/purge \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Surrogate-Key: catalog-v1 homepage"
+```
+
+> See [`docs/RUNBOOK.md#2-emergency-cache-invalidation-uri--surrogate-key-purge`](RUNBOOK.md#2-emergency-cache-invalidation-uri--surrogate-key-purge) for fleet-wide fan-out and emergency cold-wipe procedures.
+
+---
+
+## 6. Native TLS 1.3, mTLS & HTTP/2 Walkthrough
+
+Opt-in TLS 1.3 (`-DHTTPCCACHE_ENABLE_TLS=ON`) and HTTP/2 (`-DHTTPCCACHE_ENABLE_H2=ON`) keep the default zero-dependency build untouched while enabling native edge termination and upstream HTTPS/mTLS.
+
+### Step 6.1 — Build the TLS + HTTP/2 Binary
+
+```bash
+# Requires OpenSSL >= 3.0 and libnghttp2-dev (pkg-config)
+cmake --preset release-h2
+cmake --build --preset release-h2 -j
+./build/release-h2/httpccache --version
+# httpccache 2.1.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+```
+
+### Step 6.2 — Generate a Local Self-Signed Certificate (Strict `0600` Key Permissions)
+
+```bash
+mkdir -p /tmp/httpccache-tls && chmod 0700 /tmp/httpccache-tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -nodes -days 7 -subj "/CN=localhost" \
+  -keyout /tmp/httpccache-tls/server.key \
+  -out /tmp/httpccache-tls/server.crt
+chmod 0600 /tmp/httpccache-tls/server.key
+```
+
+*(Note: `httpccache` enforces strict private-key permissions at startup and on `SIGHUP`: regular file, no world bits `0007`, no group-write `0020`, i.e., `0600`, `0640`, or K8s Secret `0440`.)*
+
+### Step 6.3 — Configure & Test TLS 1.3 + HTTP/2 Multiplexing
+
+```bash
+cat > /tmp/httpccache-h2.toml <<'EOF'
+[server]
+listen = "127.0.0.1:8443"
+workers = 2
+max_total_h2_streams = 4096
+max_connections_per_ip = 256
+disable_core_dumps = true
+
+[server.tls]
+enabled = true
+cert_file = "/tmp/httpccache-tls/server.crt"
+key_file = "/tmp/httpccache-tls/server.key"
+min_version = "1.3"
+http2 = true
+max_concurrent_streams = 128
+session_tickets = false
+# Optional ingress mTLS:
+# client_ca_file = "/etc/httpccache/tls/ca.crt"
+# require_client_cert = true
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9001"]
+# Optional upstream HTTPS / mTLS:
+# tls = true
+# tls_sni = "origin.internal"
+# tls_ca_file = "/etc/httpccache/tls/origin-ca.crt"
+# tls_verify = true
+# tls_client_cert = "/etc/httpccache/tls/client.crt"
+# tls_client_key = "/etc/httpccache/tls/client.key"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+EOF
+
+./build/release-h2/httpccache --check-config /tmp/httpccache-h2.toml
+./build/release-h2/httpccache --config /tmp/httpccache-h2.toml &
+H2_PID=$!
+sleep 0.5
+
+# Verify TLS 1.3 + ALPN HTTP/2 negotiation and cache hit
+curl -sk --http2 -i https://127.0.0.1:8443/api/items
+curl -sk --http2 -i https://127.0.0.1:8443/api/items   # Cache-Status: httpccache; hit
+
+# Verify certificate expiry gauge exported on /metrics
+curl -fsS http://127.0.0.1:9090/metrics | grep httpccache_tls_cert_not_after_seconds
+
+# Zero-downtime cert rotation: replace cert/key atomically, then send SIGHUP
+kill -HUP "$H2_PID"
+
+# Graceful drain (two-phase RFC 9113 §6.8 GOAWAY on active H2 connections)
+kill -TERM "$H2_PID" && wait "$H2_PID"
+```
+
+---
+
+## 7. Production Deployment (Docker, Kubernetes/Helm & `systemd`)
+
+The repository ships production-ready packaging across Docker, Kubernetes, `systemd`, and Prometheus alerting:
+- [`Dockerfile`](../Dockerfile) — multi-stage `debian:trixie-slim` build supporting zero-dep default or `--build-arg ENABLE_TLS=ON --build-arg ENABLE_H2=ON` (C++23 + Full RELRO / PIE / `_FORTIFY_SOURCE=3`, non-root `uid=10001`).
+- [`deploy/helm/httpccache/`](../deploy/helm/httpccache/) — Kubernetes Helm chart supporting `Deployment` (stateless L0+L1) and `StatefulSet` (persistent L2 PVC with `fsGroup: 10001` and `dir_mode = "0770"`), `PodDisruptionBudget`, `ServiceMonitor`, and strict `0440` TLS/token Secret mounts.
+- [`deploy/systemd/httpccache.service`](../deploy/systemd/httpccache.service) — hardened `systemd` unit (`User=httpccache`, `ExecStartPre=--check-config`, `ExecReload=/bin/kill -HUP $MAINPID`, `ProtectSystem=strict`, `NoNewPrivileges=true`, `MemoryDenyWriteExecute=true`, `LimitNOFILE=1048576`).
+- [`deploy/monitoring/prometheus-rules.yaml`](../deploy/monitoring/prometheus-rules.yaml) — 14 Prometheus alert rules linked directly to [`docs/RUNBOOK.md`](RUNBOOK.md).
+
+### Option A — Full Multi-Endpoint Docker Compose Stack (Recommended for Local Dev)
 
 #### 1. Build & Start the Stack
 
@@ -453,22 +628,66 @@ docker compose -f docker/docker-compose.yml down -v
 Build the image once and mount your own TOML config:
 
 ```bash
-docker build -t httpccache:latest .
+# Default zero-dependency image
+docker build -t httpccache:2.1.0 .
+
+# Or build with native OpenSSL TLS 1.3 + nghttp2 HTTP/2 support
+docker build --build-arg ENABLE_TLS=ON --build-arg ENABLE_H2=ON -t httpccache:2.1.0-h2 .
 
 # Validate your config inside the container
 docker run --rm \
   -v "$PWD/config/httpccache.example.toml:/etc/httpccache/httpccache.toml:ro" \
-  httpccache:latest --check-config /etc/httpccache/httpccache.toml
+  httpccache:2.1.0 --check-config /etc/httpccache/httpccache.toml
 
 # Run with host networking (useful for proxying localhost origins on Linux)
 docker run --rm --network host \
   -v "$PWD/config/httpccache.local-multi.toml:/etc/httpccache/httpccache.toml:ro" \
-  httpccache:latest --config /etc/httpccache/httpccache.toml --log-level debug
+  httpccache:2.1.0 --config /etc/httpccache/httpccache.toml --log-level debug
+```
+
+### Option C — Kubernetes (Helm Chart) & Prometheus Alerts
+
+```bash
+# Dry-run render the Helm chart (stateless Deployment by default; set l2.enabled=true for StatefulSet PVC)
+helm template httpccache deploy/helm/httpccache \
+  --set image.repository=ghcr.io/your-org/httpccache \
+  --set image.tag=2.1.0
+
+# Install / upgrade in Kubernetes
+helm upgrade --install httpccache deploy/helm/httpccache \
+  --namespace edge-cache --create-namespace \
+  --set image.tag=2.1.0
+
+# Apply the 14 Prometheus alert rules (linked to docs/RUNBOOK.md)
+kubectl apply -f deploy/monitoring/prometheus-rules.yaml
+```
+
+### Option D — Linux `systemd` Installation (CMake Install / CPack)
+
+```bash
+cmake --preset release && cmake --build --preset release -j
+sudo cmake --install build/release --prefix /usr/local
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin httpccache
+sudo install -d -o httpccache -g httpccache -m 0700 /var/cache/httpccache
+sudo install -d -m 0755 /etc/httpccache
+sudo cp /usr/local/etc/httpccache/httpccache.example.toml /etc/httpccache/httpccache.toml
+sudo cp deploy/systemd/httpccache.service /etc/systemd/system/httpccache.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now httpccache
+sudo systemctl status httpccache
 ```
 
 ---
 
-## 6. Debug Logging, Observability & Live Operations
+## 8. Debug Logging, Access Logs, Observability & Live Operations
+
+### Structured Access Logs (`server.access_log = true`) & Request Correlation
+
+To emit per-request access logs at `log_level = "info"` (without enabling verbose cache/upstream debug logs), set `access_log = true` under `[server]` (live-reloadable via `SIGHUP`):
+
+- Every request is tagged with `req_id=` (propagating an incoming `X-Request-Id` header or generating a fast 16-hex-char ID) and preserves W3C `traceparent` when supplied by clients/load balancers.
+- Responses include `X-Request-Id` correlation and `Server-Timing: cache;desc=HIT|MISS|PASS;dur=<ms>` alongside RFC 9211 `Cache-Status`.
+- For incident triage, L2 disk fault recovery, and `SIGHUP` certificate rotation, consult [`docs/RUNBOOK.md`](RUNBOOK.md).
 
 ### Enabling Debug Logging Without Rebuilding
 
@@ -499,7 +718,8 @@ All logs are written to `stderr` as single-line logfmt records (`ts=... level=..
 | Component (`comp=`) | Level | What It Shows |
 | :--- | :---: | :--- |
 | `server` | `info` / `debug` | Startup summary (`listen`, `workers`, `routes`, `upstreams`, `l0`, `l1_mib`, `l2`, `log_level`) and full route table (`debug`) |
-| `access` | `debug` | Per-request trace: `worker`, `peer`, `method`, `host`, `uri`, `status`, `cache`, `upstream`, `backend`, `age_s`, `ttl_s`, `dur_us` |
+| `access` | `info` / `debug` | Per-request trace (`info` when `server.access_log = true`, else `debug`): `req_id`, `traceparent`, `worker`, `peer`, `method`, `host`, `uri`, `status`, `cache`, `upstream`, `backend`, `age_s`, `ttl_s`, `dur_us`, `bytes` |
+| `admin_audit` | `info` / `warn` | Admin `POST /purge` operations and auth failures (`peer_ip`, status, target — bearer tokens are never logged) |
 | `cache` | `debug` | `event=l0_promote` (L1 → L0 hot promotion) and `event=invalidate` (RFC 9111 §4.4 unsafe-method invalidations + key count) |
 | `upstream` | `debug` | `event=fetch` (`reused=0\|1`, `retry=0\|1`), `event=retry` (stale keep-alive / backend failover), `event=error` |
 | `health` | `info` / `warn` | Active probe state transitions (`backend=<endpoint_key> status=healthy\|unhealthy`) + idle-pool purges |
@@ -547,9 +767,9 @@ kill -TERM "$(pidof httpccache)"
 
 ---
 
-## 7. Automated Test, Conformance & Benchmark Suites
+## 9. Automated Test, Conformance & Benchmark Suites
 
-### C++23 Unit, Fuzz, FSM & Integration Tests (All 5 Verification Presets)
+### C++23 Unit, Fuzz, FSM & Integration Tests (All Verification Presets)
 
 ```bash
 for preset in debug release asan-ubsan tsan gcc-analyzer; do
@@ -559,28 +779,28 @@ for preset in debug release asan-ubsan tsan gcc-analyzer; do
 done
 ```
 
-### Optional TLS 1.3, mTLS, HTTP/2 & Admin Listener (`v1.7` / `v2.0`)
+### Opt-In TLS 1.3, mTLS & HTTP/2 Presets (`release-tls`, `release-h2`, `asan-h2`, `tsan-h2`)
 
-- **Admin Server (`[admin]`)**: Enable `admin.enabled = true` to expose `GET /healthz`, drain-aware `GET /readyz` (`503` during `SIGTERM` drain or when all backends are down), Prometheus `GET /metrics` (counters, request latency histogram, live connection/cache gauges), and Bearer-authenticated `POST /purge` (fail-closed `403` when `admin.auth_token` is empty; supports URI purge via `host`+`uri` or O(K) `Surrogate-Key` tag purge).
-- **Modern Caching Controls**: Supports RFC 5861 `stale-while-revalidate` & `stale-if-error`, RFC 9213 `CDN-Cache-Control` / `Surrogate-Control`, per-route TTL overrides (`default_ttl`, `min_ttl`, `max_ttl`), periodic multi-IP DNS refresh (`dns_refresh_interval`), and L2 `dir_mode` (`"0700"`, `"0750"`, `"0770"`).
-- **Opt-In TLS 1.3 & HTTP/2 Builds**:
-  ```bash
-  # TLS 1.3 ingress + upstream HTTPS/mTLS (requires OpenSSL >= 3.0)
-  cmake --preset release-tls && cmake --build --preset release-tls -j
-  ctest --preset release-tls --output-on-failure
+```bash
+# TLS 1.3 ingress + upstream HTTPS/mTLS (requires OpenSSL >= 3.0)
+cmake --preset release-tls && cmake --build --preset release-tls -j
+ctest --preset release-tls --output-on-failure
 
-  # TLS 1.3 + HTTP/2 ingress (requires OpenSSL >= 3.0 & libnghttp2)
-  cmake --preset release-h2 && cmake --build --preset release-h2 -j
-  ctest --preset release-h2 --output-on-failure
-  ```
-  Configure `[server.tls]` (`enabled = true`, `cert_file`, `key_file`, `http2 = true`, `max_concurrent_streams = 128`, optional `client_ca_file` + `require_client_cert = true`) and `[[upstreams]]` (`tls = true`, `tls_sni`, `tls_ca_file`, `tls_verify = true`, optional `tls_client_cert`/`tls_client_key`). Certificates hot-reload atomically on `SIGHUP`.
+# TLS 1.3 + HTTP/2 ingress (requires OpenSSL >= 3.0 & libnghttp2)
+cmake --preset release-h2 && cmake --build --preset release-h2 -j
+ctest --preset release-h2 --output-on-failure
 
-### 81-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T81`)
+# ThreadSanitizer with TLS 1.3 + HTTP/2 (disable ASLR for TSan on Linux)
+cmake --preset tsan-h2 && cmake --build --preset tsan-h2 -j
+setarch x86_64 -R ctest --preset tsan-h2 --output-on-failure
+```
+
+### 85-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T85`)
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
 python3 tests/conformance/run_conformance.py --binary build/asan-ubsan/httpccache
-python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
+setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
 ```
 
 ### Built-in TCP Health Check Probe

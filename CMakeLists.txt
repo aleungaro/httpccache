@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 2.0.1
+    VERSION 2.1.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
@@ -357,10 +357,15 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
             tests/fuzz/fuzz_toml_config.cpp
             tests/fuzz/fuzz_cache_policy_key.cpp
             tests/fuzz/fuzz_l2_recovery.cpp
+            tests/fuzz/fuzz_admin_h2.cpp
         LIBS httpccache_cache httpccache_config httpccache_http
         LABELS unit fuzz
         TIMEOUT 60
     )
+    if(HTTPCCACHE_ENABLE_H2)
+        target_compile_definitions(test_fuzz_smoke PRIVATE HTTPCCACHE_ENABLE_H2=1)
+        target_link_libraries(test_fuzz_smoke PRIVATE PkgConfig::NGHTTP2)
+    endif()
 
     # VER-01: Test-only fault-injecting build of net/upstream/proxy (production httpccache binary
     # links httpccache_proxy without HTTPCCACHE_FAULT_INJECTION -> 0 bytes / 0 cycles prod overhead).
@@ -458,3 +463,30 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         )
     endif()
 endif()
+
+# Install & CPack packaging rules
+install(TARGETS httpccache
+    RUNTIME DESTINATION bin
+)
+install(FILES config/httpccache.example.toml
+    DESTINATION etc/httpccache
+)
+
+set(CPACK_PACKAGE_NAME "httpccache")
+set(CPACK_PACKAGE_VENDOR "httpccache")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
+set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
+set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
+set(CPACK_PACKAGE_VERSION_PATCH "${PROJECT_VERSION_PATCH}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+    set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+endif()
+set(CPACK_GENERATOR "TGZ")
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "httpccache maintainers")
+set(CPACK_DEBIAN_PACKAGE_SECTION "net")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_RPM_PACKAGE_LICENSE "Apache-2.0")
+set(CPACK_RPM_PACKAGE_GROUP "System Environment/Daemons")
+set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+include(CPack)

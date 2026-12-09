@@ -1,0 +1,17 @@
+apiVersion: v2
+name: httpccache
+description: Hardened C++23 HTTP/1.1 & opt-in TLS 1.3/HTTP/2 multi-tier caching reverse proxy
+type: application
+version: 2.1.0
+appVersion: "2.1.0"
+kubeVersion: ">=1.25.0-0"
+keywords:
+  - http-cache
+  - reverse-proxy
+  - cdn
+  - origin-shield
+  - http2
+  - tls
+home: https://github.com/aleungaro/httpccache
+sources:
+  - https://github.com/aleungaro/httpccache

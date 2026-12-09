@@ -431,6 +431,7 @@ void ClientConn::advance_upstream_handshake() {
         return;
     }
 
+    WorkerStats::inc(worker_.stats().tls_handshake_errors);
     handle_upstream_io_error(/*during_connect=*/true);
 }
 
@@ -479,6 +480,7 @@ void ClientConn::on_upstream_event_impl(uint32_t events) {
 
     if (state_ == State::UpstreamTlsHandshake) {
         if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
+            WorkerStats::inc(worker_.stats().tls_handshake_errors);
             handle_upstream_io_error(/*during_connect=*/true);
             return;
         }

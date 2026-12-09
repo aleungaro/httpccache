@@ -29,6 +29,7 @@ struct RouteTtlOverrides {
     std::optional<int64_t> default_ttl_s{std::nullopt};
     std::optional<int64_t> min_ttl_s{std::nullopt};
     std::optional<int64_t> max_ttl_s{std::nullopt};
+    bool allow_ttl_synthesis_with_cookie{false};
 };
 
 struct StoreDecision {

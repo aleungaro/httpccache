@@ -1,0 +1,256 @@
+# Default values for httpccache (v2.1.0).
+# Declare variables to be passed into your templates.
+
+# Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).
+workloadType: Deployment
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/aleungaro/httpccache
+  pullPolicy: IfNotPresent
+  # Overrides the image tag whose default is the chart appVersion.
+  # Use "-tls" or "-h2" tags when enabling server.tls or upstream HTTPS/mTLS.
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+podAnnotations: {}
+podLabels: {}
+
+# Non-root pod security context with fsGroup=10001 for Kubernetes L2 PVC & secret mounts.
+# Secret volumes use defaultMode 288 (0440) so uid=10001/gid=10001 can read root:10001
+# secret files while strictly forbidding world-readable (0007) and group-writable (0020) bits.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  capabilities:
+    drop:
+      - ALL
+
+# Aligned with server.shutdown_grace ("15s") plus endpoint propagation & L2 flush headroom.
+terminationGracePeriodSeconds: 35
+
+serviceAccount:
+  # Optional pre-existing ServiceAccount name; leaves pod on namespace default when empty.
+  name: ""
+  automount: false
+
+service:
+  type: ClusterIP
+  port: 8080
+  adminPort: 9090
+  # Expose the admin port on the ClusterIP Service so Prometheus ServiceMonitor can scrape /metrics.
+  # Restrict access with a Kubernetes NetworkPolicy in production.
+  exposeAdminPort: true
+  annotations: {}
+
+probes:
+  liveness:
+    path: /healthz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+  readiness:
+    path: /readyz
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 2
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+pdb:
+  enabled: true
+  minAvailable: 1
+  # maxUnavailable: 1
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 5s
+  path: /metrics
+  scheme: http
+  # tlsConfig: {}
+  # bearerTokenSecret: {}
+  labels: {}
+  annotations: {}
+  relabelings: []
+  metricRelabelings: []
+
+# Ingress & upstream TLS/mTLS Secret mounts (requires +tls or +tls+h2 image).
+tls:
+  ingress:
+    enabled: false
+    # Kubernetes TLS Secret containing tls.crt and tls.key (mounted at /etc/httpccache/tls, mode 0440).
+    secretName: ""
+    # Optional Secret containing ca.crt for client-CA mTLS (mounted at /etc/httpccache/tls-ca).
+    clientCaSecretName: ""
+    requireClientCert: false
+    minVersion: "1.3"
+    http2: true
+    maxConcurrentStreams: 128
+    sessionTickets: false
+  upstream:
+    # Optional Secret containing ca.crt mounted at /etc/httpccache/upstream-ca.
+    caSecretName: ""
+    # Optional Secret containing tls.crt and tls.key mounted at /etc/httpccache/upstream-mtls.
+    clientCertSecretName: ""
+
+# Admin HTTP plane (/healthz, /readyz, /metrics, POST /purge).
+admin:
+  enabled: true
+  listen: "0.0.0.0:9090"
+  # Optional Secret providing the Bearer token for POST /purge via admin.auth_token_file.
+  # When unset, POST /purge fails closed with 403 Forbidden.
+  authTokenSecretName: ""
+  authTokenSecretKey: "auth_token"
+  requireMetricsAuth: false
+  purgeRateLimitPerSec: 100
+  tls:
+    enabled: false
+    secretName: ""
+    clientCaSecretName: ""
+
+# Optional L2 NVMe/PVC disk ring-log cache.
+l2:
+  enabled: false
+  dir: "/var/cache/httpccache"
+  # "0770" preserves Kubernetes fsGroup group-write access while forbidding world access.
+  dirMode: "0770"
+  maxBytes: "4GiB"
+  segmentSize: "64MiB"
+  minTtl: "30s"
+  readerThreads: 4
+  maxPendingWriteBytes: "64MiB"
+  maxIndexEntries: 1000000
+  maxTagIndexBytes: "64MiB"
+  persistence:
+    enabled: false
+    # For workloadType=Deployment, set existingClaim; for workloadType=StatefulSet, volumeClaimTemplates is used.
+    existingClaim: ""
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 8Gi
+
+# Structured httpccache.toml configuration (or supply config.rawToml to override completely).
+config:
+  rawToml: ""
+  server:
+    listen: "0.0.0.0:8080"
+    workers: 0
+    reuseport: true
+    cpuAffinity: false
+    backlog: 4096
+    shutdownGrace: "15s"
+    viaPseudonym: "httpccache"
+    maxViaHops: 16
+    defaultScheme: "http"
+    trustedProxies: []
+    allowedHosts: []
+    logLevel: "info"
+    accessLog: false
+    disableCoreDumps: true
+    maxTotalH2Streams: 4096
+    maxConnectionsPerIp: 0
+  limits:
+    maxRequestLineBytes: "8KiB"
+    maxHeaderBytes: "32KiB"
+    maxHeadersCount: 100
+    maxRequestBodyBytes: "10MiB"
+    maxConnectionsPerWorker: 4096
+    maxRequestsPerConnection: 1000
+    clientHeaderTimeout: "10s"
+    clientBodyTimeout: "30s"
+    clientWriteTimeout: "30s"
+    clientIdleTimeout: "60s"
+  cache:
+    enabled: true
+    maxObjectBytes: "2MiB"
+    heuristicFreshnessEnabled: false
+    heuristicMaxTtl: "24h"
+    setCookiePolicy: "no_store"
+    respectClientCacheControl: true
+    cache5xx: false
+    rejectDotSegments: true
+    cacheStatusHeader: true
+    maxVaryFields: 8
+    maxVariantsPerKey: 8
+    singleflightWaitTimeout: "15s"
+    orphanFetchTimeout: "5s"
+    maxWaitersPerFlight: 1024
+    maxInflightFetchBytes: "128MiB"
+    staleWhileRevalidateEnabled: true
+    staleIfErrorEnabled: true
+    maxTagsPerObject: 32
+    maxTagLength: 128
+    l0:
+      enabled: true
+      maxBytesPerWorker: "4MiB"
+      maxObjectBytes: "64KiB"
+      maxVariantsPerKey: 4
+      maxEntriesPerWorker: 256
+    l1:
+      maxBytes: "512MiB"
+      shards: 64
+  upstreams:
+    - name: origin
+      servers:
+        - "origin.default.svc.cluster.local:8080"
+      balancer: "p2c_ewma"
+      connectTimeout: "3s"
+      headerTimeout: "15s"
+      bodyTimeout: "30s"
+      poolMaxIdlePerWorker: 64
+      poolIdleTimeout: "60s"
+      healthCheckPath: "/healthz"
+      healthCheckInterval: "5s"
+      healthCheckTimeout: "2s"
+      healthFall: 3
+      healthRise: 2
+      passiveFailThreshold: 5
+      passiveEjectDuration: "10s"
+      dnsRefreshInterval: "30s"
+      tls: false
+      tlsSni: ""
+      tlsCaFile: ""
+      tlsVerify: true
+      tlsClientCert: ""
+      tlsClientKey: ""
+  routes:
+    - host: "*"
+      prefix: "/"
+      upstream: "origin"
+      stripPrefix: false
+      cacheEnabled: true
+      allowTtlSynthesisWithCookie: false
+
+extraArgs: []
+extraVolumes: []
+extraVolumeMounts: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

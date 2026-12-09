@@ -305,6 +305,7 @@ VoidResult L2DiskCache::open() {
             shard.has_overwrite_fences.store(false, std::memory_order_relaxed);
         }
         total_index_entries_.store(0, std::memory_order_relaxed);
+        tag_index_bytes_.store(0, std::memory_order_relaxed);
         recovered_head_entries_ = false;
     };
 
@@ -509,8 +510,10 @@ VoidResult L2DiskCache::open() {
     if (!pwrite_all(active_seg.fd.get(), &init_hdr, sizeof(init_hdr), 0) ||
         !pwrite_all(active_seg.fd.get(), &zero_rec, sizeof(zero_rec),
                     static_cast<off_t>(kDataStartOffset))) {
+        const int saved_errno = errno;
+        record_io_error("open_init_segment", active_seg_idx_, 0, sizeof(init_hdr), saved_errno);
         rollback();
-        return std::unexpected(Error::from_errno(errno, "write initial L2 SegmentHeader"));
+        return std::unexpected(Error::from_errno(saved_errno, "write initial L2 SegmentHeader"));
     }
     active_seg.generation.store(active_generation_, std::memory_order_release);
     // SEC2-LOW-03: Prune any recovered slots that pointed into the newly overwritten active segment.
@@ -605,24 +608,31 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
     while (off + sizeof(RecordHeader) <= limit) {
         RecordHeader rec{};
         if (!pread_all(seg.fd.get(), &rec, sizeof(rec), static_cast<off_t>(off))) {
+            record_io_error("scan_header", seg.segment_id, off, sizeof(rec), errno);
             break;
         }
         const uint32_t expected_hcrc =
             crc32c(std::span<const std::byte>{reinterpret_cast<const std::byte*>(&rec),
                                               sizeof(RecordHeader) - sizeof(uint32_t)});
         if ((rec.magic != kRecordMagic && rec.magic != kTombstoneMagic) ||
-            rec.generation != seg_gen || rec.header_crc32c != expected_hcrc) {
-            break; // Reached end of valid records or crash-torn tail
+            rec.generation != seg_gen) {
+            break; // Reached end of valid records (zero sentinel) or prior-generation tail
+        }
+        if (rec.header_crc32c != expected_hcrc) {
+            record_crc_error("scan_header_crc", seg.segment_id, off);
+            break; // Crash-torn tail or header corruption
         }
 
         // GAP-LOW-11: Compute record length in 64-bit arithmetic before narrowing to uint32_t.
         const uint64_t payload_len = static_cast<uint64_t>(rec.key_len) + rec.meta_len +
                                      rec.static_hdr_len + rec.body_len;
         if (rec.key_len == 0 || payload_len > limit) {
+            record_crc_error("scan_header_len", seg.segment_id, off);
             break;
         }
         const uint64_t total_rec_u64 = align8_u64(sizeof(RecordHeader) + payload_len);
         if (total_rec_u64 > UINT32_MAX || off > UINT32_MAX || total_rec_u64 > limit - off) {
+            record_crc_error("scan_record_bounds", seg.segment_id, off);
             break;
         }
         const uint32_t total_rec = static_cast<uint32_t>(total_rec_u64);
@@ -646,11 +656,18 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
                             (void)erase_variant_from_index(p_hash, tv.vary_sig_hash,
                                                            tv.vary_names_hash, seg_gen,
                                                            std::nullopt);
+                        } else {
+                            record_crc_error("scan_tombstone_vary", seg.segment_id, off);
                         }
                     } else {
                         erase_from_index(p_hash, seg_gen);
                     }
+                } else {
+                    record_crc_error("scan_tombstone_crc", seg.segment_id, off);
                 }
+            } else {
+                record_io_error("scan_tombstone", seg.segment_id, static_cast<uint64_t>(key_off),
+                                tomb_buf.size(), errno);
             }
         } else if (rec.expires_at_wall_s > now_wall_s) {
             // Read primary_key + meta_len to compute current-process SipHash-2-4 & vary_sig_hash.
@@ -679,7 +696,12 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
                                            .expires_at_wall_s = rec.expires_at_wall_s,
                                        },
                                        std::nullopt, key_str, tmp.surrogate_keys);
+                } else {
+                    record_crc_error("scan_record_meta", seg.segment_id, off);
                 }
+            } else {
+                record_io_error("scan_record", seg.segment_id, static_cast<uint64_t>(key_off),
+                                static_cast<uint64_t>(rec.key_len) + rec.meta_len, errno);
             }
         } else if (total_index_entries_.load(std::memory_order_relaxed) > 0) {
             // V165-MED-01: Expired newer record supersedes any older still-unexpired record for
@@ -714,6 +736,81 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
     }
 }
 
+uint64_t L2DiskCache::estimate_tag_key_bytes(std::string_view tag) noexcept {
+    return sizeof(std::string) + tag.size() + sizeof(std::vector<L2TagRef>) + 64ULL;
+}
+
+uint64_t L2DiskCache::estimate_tagged_slot_bytes(std::string_view primary_key_raw,
+                                                 std::span<const std::string> tags) noexcept {
+    uint64_t total = sizeof(L2SlotKey) + sizeof(L2TaggedSlot) + primary_key_raw.size() + 64ULL;
+    for (const auto& t : tags) {
+        total += sizeof(std::string) + t.size() + sizeof(size_t) + sizeof(L2TagRef);
+    }
+    return total;
+}
+
+void L2DiskCache::sub_tag_index_bytes(uint64_t delta) noexcept {
+    if (delta == 0) return;
+    uint64_t cur = tag_index_bytes_.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        const uint64_t next = (cur > delta) ? (cur - delta) : 0;
+        if (tag_index_bytes_.compare_exchange_weak(
+                cur, next, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+bool L2DiskCache::should_emit_rate_limited_log(std::atomic<int64_t>& last_log_ns,
+                                               int64_t interval_ns) const noexcept {
+    const int64_t now = clock_.now_mono_ns();
+    int64_t prev = last_log_ns.load(std::memory_order_relaxed);
+    if (prev != 0 && now >= prev && (now - prev) < interval_ns) {
+        return false;
+    }
+    const int64_t store_ts = (now == 0) ? 1 : now;
+    return last_log_ns.compare_exchange_strong(prev, store_ts, std::memory_order_relaxed);
+}
+
+void L2DiskCache::record_io_error(std::string_view op,
+                                  uint32_t seg_id,
+                                  uint64_t off,
+                                  uint64_t len,
+                                  int err_no) noexcept {
+    const uint64_t total = io_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (should_emit_rate_limited_log(last_io_err_log_ns_)) {
+        try {
+            log_error("l2", "io_error op={} seg={} off={} len={} errno={} total={}",
+                      op, seg_id, off, len, err_no, total);
+        } catch (...) {
+        }
+    }
+}
+
+void L2DiskCache::record_crc_error(std::string_view reason,
+                                   uint32_t seg_id,
+                                   uint64_t off) noexcept {
+    const uint64_t total = crc_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (should_emit_rate_limited_log(last_crc_err_log_ns_)) {
+        try {
+            log_error("l2", "crc_error reason={} seg={} off={} total={}",
+                      reason, seg_id, off, total);
+        } catch (...) {
+        }
+    }
+}
+
+void L2DiskCache::record_tombstone_drop(std::string_view reason, size_t queue_size) noexcept {
+    const uint64_t total = tombstone_drops_.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (should_emit_rate_limited_log(last_tombstone_drop_log_ns_)) {
+        try {
+            log_warn("l2", "tombstone_dropped reason={} queue_size={} total={}",
+                     reason, queue_size, total);
+        } catch (...) {
+        }
+    }
+}
+
 void L2DiskCache::index_slot_tags(IndexShard& shard,
                                   uint64_t primary_hash,
                                   uint64_t vary_sig_hash,
@@ -723,48 +820,88 @@ void L2DiskCache::index_slot_tags(IndexShard& shard,
     if (tags.empty() || primary_key_raw.empty()) {
         return;
     }
+
+    std::vector<std::string> dedup_tags;
+    dedup_tags.reserve(tags.size());
+    for (const auto& t : tags) {
+        if (t.empty()) continue;
+        bool dup = false;
+        for (const auto& existing : dedup_tags) {
+            if (existing == t) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            dedup_tags.push_back(t);
+        }
+    }
+    if (dedup_tags.empty()) {
+        return;
+    }
+
+    const uint64_t slot_bytes = estimate_tagged_slot_bytes(primary_key_raw, dedup_tags);
+    uint64_t needed_bytes = slot_bytes;
+    for (const auto& t : dedup_tags) {
+        if (shard.tag_index.find(t) == shard.tag_index.end()) {
+            needed_bytes += estimate_tag_key_bytes(t);
+        }
+    }
+
+    const uint64_t cur_bytes = tag_index_bytes_.load(std::memory_order_relaxed);
+    if (needed_bytes > cfg_.max_tag_index_bytes ||
+        cur_bytes > cfg_.max_tag_index_bytes - needed_bytes) {
+        const uint64_t sheds = tag_index_sheds_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (should_emit_rate_limited_log(last_tag_shed_log_ns_)) {
+            try {
+                log_warn("l2",
+                         "tag_index_cap_exceeded cur_bytes={} needed_bytes={} max_bytes={} sheds={}",
+                         cur_bytes, needed_bytes, cfg_.max_tag_index_bytes, sheds);
+            } catch (...) {
+            }
+        }
+        return;
+    }
+
     const L2SlotKey sk{.primary_hash = primary_hash, .vary_sig_hash = vary_sig_hash};
     auto [sit, inserted] = shard.tagged_slots.emplace(
         sk, L2TaggedSlot{
                 .key = PrimaryKey{.raw = std::string(primary_key_raw), .hash = primary_hash},
-                .tags = {},
+                .tags = std::move(dedup_tags),
                 .tag_positions = {},
+                .est_bytes = slot_bytes,
             });
     (void)inserted;
+    tag_index_bytes_.fetch_add(slot_bytes, std::memory_order_relaxed);
     L2TaggedSlot& ts = sit->second;
     try {
-        ts.tags.reserve(tags.size());
-        for (const auto& t : tags) {
-            if (t.empty()) continue;
-            bool dup = false;
-            for (const auto& existing : ts.tags) {
-                if (existing == t) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                ts.tags.push_back(t);
-            }
-        }
-        if (ts.tags.empty()) {
-            shard.tagged_slots.erase(sit);
-            return;
-        }
         ts.tag_positions.assign(ts.tags.size(), L2TaggedSlot::kNoTagPos);
         for (size_t ti = 0; ti < ts.tags.size(); ++ti) {
             auto it = shard.tag_index.find(ts.tags[ti]);
+            bool created_key = false;
             if (it == shard.tag_index.end()) {
                 it = shard.tag_index.emplace(ts.tags[ti], std::vector<L2TagRef>{}).first;
+                created_key = true;
             }
-            auto& vec = it->second;
-            const size_t pos = vec.size();
-            vec.push_back(L2TagRef{
-                .slot_key = sk,
-                .slot = &ts,
-                .tag_idx = static_cast<uint32_t>(ti),
-            });
-            ts.tag_positions[ti] = pos;
+            try {
+                auto& vec = it->second;
+                const size_t pos = vec.size();
+                vec.push_back(L2TagRef{
+                    .slot_key = sk,
+                    .slot = &ts,
+                    .tag_idx = static_cast<uint32_t>(ti),
+                });
+                ts.tag_positions[ti] = pos;
+                if (created_key) {
+                    tag_index_bytes_.fetch_add(estimate_tag_key_bytes(ts.tags[ti]),
+                                               std::memory_order_relaxed);
+                }
+            } catch (...) {
+                if (created_key && it->second.empty()) {
+                    shard.tag_index.erase(it);
+                }
+                throw;
+            }
         }
         shard.has_tags.store(!shard.tag_index.empty(), std::memory_order_release);
     } catch (...) {
@@ -785,6 +922,7 @@ void L2DiskCache::unlink_slot_tags(IndexShard& shard,
         return;
     }
     L2TaggedSlot& ts = sit->second;
+    const uint64_t slot_bytes = ts.est_bytes;
     const size_t n = std::min(ts.tags.size(), ts.tag_positions.size());
     for (size_t ti = 0; ti < n; ++ti) {
         const size_t pos = ts.tag_positions[ti];
@@ -807,10 +945,13 @@ void L2DiskCache::unlink_slot_tags(IndexShard& shard,
             vec.pop_back();
         }
         if (vec.empty()) {
+            const uint64_t key_bytes = estimate_tag_key_bytes(tit->first);
             shard.tag_index.erase(tit);
+            sub_tag_index_bytes(key_bytes);
         }
     }
     shard.tagged_slots.erase(sit);
+    sub_tag_index_bytes(slot_bytes);
     shard.has_tags.store(!shard.tag_index.empty(), std::memory_order_release);
 }
 
@@ -1193,9 +1334,12 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
     // 3. Persist variant-scoped tombstone so restarts never resurrect the older on-disk slot.
     const size_t est = key.raw.size() + vary.approx_bytes() + sizeof(RecordHeader) + 16;
     if (est + kDataStartOffset > cfg_.segment_size) {
+        record_tombstone_drop("variant_oversized", 0);
         return superseded;
     }
     bool notify = false;
+    bool dropped = false;
+    size_t dropped_qsz = 0;
     {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return superseded;
@@ -1225,7 +1369,13 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                 .put_seq = max_put_seq,
             });
             pending_write_bytes_ += est;
+        } else {
+            dropped = true;
+            dropped_qsz = write_queue_.size();
         }
+    }
+    if (dropped) {
+        record_tombstone_drop("variant_queue_full", dropped_qsz);
     }
     if (notify) {
         write_cv_.notify_one();
@@ -1249,9 +1399,12 @@ void L2DiskCache::enqueue_whole_key_tombstone(const PrimaryKey& key) {
     // SEC2-HIGH-07: Enqueue lightweight on-disk Tombstone record so restarts cannot resurrect.
     const size_t est = key.raw.size() + sizeof(RecordHeader);
     if (est + kDataStartOffset > cfg_.segment_size) {
+        record_tombstone_drop("oversized", 0);
         return;
     }
     bool notify = false;
+    bool dropped = false;
+    size_t dropped_qsz = 0;
     {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return;
@@ -1283,7 +1436,13 @@ void L2DiskCache::enqueue_whole_key_tombstone(const PrimaryKey& key) {
                 .put_seq = 0,
             });
             pending_write_bytes_ += est;
+        } else {
+            dropped = true;
+            dropped_qsz = write_queue_.size();
         }
+    }
+    if (dropped) {
+        record_tombstone_drop("queue_full", dropped_qsz);
     }
     if (notify) {
         write_cv_.notify_one();
@@ -1357,7 +1516,9 @@ std::vector<PrimaryKey> L2DiskCache::purge_tag(std::string_view tag) {
                 continue;
             }
             std::vector<L2TagRef> refs = std::move(tit->second);
+            const uint64_t erased_tag_bytes = estimate_tag_key_bytes(tit->first);
             shard.tag_index.erase(tit);
+            sub_tag_index_bytes(erased_tag_bytes);
             shard.has_tags.store(!shard.tag_index.empty(), std::memory_order_release);
 
             shard_keys.reserve(refs.size());
@@ -1690,7 +1851,9 @@ bool L2DiskCache::advance_writer_segment() {
     if (!pwrite_all(seg.fd.get(), &hdr, sizeof(hdr), 0) ||
         !pwrite_all(seg.fd.get(), &zero_rec, sizeof(zero_rec),
                     static_cast<off_t>(kDataStartOffset))) {
+        const int saved_errno = errno;
         seg.generation.store(prev_gen, std::memory_order_seq_cst);
+        record_io_error("advance_segment", next_seg_idx, 0, sizeof(hdr), saved_errno);
         return false;
     }
 
@@ -1722,8 +1885,10 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
         const bool ok =
             pwrite_all(seg.fd.get(), writer_scratch_.data(), written,
                        static_cast<off_t>(batch_start_off));
+        const int saved_errno = ok ? 0 : errno;
         writer_scratch_.clear();
         if (!ok) {
+            record_io_error("write_batch", active_seg_idx_, batch_start_off, written, saved_errno);
             pending_idx.clear();
             return false;
         }
@@ -1774,9 +1939,14 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                     const uint32_t tw = static_cast<uint32_t>(writer_scratch_.size());
                     const bool tok = pwrite_all(tseg.fd.get(), writer_scratch_.data(), tw,
                                                 static_cast<off_t>(batch_start_off));
+                    const int tomb_errno = tok ? 0 : errno;
                     writer_scratch_.clear();
                     tomb_staged = 0;
-                    if (!tok) return false;
+                    if (!tok) {
+                        record_io_error("write_tombstone", active_seg_idx_, batch_start_off, tw,
+                                        tomb_errno);
+                        return false;
+                    }
                     write_offset_ = batch_start_off + tw;
                     batch_start_off = write_offset_;
                     return true;
@@ -2184,9 +2354,12 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
         }
         std::byte* buf = scratch.get();
         if (!pread_all(seg.fd.get(), buf, slot.total_record_bytes, static_cast<off_t>(slot.offset))) {
+            record_io_error("read_record", slot.seg_id, slot.offset, slot.total_record_bytes,
+                            errno);
             continue;
         }
         if (slot.total_record_bytes < sizeof(RecordHeader)) {
+            record_crc_error("read_short_record", slot.seg_id, slot.offset);
             continue;
         }
 
@@ -2197,18 +2370,21 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
                                               sizeof(RecordHeader) - sizeof(uint32_t)});
         if (rec.magic != kRecordMagic || rec.generation != slot.generation ||
             rec.header_crc32c != expected_hcrc) {
+            record_crc_error("read_header_crc", slot.seg_id, slot.offset);
             continue;
         }
 
         const size_t payload_len = static_cast<size_t>(rec.key_len) + rec.meta_len +
                                    rec.static_hdr_len + rec.body_len;
         if (sizeof(RecordHeader) + payload_len > slot.total_record_bytes) {
+            record_crc_error("read_length_corrupt", slot.seg_id, slot.offset);
             continue;
         }
 
         const uint32_t actual_pcrc =
             crc32c(std::span<const std::byte>{buf + sizeof(RecordHeader), payload_len});
         if (actual_pcrc != rec.payload_crc32c) {
+            record_crc_error("read_payload_crc", slot.seg_id, slot.offset);
             continue;
         }
 
@@ -2221,6 +2397,7 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
         auto resp = std::make_shared<StoredResponse>();
         const size_t meta_off = sizeof(RecordHeader) + rec.key_len;
         if (!deserialize_meta(std::span<const std::byte>{buf + meta_off, rec.meta_len}, *resp)) {
+            record_crc_error("read_meta_corrupt", slot.seg_id, slot.offset);
             continue;
         }
 

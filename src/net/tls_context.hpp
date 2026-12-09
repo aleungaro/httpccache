@@ -9,6 +9,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <openssl/types.h>
@@ -21,6 +22,11 @@ namespace httpccache::net {
 // Encode a list of ALPN protocol IDs (e.g. {"h2", "http/1.1"}) into TLS wire format.
 [[nodiscard]] Result<std::vector<unsigned char>> encode_alpn_wire(
     const std::vector<std::string>& protocols);
+
+// Validate that a private key file is a regular file (following symlinks such as
+// Kubernetes Secret ..data/ mounts) and is neither group-writable nor world-accessible
+// (rejecting mode bits 0027, i.e., allowing 0600/0640/0400/0440).
+[[nodiscard]] VoidResult validate_private_key_file(std::string_view path);
 
 // Immutable server-side OpenSSL context shared across workers via std::shared_ptr<const TlsServerContext>
 // for lock-free SIGHUP certificate/key/CA hot-reloads.
@@ -47,6 +53,10 @@ public:
     [[nodiscard]] std::span<const unsigned char> alpn_wire() const noexcept {
         return alpn_wire_;
     }
+    // Leaf server certificate notAfter expiration timestamp in Unix epoch seconds (0 on parse error).
+    [[nodiscard]] int64_t cert_not_after_epoch() const noexcept {
+        return cert_not_after_epoch_;
+    }
 
 private:
     TlsServerContext() noexcept = default;
@@ -61,6 +71,7 @@ private:
     SSL_CTX* ctx_{nullptr};
     std::vector<std::string> alpn_protocols_;
     std::vector<unsigned char> alpn_wire_;
+    int64_t cert_not_after_epoch_{0};
 };
 
 // Immutable client-side OpenSSL context per TLS upstream cluster (shared by workers & HealthChecker).

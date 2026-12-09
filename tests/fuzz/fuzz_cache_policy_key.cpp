@@ -4,11 +4,14 @@
 #include "cache/key.hpp"
 #include "cache/policy.hpp"
 #include "config/config.hpp"
+#include "http/cache_control.hpp"
 #include "http/parser.hpp"
 #include "util/string_util.hpp"
 
+#include <array>
 #include <cstring>
 #include <string_view>
+#include <unordered_set>
 
 namespace httpccache::fuzz {
 
@@ -43,9 +46,53 @@ bool check_zero_ttl_invariant(const cache::StoredResponse& resp) noexcept {
     return true;
 }
 
+bool check_delta_bounds(const http::CacheControl& cc) noexcept {
+    auto in_range = [](std::optional<int64_t> v) noexcept {
+        return !v.has_value() || (*v >= 0 && *v <= http::kMaxDeltaSeconds);
+    };
+    return in_range(cc.max_age) && in_range(cc.s_maxage) && in_range(cc.min_fresh) &&
+           in_range(cc.max_stale) && in_range(cc.stale_while_revalidate) &&
+           in_range(cc.stale_if_error);
+}
+
+bool check_surrogate_keys_invariants(std::span<const std::string> keys,
+                                     uint32_t max_tags,
+                                     uint32_t max_len) {
+    if (keys.size() > max_tags) return false;
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(keys.size());
+    for (const auto& k : keys) {
+        if (k.empty() || k.size() > max_len) return false;
+        for (char c : k) {
+            const auto uc = static_cast<unsigned char>(c);
+            if (uc <= 0x20u || uc == 0x7Fu) return false;
+        }
+        if (!seen.insert(k).second) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool fuzz_cache_policy_key_one(std::span<const uint8_t> data) {
+    if (data.empty()) return true;
+
+    // 0. Direct RFC 8941 CDN-Cache-Control, Surrogate-Control & Surrogate-Key header fuzzing
+    const std::string_view raw_sv(reinterpret_cast<const char*>(data.data()), data.size());
+    const std::array<std::string_view, 1> single_val{raw_sv};
+    if (const auto cdn_cc = http::parse_cdn_cache_control(single_val)) {
+        if (!check_delta_bounds(*cdn_cc)) return false;
+    }
+    const auto surr_cc = http::parse_surrogate_control(single_val);
+    if (!check_delta_bounds(surr_cc)) return false;
+
+    const uint32_t max_tags = 1u + (static_cast<uint32_t>(data[0]) % 16u);
+    const uint32_t max_len = 1u + (static_cast<uint32_t>(data[0] >> 4u) * 8u);
+    const auto parsed_tags = http::parse_surrogate_keys(single_val, max_tags, max_len);
+    if (!check_surrogate_keys_invariants(parsed_tags, max_tags, max_len)) {
+        return false;
+    }
+
     if (data.size() < 6) return true;
 
     const uint8_t flags = data[0];
@@ -96,6 +143,12 @@ bool fuzz_cache_policy_key_one(std::span<const uint8_t> data) {
     }
     const bool peer_trusted = (flags & 8u) != 0u;
 
+    cache::RouteTtlOverrides route_ttl{};
+    if ((flags & 0x10u) != 0u) route_ttl.default_ttl_s = 60;
+    if ((flags & 0x20u) != 0u) route_ttl.min_ttl_s = 10;
+    if ((flags & 0x40u) != 0u) route_ttl.max_ttl_s = 120;
+    route_ttl.allow_ttl_synthesis_with_cookie = (flags & 0x80u) != 0u;
+
     const MonotonicNs now_mono = 10'000'000'000LL;
     const int64_t now_wall = 1'700'000'000LL;
 
@@ -111,11 +164,31 @@ bool fuzz_cache_policy_key_one(std::span<const uint8_t> data) {
     const auto dec = cache::evaluate_storability(
         req_p.head(), req_p.head_buf(), resp_p.head(), resp_p.head_buf(),
         body_span.size(), /*complete=*/true, now_mono - 10'000'000LL, now_mono, now_wall, ccfg,
-        peer_trusted);
+        peer_trusted, route_ttl);
 
     if (dec.should_store && ccfg.set_cookie_policy == config::SetCookiePolicy::NoStore &&
         resp_p.head().has_header(resp_p.head_buf(), "Set-Cookie")) {
         return false;
+    }
+    if (!check_surrogate_keys_invariants(
+            dec.surrogate_keys, ccfg.max_tags_per_object, ccfg.max_tag_length)) {
+        return false;
+    }
+
+    // WCD Guard oracle: Cookie-bearing requests MUST NOT synthesize positive freshness from
+    // route default_ttl / min_ttl when allow_ttl_synthesis_with_cookie is false and origin sent
+    // no explicit freshness headers.
+    const bool req_has_cookie = req_p.head().has_header(req_p.head_buf(), "Cookie");
+    const bool resp_has_explicit_hdr =
+        resp_p.head().has_header(resp_p.head_buf(), "Cache-Control") ||
+        resp_p.head().has_header(resp_p.head_buf(), "CDN-Cache-Control") ||
+        resp_p.head().has_header(resp_p.head_buf(), "Surrogate-Control") ||
+        resp_p.head().has_header(resp_p.head_buf(), "Expires");
+    if (req_has_cookie && !route_ttl.allow_ttl_synthesis_with_cookie && !resp_has_explicit_hdr &&
+        !ccfg.heuristic_freshness_enabled) {
+        if (dec.freshness_lifetime_s > 0) {
+            return false;
+        }
     }
 
     auto stored = cache::build_stored_response(
@@ -132,7 +205,10 @@ bool fuzz_cache_policy_key_one(std::span<const uint8_t> data) {
     (void)cache::evaluate_reuse(
         req_p.head(), req_p.head_buf(), stored->freshness_lifetime_s,
         stored->current_age_s(now_mono + 5'000'000'000LL), stored->requires_revalidation,
-        stored->forbid_stale, ccfg);
+        stored->forbid_stale, ccfg, stored->stale_while_revalidate_s);
+    (void)cache::evaluate_stale_if_error(
+        *stored, req_p.head(), req_p.head_buf(),
+        stored->current_age_s(now_mono + 5'000'000'000LL), ccfg);
     (void)cache::evaluate_client_conditionals(
         req_p.head(), req_p.head_buf(), stored->status_code, stored->etag,
         stored->last_modified_epoch_s);
@@ -149,7 +225,7 @@ bool fuzz_cache_policy_key_one(std::span<const uint8_t> data) {
 
     const auto merged = cache::merge_304_response(
         *stored, req_p.head(), req_p.head_buf(), merge_head, merge_base,
-        now_mono, now_mono + 1'000'000'000LL, now_wall + 1, ccfg, peer_trusted);
+        now_mono, now_mono + 1'000'000'000LL, now_wall + 1, ccfg, peer_trusted, route_ttl);
     if (merged.updated != nullptr) {
         if (merged.updated->status_code != stored->status_code) return false;
         if (merged.updated->wire_content_length != stored->wire_content_length) return false;

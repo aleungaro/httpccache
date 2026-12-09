@@ -1,0 +1,180 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: httpccache-alerts
+  labels:
+    app.kubernetes.io/name: httpccache
+    app.kubernetes.io/part-of: httpccache
+spec:
+  groups:
+    - name: httpccache.availability
+      rules:
+        - alert: HttpccacheHigh5xxRate
+          expr: |
+            (
+              sum by (job, instance) (rate(httpccache_responses_total{status_class="5xx"}[5m]))
+              /
+              clamp_min(sum by (job, instance) (rate(httpccache_requests_total[5m])), 1)
+            ) > 0.01
+            and
+            sum by (job, instance) (rate(httpccache_requests_total[5m])) > 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "httpccache 5xx error ratio above 1% on {{ $labels.instance }}"
+            description: "Instance {{ $labels.instance }} is serving {{ $value | humanizePercentage }} 5xx responses over the last 5m."
+            runbook_url: "docs/RUNBOOK.md#5-upstream-outage-backend-failover--high-5xx--latency-triage"
+
+        - alert: HttpccacheOriginMissLatencyHigh
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (job, instance, le) (
+                rate(httpccache_request_duration_by_outcome_seconds_bucket{outcome="miss"}[5m])
+              )
+            ) > 1.0
+            and
+            sum by (job, instance) (rate(httpccache_cache_misses_total[5m])) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache origin-miss p99 latency > 1s on {{ $labels.instance }}"
+            description: "Origin-miss p99 latency is {{ $value | humanizeDuration }} over the last 5m on {{ $labels.instance }}."
+            runbook_url: "docs/RUNBOOK.md#5-upstream-outage-backend-failover--high-5xx--latency-triage"
+
+        - alert: HttpccacheUpstreamBackendDown
+          expr: httpccache_upstream_backend_up == 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Upstream backend {{ $labels.backend }} ({{ $labels.cluster }}) is down"
+            description: "httpccache instance {{ $labels.instance }} reports backend {{ $labels.backend }} in cluster {{ $labels.cluster }} unhealthy for > 2m."
+            runbook_url: "docs/RUNBOOK.md#5-upstream-outage-backend-failover--high-5xx--latency-triage"
+
+        - alert: HttpccacheUpstreamClusterAllBackendsDown
+          expr: sum by (job, instance, cluster) (httpccache_upstream_backend_up) == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "All backends down in cluster {{ $labels.cluster }} on {{ $labels.instance }}"
+            description: "Cluster {{ $labels.cluster }} has zero healthy backends on {{ $labels.instance }}; /readyz may fail and traffic relies on stale-if-error."
+            runbook_url: "docs/RUNBOOK.md#5-upstream-outage-backend-failover--high-5xx--latency-triage"
+
+    - name: httpccache.l2_storage
+      rules:
+        - alert: HttpccacheL2IoErrors
+          expr: increase(httpccache_l2_io_errors_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "httpccache L2 disk I/O errors detected on {{ $labels.instance }}"
+            description: "{{ $value }} L2 pwrite/pread/segment-wrap I/O errors occurred in the last 5m (check ENOSPC, PVC quota, or NVMe health)."
+            runbook_url: "docs/RUNBOOK.md#1-l2-disk-enospc-crc-corruption--tombstone-drop-recovery"
+
+        - alert: HttpccacheL2CrcErrors
+          expr: increase(httpccache_l2_crc_errors_total[15m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache L2 CRC32C corruption detected on {{ $labels.instance }}"
+            description: "{{ $value }} L2 segment reads failed CRC32C integrity validation in the last 15m."
+            runbook_url: "docs/RUNBOOK.md#1-l2-disk-enospc-crc-corruption--tombstone-drop-recovery"
+
+        - alert: HttpccacheL2TombstoneDrops
+          expr: increase(httpccache_l2_tombstone_drops_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "httpccache L2 purge/invalidation tombstones dropped on {{ $labels.instance }}"
+            description: "{{ $value }} L2 tombstones were dropped due to writer queue saturation; purged objects may resurrect after restart unless L2 is wiped."
+            runbook_url: "docs/RUNBOOK.md#1-l2-disk-enospc-crc-corruption--tombstone-drop-recovery"
+
+        - alert: HttpccacheL2SheddingHigh
+          expr: |
+            rate(httpccache_l2_write_drops_total[5m]) > 5
+            or
+            rate(httpccache_l2_read_sheds_total[5m]) > 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache L2 read/write queue shedding active on {{ $labels.instance }}"
+            description: "L2 write drops or read sheds exceed 5/s for 5m on {{ $labels.instance }}."
+            runbook_url: "docs/RUNBOOK.md#1-l2-disk-enospc-crc-corruption--tombstone-drop-recovery"
+
+    - name: httpccache.overload_and_security
+      rules:
+        - alert: HttpccacheH2StreamCapRejects
+          expr: increase(httpccache_h2_stream_cap_rejects_total[5m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache rejecting HTTP/2 streams at worker cap on {{ $labels.instance }}"
+            description: "{{ $value }} HTTP/2 streams were rejected against server.max_total_h2_streams in the last 5m."
+            runbook_url: "docs/RUNBOOK.md#4-http2-tls--overload-shedding-triage"
+
+        - alert: HttpccachePerIpConnRejects
+          expr: rate(httpccache_per_ip_conn_rejects_total[5m]) > 1
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache per-IP connection cap shedding traffic on {{ $labels.instance }}"
+            description: "Per-IP connection rejections exceed 1/s for 3m on {{ $labels.instance }} (possible client flood or tight server.max_connections_per_ip)."
+            runbook_url: "docs/RUNBOOK.md#4-http2-tls--overload-shedding-triage"
+
+        - alert: HttpccacheLoggerQueueDrops
+          expr: sum by (job, instance) (increase(httpccache_logger_dropped_total[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache async logger dropping log entries on {{ $labels.instance }}"
+            description: "{{ $value }} log lines were dropped over 5m because stderr/log sink lagged behind worker log rate."
+            runbook_url: "docs/RUNBOOK.md#4-http2-tls--overload-shedding-triage"
+
+    - name: httpccache.tls_and_config
+      rules:
+        - alert: HttpccacheTlsCertExpiringSoon
+          expr: |
+            (httpccache_tls_cert_not_after_seconds - time()) < 14 * 86400
+            and
+            httpccache_tls_cert_not_after_seconds > 0
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache TLS certificate expires in < 14 days on {{ $labels.instance }}"
+            description: "Leaf TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Rotate cert and send SIGHUP."
+            runbook_url: "docs/RUNBOOK.md#3-zero-downtime-sighup-config--tls-certificate-rotation"
+
+        - alert: HttpccacheTlsCertExpiringCritical
+          expr: |
+            (httpccache_tls_cert_not_after_seconds - time()) < 3 * 86400
+            and
+            httpccache_tls_cert_not_after_seconds > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "httpccache TLS certificate expires in < 3 days on {{ $labels.instance }}"
+            description: "Leaf TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Immediate rotation + SIGHUP required."
+            runbook_url: "docs/RUNBOOK.md#3-zero-downtime-sighup-config--tls-certificate-rotation"
+
+        - alert: HttpccacheConfigReloadFailed
+          expr: httpccache_config_reload_success == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "httpccache last SIGHUP config reload failed on {{ $labels.instance }}"
+            description: "Instance {{ $labels.instance }} rejected its most recent SIGHUP reload and is continuing on the previous RuntimeSnapshot."
+            runbook_url: "docs/RUNBOOK.md#3-zero-downtime-sighup-config--tls-certificate-rotation"

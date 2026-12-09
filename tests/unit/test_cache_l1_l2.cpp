@@ -3,9 +3,12 @@
 #include "cache/manager.hpp"
 #include "http/parser.hpp"
 #include "util/clock.hpp"
+#include "util/logger.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -1763,6 +1766,191 @@ TEST(CacheL1L2, Wave1AL2MetadataPersistenceL2PurgeTagAndPurgeUriCanonicalization
         ASSERT_TRUE(got[1].response != nullptr);
         EXPECT_EQ(got[1].response->body_len, 10u);
     }
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CacheL1L2, V210LiveRejectDotSegmentsAndL2ObservabilityAndTagCap) {
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    const std::string dir = temp_l2_dir("v210_l2_obs");
+    std::filesystem::remove_all(dir);
+
+    auto make_resp = [&](std::string_view body, std::vector<std::string> tags = {}) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->etag = "\"v210\"";
+        r->freshness_lifetime_s = 300;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + 300;
+        r->surrogate_keys = std::move(tags);
+        r->update_fresh_until();
+        const std::string hdrs = std::format("Content-Length: {}\r\n\r\n", body.size());
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    // 1. CacheManager::apply_live_config() propagates reject_dot_segments to purge_uri().
+    {
+        config::CacheConfig cfg;
+        cfg.l1.shards = 4;
+        cfg.l1.max_bytes = 128 * 1024;
+        cfg.max_object_bytes = 4096;
+        cfg.l0.max_object_bytes = 4096;
+        cfg.reject_dot_segments = true;
+
+        CacheManager mgr(cfg, clk);
+        ASSERT_OK(mgr.start());
+        EXPECT_TRUE(mgr.reject_dot_segments());
+
+        const PrimaryKey k = build_primary_key(Method::Get, "http", "a.com", "/dir/file");
+        ASSERT_TRUE(mgr.store(k, make_resp("payload"), std::nullopt));
+
+        // With reject_dot_segments=true, dot segments are NOT collapsed, so /dir/sub/../file misses.
+        EXPECT_EQ(mgr.purge_uri("http", "a.com", "/dir/sub/../file"), 0u);
+
+        // Live-reload reject_dot_segments=false -> dot segments ARE collapsed and /dir/file is purged.
+        cfg.reject_dot_segments = false;
+        mgr.apply_live_config(cfg);
+        EXPECT_FALSE(mgr.reject_dot_segments());
+        EXPECT_EQ(mgr.purge_uri("http", "a.com", "/dir/sub/../file"), 1u);
+
+        // Live-reload back to reject_dot_segments=true -> dot segments no longer collapsed.
+        ASSERT_TRUE(mgr.store(k, make_resp("payload2"), std::nullopt));
+        cfg.reject_dot_segments = true;
+        mgr.apply_live_config(cfg);
+        EXPECT_TRUE(mgr.reject_dot_segments());
+        EXPECT_EQ(mgr.purge_uri("http", "a.com", "/dir/sub/../file"), 0u);
+
+        // L2 disabled -> l2_stats() returns zeroed struct safely.
+        const auto zero_stats = mgr.l2_stats();
+        EXPECT_EQ(zero_stats.io_errors, 0u);
+        EXPECT_EQ(zero_stats.crc_errors, 0u);
+        EXPECT_EQ(zero_stats.tombstone_drops, 0u);
+        EXPECT_EQ(zero_stats.tag_index_bytes, 0u);
+    }
+
+    // Capture logs synchronously during L2 observability checks.
+    char log_buf[8192]{};
+    std::FILE* mem_log = ::fmemopen(log_buf, sizeof(log_buf) - 1, "w");
+    ASSERT_TRUE(mem_log != nullptr);
+    auto& logger = Logger::instance();
+    const LogLevel prev_lvl = logger.level();
+    logger.set_sink_for_test(mem_log);
+    logger.set_level(LogLevel::Warn);
+
+    // 2. L2 tag_index_bytes tracking, max_tag_index_bytes cap shedding, CRC error, I/O error,
+    //    and tombstone_drops counter + rate-limited logs.
+    {
+        config::CacheConfig cfg;
+        cfg.l1.shards = 4;
+        cfg.l1.max_bytes = 128 * 1024;
+        cfg.max_object_bytes = 4096;
+        cfg.l0.max_object_bytes = 4096;
+        cfg.l2.enabled = true;
+        cfg.l2.dir = dir;
+        cfg.l2.max_bytes = 256 * 1024;
+        cfg.l2.segment_size = 128 * 1024;
+        cfg.l2.reader_threads = 1;
+        // Tight tag index cap: room for 1 tagged slot (~400 bytes), sheds subsequent tagged slots.
+        cfg.l2.max_tag_index_bytes = 600;
+
+        CacheManager mgr(cfg, clk);
+        ASSERT_OK(mgr.start());
+
+        const PrimaryKey k1 = build_primary_key(Method::Get, "http", "a.com", "/tag/1");
+        const PrimaryKey k2 = build_primary_key(Method::Get, "http", "a.com", "/tag/2");
+        const PrimaryKey k3 = build_primary_key(Method::Get, "http", "a.com", "/tag/3");
+        const PrimaryKey k_crc = build_primary_key(Method::Get, "http", "a.com", "/corrupt/payload");
+
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k1, make_resp("body1", {"tag-alpha"}), std::nullopt, clk.now_wall_epoch_s(), 1),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k2, make_resp("body2", {"tag-beta-long-1", "tag-beta-long-2"}), std::nullopt,
+                      clk.now_wall_epoch_s(), 2),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k3, make_resp("body3", {"tag-gamma-long-1", "tag-gamma-long-2"}), std::nullopt,
+                      clk.now_wall_epoch_s(), 3),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_crc, make_resp("0123456789abcdef0123456789abcdef"), std::nullopt,
+                      clk.now_wall_epoch_s(), 4),
+                  L2DiskCache::WriteStatus::Enqueued);
+        mgr.l2()->flush_writes_for_test();
+
+        const auto st_tags = mgr.l2_stats();
+        EXPECT_GT(st_tags.tag_index_bytes, 0u);
+        EXPECT_LE(st_tags.tag_index_bytes, cfg.l2.max_tag_index_bytes);
+        EXPECT_GT(st_tags.tag_index_sheds, 0u);
+
+        // Purging tag-alpha frees its slot + key bytes back to 0.
+        EXPECT_EQ(mgr.purge_tag("tag-alpha"), 1u);
+        EXPECT_EQ(mgr.l2()->tag_index_bytes(), 0u);
+        mgr.l2()->flush_writes_for_test();
+
+        // Trigger tombstone_drops via oversized key (> segment_size - kDataStartOffset).
+        PrimaryKey huge_key;
+        huge_key.raw.assign(cfg.l2.segment_size, 'X');
+        huge_key.hash = hash64(huge_key.raw);
+        mgr.l2()->invalidate(huge_key);
+        EXPECT_EQ(mgr.l2()->tombstone_drops(), 1u);
+        EXPECT_EQ(mgr.l2_stats().tombstone_drops, 1u);
+
+        // Corrupt the payload bytes of k_crc inside seg_0000.dat and read -> crc_errors >= 1.
+        const std::string seg0_path = dir + "/seg_0000.dat";
+        {
+            const int fd = ::open(seg0_path.c_str(), O_RDWR | O_CLOEXEC);
+            ASSERT_GE(fd, 0);
+            std::vector<char> seg_bytes(cfg.l2.segment_size);
+            const ssize_t rn = ::pread(fd, seg_bytes.data(), seg_bytes.size(), 0);
+            ASSERT_EQ(rn, static_cast<ssize_t>(seg_bytes.size()));
+            const std::string_view needle = "0123456789abcdef0123456789abcdef";
+            const std::string_view hay(seg_bytes.data(), seg_bytes.size());
+            const size_t pos = hay.find(needle);
+            ASSERT_NE(pos, std::string_view::npos);
+            const char flipped = static_cast<char>(seg_bytes[pos] ^ 0xFF);
+            ASSERT_EQ(::pwrite(fd, &flipped, 1, static_cast<off_t>(pos)), 1);
+            ::close(fd);
+        }
+        {
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            ASSERT_TRUE(mgr.l2()->try_enqueue_read(
+                k_crc, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+            const auto res = fut.get();
+            EXPECT_FALSE(res.hit);
+        }
+        EXPECT_GE(mgr.l2()->crc_errors(), 1u);
+        EXPECT_EQ(mgr.l2_stats().crc_errors, mgr.l2()->crc_errors());
+
+        // Truncate seg_0000.dat to 0 bytes -> pread_all returns EOF/short read -> io_errors >= 1.
+        ASSERT_EQ(::truncate(seg0_path.c_str(), 0), 0);
+        {
+            std::promise<L2ReadResult> prom;
+            auto fut = prom.get_future();
+            ASSERT_TRUE(mgr.l2()->try_enqueue_read(
+                k2, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+            const auto res = fut.get();
+            EXPECT_FALSE(res.hit);
+        }
+        EXPECT_GE(mgr.l2()->io_errors(), 1u);
+        EXPECT_EQ(mgr.l2_stats().io_errors, mgr.l2()->io_errors());
+
+        mgr.shutdown();
+    }
+
+    logger.set_sink_for_test(nullptr);
+    logger.set_level(prev_lvl);
+    (void)std::fclose(mem_log);
+
+    const std::string logs(log_buf);
+    EXPECT_TRUE(logs.find("tag_index_cap_exceeded") != std::string::npos);
+    EXPECT_TRUE(logs.find("tombstone_dropped") != std::string::npos);
+    EXPECT_TRUE(logs.find("crc_error") != std::string::npos);
+    EXPECT_TRUE(logs.find("io_error") != std::string::npos);
 
     std::filesystem::remove_all(dir);
 }

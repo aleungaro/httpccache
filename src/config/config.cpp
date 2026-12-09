@@ -1,14 +1,19 @@
 #include "config/config.hpp"
 
 #include "util/string_util.hpp"
+#include "util/unique_fd.hpp"
 
 #include <arpa/inet.h>
 #include <bit>
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
 #include <limits>
 #include <set>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace httpccache::config {
 
@@ -208,7 +213,8 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
             tbl, "server",
             {"listen", "workers", "reuseport", "cpu_affinity", "backlog", "shutdown_grace",
              "via_pseudonym", "max_via_hops", "default_scheme", "trusted_proxies", "allowed_hosts",
-             "log_level"},
+             "log_level", "max_total_h2_streams", "max_connections_per_ip", "access_log",
+             "disable_core_dumps"},
             {"tls"});
         !r) {
         return r;
@@ -273,11 +279,16 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
         out.log_level = *parsed;
     }
 
+    if (auto r = read_u32(tbl, "max_total_h2_streams", out.max_total_h2_streams); !r) return r;
+    if (auto r = read_u32(tbl, "max_connections_per_ip", out.max_connections_per_ip); !r) return r;
+    if (auto r = read_bool(tbl, "access_log", out.access_log); !r) return r;
+    if (auto r = read_bool(tbl, "disable_core_dumps", out.disable_core_dumps); !r) return r;
+
     if (const auto* tls = tbl.find_table("tls")) {
         if (auto r = check_allowed_keys(
                 *tls, "server.tls",
                 {"enabled", "cert_file", "key_file", "min_version", "client_ca_file",
-                 "require_client_cert", "http2", "max_concurrent_streams"});
+                 "require_client_cert", "http2", "max_concurrent_streams", "session_tickets"});
             !r) {
             return r;
         }
@@ -291,13 +302,19 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
         if (auto r = read_u32(*tls, "max_concurrent_streams", out.tls.max_concurrent_streams); !r) {
             return r;
         }
+        if (auto r = read_bool(*tls, "session_tickets", out.tls.session_tickets); !r) return r;
     }
 
     return {};
 }
 
 VoidResult parse_admin_section(const TomlTable& tbl, AdminConfig& out) {
-    if (auto r = check_allowed_keys(tbl, "admin", {"enabled", "listen", "auth_token"}); !r) {
+    if (auto r = check_allowed_keys(
+            tbl, "admin",
+            {"enabled", "listen", "auth_token", "auth_token_file", "require_metrics_auth",
+             "purge_rate_limit_per_sec", "tls_enabled", "tls_cert_file", "tls_key_file",
+             "tls_client_ca_file"});
+        !r) {
         return r;
     }
 
@@ -316,6 +333,29 @@ VoidResult parse_admin_section(const TomlTable& tbl, AdminConfig& out) {
         out.listen = std::move(*ep);
     }
     if (auto r = read_string(tbl, "auth_token", out.auth_token); !r) return r;
+    if (auto r = read_string(tbl, "auth_token_file", out.auth_token_file); !r) return r;
+    if (auto r = read_bool(tbl, "require_metrics_auth", out.require_metrics_auth); !r) return r;
+    if (auto r = read_u32(tbl, "purge_rate_limit_per_sec", out.purge_rate_limit_per_sec); !r) {
+        return r;
+    }
+    if (auto r = read_bool(tbl, "tls_enabled", out.tls_enabled); !r) return r;
+    if (auto r = read_string(tbl, "tls_cert_file", out.tls_cert_file); !r) return r;
+    if (auto r = read_string(tbl, "tls_key_file", out.tls_key_file); !r) return r;
+    if (auto r = read_string(tbl, "tls_client_ca_file", out.tls_client_ca_file); !r) return r;
+
+    if (!out.auth_token.empty() && !out.auth_token_file.empty()) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            "admin.auth_token and admin.auth_token_file cannot both be set"));
+    }
+    if (!out.auth_token_file.empty()) {
+        auto tok = load_admin_auth_token_file(out.auth_token_file);
+        if (!tok) {
+            return std::unexpected(tok.error());
+        }
+        out.auth_token = std::move(*tok);
+        out.auth_token_loaded_from_file = true;
+    }
     return {};
 }
 
@@ -422,7 +462,8 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
         if (auto r = check_allowed_keys(
                 *l2, "cache.l2",
                 {"enabled", "dir", "max_bytes", "segment_size", "min_ttl", "reader_threads",
-                 "max_pending_write_bytes", "max_index_entries", "dir_mode"});
+                 "max_pending_write_bytes", "max_index_entries", "max_tag_index_bytes",
+                 "dir_mode"});
             !r) {
             return r;
         }
@@ -434,6 +475,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
         if (auto r = read_u32(*l2, "reader_threads", out.l2.reader_threads); !r) return r;
         if (auto r = read_bytes(*l2, "max_pending_write_bytes", out.l2.max_pending_write_bytes); !r) return r;
         if (auto r = read_u64(*l2, "max_index_entries", out.l2.max_index_entries); !r) return r;
+        if (auto r = read_bytes(*l2, "max_tag_index_bytes", out.l2.max_tag_index_bytes); !r) return r;
         if (auto r = read_octal_mode(*l2, "dir_mode", out.l2.dir_mode); !r) return r;
     }
 
@@ -521,7 +563,7 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     if (auto r = check_allowed_keys(
             tbl, "routes",
             {"host", "prefix", "upstream", "strip_prefix", "cache_enabled",
-             "default_ttl", "min_ttl", "max_ttl"});
+             "default_ttl", "min_ttl", "max_ttl", "allow_ttl_synthesis_with_cookie"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -536,6 +578,11 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     if (auto r = read_optional_duration(tbl, "default_ttl", out.default_ttl); !r) return std::unexpected(r.error());
     if (auto r = read_optional_duration(tbl, "min_ttl", out.min_ttl); !r) return std::unexpected(r.error());
     if (auto r = read_optional_duration(tbl, "max_ttl", out.max_ttl); !r) return std::unexpected(r.error());
+    if (auto r = read_bool(tbl, "allow_ttl_synthesis_with_cookie",
+                           out.allow_ttl_synthesis_with_cookie);
+        !r) {
+        return std::unexpected(r.error());
+    }
     return out;
 }
 
@@ -631,6 +678,83 @@ bool is_valid_host_or_authority(std::string_view h,
 
 } // namespace
 
+Result<std::string> load_admin_auth_token_file(std::string_view path) {
+    if (path.empty() || has_ctl_or_nul(path)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            "admin.auth_token_file cannot be empty or contain control characters"));
+    }
+    const std::string path_str(path);
+    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd.valid()) {
+        return std::unexpected(Error::from_errno(
+            errno, std::format("open admin.auth_token_file '{}'", path_str)));
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        return std::unexpected(Error::from_errno(
+            errno, std::format("fstat admin.auth_token_file '{}'", path_str)));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("admin.auth_token_file '{}' must be a regular file", path_str)));
+    }
+    if ((st.st_mode & 0007u) != 0u || (st.st_mode & 0020u) != 0u) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format(
+                "admin.auth_token_file '{}' has insecure permissions (0{:03o}); "
+                "world access (0007) and group write (0020) are forbidden",
+                path_str, static_cast<unsigned>(st.st_mode & 0777u))));
+    }
+    constexpr size_t kMaxTokenFileBytes = 4096;
+    if (st.st_size > static_cast<off_t>(kMaxTokenFileBytes)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("admin.auth_token_file '{}' exceeds max size ({} bytes)",
+                        path_str, kMaxTokenFileBytes)));
+    }
+
+    std::string raw;
+    raw.reserve(st.st_size > 0 ? static_cast<size_t>(st.st_size) : 64u);
+    char buf[512];
+    while (true) {
+        const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
+        if (n > 0) {
+            if (raw.size() + static_cast<size_t>(n) > kMaxTokenFileBytes) {
+                return std::unexpected(Error::make(
+                    ErrorCode::ConfigError,
+                    std::format("admin.auth_token_file '{}' exceeds max size ({} bytes)",
+                                path_str, kMaxTokenFileBytes)));
+            }
+            raw.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return std::unexpected(Error::from_errno(
+                errno, std::format("read admin.auth_token_file '{}'", path_str)));
+        }
+    }
+
+    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
+        raw.pop_back();
+    }
+    if (raw.empty()) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("admin.auth_token_file '{}' is empty", path_str)));
+    }
+    if (has_ctl_or_nul(raw)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("admin.auth_token_file '{}' contains control characters", path_str)));
+    }
+    return raw;
+}
+
 VoidResult validate_config(const Config& cfg) {
     auto err = [](std::string msg) -> VoidResult {
         return std::unexpected(Error::make(ErrorCode::ConfigError, std::move(msg)));
@@ -663,6 +787,9 @@ VoidResult validate_config(const Config& cfg) {
     }
     if (!cfg.server.reuseport && cfg.server.workers > 1) {
         return err("server.workers > 1 requires server.reuseport = true");
+    }
+    if (cfg.server.max_total_h2_streams == 0) {
+        return err("server.max_total_h2_streams must be >= 1");
     }
     for (const auto& ah : cfg.server.allowed_hosts) {
         if (!is_valid_host_or_authority(ah, /*allow_wildcard=*/true, /*allow_bare_star=*/false)) {
@@ -711,6 +838,35 @@ VoidResult validate_config(const Config& cfg) {
     }
     if (has_ctl_or_nul(cfg.admin.auth_token)) {
         return err("admin.auth_token cannot contain control characters");
+    }
+    if (has_ctl_or_nul(cfg.admin.auth_token_file)) {
+        return err("admin.auth_token_file cannot contain control characters");
+    }
+    if (!cfg.admin.auth_token_file.empty()) {
+        if (!cfg.admin.auth_token.empty() && !cfg.admin.auth_token_loaded_from_file) {
+            return err("admin.auth_token and admin.auth_token_file cannot both be set");
+        }
+        if (!cfg.admin.auth_token_loaded_from_file) {
+            auto tok = load_admin_auth_token_file(cfg.admin.auth_token_file);
+            if (!tok) {
+                return std::unexpected(tok.error());
+            }
+        } else if (cfg.admin.auth_token.empty()) {
+            return err("admin.auth_token_file loaded empty token");
+        }
+    }
+    if (has_ctl_or_nul(cfg.admin.tls_cert_file) || has_ctl_or_nul(cfg.admin.tls_key_file) ||
+        has_ctl_or_nul(cfg.admin.tls_client_ca_file)) {
+        return err("admin TLS file paths cannot contain control characters");
+    }
+    if (cfg.admin.tls_enabled) {
+        if (cfg.admin.tls_cert_file.empty() || cfg.admin.tls_key_file.empty()) {
+            return err("admin.tls_enabled requires non-empty admin.tls_cert_file and tls_key_file");
+        }
+#ifndef HTTPCCACHE_ENABLE_TLS
+        return err(
+            "admin.tls_enabled requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON");
+#endif
     }
 
     // [limits]
@@ -827,6 +983,9 @@ VoidResult validate_config(const Config& cfg) {
         }
         if (cfg.cache.l2.max_index_entries == 0) {
             return err("cache.l2.max_index_entries must be >= 1");
+        }
+        if (cfg.cache.l2.max_tag_index_bytes == 0) {
+            return err("cache.l2.max_tag_index_bytes must be >= 1");
         }
     }
 

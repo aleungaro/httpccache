@@ -12,6 +12,9 @@
 #include <poll.h>
 #include <string>
 #include <string_view>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 
 namespace {
 
@@ -93,11 +96,11 @@ int main(int argc, char** argv) {
         }
         if (arg == "--version") {
 #if defined(HTTPCCACHE_ENABLE_TLS) && defined(HTTPCCACHE_ENABLE_H2)
-            std::printf("httpccache 2.0.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
+            std::printf("httpccache 2.1.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
 #elif defined(HTTPCCACHE_ENABLE_TLS)
-            std::printf("httpccache 2.0.1+tls (C++23, Linux epoll, OpenSSL TLS)\n");
+            std::printf("httpccache 2.1.0+tls (C++23, Linux epoll, OpenSSL TLS)\n");
 #else
-            std::printf("httpccache 2.0.1 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 2.1.0 (C++23, zero-dep Linux epoll)\n");
 #endif
             return 0;
         }
@@ -189,6 +192,24 @@ int main(int argc, char** argv) {
 
     // Apply configured log level early so startup warnings respect log_level / --log-level.
     httpccache::Logger::instance().set_level(cfg_res->server.log_level);
+
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    if (cfg_res->server.disable_core_dumps) {
+        if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+            httpccache::log_warn("security", "prctl(PR_SET_DUMPABLE, 0) failed errno={}", errno);
+        }
+    }
+#endif
+
+    for (const auto& u : cfg_res->upstreams) {
+        if (u.tls && !u.tls_verify) {
+            httpccache::log_warn(
+                "security",
+                "upstream '{}' has tls=true with tls_verify=false; TLS certificate verification "
+                "is disabled (vulnerable to MITM)",
+                u.name);
+        }
+    }
 
     if (cfg_res->server.allowed_hosts.empty()) {
         for (const auto& r : cfg_res->routes) {

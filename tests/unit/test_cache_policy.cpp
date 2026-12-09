@@ -1058,3 +1058,111 @@ TEST(CachePolicy, Wave1AAuditRegressionsRfc9213304SwrSieAuthVary) {
         EXPECT_FALSE(rule_xgz.matches(req_single_gz.head(), req_single_gz.head_buf()));
     }
 }
+
+TEST(CachePolicy, WcdGuardBlocksRouteTtlSynthesisWithCookieByDefault) {
+    config::CacheConfig cfg;
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    const MonotonicNs t0 = clk.now_mono_ns();
+    const int64_t wall = clk.now_wall_epoch_s();
+
+    auto cookie_req =
+        parse_req("GET /account/style.css HTTP/1.1\r\nHost: a.com\r\nCookie: sid=secret\r\n\r\n");
+    auto plain_req = parse_req("GET /account/style.css HTTP/1.1\r\nHost: a.com\r\n\r\n");
+
+    RouteTtlOverrides rt_safe{.default_ttl_s = 60, .min_ttl_s = 30, .max_ttl_s = 120};
+    RouteTtlOverrides rt_opt_in{
+        .default_ttl_s = 60,
+        .min_ttl_s = 30,
+        .max_ttl_s = 120,
+        .allow_ttl_synthesis_with_cookie = true,
+    };
+
+    // 1. Bare 200 OK without freshness headers: blocked when Cookie is present by default (WCD guard).
+    auto r_bare = parse_resp("HTTP/1.1 200 OK\r\nETag: \"w1\"\r\nContent-Length: 4\r\n\r\n");
+    EXPECT_FALSE(evaluate_storability(cookie_req.head(), cookie_req.head_buf(), r_bare.head(),
+                                      r_bare.head_buf(), 4, true, t0, t0, wall, cfg, false, rt_safe)
+                     .should_store);
+    // Same request WITHOUT Cookie still synthesizes default_ttl_s.
+    const auto d_plain = evaluate_storability(plain_req.head(), plain_req.head_buf(), r_bare.head(),
+                                              r_bare.head_buf(), 4, true, t0, t0, wall, cfg, false,
+                                              rt_safe);
+    ASSERT_TRUE(d_plain.should_store);
+    EXPECT_EQ(d_plain.freshness_lifetime_s, 60);
+
+    // Explicit opt-in allow_ttl_synthesis_with_cookie = true permits default_ttl_s with Cookie.
+    const auto d_opt = evaluate_storability(cookie_req.head(), cookie_req.head_buf(), r_bare.head(),
+                                            r_bare.head_buf(), 4, true, t0, t0, wall, cfg, false,
+                                            rt_opt_in);
+    ASSERT_TRUE(d_opt.should_store);
+    EXPECT_EQ(d_opt.freshness_lifetime_s, 60);
+
+    // 2. Explicit origin max-age=5 with Cookie: min_ttl_s is NOT synthesized unless opt-in is true,
+    //    while max_ttl_s ceiling still applies.
+    auto r_low = parse_resp(
+        "HTTP/1.1 200 OK\r\nCache-Control: max-age=5\r\nETag: \"w2\"\r\nContent-Length: 4\r\n\r\n");
+    const auto d_low_safe = evaluate_storability(cookie_req.head(), cookie_req.head_buf(),
+                                                 r_low.head(), r_low.head_buf(), 4, true, t0, t0,
+                                                 wall, cfg, false, rt_safe);
+    ASSERT_TRUE(d_low_safe.should_store);
+    EXPECT_EQ(d_low_safe.freshness_lifetime_s, 5);
+
+    RouteTtlOverrides rt_cap_only{.min_ttl_s = 30, .max_ttl_s = 2};
+    const auto d_cap = evaluate_storability(cookie_req.head(), cookie_req.head_buf(), r_low.head(),
+                                            r_low.head_buf(), 4, true, t0, t0, wall, cfg, false,
+                                            rt_cap_only);
+    ASSERT_TRUE(d_cap.should_store);
+    EXPECT_EQ(d_cap.freshness_lifetime_s, 2);
+
+    const auto d_low_opt = evaluate_storability(cookie_req.head(), cookie_req.head_buf(),
+                                                r_low.head(), r_low.head_buf(), 4, true, t0, t0,
+                                                wall, cfg, false, rt_opt_in);
+    ASSERT_TRUE(d_low_opt.should_store);
+    EXPECT_EQ(d_low_opt.freshness_lifetime_s, 30);
+
+    // 3. Authorization guard still blocks synthesis even when allow_ttl_synthesis_with_cookie=true.
+    auto auth_cookie_req = parse_req(
+        "GET /me HTTP/1.1\r\nHost: a.com\r\nAuthorization: Bearer tok\r\nCookie: sid=1\r\n\r\n");
+    auto r_mr = parse_resp(
+        "HTTP/1.1 200 OK\r\nCache-Control: must-revalidate\r\nETag: \"a1\"\r\nContent-Length: 4\r\n\r\n");
+    EXPECT_FALSE(evaluate_storability(auth_cookie_req.head(), auth_cookie_req.head_buf(),
+                                      r_mr.head(), r_mr.head_buf(), 4, true, t0, t0, wall, cfg,
+                                      false, rt_opt_in)
+                     .should_store);
+
+    // 4. merge_304_response enforces the identical Cookie WCD guard.
+    auto stored = build_stored_response(r_low.head(), r_low.head_buf(), as_bytes_sv("body"),
+                                        d_low_safe, t0, wall);
+    clk.advance(std::chrono::seconds(10));
+    auto r304_no_ttl = parse_resp("HTTP/1.1 304 Not Modified\r\nETag: \"w2\"\r\n\r\n");
+    const auto m_safe = merge_304_response(*stored, cookie_req.head(), cookie_req.head_buf(),
+                                           r304_no_ttl.head(), r304_no_ttl.head_buf(),
+                                           clk.now_mono_ns(), clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s(), cfg, false, rt_safe);
+    ASSERT_TRUE(m_safe.updated != nullptr);
+    EXPECT_EQ(m_safe.updated->freshness_lifetime_s, 5); // Inherited max-age=5 not boosted to min_ttl=30
+
+    const auto m_opt = merge_304_response(*stored, cookie_req.head(), cookie_req.head_buf(),
+                                          r304_no_ttl.head(), r304_no_ttl.head_buf(),
+                                          clk.now_mono_ns(), clk.now_mono_ns(),
+                                          clk.now_wall_epoch_s(), cfg, false, rt_opt_in);
+    ASSERT_TRUE(m_opt.updated != nullptr);
+    EXPECT_EQ(m_opt.updated->freshness_lifetime_s, 30);
+
+    // Stored entry with no CC + 304 with no CC: default_ttl_s blocked with Cookie unless opt-in.
+    auto stored_bare = build_stored_response(r_bare.head(), r_bare.head_buf(), as_bytes_sv("body"),
+                                             d_plain, t0, wall);
+    auto r304_bare = parse_resp("HTTP/1.1 304 Not Modified\r\nETag: \"w1\"\r\n\r\n");
+    const auto mb_safe = merge_304_response(*stored_bare, cookie_req.head(), cookie_req.head_buf(),
+                                            r304_bare.head(), r304_bare.head_buf(),
+                                            clk.now_mono_ns(), clk.now_mono_ns(),
+                                            clk.now_wall_epoch_s(), cfg, false, rt_safe);
+    ASSERT_TRUE(mb_safe.updated != nullptr);
+    EXPECT_EQ(mb_safe.updated->freshness_lifetime_s, 0);
+
+    const auto mb_opt = merge_304_response(*stored_bare, cookie_req.head(), cookie_req.head_buf(),
+                                           r304_bare.head(), r304_bare.head_buf(),
+                                           clk.now_mono_ns(), clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s(), cfg, false, rt_opt_in);
+    ASSERT_TRUE(mb_opt.updated != nullptr);
+    EXPECT_EQ(mb_opt.updated->freshness_lifetime_s, 60);
+}

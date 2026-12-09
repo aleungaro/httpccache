@@ -88,8 +88,15 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
             .fwd_status = 200,
         });
     }
-    const std::string raw304 = cache::format_cached_304_response(
+    resp_status_ = 304;
+    resp_is_cache_hit_ = false;
+    access_cache_label_ = "miss";
+    resp_bytes_sent_ = 0;
+    std::string raw304 = cache::format_cached_304_response(
         hdrs_304, /*age_s=*/0, via_scratch_, cs_scratch_, keep_alive_client_, req.minor_version);
+    insert_observability_headers_before_body(
+        raw304, cfg.cache.cache_status_header || cfg.server.access_log, "MISS",
+        client_sent_req_id_ || cfg.server.access_log);
     teardown_upstream(recycle);
     if (!client_write_buf_.append(raw304)) {
         destroy_self();
@@ -184,6 +191,15 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
     } else if (up.stream_chunked_to_client) {
         hdrs.append("Transfer-Encoding: chunked\r\n");
     }
+    resp_status_ = resp.status_code;
+    resp_is_cache_hit_ = false;
+    access_cache_label_ = (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "bypass" : "miss";
+    resp_bytes_sent_ = 0;
+    const std::string_view st_desc =
+        (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "PASS" : "MISS";
+    append_observability_headers(
+        hdrs, cfg.cache.cache_status_header || cfg.server.access_log, st_desc,
+        client_sent_req_id_ || cfg.server.access_log);
     hdrs.append(keep_alive_client_ ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
 
     if (!client_write_buf_.append(hdrs)) {
@@ -256,7 +272,7 @@ void ClientConn::handle_upstream_headers() {
             worker_.cache_mgr().invalidate_keys(keys, &worker_.stats());
             invalidated_count = keys.size();
         }
-        if (debug_log_enabled()) [[unlikely]] {
+        if (debug_log_enabled() && !cfg.server.access_log) [[unlikely]] {
             log_debug("cache",
                       "worker={} event=invalidate method={} status={} host={} uri={} keys={}",
                       worker_.id(), http::to_string(req.method), resp.status_code,
@@ -568,6 +584,7 @@ void ClientConn::switch_buffered_to_passthrough(bool oversized) {
     }
 
     if (!up.cache_body_buf.empty()) {
+        resp_bytes_sent_ += up.cache_body_buf.size();
         up.pending_body_buf = std::move(up.cache_body_buf);
         up.pending_body_off = 0;
         free_cache_body_buf();
@@ -707,7 +724,7 @@ void ClientConn::finish_upstream_response() {
         return;
     }
 
-    if (debug_log_enabled()) [[unlikely]] {
+    if (debug_log_enabled() && !cfg.server.access_log) [[unlikely]] {
         const std::string_view cache_label =
             (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "bypass" : "miss";
         const int64_t dur_us =

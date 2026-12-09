@@ -6,8 +6,13 @@
 #include "config/units.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace httpccache;
 using namespace httpccache::config;
@@ -918,4 +923,213 @@ upstream = "app"
     EXPECT_EQ(plan->effective->server.tls.max_concurrent_streams, 64u);
     EXPECT_EQ(plan->effective->upstreams[0].tls_sni, "origin-v2.internal");
 #endif
+}
+
+TEST(Config, V210FieldsDefaultsValidationAndHotReload) {
+    // 1. Verify v2.1.0 defaults on minimal config.
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_EQ(def_cfg->server.max_total_h2_streams, 4096u);
+    EXPECT_EQ(def_cfg->server.max_connections_per_ip, 0u);
+    EXPECT_FALSE(def_cfg->server.access_log);
+    EXPECT_TRUE(def_cfg->server.disable_core_dumps);
+    EXPECT_FALSE(def_cfg->server.tls.session_tickets);
+    EXPECT_EQ(def_cfg->admin.auth_token_file, "");
+    EXPECT_FALSE(def_cfg->admin.auth_token_loaded_from_file);
+    EXPECT_FALSE(def_cfg->admin.require_metrics_auth);
+    EXPECT_EQ(def_cfg->admin.purge_rate_limit_per_sec, 100u);
+    EXPECT_FALSE(def_cfg->admin.tls_enabled);
+    EXPECT_EQ(def_cfg->admin.tls_cert_file, "");
+    EXPECT_EQ(def_cfg->admin.tls_key_file, "");
+    EXPECT_EQ(def_cfg->admin.tls_client_ca_file, "");
+    EXPECT_FALSE(def_cfg->routes[0].allow_ttl_synthesis_with_cookie);
+    EXPECT_EQ(def_cfg->cache.l2.max_tag_index_bytes, 64ULL * 1024 * 1024);
+
+    // 2. Explicit parsing of v2.1.0 fields.
+    constexpr std::string_view kV210Toml = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+max_total_h2_streams = 2048
+max_connections_per_ip = 128
+access_log = true
+disable_core_dumps = false
+
+[server.tls]
+session_tickets = true
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+auth_token = "tok"
+require_metrics_auth = true
+purge_rate_limit_per_sec = 0
+tls_enabled = false
+tls_cert_file = "/tmp/admin.crt"
+tls_key_file = "/tmp/admin.key"
+tls_client_ca_file = "/tmp/admin-ca.crt"
+
+[cache.l2]
+enabled = false
+max_tag_index_bytes = "16MiB"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+allow_ttl_synthesis_with_cookie = true
+)toml";
+    auto parsed = parse_config_string(kV210Toml);
+    ASSERT_OK(parsed);
+    EXPECT_EQ(parsed->server.max_total_h2_streams, 2048u);
+    EXPECT_EQ(parsed->server.max_connections_per_ip, 128u);
+    EXPECT_TRUE(parsed->server.access_log);
+    EXPECT_FALSE(parsed->server.disable_core_dumps);
+    EXPECT_TRUE(parsed->server.tls.session_tickets);
+    EXPECT_EQ(parsed->admin.auth_token, "tok");
+    EXPECT_TRUE(parsed->admin.require_metrics_auth);
+    EXPECT_EQ(parsed->admin.purge_rate_limit_per_sec, 0u);
+    EXPECT_FALSE(parsed->admin.tls_enabled);
+    EXPECT_EQ(parsed->admin.tls_cert_file, "/tmp/admin.crt");
+    EXPECT_EQ(parsed->admin.tls_key_file, "/tmp/admin.key");
+    EXPECT_EQ(parsed->admin.tls_client_ca_file, "/tmp/admin-ca.crt");
+    EXPECT_EQ(parsed->cache.l2.max_tag_index_bytes, 16ULL * 1024 * 1024);
+    EXPECT_TRUE(parsed->routes[0].allow_ttl_synthesis_with_cookie);
+
+    // 3. Semantic validation errors.
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[server]\nmax_total_h2_streams = 0\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[admin]\ntls_enabled = true\ntls_cert_file = \"/tmp/a.crt\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\nenabled = true\nmax_tag_index_bytes = 0\n"));
+    {
+        Config bad = *def_cfg;
+        bad.admin.tls_cert_file = "/tmp/bad\npath";
+        EXPECT_ERR(validate_config(bad));
+    }
+    auto adm_tls = parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[admin]\ntls_enabled = true\ntls_cert_file = \"/tmp/a.crt\"\n"
+        "tls_key_file = \"/tmp/a.key\"\ntls_client_ca_file = \"/tmp/ca.crt\"\n");
+#ifndef HTTPCCACHE_ENABLE_TLS
+    ASSERT_ERR(adm_tls);
+    EXPECT_TRUE(adm_tls.error().message.find("HTTPCCACHE_ENABLE_TLS") != std::string::npos);
+#else
+    ASSERT_OK(adm_tls);
+    EXPECT_TRUE(adm_tls->admin.tls_enabled);
+#endif
+
+    // 4. Hot-reload classification (live vs startup-only).
+    auto plan_res = merge_for_hot_reload(*def_cfg, *parsed);
+    ASSERT_OK(plan_res);
+    const ReloadPlan& plan = *plan_res;
+
+    // Live-reloadable fields applied from candidate.
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "server.max_total_h2_streams"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "server.max_connections_per_ip"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "server.access_log"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "server.tls"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "routes"));
+    EXPECT_EQ(plan.effective->server.max_total_h2_streams, 2048u);
+    EXPECT_EQ(plan.effective->server.max_connections_per_ip, 128u);
+    EXPECT_TRUE(plan.effective->server.access_log);
+    EXPECT_TRUE(plan.effective->server.tls.session_tickets);
+    EXPECT_TRUE(plan.effective->routes[0].allow_ttl_synthesis_with_cookie);
+
+    // Startup-only fields flagged restart_required and preserved from active.
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "server.disable_core_dumps"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "admin.require_metrics_auth"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "admin.purge_rate_limit_per_sec"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "admin.tls"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "cache.l2"));
+    EXPECT_TRUE(plan.effective->server.disable_core_dumps);
+    EXPECT_FALSE(plan.effective->admin.require_metrics_auth);
+    EXPECT_EQ(plan.effective->admin.purge_rate_limit_per_sec, 100u);
+    EXPECT_EQ(plan.effective->admin.tls_cert_file, "");
+    EXPECT_EQ(plan.effective->cache.l2.max_tag_index_bytes, 64ULL * 1024 * 1024);
+}
+
+TEST(Config, AdminAuthTokenFileSecurityChecksAndHotReload) {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() /
+        ("httpccache_tok_test_" + std::to_string(static_cast<unsigned long>(::getpid())));
+    std::filesystem::remove_all(tmp_dir);
+    ASSERT_TRUE(std::filesystem::create_directories(tmp_dir));
+
+    auto write_tok_file = [&](const std::string& name, std::string_view content, mode_t mode) {
+        const std::filesystem::path p = tmp_dir / name;
+        {
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        }
+        EXPECT_EQ(::chmod(p.c_str(), mode), 0);
+        return p.string();
+    };
+
+    // 1. Valid 0600 file with trailing CRLF trimmed.
+    const std::string ok_600 = write_tok_file("tok_600", "super-secret-token\r\n", 0600);
+    auto cfg_600 = parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[admin]\nenabled = true\nauth_token_file = \"" + ok_600 + "\"\n");
+    ASSERT_OK(cfg_600);
+    EXPECT_EQ(cfg_600->admin.auth_token, "super-secret-token");
+    EXPECT_EQ(cfg_600->admin.auth_token_file, ok_600);
+    EXPECT_TRUE(cfg_600->admin.auth_token_loaded_from_file);
+    EXPECT_OK(validate_config(*cfg_600));
+
+    // 2. Valid 0440 (group-read, no group-write, no world bits) allowed.
+    const std::string ok_440 = write_tok_file("tok_440", "k8s-secret-tok\n", 0440);
+    auto cfg_440 = parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[admin]\nenabled = true\nauth_token_file = \"" + ok_440 + "\"\n");
+    ASSERT_OK(cfg_440);
+    EXPECT_EQ(cfg_440->admin.auth_token, "k8s-secret-tok");
+
+    // 3. Reject world-readable (0644), world-exec (0601), group-writable (0660).
+    const std::string bad_644 = write_tok_file("tok_644", "secret\n", 0644);
+    EXPECT_ERR(load_admin_auth_token_file(bad_644));
+    const std::string bad_601 = write_tok_file("tok_601", "secret\n", 0601);
+    EXPECT_ERR(load_admin_auth_token_file(bad_601));
+    const std::string bad_660 = write_tok_file("tok_660", "secret\n", 0660);
+    EXPECT_ERR(load_admin_auth_token_file(bad_660));
+
+    // 4. Reject symlink (O_NOFOLLOW) and directory (not regular file).
+    const std::filesystem::path sym_path = tmp_dir / "tok_symlink";
+    std::filesystem::create_symlink(ok_600, sym_path);
+    EXPECT_ERR(load_admin_auth_token_file(sym_path.string()));
+    EXPECT_ERR(load_admin_auth_token_file(tmp_dir.string()));
+
+    // 5. Reject empty / CRLF-only file and embedded control characters.
+    const std::string bad_empty = write_tok_file("tok_empty", "\r\n", 0600);
+    EXPECT_ERR(load_admin_auth_token_file(bad_empty));
+    const std::string bad_ctl = write_tok_file("tok_ctl", "line1\nline2\n", 0600);
+    EXPECT_ERR(load_admin_auth_token_file(bad_ctl));
+
+    // 6. Reject both auth_token and auth_token_file set (TOML and programmatic).
+    EXPECT_ERR(parse_config_string(
+        std::string(kMinimalValidConfig) +
+        "\n[admin]\nauth_token = \"inline\"\nauth_token_file = \"" + ok_600 + "\"\n"));
+    {
+        auto base = parse_config_string(kMinimalValidConfig);
+        ASSERT_OK(base);
+        Config both = *base;
+        both.admin.auth_token = "inline";
+        both.admin.auth_token_file = ok_600;
+        both.admin.auth_token_loaded_from_file = false;
+        EXPECT_ERR(validate_config(both));
+    }
+
+    // 7. Hot reload treats auth_token_file as startup-only.
+    auto plan = merge_for_hot_reload(*cfg_600, *cfg_440);
+    ASSERT_OK(plan);
+    EXPECT_TRUE(contains_str(plan->diff.restart_required, "admin.auth_token_file"));
+    EXPECT_FALSE(contains_str(plan->diff.live_changes, "admin.auth_token"));
+    EXPECT_EQ(plan->effective->admin.auth_token_file, ok_600);
+    EXPECT_EQ(plan->effective->admin.auth_token, "super-secret-token");
+
+    std::filesystem::remove_all(tmp_dir);
 }

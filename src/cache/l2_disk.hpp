@@ -71,6 +71,19 @@ public:
         Dropped,
     };
 
+    struct Stats {
+        uint64_t writes_completed{0};
+        uint64_t writes_deduped{0};
+        uint64_t write_drops{0};
+        uint64_t read_sheds{0};
+        uint64_t io_errors{0};
+        uint64_t crc_errors{0};
+        uint64_t tombstone_drops{0};
+        uint64_t tag_index_bytes{0};
+        uint64_t tag_index_sheds{0};
+        uint64_t indexed_entries{0};
+    };
+
     explicit L2DiskCache(config::CacheL2Config cfg,
                          IClock& clock,
                          const InvalEpochTable* inval_epochs = nullptr);
@@ -149,7 +162,36 @@ public:
     [[nodiscard]] uint64_t read_sheds() const noexcept {
         return read_sheds_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] uint64_t io_errors() const noexcept {
+        return io_errors_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t crc_errors() const noexcept {
+        return crc_errors_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t tombstone_drops() const noexcept {
+        return tombstone_drops_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t tag_index_bytes() const noexcept {
+        return tag_index_bytes_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t tag_index_sheds() const noexcept {
+        return tag_index_sheds_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] size_t indexed_entries() const noexcept;
+    [[nodiscard]] Stats stats() const noexcept {
+        return Stats{
+            .writes_completed = writes_completed(),
+            .writes_deduped = writes_deduped(),
+            .write_drops = write_drops(),
+            .read_sheds = read_sheds(),
+            .io_errors = io_errors(),
+            .crc_errors = crc_errors(),
+            .tombstone_drops = tombstone_drops(),
+            .tag_index_bytes = tag_index_bytes(),
+            .tag_index_sheds = tag_index_sheds(),
+            .indexed_entries = static_cast<uint64_t>(indexed_entries()),
+        };
+    }
     // SEC3-HIGH-05: True if startup scan_segment() recovered any HEAD entry from disk.
     [[nodiscard]] bool has_recovered_head_entries() const noexcept {
         return recovered_head_entries_;
@@ -276,6 +318,7 @@ private:
         PrimaryKey key;
         std::vector<std::string> tags;
         std::vector<size_t> tag_positions;
+        uint64_t est_bytes{0};
     };
 
     struct L2TagRef {
@@ -367,14 +410,29 @@ private:
                                      uint32_t seg_id,
                                      uint64_t gen,
                                      int64_t now_wall_s) const noexcept;
-    static void index_slot_tags(IndexShard& shard,
-                                uint64_t primary_hash,
-                                uint64_t vary_sig_hash,
-                                std::string_view primary_key_raw,
-                                std::span<const std::string> tags);
-    static void unlink_slot_tags(IndexShard& shard,
-                                 uint64_t primary_hash,
-                                 uint64_t vary_sig_hash) noexcept;
+    void index_slot_tags(IndexShard& shard,
+                         uint64_t primary_hash,
+                         uint64_t vary_sig_hash,
+                         std::string_view primary_key_raw,
+                         std::span<const std::string> tags);
+    void unlink_slot_tags(IndexShard& shard,
+                          uint64_t primary_hash,
+                          uint64_t vary_sig_hash) noexcept;
+    [[nodiscard]] static uint64_t estimate_tag_key_bytes(std::string_view tag) noexcept;
+    [[nodiscard]] static uint64_t estimate_tagged_slot_bytes(
+        std::string_view primary_key_raw,
+        std::span<const std::string> tags) noexcept;
+    void sub_tag_index_bytes(uint64_t delta) noexcept;
+    [[nodiscard]] bool should_emit_rate_limited_log(
+        std::atomic<int64_t>& last_log_ns,
+        int64_t interval_ns = 5'000'000'000LL) const noexcept;
+    void record_io_error(std::string_view op,
+                         uint32_t seg_id,
+                         uint64_t off,
+                         uint64_t len,
+                         int err_no) noexcept;
+    void record_crc_error(std::string_view reason, uint32_t seg_id, uint64_t off) noexcept;
+    void record_tombstone_drop(std::string_view reason, size_t queue_size) noexcept;
     void enqueue_whole_key_tombstone(const PrimaryKey& key);
     bool advance_writer_segment();
     bool upsert_index(uint64_t primary_hash,
@@ -452,6 +510,18 @@ private:
     alignas(64) std::atomic<uint64_t> writes_deduped_{0};
     std::atomic<uint64_t> write_drops_{0};
     std::atomic<uint64_t> read_sheds_{0};
+    std::atomic<uint64_t> io_errors_{0};
+    std::atomic<uint64_t> crc_errors_{0};
+    std::atomic<uint64_t> tombstone_drops_{0};
+    std::atomic<uint64_t> tag_index_bytes_{0};
+    std::atomic<uint64_t> tag_index_sheds_{0};
+
+    // Rate-limit timestamps (monotonic ns) for error/warning logs so disk faults are never silent
+    // yet cannot flood the log sink.
+    mutable std::atomic<int64_t> last_io_err_log_ns_{0};
+    mutable std::atomic<int64_t> last_crc_err_log_ns_{0};
+    mutable std::atomic<int64_t> last_tombstone_drop_log_ns_{0};
+    mutable std::atomic<int64_t> last_tag_shed_log_ns_{0};
 };
 
 } // namespace httpccache::cache

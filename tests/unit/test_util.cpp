@@ -387,3 +387,97 @@ TEST(Logger, AsyncAllLevelsAndPriorityHeadroom) {
     EXPECT_GT(logger.dropped_normal_total(), prev_norm_drops);
     EXPECT_EQ(logger.dropped_priority_total(), prev_prio_drops);
 }
+
+TEST(Stats, V210ExpandedSlisSplitHistogramsAndEntityCounters) {
+    std::vector<WorkerStats> workers(2);
+
+    // Worker 0: split hit/miss latencies, status classes, H2/TLS/abuse counters, routes & upstreams.
+    workers[0].record_latency_ns(250'000ULL, /*is_cache_hit=*/true);    // 250us -> bucket 0 (<=500us)
+    workers[0].record_latency_ns(7'500'000ULL, /*is_cache_hit=*/false); // 7500us -> bucket 4 (<=10000us)
+    workers[0].record_latency_us(2'000'000ULL);                         // legacy-only +Inf bucket 11
+
+    workers[0].record_status(200);
+    workers[0].record_status(204);
+    workers[0].record_status(304);
+    workers[0].record_status(404);
+    workers[0].record_status(429);
+    workers[0].record_status(500);
+    workers[0].record_status(502);
+    workers[0].record_status(504);
+
+    WorkerStats::set_gauge(workers[0].active_h2_streams, 12);
+    WorkerStats::add_gauge(workers[0].active_h2_streams, -2);
+    WorkerStats::inc(workers[0].h2_stream_cap_rejects, 3);
+    WorkerStats::inc(workers[0].per_ip_conn_rejects, 4);
+    WorkerStats::inc(workers[0].h2_goaway_sent, 5);
+    WorkerStats::inc(workers[0].h2_rst_streams, 6);
+    WorkerStats::inc(workers[0].tls_handshake_errors, 7);
+
+    workers[0].record_route_request(0, true, 200);
+    workers[0].record_route_request(0, false, 502);
+    workers[0].record_route_request(kMaxMetricRoutes, true, 500); // Out-of-bounds safely ignored
+    workers[0].record_upstream_request(1, false, 504);
+    workers[0].record_upstream_request(kMaxMetricUpstreams + 5, false, 500); // Out-of-bounds safely ignored
+
+    // Worker 1: additional counts to test cross-worker aggregation.
+    workers[1].record_latency_ns(400'000ULL, /*is_cache_hit=*/true);     // 400us -> bucket 0
+    workers[1].record_latency_ns(15'000'000ULL, /*is_cache_hit=*/false); // 15000us -> bucket 5 (<=25000us)
+    workers[1].record_status(200);
+    workers[1].record_status(429);
+    workers[1].record_status(502);
+    WorkerStats::set_gauge(workers[1].active_h2_streams, 5);
+    WorkerStats::inc(workers[1].h2_stream_cap_rejects, 1);
+    workers[1].record_route_request(0, true, 200);
+    workers[1].record_upstream_request(1, true, 200);
+
+    const StatsSnapshot snap = StatsSnapshot::aggregate(workers);
+
+    // Split latency histograms + legacy histogram parity.
+    EXPECT_EQ(snap.hit_latency_count, 2ULL);
+    EXPECT_EQ(snap.hit_latency_buckets[0], 2ULL);
+    EXPECT_EQ(snap.hit_latency_sum_us, 650ULL);
+
+    EXPECT_EQ(snap.miss_latency_count, 2ULL);
+    EXPECT_EQ(snap.miss_latency_buckets[4], 1ULL);
+    EXPECT_EQ(snap.miss_latency_buckets[5], 1ULL);
+    EXPECT_EQ(snap.miss_latency_sum_us, 22'500ULL);
+
+    EXPECT_EQ(snap.latency_count, 5ULL);
+    EXPECT_EQ(snap.latency_buckets[0], 2ULL);
+    EXPECT_EQ(snap.latency_buckets[4], 1ULL);
+    EXPECT_EQ(snap.latency_buckets[5], 1ULL);
+    EXPECT_EQ(snap.latency_buckets[kLatencyBucketCount - 1], 1ULL);
+    EXPECT_EQ(snap.latency_sum_us, 2'023'150ULL);
+
+    // Status-class counters.
+    EXPECT_EQ(snap.status_2xx, 3ULL);
+    EXPECT_EQ(snap.status_3xx, 1ULL);
+    EXPECT_EQ(snap.status_4xx, 3ULL);
+    EXPECT_EQ(snap.status_429, 2ULL);
+    EXPECT_EQ(snap.status_5xx, 4ULL);
+    EXPECT_EQ(snap.status_502, 2ULL);
+    EXPECT_EQ(snap.status_504, 1ULL);
+
+    // H2 / TLS / abuse counters & gauges.
+    EXPECT_EQ(snap.active_h2_streams, 15LL);
+    EXPECT_EQ(snap.h2_stream_cap_rejects, 4ULL);
+    EXPECT_EQ(snap.per_ip_conn_rejects, 4ULL);
+    EXPECT_EQ(snap.h2_goaway_sent, 5ULL);
+    EXPECT_EQ(snap.h2_rst_streams, 6ULL);
+    EXPECT_EQ(snap.tls_handshake_errors, 7ULL);
+
+    // Bounded per-route & per-upstream counters.
+    EXPECT_EQ(snap.route_stats[0].requests, 3ULL);
+    EXPECT_EQ(snap.route_stats[0].hits, 2ULL);
+    EXPECT_EQ(snap.route_stats[0].errors_5xx, 1ULL);
+    EXPECT_EQ(snap.upstream_stats[1].requests, 2ULL);
+    EXPECT_EQ(snap.upstream_stats[1].hits, 1ULL);
+    EXPECT_EQ(snap.upstream_stats[1].errors_5xx, 1ULL);
+
+    // Logfmt includes new counters cleanly.
+    const std::string logfmt = snap.format_logfmt();
+    EXPECT_TRUE(logfmt.find("active_h2_streams=15") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("status_502=2 status_504=1") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("h2_cap_rejects=4 per_ip_rejects=4") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("tls_hs_err=7") != std::string::npos);
+}

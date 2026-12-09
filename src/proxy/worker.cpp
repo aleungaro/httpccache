@@ -2,14 +2,103 @@
 
 #include "net/socket.hpp"
 #include "proxy/client_conn.hpp"
+#include "util/clock.hpp"
 #include "util/logger.hpp"
 
+#include <arpa/inet.h>
 #include <cerrno>
+#include <cstring>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/epoll.h>
 
 namespace httpccache::proxy {
+
+size_t Worker::IpKeyHash::operator()(const IpKey& k) const noexcept {
+    uint64_t a = 0;
+    uint64_t b = 0;
+    std::memcpy(&a, k.bytes.data(), sizeof(a));
+    std::memcpy(&b, k.bytes.data() + sizeof(a), sizeof(b));
+    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL) ^ static_cast<uint64_t>(k.family);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return static_cast<size_t>(h);
+}
+
+bool Worker::parse_ip_key(std::string_view ip, IpKey& out) noexcept {
+    out = IpKey{};
+    if (ip.empty() || ip.size() >= 64) {
+        return false;
+    }
+    char buf[64];
+    std::memcpy(buf, ip.data(), ip.size());
+    buf[ip.size()] = '\0';
+
+    struct in_addr v4{};
+    if (::inet_pton(AF_INET, buf, &v4) == 1) {
+        out.family = AF_INET;
+        std::memcpy(out.bytes.data(), &v4, sizeof(v4));
+        return true;
+    }
+    struct in6_addr v6{};
+    if (::inet_pton(AF_INET6, buf, &v6) == 1) {
+        // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to AF_INET so dual-stack listeners share caps.
+        static constexpr std::array<uint8_t, 12> kV4MappedPrefix = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (std::memcmp(v6.s6_addr, kV4MappedPrefix.data(), kV4MappedPrefix.size()) == 0) {
+            out.family = AF_INET;
+            std::memcpy(out.bytes.data(), v6.s6_addr + 12, 4);
+        } else {
+            out.family = AF_INET6;
+            std::memcpy(out.bytes.data(), v6.s6_addr, 16);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool Worker::try_acquire_ip_slot(uint64_t conn_id, std::string_view peer_ip) {
+    IpKey key;
+    if (!parse_ip_key(peer_ip, key)) {
+        return true;
+    }
+    const uint32_t max_per_ip = snapshot_->cfg->server.max_connections_per_ip;
+    auto it = ip_conn_counts_.find(key);
+    if (max_per_ip > 0 && it != ip_conn_counts_.end() && it->second >= max_per_ip) {
+        WorkerStats::inc(stats_.per_ip_conn_rejects);
+        return false;
+    }
+    if (it != ip_conn_counts_.end()) {
+        ++it->second;
+    } else {
+        ip_conn_counts_.emplace(key, 1u);
+    }
+    try {
+        conn_ip_keys_.emplace(conn_id, key);
+    } catch (...) {
+        if (auto cit = ip_conn_counts_.find(key); cit != ip_conn_counts_.end()) {
+            if (--cit->second == 0) {
+                ip_conn_counts_.erase(cit);
+            }
+        }
+        throw;
+    }
+    return true;
+}
+
+void Worker::release_conn_ip(uint64_t conn_id) noexcept {
+    auto it = conn_ip_keys_.find(conn_id);
+    if (it == conn_ip_keys_.end()) {
+        return;
+    }
+    if (auto cit = ip_conn_counts_.find(it->second); cit != ip_conn_counts_.end()) {
+        if (--cit->second == 0) {
+            ip_conn_counts_.erase(cit);
+        }
+    }
+    conn_ip_keys_.erase(it);
+}
 
 Worker::Worker(uint16_t worker_id,
                cache::CacheManager& cache_mgr,
@@ -26,6 +115,10 @@ Worker::Worker(uint16_t worker_id,
     txn_freelist_.reserve(16);
     pending_close_ids_.reserve(64);
     pending_close_bg_revals_.reserve(kMaxBackgroundRevals);
+    req_id_rng_state_ =
+        static_cast<uint64_t>(SystemClock::instance().now_mono().time_since_epoch().count()) ^
+        (static_cast<uint64_t>(worker_id) << 48) ^
+        reinterpret_cast<uintptr_t>(this);
     if (snapshot_) {
         balancer_.sync_backends(snapshot_->clusters, {}, snapshot_->generation);
         pool_.sync_backends(snapshot_->clusters);
@@ -67,7 +160,14 @@ VoidResult Worker::start(int pin_cpu) {
     if (auto r = reactor_.init(); !r) return r;
 
     reactor_.set_wakeup_handler([this]() { drain_inbox(); });
-    reactor_.set_post_tick_handler([this]() noexcept { reap_pending_closes(); });
+    reactor_.set_post_tick_handler([this]() noexcept {
+        last_heartbeat_ms_.store(reactor_.cached_mono_ns() / 1'000'000LL,
+                                 std::memory_order_relaxed);
+        reap_pending_closes();
+    });
+    last_heartbeat_ms_.store(
+        SystemClock::instance().now_mono().time_since_epoch().count() / 1'000'000LL,
+        std::memory_order_relaxed);
 
     if (listen_fd_.valid()) {
         auto tok = reactor_.add_fd(listen_fd_.get(), EPOLLIN, [this](uint32_t) {
@@ -168,12 +268,23 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
         return false;
     }
     conns_.emplace(conn_id, std::move(session));
+    if (active_alpn_handoff_.has_value()) {
+        const auto [from_cid, key] = *active_alpn_handoff_;
+        active_alpn_handoff_.reset();
+        try {
+            conn_ip_keys_.emplace(conn_id, key);
+            conn_ip_keys_.erase(from_cid);
+        } catch (...) {
+            // Keep IP ownership on from_cid if map insertion threw; it will decrement on reap.
+        }
+    }
     sync_connection_gauges();
     if (!sweep_timer_.valid()) {
         try {
             schedule_timeout_sweep();
         } catch (...) {
             // V166-LOW-01: Roll back adopted session if sweep timer failed to arm.
+            release_conn_ip(conn_id);
             conns_.erase(conn_id);
             sync_connection_gauges();
             throw;
@@ -182,8 +293,25 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
     return true;
 }
 
-bool Worker::adopt_virtual_session(uint64_t conn_id, std::unique_ptr<ClientSession> session) {
-    if (!session || draining_) {
+bool Worker::can_adopt_virtual_session(bool allow_during_drain) const noexcept {
+    if (draining_ && !allow_during_drain) {
+        return false;
+    }
+    if (!snapshot_ || !snapshot_->cfg) {
+        return false;
+    }
+    return virtual_conns_.size() < snapshot_->cfg->server.max_total_h2_streams;
+}
+
+bool Worker::adopt_virtual_session(uint64_t conn_id,
+                                   std::unique_ptr<ClientSession> session,
+                                   bool allow_during_drain) {
+    if (!session || (draining_ && !allow_during_drain)) {
+        return false;
+    }
+    const uint32_t max_h2_streams = snapshot_->cfg->server.max_total_h2_streams;
+    if (virtual_conns_.size() >= max_h2_streams) {
+        WorkerStats::inc(stats_.h2_stream_cap_rejects);
         return false;
     }
     const size_t needed_cap = conns_.size() + virtual_conns_.size() + 1;
@@ -194,11 +322,13 @@ bool Worker::adopt_virtual_session(uint64_t conn_id, std::unique_ptr<ClientSessi
         return false;
     }
     virtual_conns_.emplace(conn_id, std::move(session));
+    sync_connection_gauges();
     if (!sweep_timer_.valid()) {
         try {
             schedule_timeout_sweep();
         } catch (...) {
             virtual_conns_.erase(conn_id);
+            sync_connection_gauges();
             throw;
         }
     }
@@ -216,15 +346,40 @@ bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
         return false;
     }
     const uint64_t cid = next_conn_id_++;
+    if (!try_acquire_ip_slot(cid, peer_ip)) {
+        return false;
+    }
+    struct IpSlotGuard {
+        Worker& w;
+        uint64_t cid;
+        bool armed{true};
+        ~IpSlotGuard() noexcept {
+            if (armed) w.release_conn_ip(cid);
+        }
+    } ip_guard{*this, cid};
     auto conn = std::make_unique<ClientConn>(*this, cid, std::move(transport), std::move(peer_ip));
-    return adopt_client_session(cid, std::move(conn));
+    if (!adopt_client_session(cid, std::move(conn))) {
+        return false;
+    }
+    ip_guard.armed = false;
+    return true;
 }
 
 bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
                                     std::unique_ptr<net::Transport> transport,
-                                    std::string peer_ip) {
+                                    std::string peer_ip,
+                                    uint64_t from_conn_id) {
     if (!alpn_handoff_ || !transport || draining_) {
         return false;
+    }
+    struct HandoffGuard {
+        Worker& w;
+        ~HandoffGuard() noexcept { w.active_alpn_handoff_.reset(); }
+    } guard{*this};
+    if (from_conn_id != 0) {
+        if (auto it = conn_ip_keys_.find(from_conn_id); it != conn_ip_keys_.end()) {
+            active_alpn_handoff_ = std::pair{from_conn_id, it->second};
+        }
     }
     return alpn_handoff_(*this, alpn_protocol, std::move(transport), std::move(peer_ip));
 }
@@ -275,6 +430,8 @@ void Worker::run_thread() {
     // Http2ClientSession::~Http2ClientSession() abort_virtual_client() sees valid pointers.
     conns_.clear();
     virtual_conns_.clear();
+    conn_ip_keys_.clear();
+    ip_conn_counts_.clear();
     pending_close_ids_.clear();
     sync_connection_gauges();
     retired_snaps_.clear();
@@ -339,9 +496,12 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
     pool_.close_all();
 
     // V166-LOW-01: Erase idle connections in-place (0 heap allocations during drain).
+    // Note: Http2ClientSession enters Phase 1 GOAWAY grace in mark_force_close() and returns
+    // is_idle() == false during grace so in-flight HEADERS arrive cleanly before Phase 2.
     for (auto it = conns_.begin(); it != conns_.end();) {
         it->second->mark_force_close();
         if (it->second->is_idle()) {
+            release_conn_ip(it->first);
             it = conns_.erase(it);
         } else {
             ++it;
@@ -357,6 +517,7 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
         check_drain_complete();
         return;
     }
+    ensure_sweep_timer_armed();
 
     try {
         drain_timer_ = reactor_.schedule_timer(deadline_ns, [this]() {
@@ -373,6 +534,8 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
             }
             conns_.clear();
             virtual_conns_.clear();
+            conn_ip_keys_.clear();
+            ip_conn_counts_.clear();
             sync_connection_gauges();
             reactor_.stop();
         });
@@ -390,6 +553,8 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
         }
         conns_.clear();
         virtual_conns_.clear();
+        conn_ip_keys_.clear();
+        ip_conn_counts_.clear();
         sync_connection_gauges();
         reactor_.stop();
     }
@@ -506,10 +671,23 @@ void Worker::on_accept_ready() {
             }
 
             const uint64_t cid = next_conn_id_++;
+            if (!try_acquire_ip_slot(cid, peer_ip)) {
+                continue;
+            }
+            struct IpSlotGuard {
+                Worker& w;
+                uint64_t cid;
+                bool armed{true};
+                ~IpSlotGuard() noexcept {
+                    if (armed) w.release_conn_ip(cid);
+                }
+            } ip_guard{*this, cid};
+
             std::unique_ptr<ClientSession> conn;
             if (client_transport_factory_) {
                 auto transport = client_transport_factory_(std::move(*res), *snapshot_);
                 if (!transport) {
+                    WorkerStats::inc(stats_.tls_handshake_errors);
                     WorkerStats::inc(stats_.client_errors);
                     continue;
                 }
@@ -520,7 +698,9 @@ void Worker::on_accept_ready() {
                 conn = std::make_unique<ClientConn>(
                     *this, cid, std::move(*res), std::move(peer_ip));
             }
-            (void)adopt_client_session(cid, std::move(conn));
+            if (adopt_client_session(cid, std::move(conn))) {
+                ip_guard.armed = false;
+            }
         } catch (const std::exception& ex) {
             try {
                 log_error("worker", "worker={} accept_exception={}", worker_id_, ex.what());
@@ -711,7 +891,9 @@ void Worker::close_connection(uint64_t conn_id) noexcept {
         pending_close_ids_.push_back(conn_id);
     } catch (...) {
         // Unreachable while pre-reserved >= conns_.size()+virtual_conns_.size()+1; safe fallback.
-        if (conns_.erase(conn_id) == 0) {
+        if (conns_.erase(conn_id) > 0) {
+            release_conn_ip(conn_id);
+        } else {
             virtual_conns_.erase(conn_id);
         }
         sync_connection_gauges();
@@ -726,8 +908,11 @@ void Worker::close_connection(uint64_t conn_id) noexcept {
 void Worker::reap_pending_closes() noexcept {
     if (!pending_close_ids_.empty()) {
         for (size_t i = 0; i < pending_close_ids_.size(); ++i) {
-            if (conns_.erase(pending_close_ids_[i]) == 0) {
-                virtual_conns_.erase(pending_close_ids_[i]);
+            const uint64_t id = pending_close_ids_[i];
+            if (conns_.erase(id) > 0) {
+                release_conn_ip(id);
+            } else {
+                virtual_conns_.erase(id);
             }
         }
         pending_close_ids_.clear();
