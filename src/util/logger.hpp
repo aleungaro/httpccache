@@ -52,10 +52,15 @@ inline AtomicLogLevel g_log_level{};
 }
 
 // Thread-safe structured logfmt logger writing to stderr (or a custom FILE* in tests).
-// Debug lines use a bounded non-blocking async queue + dedicated writer thread (when stderr is
-// active) so slow log pipes/Docker drivers can never stall epoll workers.
+// All log levels (Debug, Info, Warn, Error) use a bounded non-blocking async queue + dedicated
+// writer thread when async mode is active and no synchronous test sink is installed, so slow log
+// pipes/Docker drivers can never stall epoll workers or health threads during error storms.
+// The top 512 slots of the 4096-line queue are reserved for Warn/Error priority lines.
 class Logger {
 public:
+    static constexpr size_t kMaxAsyncLines = 4096;
+    static constexpr size_t kReservedPriorityLines = 512;
+
     static Logger& instance() noexcept;
 
     ~Logger();
@@ -72,10 +77,26 @@ public:
         return log_enabled(lvl);
     }
 
-    void set_sink_for_test(std::FILE* sink) noexcept;
+    void set_async_enabled(bool enabled) noexcept;
+    [[nodiscard]] bool async_enabled() const noexcept {
+        return async_enabled_.load(std::memory_order_acquire);
+    }
 
-    // Flush any queued async debug records (called on shutdown / tests).
+    // Install a custom FILE* sink for unit tests. When allow_async is false (default), logging
+    // executes synchronously on the calling thread; pass allow_async = true to exercise the async
+    // writer queue against a test sink (e.g., a pipe). Passing nullptr restores stderr + async.
+    void set_sink_for_test(std::FILE* sink, bool allow_async = false) noexcept;
+
+    // Flush any queued async log records (called on shutdown / tests).
     void flush() noexcept;
+
+    [[nodiscard]] uint64_t dropped_normal_total() const noexcept {
+        return total_dropped_normal_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] uint64_t dropped_priority_total() const noexcept {
+        return total_dropped_priority_.load(std::memory_order_relaxed);
+    }
 
     void write_line(LogLevel lvl, std::string_view component, std::string_view message);
 
@@ -98,16 +119,19 @@ private:
 
     alignas(64) std::mutex mu_;
     std::FILE* sink_{stderr};
-    // SEC3-MED-05: Atomic flag so log_debug() never locks blocking mu_ when stderr stalls.
+    // SEC3-MED-05: Atomic flags so async logging never locks blocking mu_ when stderr stalls.
     std::atomic<bool> custom_sink_{false};
+    std::atomic<bool> async_enabled_{true};
+    std::atomic<uint64_t> total_dropped_normal_{0};
+    std::atomic<uint64_t> total_dropped_priority_{0};
 
-    // Bounded async debug log queue (never blocks workers when stderr stalls).
-    static constexpr size_t kMaxAsyncLines = 4096;
+    // Bounded async log queue (never blocks workers when stderr stalls).
     alignas(64) std::mutex async_mu_;
     std::condition_variable async_cv_;
     std::condition_variable async_empty_cv_;
     std::deque<std::string> async_queue_;
-    uint64_t async_dropped_{0};
+    uint64_t async_dropped_normal_{0};
+    uint64_t async_dropped_priority_{0};
     bool async_in_flight_{false};
     bool async_started_{false};
     bool async_stop_{false};

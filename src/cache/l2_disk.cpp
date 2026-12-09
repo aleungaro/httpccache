@@ -195,6 +195,27 @@ bool vary_matches_owned(const VaryRule& vary,
     return true;
 }
 
+bool is_current_process_gid(gid_t target_gid) {
+    if (target_gid == ::getegid()) {
+        return true;
+    }
+    const int n = ::getgroups(0, nullptr);
+    if (n <= 0) {
+        return false;
+    }
+    std::vector<gid_t> groups(static_cast<size_t>(n));
+    const int got = ::getgroups(n, groups.data());
+    if (got <= 0) {
+        return false;
+    }
+    for (int i = 0; i < got; ++i) {
+        if (groups[static_cast<size_t>(i)] == target_gid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 L2DiskCache::L2DiskCache(config::CacheL2Config cfg,
@@ -236,6 +257,20 @@ VoidResult L2DiskCache::open() {
         recovered_head_entries_ = false;
     };
 
+    if (cfg_.dir_mode != 0700u && cfg_.dir_mode != 0750u && cfg_.dir_mode != 0770u) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("L2 dir_mode {:04o} is invalid (must be 0700, 0750, or 0770)",
+                        cfg_.dir_mode)));
+    }
+    const mode_t dir_mode = static_cast<mode_t>(cfg_.dir_mode);
+    const mode_t seg_mode = static_cast<mode_t>(cfg_.dir_mode & 0660u);
+    const bool group_mode_enabled = (cfg_.dir_mode & 0070u) != 0u;
+    const mode_t forbidden_dir_bits =
+        static_cast<mode_t>(0077u & ~static_cast<unsigned>(dir_mode));
+    const mode_t forbidden_seg_bits =
+        static_cast<mode_t>(0077u & ~static_cast<unsigned>(seg_mode));
+
     std::error_code ec;
     std::filesystem::create_directories(cfg_.dir, ec);
     if (ec) {
@@ -243,8 +278,9 @@ VoidResult L2DiskCache::open() {
             ErrorCode::IoError, std::format("create L2 dir '{}': {}", cfg_.dir, ec.message())));
     }
 
-    // SEC2-HIGH-06: Open directory with O_DIRECTORY | O_NOFOLLOW, verify ownership, and use
-    // fchmod(dir_fd, 0700) + openat() to prevent symlink chmod & pre-created 0666 file hijacks.
+    // SEC2-HIGH-06: Open directory with O_DIRECTORY | O_NOFOLLOW, verify ownership, and enforce
+    // cfg_.dir_mode (0700, 0750, or 0770; world bits strictly forbidden) + openat() to prevent
+    // symlink chmod & pre-created 0666 file hijacks while supporting Kubernetes fsGroup PVCs.
     UniqueFd dir_fd(::open(cfg_.dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (!dir_fd.valid()) {
         return std::unexpected(
@@ -255,14 +291,29 @@ VoidResult L2DiskCache::open() {
     if (::fstat(dir_fd.get(), &dir_st) != 0) {
         return std::unexpected(Error::from_errno(errno, "fstat L2 dir"));
     }
-    if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != my_uid) {
+    if (!S_ISDIR(dir_st.st_mode)) {
+        return std::unexpected(Error::make(
+            ErrorCode::IoError, std::format("L2 path '{}' is not a directory", cfg_.dir)));
+    }
+    const bool dir_owner_ok =
+        (dir_st.st_uid == my_uid) ||
+        (group_mode_enabled && is_current_process_gid(dir_st.st_gid));
+    if (!dir_owner_ok) {
         return std::unexpected(Error::make(
             ErrorCode::IoError,
-            std::format("L2 dir '{}' is not owned by current user (uid={})", cfg_.dir, my_uid)));
+            std::format("L2 dir '{}' is not owned by current user (uid={}) or allowed group",
+                        cfg_.dir, my_uid)));
     }
-    if (::fchmod(dir_fd.get(), 0700) != 0) {
-        return std::unexpected(
-            Error::from_errno(errno, std::format("fchmod(0700) L2 dir '{}'", cfg_.dir)));
+    if (dir_st.st_uid == my_uid) {
+        if (::fchmod(dir_fd.get(), dir_mode) != 0) {
+            return std::unexpected(Error::from_errno(
+                errno, std::format("fchmod({:04o}) L2 dir '{}'", cfg_.dir_mode, cfg_.dir)));
+        }
+    } else if ((dir_st.st_mode & 0007u) != 0u || (dir_st.st_mode & forbidden_dir_bits) != 0u) {
+        return std::unexpected(Error::make(
+            ErrorCode::IoError,
+            std::format("L2 dir '{}' has insecure permissions ({:04o}) for dir_mode {:04o}",
+                        cfg_.dir, static_cast<unsigned>(dir_st.st_mode & 0777u), cfg_.dir_mode)));
     }
 
     num_segments_ = static_cast<uint32_t>(cfg_.max_bytes / cfg_.segment_size);
@@ -280,8 +331,8 @@ VoidResult L2DiskCache::open() {
 
     for (uint32_t i = 0; i < num_segments_; ++i) {
         const std::string seg_name = std::format("seg_{:04d}.dat", i);
-        const int fd =
-            ::openat(dir_fd.get(), seg_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        const int fd = ::openat(
+            dir_fd.get(), seg_name.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, seg_mode);
         if (fd < 0) {
             rollback();
             return std::unexpected(Error::from_errno(
@@ -302,18 +353,30 @@ VoidResult L2DiskCache::open() {
             return std::unexpected(Error::make(
                 ErrorCode::IoError, std::format("L2 segment '{}' is not a regular file", seg_name)));
         }
-        if (st.st_uid != my_uid) {
+        const bool seg_owner_ok =
+            (st.st_uid == my_uid) ||
+            (group_mode_enabled && is_current_process_gid(st.st_gid));
+        if (!seg_owner_ok) {
             rollback();
             return std::unexpected(Error::make(
                 ErrorCode::IoError,
-                std::format("L2 segment '{}' is not owned by current user", seg_name)));
+                std::format("L2 segment '{}' is not owned by current user or allowed group",
+                            seg_name)));
         }
-        if ((st.st_mode & 0077) != 0) {
+        if ((st.st_mode & 0007u) != 0u || (st.st_mode & forbidden_seg_bits) != 0u) {
             rollback();
             return std::unexpected(Error::make(
                 ErrorCode::IoError,
                 std::format("L2 segment '{}' has insecure permissions ({:04o})",
-                            seg_name, static_cast<unsigned>(st.st_mode & 0777))));
+                            seg_name, static_cast<unsigned>(st.st_mode & 0777u))));
+        }
+        if (st.st_uid == my_uid && (st.st_mode & 0777u) != seg_mode) {
+            if (::fchmod(fd, seg_mode) != 0) {
+                rollback();
+                return std::unexpected(Error::from_errno(
+                    errno, std::format("fchmod({:04o}) L2 segment '{}'",
+                                       static_cast<unsigned>(seg_mode), seg_name)));
+            }
         }
 
         const auto seg_bytes = static_cast<off_t>(cfg_.segment_size);

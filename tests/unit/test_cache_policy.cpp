@@ -412,3 +412,369 @@ TEST(CachePolicy, MixedWildcardConditionalsAndUnsizedHeadContentLength) {
         EXPECT_FALSE(e_z->is_fresh(clk.now_mono_ns()));
     }
 }
+
+TEST(CacheControl, SwrSieCdnSurrogateAndSurrogateKeys) {
+    // RFC 5861 stale-while-revalidate & stale-if-error in Cache-Control
+    {
+        const auto cc =
+            parse_cache_control("max-age=60, stale-while-revalidate=30, stale-if-error=300");
+        EXPECT_EQ(cc.max_age, 60);
+        EXPECT_EQ(cc.stale_while_revalidate, 30);
+        EXPECT_EQ(cc.stale_if_error, 300);
+
+        // Most-restrictive min() on duplicates
+        const auto dup = parse_cache_control(
+            "stale-while-revalidate=120, stale-while-revalidate=15, "
+            "stale-if-error=600, stale-if-error=45");
+        EXPECT_EQ(dup.stale_while_revalidate, 15);
+        EXPECT_EQ(dup.stale_if_error, 45);
+
+        // Fail-closed to 0 on malformed / negative / missing values
+        const auto bad = parse_cache_control(
+            "stale-while-revalidate=abc, stale-if-error=-5");
+        EXPECT_EQ(bad.stale_while_revalidate, 0);
+        EXPECT_EQ(bad.stale_if_error, 0);
+
+        const auto noval = parse_cache_control("stale-while-revalidate, stale-if-error");
+        EXPECT_EQ(noval.stale_while_revalidate, 0);
+        EXPECT_EQ(noval.stale_if_error, 0);
+
+        // Overflowing all-digit delta-seconds clamps to kMaxDeltaSeconds
+        const auto ovf = parse_cache_control(
+            "stale-while-revalidate=99999999999999999, stale-if-error=99999999999999999");
+        EXPECT_EQ(ovf.stale_while_revalidate, kMaxDeltaSeconds);
+        EXPECT_EQ(ovf.stale_if_error, kMaxDeltaSeconds);
+    }
+
+    // RFC 9213 CDN-Cache-Control
+    {
+        const auto cdn = parse_cdn_cache_control(
+            "max-age=300, stale-while-revalidate=60, stale-if-error=600");
+        EXPECT_EQ(cdn.max_age, 300);
+        EXPECT_EQ(cdn.stale_while_revalidate, 60);
+        EXPECT_EQ(cdn.stale_if_error, 600);
+        EXPECT_FALSE(cdn.no_store);
+        EXPECT_FALSE(cdn.is_private);
+    }
+
+    // Surrogate-Control: parses max-age, no-store, stale-while-revalidate, stale-if-error
+    {
+        const auto sc = parse_surrogate_control(
+            "content=\"ESI/1.0\", max-age=180, stale-while-revalidate=20, stale-if-error=90");
+        EXPECT_EQ(sc.max_age, 180);
+        EXPECT_EQ(sc.stale_while_revalidate, 20);
+        EXPECT_EQ(sc.stale_if_error, 90);
+        EXPECT_FALSE(sc.no_store);
+        EXPECT_FALSE(sc.is_private);
+
+        const auto sc_ns = parse_surrogate_control("no-store, max-age=60");
+        EXPECT_TRUE(sc_ns.no_store);
+
+        // Fail-closed on unterminated quote
+        const auto sc_unterm = parse_surrogate_control("content=\"unterminated, max-age=60");
+        EXPECT_TRUE(sc_unterm.no_store);
+
+        // Duplicate min() and fail-closed malformed delta-seconds
+        const auto sc_dup = parse_surrogate_control("max-age=300, max-age=40, stale-if-error=bad");
+        EXPECT_EQ(sc_dup.max_age, 40);
+        EXPECT_EQ(sc_dup.stale_if_error, 0);
+    }
+
+    // Surrogate-Key parsing: whitespace-delimited, deduped, control-char rejection, bounds
+    {
+        const std::array<std::string_view, 2> hdrs = {
+            "  tag-a\ttag-b  tag-a  bad\x01tag  bad\x7ftag  toolongtag12345  ",
+            "tag-c tag-b tag-d tag-e",
+        };
+        const auto tags = parse_surrogate_keys(hdrs, /*max_tags=*/3, /*max_len=*/8);
+        ASSERT_EQ(tags.size(), 3u);
+        EXPECT_EQ(tags[0], "tag-a");
+        EXPECT_EQ(tags[1], "tag-b");
+        EXPECT_EQ(tags[2], "tag-c");
+
+        // Zero bounds return empty
+        EXPECT_TRUE(parse_surrogate_keys("a b", 0, 16).empty());
+        EXPECT_TRUE(parse_surrogate_keys("a b", 16, 0).empty());
+    }
+}
+
+TEST(CachePolicy, Rfc9213PrecedenceAndRouteTtlOverrides) {
+    config::CacheConfig cfg;
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    const MonotonicNs t0 = clk.now_mono_ns();
+    const int64_t wall = clk.now_wall_epoch_s();
+    auto get_req = parse_req("GET /article HTTP/1.1\r\nHost: a.com\r\n\r\n");
+
+    // 1. Precedence: CDN-Cache-Control > Surrogate-Control > Cache-Control > Expires
+    {
+        auto resp = parse_resp(
+            "HTTP/1.1 200 OK\r\n"
+            "Cache-Control: private, max-age=10, stale-while-revalidate=5\r\n"
+            "Surrogate-Control: max-age=120, stale-while-revalidate=20\r\n"
+            "CDN-Cache-Control: max-age=300, stale-while-revalidate=60, stale-if-error=600\r\n"
+            "Surrogate-Key: news article-1 news\r\n"
+            "Content-Length: 4\r\n\r\n");
+        const auto d = evaluate_storability(get_req.head(), get_req.head_buf(), resp.head(),
+                                            resp.head_buf(), 4, true, t0, t0, wall, cfg);
+        EXPECT_TRUE(d.should_store);
+        EXPECT_EQ(d.freshness_lifetime_s, 300);
+        EXPECT_EQ(d.stale_while_revalidate_s, 60);
+        EXPECT_EQ(d.stale_if_error_s, 600);
+        ASSERT_EQ(d.surrogate_keys.size(), 2u);
+        EXPECT_EQ(d.surrogate_keys[0], "news");
+        EXPECT_EQ(d.surrogate_keys[1], "article-1");
+
+        // Propagated into StoredResponse
+        auto stored = build_stored_response(resp.head(), resp.head_buf(), as_bytes_sv("body"), d,
+                                            t0, wall);
+        EXPECT_EQ(stored->stale_while_revalidate_s, 60);
+        EXPECT_EQ(stored->stale_if_error_s, 600);
+        ASSERT_EQ(stored->surrogate_keys.size(), 2u);
+        EXPECT_EQ(stored->surrogate_keys[0], "news");
+        EXPECT_EQ(stored->surrogate_keys[1], "article-1");
+    }
+
+    // 2. Surrogate-Control > Cache-Control (overrides private, max-age=0)
+    {
+        auto resp = parse_resp(
+            "HTTP/1.1 200 OK\r\n"
+            "Cache-Control: private, max-age=0\r\n"
+            "Surrogate-Control: max-age=180, stale-if-error=90\r\n"
+            "Content-Length: 4\r\n\r\n");
+        const auto d = evaluate_storability(get_req.head(), get_req.head_buf(), resp.head(),
+                                            resp.head_buf(), 4, true, t0, t0, wall, cfg);
+        EXPECT_TRUE(d.should_store);
+        EXPECT_EQ(d.freshness_lifetime_s, 180);
+        EXPECT_EQ(d.stale_if_error_s, 90);
+    }
+
+    // 3. Conservative no-store on CDN-Cache-Control or Surrogate-Control
+    {
+        auto r_cdn_ns = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=300\r\n"
+            "CDN-Cache-Control: no-store\r\nContent-Length: 4\r\n\r\n");
+        const auto d1 = evaluate_storability(get_req.head(), get_req.head_buf(), r_cdn_ns.head(),
+                                             r_cdn_ns.head_buf(), 4, true, t0, t0, wall, cfg);
+        EXPECT_FALSE(d1.should_store);
+        EXPECT_TRUE(d1.should_mark_hit_for_miss);
+
+        auto r_surr_ns = parse_resp(
+            "HTTP/1.1 200 OK\r\nCDN-Cache-Control: max-age=300\r\n"
+            "Surrogate-Control: no-store\r\nContent-Length: 4\r\n\r\n");
+        const auto d2 = evaluate_storability(get_req.head(), get_req.head_buf(), r_surr_ns.head(),
+                                             r_surr_ns.head_buf(), 4, true, t0, t0, wall, cfg);
+        EXPECT_FALSE(d2.should_store);
+        EXPECT_TRUE(d2.should_mark_hit_for_miss);
+
+        auto r_cdn_priv = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=300\r\n"
+            "CDN-Cache-Control: private\r\nContent-Length: 4\r\n\r\n");
+        const auto d3 = evaluate_storability(get_req.head(), get_req.head_buf(), r_cdn_priv.head(),
+                                             r_cdn_priv.head_buf(), 4, true, t0, t0, wall, cfg);
+        EXPECT_FALSE(d3.should_store);
+        EXPECT_TRUE(d3.should_mark_hit_for_miss);
+    }
+
+    // 4. Non-TTL Surrogate-Control (content="ESI/1.0") does NOT override Cache-Control: private
+    {
+        auto r_esi = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=60\r\n"
+            "Surrogate-Control: content=\"ESI/1.0\"\r\nContent-Length: 4\r\n\r\n");
+        const auto d = evaluate_storability(get_req.head(), get_req.head_buf(), r_esi.head(),
+                                            r_esi.head_buf(), 4, true, t0, t0, wall, cfg);
+        EXPECT_FALSE(d.should_store);
+    }
+
+    // 5. RouteTtlOverrides: default_ttl_s, min_ttl_s, max_ttl_s
+    {
+        auto r_no_ttl = parse_resp("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
+        // Without route default -> not storable
+        EXPECT_FALSE(evaluate_storability(get_req.head(), get_req.head_buf(), r_no_ttl.head(),
+                                          r_no_ttl.head_buf(), 4, true, t0, t0, wall, cfg)
+                         .should_store);
+
+        // With default_ttl_s -> storable with default TTL
+        RouteTtlOverrides rt_def{.default_ttl_s = 45};
+        const auto d_def = evaluate_storability(get_req.head(), get_req.head_buf(), r_no_ttl.head(),
+                                                r_no_ttl.head_buf(), 4, true, t0, t0, wall, cfg,
+                                                false, rt_def);
+        EXPECT_TRUE(d_def.should_store);
+        EXPECT_EQ(d_def.freshness_lifetime_s, 45);
+
+        // min_ttl_s / max_ttl_s clamp explicit max-age
+        RouteTtlOverrides rt_clamp{.default_ttl_s = 60, .min_ttl_s = 30, .max_ttl_s = 120};
+        auto r_low = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: max-age=5\r\nContent-Length: 4\r\n\r\n");
+        const auto d_low = evaluate_storability(get_req.head(), get_req.head_buf(), r_low.head(),
+                                                r_low.head_buf(), 4, true, t0, t0, wall, cfg,
+                                                false, rt_clamp);
+        EXPECT_TRUE(d_low.should_store);
+        EXPECT_EQ(d_low.freshness_lifetime_s, 30);
+
+        auto r_high = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\nContent-Length: 4\r\n\r\n");
+        const auto d_high = evaluate_storability(get_req.head(), get_req.head_buf(), r_high.head(),
+                                                 r_high.head_buf(), 4, true, t0, t0, wall, cfg,
+                                                 false, rt_clamp);
+        EXPECT_TRUE(d_high.should_store);
+        EXPECT_EQ(d_high.freshness_lifetime_s, 120);
+
+        // Route overrides STILL respect no-store, private, and no-cache
+        auto r_ns = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\n");
+        EXPECT_FALSE(evaluate_storability(get_req.head(), get_req.head_buf(), r_ns.head(),
+                                          r_ns.head_buf(), 4, true, t0, t0, wall, cfg, false,
+                                          rt_clamp)
+                         .should_store);
+
+        auto r_priv = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=60\r\nContent-Length: 4\r\n\r\n");
+        EXPECT_FALSE(evaluate_storability(get_req.head(), get_req.head_buf(), r_priv.head(),
+                                          r_priv.head_buf(), 4, true, t0, t0, wall, cfg, false,
+                                          rt_clamp)
+                         .should_store);
+
+        auto r_nc = parse_resp(
+            "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"v1\"\r\nContent-Length: 4\r\n\r\n");
+        const auto d_nc = evaluate_storability(get_req.head(), get_req.head_buf(), r_nc.head(),
+                                               r_nc.head_buf(), 4, true, t0, t0, wall, cfg, false,
+                                               rt_clamp);
+        EXPECT_TRUE(d_nc.should_store);
+        EXPECT_TRUE(d_nc.requires_revalidation);
+        EXPECT_EQ(d_nc.freshness_lifetime_s, 0);
+    }
+
+    // 6. merge_304_response propagates SWR/SIE/Surrogate-Key and respects CDN/Surrogate/RouteTtl
+    {
+        auto r_orig = parse_resp(
+            "HTTP/1.1 200 OK\r\nETag: \"m1\"\r\n"
+            "Cache-Control: max-age=60, stale-while-revalidate=10, stale-if-error=30\r\n"
+            "Surrogate-Key: k1 k2\r\nContent-Length: 4\r\n\r\n");
+        const auto d_orig = evaluate_storability(get_req.head(), get_req.head_buf(), r_orig.head(),
+                                                 r_orig.head_buf(), 4, true, t0, t0, wall, cfg);
+        ASSERT_TRUE(d_orig.should_store);
+        auto stored = build_stored_response(r_orig.head(), r_orig.head_buf(), as_bytes_sv("body"),
+                                            d_orig, t0, wall);
+
+        // 304 without Surrogate-Key preserves existing tags; CDN-Cache-Control updates TTL/SWR/SIE
+        clk.advance(std::chrono::seconds(65));
+        auto r304 = parse_resp(
+            "HTTP/1.1 304 Not Modified\r\nETag: \"m1\"\r\n"
+            "CDN-Cache-Control: max-age=500, stale-while-revalidate=40, stale-if-error=200\r\n\r\n");
+        RouteTtlOverrides rt_cap{.max_ttl_s = 250};
+        const auto m1 = merge_304_response(*stored, get_req.head(), get_req.head_buf(), r304.head(),
+                                           r304.head_buf(), clk.now_mono_ns(), clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s(), cfg, false, rt_cap);
+        EXPECT_FALSE(m1.should_evict);
+        ASSERT_TRUE(m1.updated != nullptr);
+        EXPECT_EQ(m1.updated->freshness_lifetime_s, 250);
+        EXPECT_EQ(m1.updated->stale_while_revalidate_s, 40);
+        EXPECT_EQ(m1.updated->stale_if_error_s, 200);
+        ASSERT_EQ(m1.updated->surrogate_keys.size(), 2u);
+        EXPECT_EQ(m1.updated->surrogate_keys[0], "k1");
+
+        // 304 with new Surrogate-Key replaces tags
+        auto r304_tags = parse_resp(
+            "HTTP/1.1 304 Not Modified\r\nETag: \"m1\"\r\n"
+            "Surrogate-Key: k3\r\n\r\n");
+        const auto m2 = merge_304_response(*m1.updated, get_req.head(), get_req.head_buf(),
+                                           r304_tags.head(), r304_tags.head_buf(),
+                                           clk.now_mono_ns(), clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s(), cfg);
+        ASSERT_TRUE(m2.updated != nullptr);
+        ASSERT_EQ(m2.updated->surrogate_keys.size(), 1u);
+        EXPECT_EQ(m2.updated->surrogate_keys[0], "k3");
+
+        // 304 with Surrogate-Control: no-store marks should_evict
+        auto r304_ns = parse_resp(
+            "HTTP/1.1 304 Not Modified\r\nETag: \"m1\"\r\n"
+            "Surrogate-Control: no-store\r\n\r\n");
+        const auto m3 = merge_304_response(*m1.updated, get_req.head(), get_req.head_buf(),
+                                           r304_ns.head(), r304_ns.head_buf(), clk.now_mono_ns(),
+                                           clk.now_mono_ns(), clk.now_wall_epoch_s(), cfg);
+        EXPECT_TRUE(m3.should_evict);
+    }
+}
+
+TEST(CachePolicy, StaleWhileRevalidateAndStaleIfError) {
+    config::CacheConfig cfg;
+    auto plain_req = parse_req("GET /x HTTP/1.1\r\nHost: a.com\r\n\r\n");
+
+    // SWR window: freshness=60, swr=30 -> stale in [60, 90) serves SWR, >=90 revalidates
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 59, false, false, cfg, 30),
+              ReuseAction::ServeFresh);
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 60, false, false, cfg, 30),
+              ReuseAction::ServeStaleWhileRevalidate);
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 89, false, false, cfg, 30),
+              ReuseAction::ServeStaleWhileRevalidate);
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 90, false, false, cfg, 30),
+              ReuseAction::Revalidate);
+
+    // SWR blocked by forbid_stale, requires_revalidation, swr=0, or config disabled
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 70, false, true, cfg, 30),
+              ReuseAction::Revalidate);
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 70, true, false, cfg, 30),
+              ReuseAction::Revalidate);
+    EXPECT_EQ(evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 70, false, false, cfg, 0),
+              ReuseAction::Revalidate);
+
+    config::CacheConfig swr_off = cfg;
+    swr_off.stale_while_revalidate_enabled = false;
+    EXPECT_EQ(
+        evaluate_reuse(plain_req.head(), plain_req.head_buf(), 60, 70, false, false, swr_off, 30),
+        ReuseAction::Revalidate);
+
+    // Client directives demanding freshness prevent SWR
+    auto req_nc = parse_req("GET /x HTTP/1.1\r\nHost: a.com\r\nCache-Control: no-cache\r\n\r\n");
+    EXPECT_EQ(evaluate_reuse(req_nc.head(), req_nc.head_buf(), 60, 70, false, false, cfg, 30),
+              ReuseAction::Revalidate);
+    auto req_ma0 = parse_req("GET /x HTTP/1.1\r\nHost: a.com\r\nCache-Control: max-age=0\r\n\r\n");
+    EXPECT_EQ(evaluate_reuse(req_ma0.head(), req_ma0.head_buf(), 60, 70, false, false, cfg, 30),
+              ReuseAction::Revalidate);
+    auto req_mf = parse_req("GET /x HTTP/1.1\r\nHost: a.com\r\nCache-Control: min-fresh=5\r\n\r\n");
+    EXPECT_EQ(evaluate_reuse(req_mf.head(), req_mf.head_buf(), 60, 70, false, false, cfg, 30),
+              ReuseAction::Revalidate);
+    auto req_ns = parse_req("GET /x HTTP/1.1\r\nHost: a.com\r\nCache-Control: no-store\r\n\r\n");
+    EXPECT_EQ(evaluate_reuse(req_ns.head(), req_ns.head_buf(), 60, 70, false, false, cfg, 30),
+              ReuseAction::Bypass);
+    auto req_pragma = parse_req("GET /x HTTP/1.1\r\nHost: a.com\r\nPragma: no-cache\r\n\r\n");
+    EXPECT_EQ(
+        evaluate_reuse(req_pragma.head(), req_pragma.head_buf(), 60, 70, false, false, cfg, 30),
+        ReuseAction::Revalidate);
+
+    // RFC 5861 stale-if-error evaluation
+    StoredResponse entry;
+    entry.freshness_lifetime_s = 60;
+    entry.stale_if_error_s = 300;
+    entry.forbid_stale = false;
+    entry.requires_revalidation = false;
+
+    EXPECT_TRUE(evaluate_stale_if_error(entry, plain_req.head(), plain_req.head_buf(), 60, cfg));
+    EXPECT_TRUE(evaluate_stale_if_error(entry, plain_req.head(), plain_req.head_buf(), 359, cfg));
+    EXPECT_FALSE(evaluate_stale_if_error(entry, plain_req.head(), plain_req.head_buf(), 360, cfg));
+
+    // Client directives blocking SIE
+    EXPECT_FALSE(evaluate_stale_if_error(entry, req_nc.head(), req_nc.head_buf(), 70, cfg));
+    EXPECT_FALSE(evaluate_stale_if_error(entry, req_ns.head(), req_ns.head_buf(), 70, cfg));
+    EXPECT_FALSE(evaluate_stale_if_error(entry, req_ma0.head(), req_ma0.head_buf(), 70, cfg));
+    EXPECT_FALSE(evaluate_stale_if_error(entry, req_pragma.head(), req_pragma.head_buf(), 70, cfg));
+
+    // Config disabled / forbid_stale / sie=0 block SIE
+    config::CacheConfig sie_off = cfg;
+    sie_off.stale_if_error_enabled = false;
+    EXPECT_FALSE(
+        evaluate_stale_if_error(entry, plain_req.head(), plain_req.head_buf(), 70, sie_off));
+
+    StoredResponse forbid_entry;
+    forbid_entry.freshness_lifetime_s = 60;
+    forbid_entry.stale_if_error_s = 300;
+    forbid_entry.forbid_stale = true;
+    EXPECT_FALSE(
+        evaluate_stale_if_error(forbid_entry, plain_req.head(), plain_req.head_buf(), 70, cfg));
+
+    StoredResponse zero_sie;
+    zero_sie.freshness_lifetime_s = 60;
+    zero_sie.stale_if_error_s = 0;
+    EXPECT_FALSE(
+        evaluate_stale_if_error(zero_sie, plain_req.head(), plain_req.head_buf(), 70, cfg));
+}

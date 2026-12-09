@@ -34,6 +34,15 @@ bool is_client_conditional(std::string_view name) noexcept {
            ascii_iequals(name, "If-Range");
 }
 
+bool is_proxy_internal_response_header(std::string_view name) noexcept {
+    switch (name.size()) {
+        case 13: return ascii_iequals(name, "Surrogate-Key");
+        case 17: return ascii_iequals(name, "CDN-Cache-Control") ||
+                        ascii_iequals(name, "Surrogate-Control");
+        default: return false;
+    }
+}
+
 } // namespace
 
 bool is_fixed_hop_by_hop(std::string_view name) noexcept {
@@ -383,6 +392,7 @@ std::string serialize_static_response_headers(const ParsedHead& resp,
         const std::string_view value = h.value.view(resp_base);
 
         if (is_fixed_hop_by_hop(name) || is_in_list_lower(nominated, name) ||
+            is_proxy_internal_response_header(name) ||
             ascii_iequals(name, "Content-Length") || ascii_iequals(name, "Age") ||
             ascii_iequals(name, "Via")) {
             continue;
@@ -414,7 +424,8 @@ std::string serialize_static_response_headers(std::span<const OwnedHeader> heade
     }
 
     for (const auto& h : headers) {
-        if (is_fixed_hop_by_hop(h.name) || ascii_iequals(h.name, "Content-Length") ||
+        if (is_fixed_hop_by_hop(h.name) || is_proxy_internal_response_header(h.name) ||
+            ascii_iequals(h.name, "Content-Length") ||
             ascii_iequals(h.name, "Age") || ascii_iequals(h.name, "Via")) {
             continue;
         }

@@ -63,6 +63,10 @@ struct PrehashedKeyEqual {
     [[nodiscard]] bool operator()(const PrehashedKeyView& a, const PrehashedKey& b) const noexcept {
         return a.hash == b.hash && a.raw == b.raw;
     }
+    [[nodiscard]] bool operator()(const PrehashedKeyView& a,
+                                  const PrehashedKeyView& b) const noexcept {
+        return a.hash == b.hash && a.raw == b.raw;
+    }
 };
 
 // Cache-line-aligned invalidation epoch bucket.
@@ -171,6 +175,13 @@ public:
 
     // Evict all variants of primary_key and bump its invalidation epoch under shard lock.
     void invalidate(const PrimaryKey& key);
+    // Same as invalidate(), returning the number of evicted Response entries.
+    size_t invalidate_counted(const PrimaryKey& key);
+
+    // Purge all entries tagged with a Surrogate-Key across shards in O(shards + K),
+    // bumping inval_epochs_ for each affected key (auto-invalidating L0), and returning
+    // all affected PrimaryKeys.
+    [[nodiscard]] std::vector<PrimaryKey> purge_tag(std::string_view tag);
 
     // Evict a single matching variant (e.g., 304 added no-store) and bump invalidation epoch.
     // When expected_epoch is set, verifies the epoch atomically under shard.mu_ and returns false
@@ -381,12 +392,17 @@ private:
         GhostQueue ghost{0};
         std::unordered_map<PrehashedKey, PrimaryBucket, PrehashedKeyHash, PrehashedKeyEqual>
             primary_index;
+        std::unordered_map<std::string, std::vector<CacheEntry*>, TransparentStringHash,
+                           TransparentStringEqual>
+            tag_index;
     };
 
     [[nodiscard]] size_t shard_index(uint64_t primary_hash) const noexcept {
         return static_cast<size_t>(primary_hash & shard_mask_);
     }
 
+    static void index_tags(Shard& shard, CacheEntry* entry);
+    static void unlink_from_tag_index(Shard& shard, const CacheEntry* entry) noexcept;
     static void unlink_from_bucket(Shard& shard, CacheEntry* entry) noexcept;
     void evict_until_within_budget(Shard& shard,
                                    MonotonicNs now_mono_ns,

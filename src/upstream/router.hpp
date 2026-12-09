@@ -3,6 +3,7 @@
 #include "config/config.hpp"
 #include "util/hash.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -13,17 +14,23 @@
 namespace httpccache::upstream {
 
 struct RouteRule {
-    std::string path_prefix;
+    std::string path_prefix{};
     size_t cluster_idx{0};
     bool strip_prefix{false};
     bool cache_enabled{true};
+    std::optional<std::chrono::milliseconds> default_ttl{std::nullopt};
+    std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
+    std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
 };
 
 struct RouteMatch {
     size_t cluster_idx{0};
     bool strip_prefix{false};
     bool cache_enabled{true};
-    std::string_view matched_prefix;
+    std::string_view matched_prefix{};
+    std::optional<std::chrono::milliseconds> default_ttl{std::nullopt};
+    std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
+    std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
 };
 
 // Immutable Host + longest-prefix (segment-boundary) route table. Zero locks on hot path.

@@ -9,7 +9,64 @@
 
 namespace httpccache::net {
 
-Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
+bool is_numeric_ip(std::string_view host) noexcept {
+    if (host.empty() || host.size() >= INET6_ADDRSTRLEN) {
+        return false;
+    }
+    char buf[INET6_ADDRSTRLEN]{};
+    std::memcpy(buf, host.data(), host.size());
+    buf[host.size()] = '\0';
+
+    struct in_addr v4{};
+    if (::inet_pton(AF_INET, buf, &v4) == 1) {
+        return true;
+    }
+    struct in6_addr v6{};
+    return ::inet_pton(AF_INET6, buf, &v6) == 1;
+}
+
+bool resolved_addr_equal(const ResolvedAddr& a, const ResolvedAddr& b) noexcept {
+    if (a.addr.ss_family != b.addr.ss_family) {
+        return false;
+    }
+    if (a.addr.ss_family == AF_INET) {
+        if (a.len < sizeof(sockaddr_in) || b.len < sizeof(sockaddr_in)) {
+            return a.len == b.len && std::memcmp(&a.addr, &b.addr, a.len) == 0;
+        }
+        const auto* sa = reinterpret_cast<const sockaddr_in*>(&a.addr);
+        const auto* sb = reinterpret_cast<const sockaddr_in*>(&b.addr);
+        return sa->sin_port == sb->sin_port && sa->sin_addr.s_addr == sb->sin_addr.s_addr;
+    }
+    if (a.addr.ss_family == AF_INET6) {
+        if (a.len < sizeof(sockaddr_in6) || b.len < sizeof(sockaddr_in6)) {
+            return a.len == b.len && std::memcmp(&a.addr, &b.addr, a.len) == 0;
+        }
+        const auto* sa6 = reinterpret_cast<const sockaddr_in6*>(&a.addr);
+        const auto* sb6 = reinterpret_cast<const sockaddr_in6*>(&b.addr);
+        return sa6->sin6_port == sb6->sin6_port &&
+               sa6->sin6_scope_id == sb6->sin6_scope_id &&
+               std::memcmp(&sa6->sin6_addr, &sb6->sin6_addr, sizeof(in6_addr)) == 0;
+    }
+    return a.len == b.len && std::memcmp(&a.addr, &b.addr, a.len) == 0;
+}
+
+std::string format_resolved_ip(const ResolvedAddr& addr) {
+    char ip_buf[INET6_ADDRSTRLEN]{};
+    if (addr.addr.ss_family == AF_INET && addr.len >= sizeof(sockaddr_in)) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr.addr);
+        if (::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf))) {
+            return std::string(ip_buf);
+        }
+    } else if (addr.addr.ss_family == AF_INET6 && addr.len >= sizeof(sockaddr_in6)) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr.addr);
+        if (::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf))) {
+            return std::string(ip_buf);
+        }
+    }
+    return {};
+}
+
+Result<std::vector<ResolvedAddr>> resolve_endpoint_all(const config::EndpointAddr& ep) {
     // GAP-LOW-16: Numeric IPv4/IPv6 fast path bypasses AI_ADDRCONFIG failure on loopback-only hosts.
     {
         struct in_addr v4{};
@@ -20,7 +77,7 @@ Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
             sin->sin_port = htons(ep.port);
             sin->sin_addr = v4;
             out.len = sizeof(sockaddr_in);
-            return out;
+            return std::vector<ResolvedAddr>{out};
         }
         struct in6_addr v6{};
         if (::inet_pton(AF_INET6, ep.host.c_str(), &v6) == 1) {
@@ -30,7 +87,7 @@ Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
             sin6->sin6_port = htons(ep.port);
             sin6->sin6_addr = v6;
             out.len = sizeof(sockaddr_in6);
-            return out;
+            return std::vector<ResolvedAddr>{out};
         }
     }
 
@@ -56,15 +113,48 @@ Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
             std::format("resolve '{}': {}", ep.to_string(), ::gai_strerror(gai))));
     }
 
-    ResolvedAddr out{};
-    if (res->ai_addrlen > sizeof(out.addr)) {
-        ::freeaddrinfo(res);
-        return std::unexpected(Error::make(ErrorCode::InternalError, "sockaddr too large"));
+    std::vector<ResolvedAddr> addrs;
+    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+        if (!p->ai_addr || p->ai_addrlen > sizeof(sockaddr_storage)) {
+            continue;
+        }
+        if (p->ai_family != AF_INET && p->ai_family != AF_INET6) {
+            continue;
+        }
+        ResolvedAddr ra{};
+        std::memcpy(&ra.addr, p->ai_addr, p->ai_addrlen);
+        ra.len = p->ai_addrlen;
+
+        bool duplicate = false;
+        for (const auto& existing : addrs) {
+            if (resolved_addr_equal(existing, ra)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            addrs.push_back(ra);
+            if (addrs.size() >= kMaxResolvedAddrs) {
+                break;
+            }
+        }
     }
-    std::memcpy(&out.addr, res->ai_addr, res->ai_addrlen);
-    out.len = res->ai_addrlen;
     ::freeaddrinfo(res);
-    return out;
+
+    if (addrs.empty()) {
+        return std::unexpected(Error::make(
+            ErrorCode::IoError,
+            std::format("resolve '{}': no supported IPv4/IPv6 addresses", ep.to_string())));
+    }
+    return addrs;
+}
+
+Result<ResolvedAddr> resolve_endpoint(const config::EndpointAddr& ep) {
+    auto all = resolve_endpoint_all(ep);
+    if (!all) {
+        return std::unexpected(std::move(all.error()));
+    }
+    return (*all)[0];
 }
 
 Result<UniqueFd> create_listen_socket(const config::EndpointAddr& ep,

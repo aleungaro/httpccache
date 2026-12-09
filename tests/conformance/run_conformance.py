@@ -1506,11 +1506,273 @@ def run_suite(binary_path):
             pr.send_signal(signal.SIGTERM)
             pr.communicate(timeout=10)
 
+    def run_t77():
+        # v1.7.0: Admin /healthz, /readyz, and Prometheus /metrics with latency histogram & gauges
+        cfg_77 = os.path.join(tmpdir, "t77_admin.toml")
+        p_77 = pick_free_port()
+        a_77 = pick_free_port()
+        with open(cfg_77, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_77}"\nworkers = 2\nreuseport = true\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_77}"\nauth_token = "tok77"\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\n'
+                f'health_check_path = "/healthz"\nhealth_check_interval = "5s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_77],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_77) and wait_port_ready(a_77)
+            state.reset()
+            state.set_route("/m77", {"headers": [("Cache-Control", "max-age=60")], "body": "metrics-ok"})
+            st, _, b, _ = raw_request(p_77, b"GET /m77 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st == 200 and b == b"metrics-ok"
+            st2, _, _, _ = raw_request(p_77, b"GET /m77 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200
+
+            shz, _, bhz, _ = raw_request(a_77, b"GET /healthz HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert shz == 200 and bhz == b"ok\n", f"healthz failed: {shz} {bhz!r}"
+            srz, _, brz, _ = raw_request(a_77, b"GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert srz == 200 and brz == b"ready\n", f"readyz failed: {srz} {brz!r}"
+
+            sm, hm, bm, _ = raw_request(a_77, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert sm == 200, f"metrics status={sm}"
+            text = bm.decode("utf-8")
+            assert "text/plain" in hdr(hm, "content-type")
+            for required in [
+                "httpccache_requests_total ",
+                'httpccache_request_duration_seconds_bucket{le="+Inf"} ',
+                "httpccache_request_duration_seconds_count ",
+                "httpccache_active_connections ",
+                "httpccache_idle_pool_connections ",
+                "httpccache_l1_entries ",
+                'httpccache_upstream_backend_up{cluster="u"',
+            ]:
+                assert required in text, f"missing {required!r} in /metrics"
+            assert "httpccache_request_duration_seconds_count 0\n" not in text
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t78():
+        # v1.7.0: Authenticated POST /purge (URI + Surrogate-Key tag + SIGHUP token rotation)
+        cfg_78 = os.path.join(tmpdir, "t78_purge.toml")
+        p_78 = pick_free_port()
+        a_78 = pick_free_port()
+
+        def write_t78_cfg(tok):
+            with open(cfg_78, "w", encoding="utf-8") as f:
+                f.write(
+                    f'[server]\nlisten = "127.0.0.1:{p_78}"\nworkers = 2\nreuseport = true\nlog_level = "error"\n'
+                    f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_78}"\nauth_token = "{tok}"\n'
+                    f'[cache]\nenabled = true\ncache_status_header = true\n'
+                    f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                    f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+                )
+
+        write_t78_cfg("purge-tok-1")
+        pr = subprocess.Popen([binary_path, "--config", cfg_78],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_78) and wait_port_ready(a_78)
+            state.reset()
+            state.set_route("/pu", {"headers": [("Cache-Control", "max-age=120")], "body": "pu-v1"})
+            state.set_route("/pt1", {"headers": [("Cache-Control", "max-age=120"), ("Surrogate-Key", "grp-78 k1")], "body": "t1-v1"})
+            state.set_route("/pt2", {"headers": [("Cache-Control", "max-age=120"), ("Surrogate-Key", "grp-78 k2")], "body": "t2-v1"})
+
+            st, h, b, _ = raw_request(p_78, b"GET /pu HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st == 200 and b == b"pu-v1"
+            st1, h1, b1, _ = raw_request(p_78, b"GET /pt1 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"t1-v1" and "surrogate-key" not in h1
+            st2, _, b2, _ = raw_request(p_78, b"GET /pt2 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200 and b2 == b"t2-v1"
+
+            # Missing auth -> 401
+            s401, _, _, _ = raw_request(
+                a_78, b"POST /purge HTTP/1.1\r\nHost: admin\r\nX-Purge-Host: a.com\r\nX-Purge-URI: /pu\r\nContent-Length: 0\r\n\r\n")
+            assert s401 == 401, f"expected 401, got {s401}"
+
+            # Valid URI purge -> 200 {"purged":1}
+            state.set_route("/pu", {"headers": [("Cache-Control", "max-age=120")], "body": "pu-v2"})
+            spu, _, bpu, _ = raw_request(
+                a_78,
+                b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer purge-tok-1\r\n"
+                b"X-Purge-Host: A.COM:80\r\nX-Purge-URI: /pu\r\nContent-Length: 0\r\n\r\n")
+            assert spu == 200 and bpu == b'{"purged":1}\n', f"uri purge got {spu} {bpu!r}"
+            _, _, bpu_after, _ = raw_request(p_78, b"GET /pu HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert bpu_after == b"pu-v2", f"expected pu-v2 after purge, got {bpu_after!r}"
+
+            # Rotate token via SIGHUP and purge by Surrogate-Key
+            write_t78_cfg("purge-tok-2")
+            pr.send_signal(signal.SIGHUP)
+            time.sleep(0.15)
+            s_old, _, _, _ = raw_request(
+                a_78,
+                b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer purge-tok-1\r\n"
+                b"Surrogate-Key: grp-78\r\nContent-Length: 0\r\n\r\n")
+            assert s_old == 401, f"old token should fail after SIGHUP, got {s_old}"
+
+            state.set_route("/pt1", {"headers": [("Cache-Control", "max-age=120")], "body": "t1-v2"})
+            state.set_route("/pt2", {"headers": [("Cache-Control", "max-age=120")], "body": "t2-v2"})
+            spt, _, bpt, _ = raw_request(
+                a_78,
+                b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer purge-tok-2\r\n"
+                b"Surrogate-Key: grp-78\r\nContent-Length: 0\r\n\r\n")
+            assert spt == 200 and bpt == b'{"purged":2}\n', f"tag purge got {spt} {bpt!r}"
+            _, _, bt1_after, _ = raw_request(p_78, b"GET /pt1 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            _, _, bt2_after, _ = raw_request(p_78, b"GET /pt2 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert bt1_after == b"t1-v2" and bt2_after == b"t2-v2"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t79():
+        # v1.7.0: RFC 5861 stale-while-revalidate background refresh & stale-if-error 503 fallback
+        cfg_79 = os.path.join(tmpdir, "t79_swr_sie.toml")
+        p_79 = pick_free_port()
+        with open(cfg_79, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_79}"\nworkers = 2\nreuseport = true\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'stale_while_revalidate_enabled = true\nstale_if_error_enabled = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_79],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_79)
+            state.reset()
+            state.set_route("/swr79", {
+                "headers": [("Cache-Control", "public, max-age=1, stale-while-revalidate=60"), ("ETag", '"s1"')],
+                "body": "swr-v1",
+            })
+            state.set_route("/sie79", {
+                "headers": [("Cache-Control", "public, max-age=1, stale-if-error=60"), ("ETag", '"e1"')],
+                "body": "sie-v1",
+            })
+            st1, _, b1, _ = raw_request(p_79, b"GET /swr79 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"swr-v1"
+            st2, _, b2, _ = raw_request(p_79, b"GET /sie79 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200 and b2 == b"sie-v1"
+
+            time.sleep(1.15)
+            state.set_route("/swr79", {
+                "headers": [("Cache-Control", "public, max-age=60"), ("ETag", '"s2"')],
+                "body": "swr-v2",
+            })
+            state.set_route("/sie79", {"status": 503, "headers": [], "body": "origin-down"})
+
+            # SWR serves stale immediately with detail="stale-while-revalidate" and refreshes asynchronously
+            st_swr, h_swr, b_swr, _ = raw_request(p_79, b"GET /swr79 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st_swr == 200 and b_swr == b"swr-v1", f"swr got {st_swr} {b_swr!r}"
+            assert 'detail="stale-while-revalidate"' in hdr(h_swr, "cache-status"), hdr(h_swr, "cache-status")
+
+            refreshed = False
+            for _ in range(30):
+                time.sleep(0.05)
+                st_r, _, b_r, _ = raw_request(p_79, b"GET /swr79 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                if st_r == 200 and b_r == b"swr-v2":
+                    refreshed = True
+                    break
+            assert refreshed, "SWR background revalidation never updated cache to swr-v2"
+
+            # SIE falls back to stale entry when origin returns 503
+            st_sie, h_sie, b_sie, _ = raw_request(p_79, b"GET /sie79 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st_sie == 200 and b_sie == b"sie-v1", f"sie got {st_sie} {b_sie!r}"
+            assert 'detail="stale-if-error"' in hdr(h_sie, "cache-status"), hdr(h_sie, "cache-status")
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t80():
+        # v1.7.0: RFC 9213 CDN-Cache-Control / Surrogate-Control + route default_ttl + header stripping
+        cfg_80 = os.path.join(tmpdir, "t80_cdn_ttl.toml")
+        p_80 = pick_free_port()
+        with open(cfg_80, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_80}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/def/"\nupstream = "u"\ndefault_ttl = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_80],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_80)
+            state.reset()
+            state.set_route("/cdn80", {
+                "headers": [
+                    ("Cache-Control", "no-store"),
+                    ("CDN-Cache-Control", "max-age=60"),
+                    ("Surrogate-Control", "max-age=10"),
+                    ("Surrogate-Key", "internal-tag"),
+                ],
+                "body": "cdn-body",
+            })
+            state.set_route("/def/asset", {"headers": [], "body": "default-ttl-body"})
+
+            st1, h1, b1, _ = raw_request(p_80, b"GET /cdn80 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"cdn-body"
+            assert "cdn-cache-control" not in h1 and "surrogate-control" not in h1 and "surrogate-key" not in h1
+            st2, h2, b2, _ = raw_request(p_80, b"GET /cdn80 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200 and b2 == b"cdn-body" and "hit" in hdr(h2, "cache-status")
+            assert len(state.get_log("/cdn80")) == 1
+
+            sd1, _, bd1, _ = raw_request(p_80, b"GET /def/asset HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert sd1 == 200 and bd1 == b"default-ttl-body"
+            sd2, hd2, bd2, _ = raw_request(p_80, b"GET /def/asset HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert sd2 == 200 and bd2 == b"default-ttl-body" and "hit" in hdr(hd2, "cache-status")
+            assert len(state.get_log("/def/asset")) == 1
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t81():
+        # v1.7.0: 504 Gateway Timeout on upstream header timeout + upstream_timeouts_total metric
+        cfg_81 = os.path.join(tmpdir, "t81_504.toml")
+        p_81 = pick_free_port()
+        a_81 = pick_free_port()
+        with open(cfg_81, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_81}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_81}"\n'
+                f'[cache]\nenabled = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\n'
+                f'connect_timeout = "1s"\nheader_timeout = "300ms"\nbody_timeout = "1s"\n'
+                f'health_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_81],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_81) and wait_port_ready(a_81)
+            state.reset()
+            state.set_route("/slow81", {
+                "headers": [("Cache-Control", "no-store")],
+                "body": "too-late",
+                "delay_ms": 900,
+            })
+            st, _, b, _ = raw_request(p_81, b"GET /slow81 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st == 504, f"expected 504 Gateway Timeout, got {st} body={b!r}"
+            sm, _, bm, _ = raw_request(a_81, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert sm == 200 and b"httpccache_upstream_timeouts_total 1\n" in bm, bm.decode("utf-8")
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
         ("T75", "v1.6.1: Range+only-if-cached framing, unclosed Via 508, wildcard allowed_hosts, empty --healthcheck", run_t75),
         ("T76", "v1.6.1: CONF-HIGH-02 HEAD revalidating stale GET invalidated by concurrent POST", run_t76),
+        ("T77", "v1.7.0: Admin /healthz, /readyz, and Prometheus /metrics histogram & live gauges", run_t77),
+        ("T78", "v1.7.0: Authenticated /purge (URI + Surrogate-Key tag + SIGHUP token rotation)", run_t78),
+        ("T79", "v1.7.0: RFC 5861 stale-while-revalidate background refresh & stale-if-error 503 fallback", run_t79),
+        ("T80", "v1.7.0: RFC 9213 CDN-Cache-Control / Surrogate-Control + route default_ttl + header strip", run_t80),
+        ("T81", "v1.7.0: 504 Gateway Timeout on upstream header timeout + upstream_timeouts metric", run_t81),
     ]:
         try:
             fn()

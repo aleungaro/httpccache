@@ -11,6 +11,7 @@
 #include <fstream>
 #include <future>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1244,4 +1245,330 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+TEST(L1TagIndex, PutOverwriteEvictInvalidateAndPurgeTagAcrossShards) {
+    FakeClock clk;
+    InvalEpochTable epochs{};
+    L1Options opts;
+    opts.shards = 16;
+    opts.max_bytes = 512 * 1024;
+    opts.max_object_bytes = 4096;
+    opts.l0_max_object_bytes = 4096;
+    L1S3FifoCache l1(opts, epochs);
+    L0HotCache l0(L0Options{.enabled = true, .budget_bytes = 256 * 1024, .max_object_bytes = 4096},
+                  epochs);
+
+    auto make_tagged = [&](std::string_view body, std::vector<std::string> tags,
+                           VaryRule vary = {}) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->vary = std::move(vary);
+        r->freshness_lifetime_s = 300;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + 300;
+        r->surrogate_keys = std::move(tags);
+        r->update_fresh_until();
+        const std::string hdrs = std::format("Content-Length: {}\r\n\r\n", body.size());
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    // Spread 20 tagged keys across 16 shards
+    for (int i = 0; i < 20; ++i) {
+        const std::string uri = std::format("/article/{}", i);
+        const PrimaryKey k = build_primary_key(Method::Get, "http", "a.com", uri);
+        std::vector<std::string> tags = {"global"};
+        if (i % 2 == 0) tags.push_back("news");
+        else tags.push_back("sports");
+        ASSERT_TRUE(l1.put(k, make_tagged("payload", std::move(tags)), std::nullopt,
+                           clk.now_mono_ns()));
+    }
+
+    // Populate L0 for /article/0 (tagged "news" + "global")
+    const PrimaryKey k0 = build_primary_key(Method::Get, "http", "a.com", "/article/0");
+    auto req0 = make_get("/article/0");
+    const auto lk0 = l1.lookup(k0, req0.head(), req0.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(lk0.status, L1LookupResult::Status::Hit);
+    l0.promote(k0, lk0.observed_epoch, *lk0.response);
+    EXPECT_TRUE(static_cast<bool>(l0.lookup(k0, req0.head(), req0.head_buf(), clk.now_mono_ns())));
+
+    // Overwrite /article/2 with new tag ("tech" only) — old "news" tag must be unlinked
+    const PrimaryKey k2 = build_primary_key(Method::Get, "http", "a.com", "/article/2");
+    ASSERT_TRUE(l1.put(k2, make_tagged("updated", {"tech"}), std::nullopt, clk.now_mono_ns()));
+
+    // Invalidate /article/4 directly — tag index must be cleaned without dangling pointers
+    const PrimaryKey k4 = build_primary_key(Method::Get, "http", "a.com", "/article/4");
+    l1.invalidate(k4);
+
+    // Purge "news": originally 10 even keys (0,2,4,6,8,10,12,14,16,18), minus k2 (overwritten)
+    // and k4 (invalidated) -> exactly 8 affected keys!
+    const auto purged_news = l1.purge_tag("news");
+    EXPECT_EQ(purged_news.size(), 8u);
+    // Repeat purge returns empty
+    EXPECT_TRUE(l1.purge_tag("news").empty());
+
+    // L0 for /article/0 must be auto-invalidated via epoch bump!
+    EXPECT_FALSE(static_cast<bool>(l0.lookup(k0, req0.head(), req0.head_buf(), clk.now_mono_ns())));
+    EXPECT_EQ(l1.lookup(k0, req0.head(), req0.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+
+    // Overwritten /article/2 ("tech") and odd "sports" keys survive
+    auto req2 = make_get("/article/2");
+    EXPECT_EQ(l1.lookup(k2, req2.head(), req2.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Hit);
+    const PrimaryKey k1 = build_primary_key(Method::Get, "http", "a.com", "/article/1");
+    auto req1 = make_get("/article/1");
+    EXPECT_EQ(l1.lookup(k1, req1.head(), req1.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Hit);
+
+    // Purging "global" now only finds the 10 surviving odd "sports" keys (already-purged "news"
+    // entries were cleanly removed from "global" without dangling pointers!)
+    const auto purged_global = l1.purge_tag("global");
+    EXPECT_EQ(purged_global.size(), 10u);
+    EXPECT_EQ(l1.lookup(k1, req1.head(), req1.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+
+    // Multi-variant Vary + invalidate_variant + budget eviction cleans tag_index safely
+    const PrimaryKey kv = build_primary_key(Method::Get, "http", "a.com", "/varied");
+    auto req_gz = make_get("/varied", "Accept-Encoding: gzip\r\n");
+    auto req_br = make_get("/varied", "Accept-Encoding: br\r\n");
+    const std::vector<std::string> vary_ae{"accept-encoding"};
+    const VaryRule v_gz = VaryRule::extract(vary_ae, req_gz.head(), req_gz.head_buf());
+    const VaryRule v_br = VaryRule::extract(vary_ae, req_br.head(), req_br.head_buf());
+    ASSERT_TRUE(l1.put(kv, make_tagged("gz", {"var-tag"}, v_gz), std::nullopt, clk.now_mono_ns()));
+    ASSERT_TRUE(l1.put(kv, make_tagged("br", {"var-tag"}, v_br), std::nullopt, clk.now_mono_ns()));
+    ASSERT_TRUE(l1.invalidate_variant(kv, v_gz));
+    const auto purged_var = l1.purge_tag("var-tag");
+    EXPECT_EQ(purged_var.size(), 1u);
+
+    // Tight single-shard budget eviction removes evicted entries from tag_index
+    L1Options tight;
+    tight.shards = 1;
+    tight.max_bytes = 8 * 1024;
+    tight.max_object_bytes = 2048;
+    L1S3FifoCache l1_tight(tight, epochs);
+    const std::string big(1024, 'Z');
+    for (int i = 0; i < 30; ++i) {
+        const PrimaryKey k =
+            build_primary_key(Method::Get, "http", "a.com", std::format("/ev/{}", i));
+        (void)l1_tight.put(k, make_tagged(big, {"evict-tag"}), std::nullopt, clk.now_mono_ns());
+    }
+    const size_t survivors = l1_tight.total_entries();
+    const auto purged_ev = l1_tight.purge_tag("evict-tag");
+    EXPECT_EQ(purged_ev.size(), survivors);
+    EXPECT_EQ(l1_tight.total_entries(), 0u);
+}
+
+TEST(CacheManagerPurge, PurgeTagAndPurgeUriAcrossL0L1L2) {
+    FakeClock clk;
+    const std::string dir = temp_l2_dir("purge_v17");
+    std::filesystem::remove_all(dir);
+
+    config::CacheConfig cfg;
+    cfg.l1.shards = 4;
+    cfg.l1.max_bytes = 64 * 1024;
+    cfg.max_object_bytes = 4096;
+    cfg.l0.max_object_bytes = 4096;
+    cfg.l2.enabled = true;
+    cfg.l2.dir = dir;
+    cfg.l2.max_bytes = 512 * 1024;
+    cfg.l2.segment_size = 256 * 1024;
+    cfg.l2.min_ttl = std::chrono::milliseconds(10'000);
+    cfg.l2.reader_threads = 1;
+
+    CacheManager mgr(cfg, clk);
+    ASSERT_OK(mgr.start());
+    auto l0 = mgr.create_l0_cache();
+    WorkerStats stats;
+
+    auto make_tagged_resp = [&](std::string_view body, std::vector<std::string> tags) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->freshness_lifetime_s = 300;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + 300;
+        r->surrogate_keys = std::move(tags);
+        r->update_fresh_until();
+        const std::string hdrs = std::format("Content-Length: {}\r\n\r\n", body.size());
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    // 1. purge_tag across L0, L1, and L2
+    const PrimaryKey kt1 = build_primary_key(Method::Get, "http", "a.com", "/p/1");
+    const PrimaryKey kt2 = build_primary_key(Method::Get, "http", "a.com", "/p/2");
+    auto rt1 = make_tagged_resp("prod-1", {"prod-42", "catalog"});
+    auto rt2 = make_tagged_resp("prod-2", {"prod-42"});
+    ASSERT_EQ(mgr.store_detailed(kt1, rt1, std::nullopt, &stats, clk.now_mono_ns(),
+                                 clk.now_wall_epoch_s()),
+              StoreStatus::Stored);
+    ASSERT_EQ(mgr.store_detailed(kt2, rt2, std::nullopt, &stats, clk.now_mono_ns(),
+                                 clk.now_wall_epoch_s()),
+              StoreStatus::Stored);
+    // Also place kt1 in L0 and directly in L2 to verify cross-tier invalidation
+    auto req_t1 = make_get("/p/1");
+    const auto lk_t1 = mgr.l1().lookup(kt1, req_t1.head(), req_t1.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(lk_t1.status, L1LookupResult::Status::Hit);
+    l0->promote(kt1, lk_t1.observed_epoch, *lk_t1.response);
+    ASSERT_EQ(mgr.l2()->try_enqueue_write_status(kt1, rt1, std::nullopt, clk.now_wall_epoch_s(), 1),
+              L2DiskCache::WriteStatus::Enqueued);
+    mgr.l2()->flush_writes_for_test();
+
+    const uint64_t purged_t = mgr.purge_tag("prod-42", &stats);
+    EXPECT_EQ(purged_t, 2u);
+    EXPECT_EQ(stats.purge_requests.load(std::memory_order_relaxed), 1u);
+    EXPECT_EQ(stats.purge_evictions.load(std::memory_order_relaxed), 2u);
+    EXPECT_FALSE(
+        static_cast<bool>(l0->lookup(kt1, req_t1.head(), req_t1.head_buf(), clk.now_mono_ns())));
+    EXPECT_EQ(mgr.l1().lookup(kt1, req_t1.head(), req_t1.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+    mgr.l2()->flush_writes_for_test();
+    {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (mgr.l2()->try_enqueue_read(
+                kt1, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            EXPECT_FALSE(fut.get().hit);
+        }
+    }
+
+    // 2. purge_uri invalidates both GET and HEAD across L0/L1/L2
+    const PrimaryKey kg = build_primary_key(Method::Get, "http", "a.com", "/item/9");
+    const PrimaryKey kh = build_primary_key(Method::Head, "http", "a.com", "/item/9");
+    auto rg = make_tagged_resp("get-body", {});
+    auto rh = make_tagged_resp("", {});
+    ASSERT_TRUE(mgr.store(kg, rg, std::nullopt, &stats, clk.now_mono_ns(), clk.now_wall_epoch_s()));
+    ASSERT_TRUE(mgr.store(kh, rh, std::nullopt, &stats, clk.now_mono_ns(), clk.now_wall_epoch_s()));
+    auto req_g = make_get("/item/9");
+    const auto lk_g = mgr.l1().lookup(kg, req_g.head(), req_g.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(lk_g.status, L1LookupResult::Status::Hit);
+    l0->promote(kg, lk_g.observed_epoch, *lk_g.response);
+    ASSERT_EQ(mgr.l2()->try_enqueue_write_status(kg, rg, std::nullopt, clk.now_wall_epoch_s(), 1),
+              L2DiskCache::WriteStatus::Enqueued);
+    mgr.l2()->flush_writes_for_test();
+
+    const uint64_t purged_u = mgr.purge_uri("http", "a.com", "/item/9", &stats);
+    EXPECT_EQ(purged_u, 2u);
+    EXPECT_EQ(stats.purge_requests.load(std::memory_order_relaxed), 2u);
+    EXPECT_EQ(stats.purge_evictions.load(std::memory_order_relaxed), 4u);
+    EXPECT_FALSE(
+        static_cast<bool>(l0->lookup(kg, req_g.head(), req_g.head_buf(), clk.now_mono_ns())));
+    EXPECT_EQ(mgr.l1().lookup(kg, req_g.head(), req_g.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+    EXPECT_EQ(mgr.l1().lookup(kh, req_g.head(), req_g.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+    mgr.l2()->flush_writes_for_test();
+    {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (mgr.l2()->try_enqueue_read(
+                kg, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            EXPECT_FALSE(fut.get().hit);
+        }
+    }
+
+    // 3. purge_uri on L2-only key counts 1 and tombstones L2; absent URI returns 0
+    const PrimaryKey kl2 = build_primary_key(Method::Get, "http", "a.com", "/l2-only");
+    ASSERT_EQ(mgr.l2()->try_enqueue_write_status(kl2, rg, std::nullopt, clk.now_wall_epoch_s(), 1),
+              L2DiskCache::WriteStatus::Enqueued);
+    mgr.l2()->flush_writes_for_test();
+    EXPECT_EQ(mgr.purge_uri("http", "a.com", "/l2-only", &stats), 1u);
+    EXPECT_EQ(mgr.purge_uri("http", "a.com", "/never-cached", &stats), 0u);
+
+    mgr.shutdown();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(CacheL1L2, L2DirModePermissionsAndWorldBitRejection) {
+    FakeClock clk;
+
+    // 1. dir_mode = 0750 -> directory 0750 and segment files 0640 (no world bits)
+    {
+        const std::string dir = temp_l2_dir("dirmode_0750");
+        std::filesystem::remove_all(dir);
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.dir_mode = 0750u;
+        cfg.segment_size = 64 * 1024;
+        cfg.max_bytes = 128 * 1024;
+        cfg.reader_threads = 1;
+
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+
+        struct stat dst{};
+        ASSERT_EQ(::stat(dir.c_str(), &dst), 0);
+        EXPECT_EQ(static_cast<unsigned>(dst.st_mode & 0777u), 0750u);
+
+        struct stat sst{};
+        ASSERT_EQ(::stat((dir + "/seg_0000.dat").c_str(), &sst), 0);
+        EXPECT_EQ(static_cast<unsigned>(sst.st_mode & 0777u), 0640u);
+        EXPECT_EQ(static_cast<unsigned>(sst.st_mode & 0007u), 0u);
+
+        l2.shutdown();
+
+        // Pre-existing segment with excess group write bit (0660) under dir_mode=0750 must fail
+        ASSERT_EQ(::chmod((dir + "/seg_0000.dat").c_str(), 0660u), 0);
+        L2DiskCache l2_bad_grp(cfg, clk);
+        EXPECT_FALSE(l2_bad_grp.open().has_value());
+
+        // Pre-existing segment with world-readable bit (0644) must fail
+        ASSERT_EQ(::chmod((dir + "/seg_0000.dat").c_str(), 0644u), 0);
+        L2DiskCache l2_bad_world(cfg, clk);
+        EXPECT_FALSE(l2_bad_world.open().has_value());
+
+        std::filesystem::remove_all(dir);
+    }
+
+    // 2. dir_mode = 0770 -> directory 0770 and segment files 0660 (no world bits)
+    {
+        const std::string dir = temp_l2_dir("dirmode_0770");
+        std::filesystem::remove_all(dir);
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.dir_mode = 0770u;
+        cfg.segment_size = 64 * 1024;
+        cfg.max_bytes = 128 * 1024;
+        cfg.reader_threads = 1;
+
+        L2DiskCache l2(cfg, clk);
+        ASSERT_OK(l2.open());
+
+        struct stat dst{};
+        ASSERT_EQ(::stat(dir.c_str(), &dst), 0);
+        EXPECT_EQ(static_cast<unsigned>(dst.st_mode & 0777u), 0770u);
+
+        struct stat sst{};
+        ASSERT_EQ(::stat((dir + "/seg_0000.dat").c_str(), &sst), 0);
+        EXPECT_EQ(static_cast<unsigned>(sst.st_mode & 0777u), 0660u);
+        EXPECT_EQ(static_cast<unsigned>(sst.st_mode & 0007u), 0u);
+
+        l2.shutdown();
+        std::filesystem::remove_all(dir);
+    }
+
+    // 3. Invalid dir_mode with world bits (0755, 0777, 0701) rejected by L2DiskCache::open()
+    for (uint32_t bad_mode : {0755u, 0777u, 0701u}) {
+        const std::string dir = temp_l2_dir("dirmode_bad");
+        std::filesystem::remove_all(dir);
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.dir_mode = bad_mode;
+        cfg.segment_size = 64 * 1024;
+        cfg.max_bytes = 128 * 1024;
+        cfg.reader_threads = 1;
+
+        L2DiskCache l2(cfg, clk);
+        auto res = l2.open();
+        EXPECT_FALSE(res.has_value());
+        std::filesystem::remove_all(dir);
+    }
 }

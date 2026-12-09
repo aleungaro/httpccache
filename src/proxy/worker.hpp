@@ -25,6 +25,8 @@
 namespace httpccache::proxy {
 
 class ClientConn;
+class BackgroundReval;
+struct BackgroundRevalParams;
 struct UpstreamTxn;
 
 struct EvReloadSnapshot {
@@ -119,11 +121,24 @@ public:
     }
     [[nodiscard]] bool is_draining() const noexcept { return draining_; }
 
+    static constexpr size_t kMaxBackgroundRevals = 32;
+
     // Called by ClientConn to schedule deferred destruction, pipelined resume, pool sweep & drain.
     void close_connection(uint64_t conn_id) noexcept;
     void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
     void ensure_sweep_timer_armed();
+    void start_background_reval(BackgroundRevalParams params) noexcept;
+    void close_bg_reval(uint64_t reval_id) noexcept;
+    void sync_connection_gauges() noexcept {
+        WorkerStats::set_gauge(stats_.active_connections, static_cast<int64_t>(conns_.size()));
+        WorkerStats::set_gauge(stats_.idle_pool_connections,
+                               static_cast<int64_t>(pool_.total_idle()));
+    }
+    void sync_idle_pool_gauge() noexcept {
+        WorkerStats::set_gauge(stats_.idle_pool_connections,
+                               static_cast<int64_t>(pool_.total_idle()));
+    }
 
     // PERF2-02: Per-worker freelist for cold upstream/singleflight transaction state.
     [[nodiscard]] std::unique_ptr<UpstreamTxn> acquire_upstream_txn();
@@ -185,6 +200,10 @@ private:
     uint64_t next_conn_id_{1};
     std::unordered_map<uint64_t, std::unique_ptr<ClientConn>> conns_;
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
+
+    uint64_t next_bg_reval_id_{1};
+    std::unordered_map<uint64_t, std::unique_ptr<BackgroundReval>> bg_revals_;
+    std::vector<uint64_t> pending_close_bg_revals_;
 
     bool draining_{false};
     std::atomic<bool> drain_requested_{false};

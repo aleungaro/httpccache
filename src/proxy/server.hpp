@@ -1,14 +1,18 @@
 #pragma once
 
+#include "admin/admin_server.hpp"
 #include "cache/manager.hpp"
 #include "config/config.hpp"
 #include "net/signal_watcher.hpp"
+#include "proxy/admin_hooks.hpp"
 #include "proxy/runtime_snapshot.hpp"
 #include "proxy/worker.hpp"
+#include "upstream/dns_refresher.hpp"
 #include "upstream/health.hpp"
 #include "util/error.hpp"
 #include "util/stats.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -47,20 +51,36 @@ public:
     void shutdown_gracefully();
 
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
+    [[nodiscard]] uint16_t admin_bound_port() const noexcept {
+        return admin_server_ ? admin_server_->bound_port() : 0;
+    }
     [[nodiscard]] StatsSnapshot stats_snapshot() const noexcept;
     void log_stats_summary() const;
 
 private:
+    struct SignalLoopDnsBridge;
+
+    [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> load_active_snapshot() const noexcept;
+    void store_active_snapshot(std::shared_ptr<const RuntimeSnapshot> snap) noexcept;
+    void apply_dns_refresh_sync();
+
     std::string config_path_;
     std::optional<LogLevel> cli_log_level_override_;
     std::optional<LogLevel> last_file_log_level_;
+    mutable std::mutex snapshot_mu_;
     std::shared_ptr<const RuntimeSnapshot> active_snapshot_;
+    std::mutex reload_apply_mu_;
 
     std::unique_ptr<cache::CacheManager> cache_mgr_;
     std::unique_ptr<upstream::HealthChecker> health_checker_;
+    std::unique_ptr<upstream::DnsRefresher> dns_refresher_;
+    std::unique_ptr<admin::AdminServer> admin_server_;
+    std::shared_ptr<SignalLoopDnsBridge> dns_bridge_;
     std::vector<WorkerStats> worker_stats_;
+    WorkerStats admin_purge_stats_{};
     std::vector<std::unique_ptr<Worker>> workers_;
 
+    std::atomic<bool> draining_{false};
     uint16_t bound_port_{0};
     bool started_{false};
     bool stopped_{false};

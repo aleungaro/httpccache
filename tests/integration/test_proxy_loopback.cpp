@@ -618,3 +618,338 @@ TEST(WorkerBalancer, IgnoresPreDnsResetCompletions) {
     }
     EXPECT_GT(picked_b0, 0u);
 }
+
+TEST(ProxyLoopback, V170AdminPurgeSwrSieCdnControlRouteTtlAnd504Timeout) {
+    Logger::instance().set_level(LogLevel::Error);
+
+    std::atomic<int> swr_version{1};
+    std::atomic<bool> sie_fail_origin{false};
+    std::atomic<int> purge_uri_version{1};
+    std::atomic<int> tag_version{1};
+
+    MockOrigin origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view path = req.path.view(base);
+        if (path == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (path == "/swr") {
+            const int v = swr_version.load(std::memory_order_acquire);
+            const std::string body = std::format("swr-v{}", v);
+            const int max_age = (v == 1) ? 1 : 60;
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age={}, stale-while-revalidate=60\r\n"
+                "ETag: \"swr-{}\"\r\nContent-Length: {}\r\n\r\n{}",
+                max_age, v, body.size(), body);
+        }
+        if (path == "/sie") {
+            if (sie_fail_origin.load(std::memory_order_acquire)) {
+                return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\ndown";
+            }
+            return "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=1, stale-if-error=60\r\n"
+                   "ETag: \"sie-1\"\r\nContent-Length: 6\r\n\r\nsie-v1";
+        }
+        if (path == "/purge-uri") {
+            const int v = purge_uri_version.load(std::memory_order_acquire);
+            const std::string body = std::format("uri-v{}", v);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=120\r\n"
+                "Content-Length: {}\r\n\r\n{}",
+                body.size(), body);
+        }
+        if (path == "/tag/a" || path == "/tag/b") {
+            const int v = tag_version.load(std::memory_order_acquire);
+            const std::string body = std::format("tag-{}-v{}", path, v);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=120\r\n"
+                "Surrogate-Key: catalog-v1 item-{}\r\nContent-Length: {}\r\n\r\n{}",
+                path == "/tag/a" ? "a" : "b", body.size(), body);
+        }
+        if (path == "/untagged") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=120\r\n"
+                   "Content-Length: 8\r\n\r\nuntagged";
+        }
+        if (path == "/cdn-cc") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n"
+                   "CDN-Cache-Control: max-age=60\r\nContent-Length: 6\r\n\r\ncdn-ok";
+        }
+        if (path == "/surr-cc") {
+            return "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=0\r\n"
+                   "Surrogate-Control: max-age=60\r\nContent-Length: 7\r\n\r\nsurr-ok";
+        }
+        if (path == "/default-ttl/item") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndef-ttl";
+        }
+        if (path == "/timeout") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(900));
+            return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\nlate";
+        }
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found";
+    });
+
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    auto make_v170_cfg = [&](std::string_view token) {
+        const std::string toml = std::format(R"toml(
+[server]
+listen = "127.0.0.1:0"
+workers = 2
+reuseport = true
+shutdown_grace = "2s"
+log_level = "error"
+
+[admin]
+enabled = true
+listen = "127.0.0.1:0"
+auth_token = "{}"
+
+[cache]
+enabled = true
+max_object_bytes = "256KiB"
+cache_status_header = true
+stale_while_revalidate_enabled = true
+stale_if_error_enabled = true
+
+[cache.l0]
+enabled = true
+max_bytes_per_worker = "512KiB"
+max_object_bytes = "64KiB"
+
+[cache.l1]
+max_bytes = "8MiB"
+shards = 4
+
+[[upstreams]]
+name = "origin"
+servers = ["127.0.0.1:{}"]
+balancer = "round_robin"
+connect_timeout = "1s"
+header_timeout = "300ms"
+body_timeout = "2s"
+health_check_path = "/healthz"
+health_check_interval = "5s"
+
+[[routes]]
+host = "*"
+prefix = "/default-ttl/"
+upstream = "origin"
+default_ttl = "60s"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "origin"
+)toml",
+                                             token, origin_port);
+        auto parsed = config::parse_config_string(toml);
+        return std::make_shared<const config::Config>(std::move(*parsed));
+    };
+
+    Server server(make_v170_cfg("secret-v1"));
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    const uint16_t admin_port = server.admin_bound_port();
+    ASSERT_GT(proxy_port, 0u);
+    ASSERT_GT(admin_port, 0u);
+
+    auto admin_req = [&](std::string_view raw) -> SimpleResponse {
+        TestClient ac;
+        if (!ac.connect_to(admin_port)) return {};
+        return ac.request(raw);
+    };
+
+    // 1. Admin /healthz & /readyz
+    {
+        const auto hz = admin_req("GET /healthz HTTP/1.1\r\nHost: admin\r\n\r\n");
+        ASSERT_EQ(hz.status, 200u);
+        EXPECT_EQ(hz.body, "ok\n");
+
+        const auto rz = admin_req("GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n");
+        ASSERT_EQ(rz.status, 200u);
+        EXPECT_EQ(rz.body, "ready\n");
+    }
+
+    // 2. Seed SWR & SIE entries early so we only pay one >1s wait
+    const auto swr_sie_seed_time = std::chrono::steady_clock::now();
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r_swr1 = c.request("GET /swr HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_swr1.status, 200u);
+        EXPECT_EQ(r_swr1.body, "swr-v1");
+
+        const auto r_sie1 = c.request("GET /sie HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_sie1.status, 200u);
+        EXPECT_EQ(r_sie1.body, "sie-v1");
+    }
+
+    // 3. CDN-Cache-Control, Surrogate-Control, Route default_ttl, and proxy-internal header stripping
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        const auto r_cdn1 = c.request("GET /cdn-cc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_cdn1.status, 200u);
+        EXPECT_EQ(r_cdn1.body, "cdn-ok");
+        EXPECT_TRUE(r_cdn1.header("CDN-Cache-Control").empty());
+
+        const auto r_cdn2 = c.request("GET /cdn-cc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_cdn2.status, 200u);
+        EXPECT_EQ(r_cdn2.body, "cdn-ok");
+        EXPECT_TRUE(r_cdn2.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_TRUE(r_cdn2.header("CDN-Cache-Control").empty());
+        EXPECT_EQ(origin.hits_for("/cdn-cc"), 1ULL);
+
+        const auto r_surr1 = c.request("GET /surr-cc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_surr1.status, 200u);
+        EXPECT_EQ(r_surr1.body, "surr-ok");
+        EXPECT_TRUE(r_surr1.header("Surrogate-Control").empty());
+
+        const auto r_surr2 = c.request("GET /surr-cc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_surr2.status, 200u);
+        EXPECT_TRUE(r_surr2.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_EQ(origin.hits_for("/surr-cc"), 1ULL);
+
+        const auto r_def1 = c.request("GET /default-ttl/item HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_def1.status, 200u);
+        EXPECT_EQ(r_def1.body, "def-ttl");
+
+        const auto r_def2 = c.request("GET /default-ttl/item HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_def2.status, 200u);
+        EXPECT_TRUE(r_def2.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_EQ(origin.hits_for("/default-ttl/item"), 1ULL);
+    }
+
+    // 4. Authenticated /purge (URI + Surrogate-Key tag + live token rotation)
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        ASSERT_EQ(c.request("GET /purge-uri HTTP/1.1\r\nHost: App.Local:80\r\n\r\n").body, "uri-v1");
+        const auto ta = c.request("GET /tag/a HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(ta.body, "tag-/tag/a-v1");
+        EXPECT_TRUE(ta.header("Surrogate-Key").empty());
+        ASSERT_EQ(c.request("GET /tag/b HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "tag-/tag/b-v1");
+        ASSERT_EQ(c.request("GET /untagged HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "untagged");
+
+        // Unauthenticated /purge -> 401
+        const auto unauth = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nX-Purge-Host: app.local\r\n"
+            "X-Purge-URI: /purge-uri\r\nContent-Length: 0\r\n\r\n");
+        EXPECT_EQ(unauth.status, 401u);
+
+        // Authenticated URI purge with unnormalized Host ("APP.LOCAL:80")
+        purge_uri_version.store(2, std::memory_order_release);
+        const auto pu = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer secret-v1\r\n"
+            "X-Purge-Host: APP.LOCAL:80\r\nX-Purge-URI: /purge-uri\r\nContent-Length: 0\r\n\r\n");
+        ASSERT_EQ(pu.status, 200u);
+        EXPECT_EQ(pu.body, "{\"purged\":1}\n");
+        EXPECT_EQ(c.request("GET /purge-uri HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "uri-v2");
+
+        // Rotate auth_token via hot reload -> old token rejected, new token accepted for tag purge
+        ASSERT_OK(server.reload_from_config(*make_v170_cfg("secret-v2")));
+        const auto old_tok = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer secret-v1\r\n"
+            "Surrogate-Key: catalog-v1\r\nContent-Length: 0\r\n\r\n");
+        EXPECT_EQ(old_tok.status, 401u);
+
+        tag_version.store(2, std::memory_order_release);
+        const auto pt = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer secret-v2\r\n"
+            "Surrogate-Key: catalog-v1\r\nContent-Length: 0\r\n\r\n");
+        ASSERT_EQ(pt.status, 200u);
+        EXPECT_EQ(pt.body, "{\"purged\":2}\n");
+
+        EXPECT_EQ(c.request("GET /tag/a HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "tag-/tag/a-v2");
+        EXPECT_EQ(c.request("GET /tag/b HTTP/1.1\r\nHost: app.local\r\n\r\n").body, "tag-/tag/b-v2");
+        const auto unt = c.request("GET /untagged HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_EQ(unt.body, "untagged");
+        EXPECT_TRUE(unt.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_EQ(origin.hits_for("/untagged"), 1ULL);
+    }
+
+    // 5. Upstream timeout -> 504 Gateway Timeout + upstream_timeouts counter
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r504 = c.request("GET /timeout HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_EQ(r504.status, 504u);
+    }
+
+    // Wait so /swr and /sie (seeded earlier with max-age=1) are strictly stale (> 1s old).
+    const auto stale_ready = swr_sie_seed_time + std::chrono::milliseconds(1150);
+    if (std::chrono::steady_clock::now() < stale_ready) {
+        std::this_thread::sleep_until(stale_ready);
+    }
+
+    // 6. SWR background refresh + SIE 503 fallback
+    {
+        swr_version.store(2, std::memory_order_release);
+        sie_fail_origin.store(true, std::memory_order_release);
+
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+
+        // SWR: serves stale swr-v1 immediately with detail="stale-while-revalidate" and refreshes in bg
+        const auto r_swr2 = c.request("GET /swr HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_swr2.status, 200u);
+        EXPECT_EQ(r_swr2.body, "swr-v1");
+        EXPECT_TRUE(r_swr2.header("Cache-Status").find("detail=\"stale-while-revalidate\"") !=
+                    std::string::npos);
+
+        // Wait up to 1.5s for background SWR refresh to populate swr-v2
+        std::string refreshed_body;
+        for (int attempt = 0; attempt < 30; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto r_swr3 = c.request("GET /swr HTTP/1.1\r\nHost: app.local\r\n\r\n");
+            if (r_swr3.status == 200u && r_swr3.body == "swr-v2") {
+                refreshed_body = r_swr3.body;
+                break;
+            }
+        }
+        EXPECT_EQ(refreshed_body, "swr-v2");
+
+        // SIE: origin returns 503 -> serves stale sie-v1 with detail="stale-if-error"
+        const auto r_sie2 = c.request("GET /sie HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r_sie2.status, 200u);
+        EXPECT_EQ(r_sie2.body, "sie-v1");
+        EXPECT_TRUE(r_sie2.header("Cache-Status").find("detail=\"stale-if-error\"") !=
+                    std::string::npos);
+    }
+
+    // 7. Prometheus /metrics exposition verifies all new v1.7.0 counters, histogram & gauges
+    {
+        const auto m = admin_req("GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n");
+        ASSERT_EQ(m.status, 200u);
+        EXPECT_TRUE(m.body.find("httpccache_requests_total ") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_request_duration_seconds_bucket{le=\"+Inf\"} ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_request_duration_seconds_count ") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_stale_while_revalidate_hits_total ") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_stale_while_revalidate_hits_total 0\n") ==
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_stale_if_error_hits_total 1\n") !=
+                    std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_upstream_timeouts_total 1\n") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_purge_requests_total 2\n") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_purge_evictions_total 3\n") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_active_connections ") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_idle_pool_connections ") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_l1_entries ") != std::string::npos);
+        EXPECT_TRUE(m.body.find("httpccache_upstream_backend_up{cluster=\"origin\"") !=
+                    std::string::npos);
+    }
+
+    const StatsSnapshot stats = server.stats_snapshot();
+    EXPECT_GE(stats.stale_while_revalidate_hits, 1ULL);
+    EXPECT_GE(stats.stale_if_error_hits, 1ULL);
+    EXPECT_GE(stats.upstream_timeouts, 1ULL);
+    EXPECT_GE(stats.purge_requests, 2ULL);
+    EXPECT_GE(stats.purge_evictions, 3ULL);
+    EXPECT_GT(stats.latency_count, 0ULL);
+
+    server.shutdown_gracefully();
+    origin.stop();
+}

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 1.6.13
+    VERSION 1.7.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy"
     LANGUAGES CXX
 )
@@ -149,13 +149,23 @@ target_link_libraries(httpccache_net
     PRIVATE httpccache_warnings
 )
 
-# Layer 3: Multi-upstream routing, keep-alive pools, active/passive health & P2C balancer
+# Layer 3: Multi-upstream routing, keep-alive pools, active/passive health, DNS refresh & P2C balancer
 add_library(httpccache_upstream STATIC
     src/upstream/router.cpp
     src/upstream/health.cpp
     src/upstream/pool.cpp
+    src/upstream/dns_refresher.cpp
 )
 target_link_libraries(httpccache_upstream
+    PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net
+    PRIVATE httpccache_warnings
+)
+
+# Layer 3: Admin HTTP server (/healthz, /readyz, /metrics, /purge)
+add_library(httpccache_admin STATIC
+    src/admin/admin_server.cpp
+)
+target_link_libraries(httpccache_admin
     PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net
     PRIVATE httpccache_warnings
 )
@@ -168,7 +178,7 @@ add_library(httpccache_proxy STATIC
     src/proxy/server.cpp
 )
 target_link_libraries(httpccache_proxy
-    PUBLIC httpccache_cache httpccache_upstream
+    PUBLIC httpccache_cache httpccache_upstream httpccache_admin
     PRIVATE httpccache_warnings
 )
 
@@ -294,6 +304,14 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
 
     httpccache_add_test(
+        NAME test_admin
+        SOURCES tests/unit/test_admin.cpp
+        LIBS httpccache_admin
+        LABELS unit
+        TIMEOUT 30
+    )
+
+    httpccache_add_test(
         NAME test_fuzz_smoke
         SOURCES
             tests/fuzz/test_fuzz_smoke.cpp
@@ -325,9 +343,19 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         src/upstream/router.cpp
         src/upstream/health.cpp
         src/upstream/pool.cpp
+        src/upstream/dns_refresher.cpp
     )
     target_compile_definitions(httpccache_upstream_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
     target_link_libraries(httpccache_upstream_fault
+        PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net_fault
+        PRIVATE httpccache_warnings
+    )
+
+    add_library(httpccache_admin_fault STATIC
+        src/admin/admin_server.cpp
+    )
+    target_compile_definitions(httpccache_admin_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
+    target_link_libraries(httpccache_admin_fault
         PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net_fault
         PRIVATE httpccache_warnings
     )
@@ -340,7 +368,7 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
     target_compile_definitions(httpccache_proxy_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
     target_link_libraries(httpccache_proxy_fault
-        PUBLIC httpccache_cache httpccache_upstream_fault
+        PUBLIC httpccache_cache httpccache_upstream_fault httpccache_admin_fault
         PRIVATE httpccache_warnings
     )
 

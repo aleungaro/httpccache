@@ -6,15 +6,12 @@
 
 #include <atomic>
 #include <cstring>
+#include <format>
 #include <unordered_map>
 
 namespace httpccache::proxy {
 
 namespace {
-
-bool resolved_addr_equal(const net::ResolvedAddr& a, const net::ResolvedAddr& b) noexcept {
-    return a.len == b.len && std::memcmp(&a.addr, &b.addr, a.len) == 0;
-}
 
 std::atomic<uint64_t> g_snapshot_gen{1};
 
@@ -73,13 +70,17 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         }
     }
 
-    struct DedupEntry {
+    struct ExpandedBackend {
         uint32_t backend_id{0};
         net::ResolvedAddr resolved{};
+        std::string endpoint_key;
         std::shared_ptr<upstream::SharedBackendHealth> health;
     };
-    std::unordered_map<std::string, DedupEntry, TransparentStringHash, TransparentStringEqual>
-        dedup_backends;
+    std::unordered_map<std::string, std::vector<ExpandedBackend>, TransparentStringHash,
+                       TransparentStringEqual>
+        dedup_by_base;
+    std::unordered_map<std::string, ExpandedBackend, TransparentStringHash, TransparentStringEqual>
+        dedup_by_key;
     uint32_t next_backend_id = 0;
 
     for (const auto& u : cfg->upstreams) {
@@ -89,47 +90,69 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         ci.backends.reserve(u.servers.size());
 
         for (const auto& ep : u.servers) {
-            std::string key = ep.to_string();
-            uint32_t bid = 0;
-            net::ResolvedAddr resolved_addr{};
-            std::shared_ptr<upstream::SharedBackendHealth> health_ptr;
+            const std::string base_key = ep.to_string();
 
             // GAP-MED-16: Deduplicate BEFORE DNS resolution so duplicate endpoints across
-            // clusters share one consistent resolved IP instead of diverging on round-robin DNS.
-            if (const auto it = dedup_backends.find(key); it != dedup_backends.end()) {
-                bid = it->second.backend_id;
-                resolved_addr = it->second.resolved;
-                health_ptr = it->second.health;
-            } else {
-                auto resolved = net::resolve_endpoint(ep);
-                if (!resolved) {
-                    return std::unexpected(resolved.error());
+            // clusters share one consistent resolved IP set instead of diverging on round-robin DNS.
+            auto base_it = dedup_by_base.find(base_key);
+            if (base_it == dedup_by_base.end()) {
+                auto resolved_all = net::resolve_endpoint_all(ep);
+                if (!resolved_all) {
+                    return std::unexpected(std::move(resolved_all.error()));
                 }
-                resolved_addr = *resolved;
-                bid = next_backend_id++;
-                if (const auto pit = prev_backends.find(key); pit != prev_backends.end()) {
-                    if (resolved_addr_equal(pit->second.resolved, resolved_addr)) {
-                        health_ptr = pit->second.health;
-                    } else {
-                        // SEC2-MED-08: DNS IP changed -> fresh health + purge stale idle pool!
-                        health_ptr = std::make_shared<upstream::SharedBackendHealth>();
-                        snap->changed_ip_endpoints.push_back(key);
+
+                const bool multi_ip = resolved_all->size() > 1;
+                std::vector<ExpandedBackend> expanded;
+                expanded.reserve(resolved_all->size());
+
+                for (const auto& resolved_addr : *resolved_all) {
+                    std::string key =
+                        multi_ip ? std::format("{}@{}", base_key,
+                                               net::format_resolved_ip(resolved_addr))
+                                 : base_key;
+
+                    if (const auto kit = dedup_by_key.find(key); kit != dedup_by_key.end()) {
+                        expanded.push_back(kit->second);
+                        continue;
                     }
-                } else {
-                    health_ptr = std::make_shared<upstream::SharedBackendHealth>();
+
+                    const uint32_t bid = next_backend_id++;
+                    std::shared_ptr<upstream::SharedBackendHealth> health_ptr;
+                    if (const auto pit = prev_backends.find(key); pit != prev_backends.end()) {
+                        if (net::resolved_addr_equal(pit->second.resolved, resolved_addr)) {
+                            health_ptr = pit->second.health;
+                        } else {
+                            // SEC2-MED-08: DNS IP changed -> fresh health + purge stale idle pool!
+                            health_ptr = std::make_shared<upstream::SharedBackendHealth>();
+                            snap->changed_ip_endpoints.push_back(key);
+                        }
+                    } else {
+                        health_ptr = std::make_shared<upstream::SharedBackendHealth>();
+                    }
+
+                    ExpandedBackend entry{
+                        .backend_id = bid,
+                        .resolved = resolved_addr,
+                        .endpoint_key = key,
+                        .health = std::move(health_ptr),
+                    };
+                    dedup_by_key.emplace(key, entry);
+                    expanded.push_back(std::move(entry));
                 }
-                dedup_backends.emplace(
-                    key, DedupEntry{.backend_id = bid, .resolved = resolved_addr, .health = health_ptr});
+
+                base_it = dedup_by_base.emplace(base_key, std::move(expanded)).first;
             }
 
-            snap->active_endpoints.insert(key);
-            ci.backends.push_back(upstream::BackendInfo{
-                .backend_id = bid,
-                .endpoint = ep,
-                .resolved = resolved_addr,
-                .endpoint_key = std::move(key),
-                .health = std::move(health_ptr),
-            });
+            for (const auto& eb : base_it->second) {
+                snap->active_endpoints.insert(eb.endpoint_key);
+                ci.backends.push_back(upstream::BackendInfo{
+                    .backend_id = eb.backend_id,
+                    .endpoint = ep,
+                    .resolved = eb.resolved,
+                    .endpoint_key = eb.endpoint_key,
+                    .health = eb.health,
+                });
+            }
         }
 
         snap->clusters.push_back(std::move(ci));

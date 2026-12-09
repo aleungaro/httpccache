@@ -1,13 +1,16 @@
 #include "proxy/server.hpp"
 
 #include "config/reloader.hpp"
+#include "http/parser.hpp"
 #include "net/reactor.hpp"
 #include "util/clock.hpp"
 #include "util/logger.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <csignal>
 #include <fstream>
 #include <sched.h>
@@ -180,13 +183,21 @@ std::vector<int> discover_physical_first_cpus() {
 
 } // namespace
 
+struct Server::SignalLoopDnsBridge {
+    std::mutex mu;
+    bool active{false};
+    bool dns_change_pending{false};
+    net::Reactor* reactor{nullptr};
+};
+
 Server::Server(std::shared_ptr<const config::Config> initial_cfg,
                std::string config_path,
                std::optional<LogLevel> cli_log_level_override,
                std::optional<LogLevel> initial_file_log_level)
     : config_path_(std::move(config_path)),
       cli_log_level_override_(cli_log_level_override),
-      last_file_log_level_(initial_file_log_level) {
+      last_file_log_level_(initial_file_log_level),
+      dns_bridge_(std::make_shared<SignalLoopDnsBridge>()) {
     auto snap = std::make_shared<RuntimeSnapshot>();
     snap->cfg = std::move(initial_cfg);
     active_snapshot_ = std::move(snap);
@@ -196,15 +207,56 @@ Server::~Server() {
     shutdown_gracefully();
 }
 
+std::shared_ptr<const RuntimeSnapshot> Server::load_active_snapshot() const noexcept {
+    std::scoped_lock lk(snapshot_mu_);
+    return active_snapshot_;
+}
+
+void Server::store_active_snapshot(std::shared_ptr<const RuntimeSnapshot> snap) noexcept {
+    std::scoped_lock lk(snapshot_mu_);
+    active_snapshot_ = std::move(snap);
+}
+
+void Server::apply_dns_refresh_sync() {
+    if (draining_.load(std::memory_order_acquire)) return;
+    std::scoped_lock lk(reload_apply_mu_);
+    if (draining_.load(std::memory_order_acquire)) return;
+    auto base_snap = load_active_snapshot();
+    if (!base_snap || !base_snap->cfg) return;
+
+    auto new_snap = build_runtime_snapshot(base_snap->cfg, base_snap.get());
+    if (!new_snap) {
+        log_error("dns", "dns_refresh snapshot rebuild failed: {}", new_snap.error().format());
+        return;
+    }
+    std::vector<upstream::ProbeTarget> probe_targets;
+    if (health_checker_) {
+        probe_targets = build_probe_targets(**new_snap);
+    }
+    if (health_checker_) {
+        health_checker_->update_targets(std::move(probe_targets));
+    }
+    store_active_snapshot(*new_snap);
+    for (auto& w : workers_) {
+        try {
+            w->post(EvReloadSnapshot{.snapshot = *new_snap});
+        } catch (...) {
+        }
+    }
+    log_info("dns", "published refreshed DNS runtime snapshot gen={}", (*new_snap)->generation);
+}
+
 VoidResult Server::start() {
     if (started_) return {};
+    draining_.store(false, std::memory_order_release);
 
-    auto initial_cfg = active_snapshot_->cfg;
+    auto initial_cfg = load_active_snapshot()->cfg;
     Logger::instance().set_level(initial_cfg->server.log_level);
 
     auto snap = build_runtime_snapshot(initial_cfg, nullptr);
     if (!snap) return std::unexpected(snap.error());
-    active_snapshot_ = std::move(*snap);
+    store_active_snapshot(std::move(*snap));
+    auto cur_snap = load_active_snapshot();
 
     cache_mgr_ = std::make_unique<cache::CacheManager>(initial_cfg->cache, SystemClock::instance());
     if (auto r = cache_mgr_->start(); !r) {
@@ -254,6 +306,11 @@ VoidResult Server::start() {
             if (!armed) return;
             armed = false;
             try {
+                srv.draining_.store(true, std::memory_order_release);
+                if (srv.dns_refresher_) {
+                    srv.dns_refresher_->stop();
+                    srv.dns_refresher_.reset();
+                }
                 if (srv.health_checker_) {
                     srv.health_checker_->stop();
                     srv.health_checker_.reset();
@@ -266,6 +323,10 @@ VoidResult Server::start() {
                 }
                 for (auto& w : srv.workers_) {
                     w->join();
+                }
+                if (srv.admin_server_) {
+                    srv.admin_server_->stop();
+                    srv.admin_server_.reset();
                 }
                 // SEC3-HIGH-06: Shut down CacheManager (joining L2 reader threads that hold raw
                 // Worker*) BEFORE destroying workers_, matching shutdown_gracefully() order.
@@ -281,7 +342,7 @@ VoidResult Server::start() {
 
     for (uint32_t i = 0; i < num_workers; ++i) {
         auto w = std::make_unique<Worker>(
-            static_cast<uint16_t>(i), *cache_mgr_, worker_stats_[i], active_snapshot_);
+            static_cast<uint16_t>(i), *cache_mgr_, worker_stats_[i], cur_snap);
         if (auto r = w->bind_listener(bind_addr, use_reuseport, backlog); !r) {
             startup_guard.run();
             return r;
@@ -316,7 +377,84 @@ VoidResult Server::start() {
                 w->post(EvPurgeBackendIdle{.endpoint_key = endpoint_key});
             }
         });
-    if (auto r = health_checker_->start(build_probe_targets(*active_snapshot_)); !r) {
+    if (auto r = health_checker_->start(build_probe_targets(*cur_snap)); !r) {
+        startup_guard.run();
+        return r;
+    }
+
+    if (initial_cfg->admin.enabled) {
+        AdminHooks hooks;
+        hooks.aggregate_stats = [this]() { return stats_snapshot(); };
+        hooks.cache_metrics = [this]() -> CacheMetrics {
+            CacheMetrics m;
+            if (!cache_mgr_) return m;
+            m.l1_bytes_used = cache_mgr_->l1().total_bytes_used();
+            m.l1_entries = cache_mgr_->l1().total_entries();
+            m.inflight_fetch_bytes = cache_mgr_->inflight_fetch_bytes();
+            if (auto* l2 = cache_mgr_->l2()) {
+                m.l2_enabled = true;
+                m.l2_index_entries = l2->indexed_entries();
+                m.l2_writes_completed = l2->writes_completed();
+                m.l2_write_drops = l2->write_drops();
+                m.l2_read_sheds = l2->read_sheds();
+            }
+            return m;
+        };
+        hooks.backend_health = [this]() -> std::vector<BackendHealthMetric> {
+            std::vector<BackendHealthMetric> out;
+            auto snap_now = load_active_snapshot();
+            if (!snap_now) return out;
+            for (const auto& cluster : snap_now->clusters) {
+                for (const auto& b : cluster.backends) {
+                    const bool up =
+                        b.health ? b.health->active_healthy.load(std::memory_order_acquire) : true;
+                    out.push_back(BackendHealthMetric{
+                        .cluster = cluster.cfg.name,
+                        .backend = b.endpoint_key,
+                        .up = up,
+                    });
+                }
+            }
+            return out;
+        };
+        hooks.is_draining = [this]() { return draining_.load(std::memory_order_acquire); };
+        hooks.purge_uri = [this](std::string_view host, std::string_view uri) -> uint64_t {
+            if (!cache_mgr_) return 0;
+            auto snap_now = load_active_snapshot();
+            const std::string scheme =
+                (snap_now && snap_now->cfg) ? snap_now->cfg->server.default_scheme
+                                            : std::string("http");
+            std::string norm_host;
+            if (!http::HttpParser::validate_and_normalize_host(host, scheme, norm_host)) {
+                return 0;
+            }
+            return cache_mgr_->purge_uri(scheme, norm_host, uri, &admin_purge_stats_);
+        };
+        hooks.purge_tag = [this](std::string_view tag) -> uint64_t {
+            if (!cache_mgr_) return 0;
+            return cache_mgr_->purge_tag(tag, &admin_purge_stats_);
+        };
+
+        admin_server_ = std::make_unique<admin::AdminServer>(initial_cfg->admin, std::move(hooks));
+        if (auto r = admin_server_->start(); !r) {
+            startup_guard.run();
+            return r;
+        }
+    }
+
+    dns_refresher_ = std::make_unique<upstream::DnsRefresher>([this]() {
+        if (draining_.load(std::memory_order_acquire)) return;
+        {
+            std::scoped_lock lk(dns_bridge_->mu);
+            if (dns_bridge_->active && dns_bridge_->reactor != nullptr) {
+                dns_bridge_->dns_change_pending = true;
+                dns_bridge_->reactor->notify_wakeup();
+                return;
+            }
+        }
+        apply_dns_refresh_sync();
+    });
+    if (auto r = dns_refresher_->start(initial_cfg); !r) {
         startup_guard.run();
         return r;
     }
@@ -349,9 +487,11 @@ VoidResult Server::run_signal_loop() {
     net::Reactor main_reactor;
     if (auto r = main_reactor.init(); !r) return r;
 
-    // SEC2-MED-08 + SEC3-LOW-05: Shared-ownership reload handoff + jthread RAII guard so
-    // stuck DNS never leaks references or delays SIGTERM graceful worker drain.
+    // SEC2-MED-08 + SEC3-LOW-05 + v1.7.0: Shared-ownership reload handoff with bounded 250ms
+    // cv wait + safe detach on SIGTERM so stuck getaddrinfo() never blocks graceful shutdown.
+    // ZERO raw `this` or stack-reference captures inside reload_thread!
     struct PendingReloadResult {
+        bool from_file{true};
         std::shared_ptr<const RuntimeSnapshot> new_snap;
         std::vector<upstream::ProbeTarget> probe_targets;
         std::vector<std::string> restart_required;
@@ -362,67 +502,107 @@ VoidResult Server::run_signal_loop() {
     };
     struct ReloadSharedState {
         std::mutex mu;
+        std::condition_variable cv;
         std::optional<PendingReloadResult> result;
-        std::atomic<bool> reactor_alive{true};
+        net::Reactor* reactor{nullptr};
+        bool reactor_alive{true};
+        bool done{false};
     };
     auto reload_shared = std::make_shared<ReloadSharedState>();
+    reload_shared->reactor = &main_reactor;
     bool reload_in_flight = false;
     bool reload_queued_again = false;
-    std::jthread reload_thread;
+    std::thread reload_thread;
 
-    auto launch_reload = [&]() {
-        if (config_path_.empty()) {
+    {
+        std::scoped_lock lk(dns_bridge_->mu);
+        dns_bridge_->active = true;
+        dns_bridge_->dns_change_pending = false;
+        dns_bridge_->reactor = &main_reactor;
+    }
+    struct BridgeGuard {
+        std::shared_ptr<SignalLoopDnsBridge> bridge;
+        ~BridgeGuard() noexcept {
+            if (!bridge) return;
+            std::scoped_lock lk(bridge->mu);
+            bridge->active = false;
+            bridge->reactor = nullptr;
+        }
+    } bridge_guard{dns_bridge_};
+
+    auto launch_reload = [&](bool from_file) {
+        if (from_file && config_path_.empty()) {
             log_warn("server", "received SIGHUP but no config path set");
             return;
         }
         if (reload_in_flight) {
-            reload_queued_again = true;
+            if (from_file) {
+                reload_queued_again = true;
+            }
             return;
         }
         if (reload_thread.joinable()) {
             reload_thread.join();
         }
+        {
+            std::scoped_lock lk(reload_shared->mu);
+            reload_shared->result.reset();
+            reload_shared->done = false;
+        }
         // V166-HIGH-03 + V166-LOW-02: Guard reload_thread spawn & body against OOM/pids_limit so
         // reload failures never terminate a live daemon, and pre-build probe_targets off-thread.
         try {
-            const std::string path_copy = config_path_;
-            auto base_snap = active_snapshot_;
+            const std::string path_copy = from_file ? config_path_ : std::string{};
+            auto base_snap = load_active_snapshot();
             const auto cli_ovr = cli_log_level_override_;
             const auto last_file_lvl = last_file_log_level_;
             const bool build_probes = (health_checker_ != nullptr);
-            reload_thread = std::jthread([path_copy, base_snap, cli_ovr, last_file_lvl,
-                                          build_probes, reload_shared, &main_reactor]() {
+            reload_thread = std::thread([from_file, path_copy, base_snap, cli_ovr, last_file_lvl,
+                                         build_probes, reload_shared]() {
                 PendingReloadResult out;
+                out.from_file = from_file;
                 try {
-                    auto parsed = config::load_config_file(path_copy);
-                    if (!parsed) {
-                        out.error = parsed.error();
-                    } else {
-                        config::Config adjusted = *parsed;
-                        out.new_file_log_level = parsed->server.log_level;
-                        if (cli_ovr.has_value()) {
-                            if (last_file_lvl.has_value() &&
-                                parsed->server.log_level != *last_file_lvl) {
-                                out.clear_cli_override = true;
+                    if (from_file) {
+                        auto parsed = config::load_config_file(path_copy);
+                        if (!parsed) {
+                            out.error = parsed.error();
+                        } else {
+                            config::Config adjusted = *parsed;
+                            out.new_file_log_level = parsed->server.log_level;
+                            if (cli_ovr.has_value()) {
+                                if (last_file_lvl.has_value() &&
+                                    parsed->server.log_level != *last_file_lvl) {
+                                    out.clear_cli_override = true;
+                                } else {
+                                    adjusted.server.log_level = *cli_ovr;
+                                }
+                            }
+                            auto plan = config::merge_for_hot_reload(*base_snap->cfg, adjusted);
+                            if (!plan) {
+                                out.error = plan.error();
                             } else {
-                                adjusted.server.log_level = *cli_ovr;
+                                auto built = build_runtime_snapshot(plan->effective, base_snap.get());
+                                if (!built) {
+                                    out.error = built.error();
+                                } else {
+                                    if (build_probes) {
+                                        out.probe_targets = build_probe_targets(**built);
+                                    }
+                                    out.new_snap = std::move(*built);
+                                    out.restart_required = std::move(plan->diff.restart_required);
+                                    out.live_changes = plan->diff.live_changes.size();
+                                }
                             }
                         }
-                        auto plan = config::merge_for_hot_reload(*base_snap->cfg, adjusted);
-                        if (!plan) {
-                            out.error = plan.error();
+                    } else {
+                        auto built = build_runtime_snapshot(base_snap->cfg, base_snap.get());
+                        if (!built) {
+                            out.error = built.error();
                         } else {
-                            auto built = build_runtime_snapshot(plan->effective, base_snap.get());
-                            if (!built) {
-                                out.error = built.error();
-                            } else {
-                                if (build_probes) {
-                                    out.probe_targets = build_probe_targets(**built);
-                                }
-                                out.new_snap = std::move(*built);
-                                out.restart_required = std::move(plan->diff.restart_required);
-                                out.live_changes = plan->diff.live_changes.size();
+                            if (build_probes) {
+                                out.probe_targets = build_probe_targets(**built);
                             }
+                            out.new_snap = std::move(*built);
                         }
                     }
                 } catch (const std::exception& ex) {
@@ -445,20 +625,22 @@ VoidResult Server::run_signal_loop() {
                 {
                     std::scoped_lock lk(reload_shared->mu);
                     reload_shared->result = std::move(out);
-                    if (reload_shared->reactor_alive.load(std::memory_order_acquire)) {
-                        main_reactor.notify_wakeup();
+                    reload_shared->done = true;
+                    if (reload_shared->reactor_alive && reload_shared->reactor != nullptr) {
+                        reload_shared->reactor->notify_wakeup();
                     }
                 }
+                reload_shared->cv.notify_all();
             });
             reload_in_flight = true;
         } catch (const std::exception& ex) {
             try {
-                log_error("server", "SIGHUP reload launch failed: {}", ex.what());
+                log_error("server", "reload launch failed: {}", ex.what());
             } catch (...) {
             }
         } catch (...) {
             try {
-                log_error("server", "SIGHUP reload launch failed: unknown error");
+                log_error("server", "reload launch failed: unknown error");
             } catch (...) {
             }
         }
@@ -470,68 +652,103 @@ VoidResult Server::run_signal_loop() {
             std::scoped_lock lk(reload_shared->mu);
             res.swap(reload_shared->result);
         }
-        if (!res) return;
-        if (reload_thread.joinable()) {
-            reload_thread.join();
-        }
-        reload_in_flight = false;
+        if (res) {
+            if (reload_thread.joinable()) {
+                reload_thread.join();
+            }
+            reload_in_flight = false;
 
-        try {
-            if (res->error) {
-                log_error("server", "SIGHUP reload rejected: {}", res->error->format());
-            } else if (res->new_snap) {
-                if (res->clear_cli_override) cli_log_level_override_.reset();
-                if (res->new_file_log_level) last_file_log_level_ = res->new_file_log_level;
-                for (const auto& field : res->restart_required) {
-                    try {
-                        log_warn("reload", "field={} requires restart; keeping active value", field);
-                    } catch (...) {
+            try {
+                if (res->error) {
+                    log_error("server", "{} reload rejected: {}",
+                              res->from_file ? "SIGHUP" : "DNS", res->error->format());
+                } else if (res->new_snap) {
+                    std::scoped_lock apply_lk(reload_apply_mu_);
+                    if (res->from_file) {
+                        if (res->clear_cli_override) cli_log_level_override_.reset();
+                        if (res->new_file_log_level) last_file_log_level_ = res->new_file_log_level;
+                        for (const auto& field : res->restart_required) {
+                            try {
+                                log_warn("reload", "field={} requires restart; keeping active value",
+                                         field);
+                            } catch (...) {
+                            }
+                        }
+                        Logger::instance().set_level(res->new_snap->cfg->server.log_level);
+                        cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
+                        if (admin_server_) {
+                            admin_server_->update_auth_token(res->new_snap->cfg->admin.auth_token);
+                        }
+                        if (dns_refresher_) {
+                            dns_refresher_->update_config(res->new_snap->cfg);
+                        }
                     }
-                }
-                Logger::instance().set_level(res->new_snap->cfg->server.log_level);
-                cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
-                if (health_checker_) {
-                    health_checker_->update_targets(std::move(res->probe_targets));
-                }
-                active_snapshot_ = std::move(res->new_snap);
-                for (auto& w : workers_) {
-                    try {
-                        w->post(EvReloadSnapshot{.snapshot = active_snapshot_});
-                    } catch (const std::exception& ex) {
+                    if (health_checker_) {
+                        health_checker_->update_targets(std::move(res->probe_targets));
+                    }
+                    auto published = std::move(res->new_snap);
+                    store_active_snapshot(published);
+                    for (auto& w : workers_) {
                         try {
-                            log_error("reload", "worker={} snapshot_post_failed={}", w->id(),
-                                      ex.what());
+                            w->post(EvReloadSnapshot{.snapshot = published});
+                        } catch (const std::exception& ex) {
+                            try {
+                                log_error("reload", "worker={} snapshot_post_failed={}", w->id(),
+                                          ex.what());
+                            } catch (...) {
+                            }
                         } catch (...) {
                         }
+                    }
+                    try {
+                        if (res->from_file) {
+                            log_info("reload",
+                                     "applied live_changes={} restart_ignored={} log_level={}",
+                                     res->live_changes, res->restart_required.size(),
+                                     to_string(published->cfg->server.log_level));
+                            if (debug_log_enabled()) {
+                                for (const auto& rt : published->cfg->routes) {
+                                    log_debug("server",
+                                              "route host={} prefix={} upstream={} cache={} "
+                                              "strip_prefix={}",
+                                              rt.host, rt.prefix, rt.upstream,
+                                              rt.cache_enabled ? "on" : "off",
+                                              rt.strip_prefix ? "on" : "off");
+                                }
+                            }
+                        } else {
+                            log_info("dns", "published refreshed DNS runtime snapshot gen={}",
+                                     published->generation);
+                        }
                     } catch (...) {
                     }
                 }
+            } catch (const std::exception& ex) {
                 try {
-                    log_info("reload", "applied live_changes={} restart_ignored={} log_level={}",
-                             res->live_changes, res->restart_required.size(),
-                             to_string(active_snapshot_->cfg->server.log_level));
-                    if (debug_log_enabled()) {
-                        for (const auto& rt : active_snapshot_->cfg->routes) {
-                            log_debug("server",
-                                      "route host={} prefix={} upstream={} cache={} strip_prefix={}",
-                                      rt.host, rt.prefix, rt.upstream,
-                                      rt.cache_enabled ? "on" : "off",
-                                      rt.strip_prefix ? "on" : "off");
-                        }
-                    }
+                    log_error("server", "reload apply exception: {}", ex.what());
                 } catch (...) {
                 }
-            }
-        } catch (const std::exception& ex) {
-            try {
-                log_error("server", "SIGHUP apply exception: {}", ex.what());
             } catch (...) {
             }
-        } catch (...) {
         }
-        if (reload_queued_again) {
-            reload_queued_again = false;
-            launch_reload();
+
+        if (!reload_in_flight) {
+            if (reload_queued_again) {
+                reload_queued_again = false;
+                launch_reload(/*from_file=*/true);
+            } else {
+                bool dns_pending = false;
+                {
+                    std::scoped_lock lk(dns_bridge_->mu);
+                    if (dns_bridge_->dns_change_pending) {
+                        dns_bridge_->dns_change_pending = false;
+                        dns_pending = true;
+                    }
+                }
+                if (dns_pending) {
+                    launch_reload(/*from_file=*/false);
+                }
+            }
         }
     });
 
@@ -541,7 +758,7 @@ VoidResult Server::run_signal_loop() {
         [this, &watcher, &main_reactor, &launch_reload, &stop_requested](uint32_t) {
             while (const auto sig = watcher.read_signal()) {
                 if (*sig == SIGHUP) {
-                    launch_reload();
+                    launch_reload(/*from_file=*/true);
                 } else if (*sig == SIGUSR1) {
                     try {
                         log_stats_summary();
@@ -574,15 +791,33 @@ VoidResult Server::run_signal_loop() {
         } catch (...) {
         }
     }
-    // SEC3-LOW-05: Mark reactor stopped under lock, then drain workers immediately without
+    // SEC3-LOW-05 + v1.7.0: Mark reactor stopped under lock, then drain workers immediately without
     // blocking SIGTERM behind a potentially stalled DNS lookup in reload_thread!
     {
         std::scoped_lock lk(reload_shared->mu);
-        reload_shared->reactor_alive.store(false, std::memory_order_release);
+        reload_shared->reactor_alive = false;
+        reload_shared->reactor = nullptr;
+    }
+    {
+        std::scoped_lock lk(dns_bridge_->mu);
+        dns_bridge_->active = false;
+        dns_bridge_->reactor = nullptr;
     }
     shutdown_gracefully();
     if (reload_thread.joinable()) {
-        reload_thread.join();
+        std::unique_lock lk(reload_shared->mu);
+        const bool finished = reload_shared->cv.wait_for(
+            lk, std::chrono::milliseconds(250), [&]() { return reload_shared->done; });
+        lk.unlock();
+        if (finished) {
+            reload_thread.join();
+        } else {
+            try {
+                log_warn("server", "reload thread still blocked in DNS on shutdown; detaching");
+            } catch (...) {
+            }
+            reload_thread.detach();
+        }
     }
     return {};
 }
@@ -594,6 +829,8 @@ VoidResult Server::reload_from_file(std::string_view path) {
 }
 
 VoidResult Server::reload_from_config(const config::Config& candidate) {
+    std::scoped_lock apply_lk(reload_apply_mu_);
+    auto base_snap = load_active_snapshot();
     // SEC2-MED-08 + V162-LOW-03: Preserve CLI --log-level override across reload unless the
     // operator edited server.log_level, deferring state mutation until validation & snapshot succeed.
     config::Config adjusted = candidate;
@@ -611,14 +848,14 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
         next_file_log_level = candidate.server.log_level;
     }
 
-    auto plan = config::merge_for_hot_reload(*active_snapshot_->cfg, adjusted);
+    auto plan = config::merge_for_hot_reload(*base_snap->cfg, adjusted);
     if (!plan) return std::unexpected(plan.error());
 
     for (const auto& field : plan->diff.restart_required) {
         log_warn("reload", "field={} requires restart; keeping active value", field);
     }
 
-    auto new_snap = build_runtime_snapshot(plan->effective, active_snapshot_.get());
+    auto new_snap = build_runtime_snapshot(plan->effective, base_snap.get());
     if (!new_snap) return std::unexpected(new_snap.error());
 
     // V166-LOW-02: Build probe targets before mutating logger/cache live state.
@@ -634,13 +871,20 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
 
     Logger::instance().set_level(plan->effective->server.log_level);
     cache_mgr_->apply_live_config(plan->effective->cache);
+    if (admin_server_) {
+        admin_server_->update_auth_token(plan->effective->admin.auth_token);
+    }
+    if (dns_refresher_) {
+        dns_refresher_->update_config(plan->effective);
+    }
     if (health_checker_) {
         health_checker_->update_targets(std::move(probe_targets));
     }
 
-    active_snapshot_ = std::move(*new_snap);
+    auto published = std::move(*new_snap);
+    store_active_snapshot(published);
     for (auto& w : workers_) {
-        w->post(EvReloadSnapshot{.snapshot = active_snapshot_});
+        w->post(EvReloadSnapshot{.snapshot = published});
     }
 
     log_info("reload", "applied live_changes={} restart_ignored={} log_level={}",
@@ -660,31 +904,43 @@ void Server::shutdown_gracefully() {
     if (!started_ || stopped_) return;
     stopped_ = true;
 
-    // 1. Stop HealthChecker first so no new purge events are posted during drain.
+    // 1. Mark draining immediately so AdminServer /readyz serves 503 during worker drain!
+    draining_.store(true, std::memory_order_release);
+
+    // 2. Stop DnsRefresher & HealthChecker so no new snapshot/purge events arrive during drain.
+    if (dns_refresher_) {
+        dns_refresher_->stop();
+    }
     if (health_checker_) {
         health_checker_->stop();
     }
 
-    // 2. Broadcast graceful drain with configured deadline to all workers (0-alloc noexcept).
+    // 3. Broadcast graceful drain with configured deadline to all workers (0-alloc noexcept).
+    auto snap_now = load_active_snapshot();
     const MonotonicNs deadline =
         SystemClock::instance().now_mono().time_since_epoch().count() +
-        active_snapshot_->cfg->server.shutdown_grace.count() * 1'000'000LL;
+        snap_now->cfg->server.shutdown_grace.count() * 1'000'000LL;
     for (auto& w : workers_) {
         w->request_drain(deadline);
     }
 
-    // 3. Join all Worker threads so no new L2 jobs are submitted.
+    // 4. Join all Worker threads (AdminServer stays alive serving /readyz 503 during drain).
     for (auto& w : workers_) {
         w->join();
     }
 
-    // 4. SEC-03: shut down CacheManager/L2DiskCache BEFORE destroying Worker objects so
+    // 5. Stop AdminServer AFTER workers join and BEFORE shutting down CacheManager / workers_.
+    if (admin_server_) {
+        admin_server_->stop();
+    }
+
+    // 6. SEC-03: shut down CacheManager/L2DiskCache BEFORE destroying Worker objects so
     //    any in-flight L2 reader callback posting EvDiskReadDone never hits freed Worker memory!
     if (cache_mgr_) {
         cache_mgr_->shutdown();
     }
 
-    // 5. Destroy Worker instances now that all background threads have joined.
+    // 7. Destroy Worker instances now that all background threads have joined.
     workers_.clear();
 
     try {
@@ -695,7 +951,10 @@ void Server::shutdown_gracefully() {
 }
 
 StatsSnapshot Server::stats_snapshot() const noexcept {
-    return StatsSnapshot::aggregate(worker_stats_);
+    StatsSnapshot out = StatsSnapshot::aggregate(worker_stats_);
+    out.purge_requests += admin_purge_stats_.purge_requests.load(std::memory_order_relaxed);
+    out.purge_evictions += admin_purge_stats_.purge_evictions.load(std::memory_order_relaxed);
+    return out;
 }
 
 void Server::log_stats_summary() const {

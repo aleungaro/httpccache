@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,14 @@ struct ServerConfig {
     LogLevel log_level{LogLevel::Info};
 
     [[nodiscard]] bool operator==(const ServerConfig&) const noexcept = default;
+};
+
+struct AdminConfig {
+    bool enabled{false};
+    EndpointAddr listen{.host = "127.0.0.1", .port = 9090};
+    std::string auth_token{};
+
+    [[nodiscard]] bool operator==(const AdminConfig&) const noexcept = default;
 };
 
 struct LimitsConfig {
@@ -83,6 +92,7 @@ struct CacheL2Config {
     uint32_t reader_threads{4};
     uint64_t max_pending_write_bytes{64ULL * 1024 * 1024};
     uint64_t max_index_entries{1'000'000};
+    uint32_t dir_mode{0700};
 
     [[nodiscard]] bool operator==(const CacheL2Config&) const noexcept = default;
 };
@@ -103,6 +113,10 @@ struct CacheConfig {
     std::chrono::milliseconds orphan_fetch_timeout{5'000};
     uint32_t max_waiters_per_flight{1024};
     uint64_t max_inflight_fetch_bytes{128ULL * 1024 * 1024};
+    bool stale_while_revalidate_enabled{true};
+    bool stale_if_error_enabled{true};
+    uint32_t max_tags_per_object{32};
+    uint32_t max_tag_length{128};
 
     CacheL0Config l0;
     CacheL1Config l1;
@@ -127,6 +141,7 @@ struct UpstreamConfig {
     uint32_t health_rise{2};
     uint32_t passive_fail_threshold{5};
     std::chrono::milliseconds passive_eject_duration{10'000};
+    std::chrono::milliseconds dns_refresh_interval{30'000}; // 0 = disabled
 
     [[nodiscard]] bool operator==(const UpstreamConfig&) const noexcept = default;
 };
@@ -137,16 +152,20 @@ struct RouteConfig {
     std::string upstream;
     bool strip_prefix{false};
     bool cache_enabled{true};
+    std::optional<std::chrono::milliseconds> default_ttl{std::nullopt};
+    std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
+    std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
 
     [[nodiscard]] bool operator==(const RouteConfig&) const noexcept = default;
 };
 
 struct Config {
-    ServerConfig server;
-    LimitsConfig limits;
-    CacheConfig cache;
-    std::vector<UpstreamConfig> upstreams;
-    std::vector<RouteConfig> routes;
+    ServerConfig server{};
+    AdminConfig admin{};
+    LimitsConfig limits{};
+    CacheConfig cache{};
+    std::vector<UpstreamConfig> upstreams{};
+    std::vector<RouteConfig> routes{};
 
     [[nodiscard]] bool operator==(const Config&) const noexcept = default;
 };

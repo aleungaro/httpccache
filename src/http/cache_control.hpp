@@ -26,12 +26,29 @@ struct CacheControl {
     std::optional<int64_t> s_maxage;
     std::optional<int64_t> min_fresh;
     std::optional<int64_t> max_stale; // set only when max-stale=N had an explicit value
+    std::optional<int64_t> stale_while_revalidate; // RFC 5861 §3
+    std::optional<int64_t> stale_if_error;         // RFC 5861 §4
 };
 
-// Parse one or more Cache-Control header values per RFC 9111 §5.2 (fail-closed on
+// Parse one or more Cache-Control header values per RFC 9111 §5.2 & RFC 5861 (fail-closed on
 // duplicate or malformed delta-seconds).
 [[nodiscard]] CacheControl parse_cache_control(std::span<const std::string_view> values);
 [[nodiscard]] CacheControl parse_cache_control(std::string_view single_value);
+
+// RFC 9213 targeted CDN-Cache-Control header parsing (reuses parse_cache_control).
+[[nodiscard]] CacheControl parse_cdn_cache_control(std::span<const std::string_view> values);
+[[nodiscard]] CacheControl parse_cdn_cache_control(std::string_view single_value);
+
+// Surrogate-Control header parsing (max-age=N, no-store, stale-while-revalidate=N, stale-if-error=N).
+[[nodiscard]] CacheControl parse_surrogate_control(std::span<const std::string_view> values);
+[[nodiscard]] CacheControl parse_surrogate_control(std::string_view single_value);
+
+// Parse whitespace-delimited Surrogate-Key tags (deduplicated, rejecting control characters,
+// enforcing max_tags and max_len bounds).
+[[nodiscard]] std::vector<std::string> parse_surrogate_keys(
+    std::span<const std::string_view> values, uint32_t max_tags, uint32_t max_len);
+[[nodiscard]] std::vector<std::string> parse_surrogate_keys(
+    std::string_view single_value, uint32_t max_tags, uint32_t max_len);
 
 // RFC 9110 §8.8.3.2 ETag comparison.
 [[nodiscard]] bool etag_strong_match(std::string_view a, std::string_view b) noexcept;

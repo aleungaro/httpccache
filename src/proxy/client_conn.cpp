@@ -86,6 +86,20 @@ void on_l2_read_batch_trampoline(void* ctx, std::span<cache::L2ReadCompletion> i
     static_cast<Worker*>(ctx)->post_disk_read_batch(items);
 }
 
+bool is_proxy_internal_response_header(std::string_view name) noexcept {
+    switch (name.size()) {
+        case 13: return ascii_iequals(name, "Surrogate-Key");
+        case 17: return ascii_iequals(name, "CDN-Cache-Control") ||
+                        ascii_iequals(name, "Surrogate-Control");
+        default: return false;
+    }
+}
+
+std::optional<int64_t> ms_to_seconds_opt(std::optional<std::chrono::milliseconds> ms) noexcept {
+    if (!ms.has_value()) return std::nullopt;
+    return ms->count() / 1000LL;
+}
+
 } // namespace
 
 ClientConn::ClientConn(Worker& worker, uint64_t conn_id, UniqueFd client_fd, std::string peer_ip)
@@ -378,11 +392,11 @@ void ClientConn::on_timeout_impl() {
             }
             return;
         case TimerKind::UpstreamConnect:
-            handle_upstream_io_error(/*during_connect=*/true);
+            handle_upstream_io_error(/*during_connect=*/true, /*is_timeout=*/true);
             return;
         case TimerKind::UpstreamHeader:
         case TimerKind::UpstreamBody:
-            handle_upstream_io_error(/*during_connect=*/false);
+            handle_upstream_io_error(/*during_connect=*/false, /*is_timeout=*/true);
             return;
         case TimerKind::Idle:
         case TimerKind::ClientHeader:
@@ -790,6 +804,9 @@ void ClientConn::handle_parsed_request() {
     route_strip_prefix_ = route->strip_prefix;
     // GAP-LOW-09: Defer prefix use off L0/L1 hit path (zero UpstreamTxn touch on hits).
     route_matched_prefix_ = route_strip_prefix_ ? route->matched_prefix : std::string_view{};
+    route_ttl_.default_ttl_s = ms_to_seconds_opt(route->default_ttl);
+    route_ttl_.min_ttl_s = ms_to_seconds_opt(route->min_ttl);
+    route_ttl_.max_ttl_s = ms_to_seconds_opt(route->max_ttl);
 
     req_cache_mode_ = route_cache_enabled_
                           ? cache::classify_request_cache_mode(req, req_base)
@@ -908,7 +925,8 @@ void ClientConn::try_serve_from_l0_or_l1() {
             entry.freshness_lifetime_s > age ? (entry.freshness_lifetime_s - age) : 0;
         const auto action = cache::evaluate_reuse(
             req, req_base, entry.freshness_lifetime_s, age,
-            entry.requires_revalidation, entry.forbid_stale, cfg.cache);
+            entry.requires_revalidation, entry.forbid_stale, cfg.cache,
+            entry.stale_while_revalidate_s);
 
         if (action == cache::ReuseAction::ServeFresh) {
             WorkerStats::inc(worker_.stats().l1_hits);
@@ -924,6 +942,15 @@ void ClientConn::try_serve_from_l0_or_l1() {
             }
             serve_cached_hit(
                 std::move(res.response), false, false, {}, std::nullopt, false, age, ttl);
+            return true;
+        }
+        if (action == cache::ReuseAction::ServeStaleWhileRevalidate) {
+            WorkerStats::inc(worker_.stats().stale_while_revalidate_hits);
+            launch_swr_revalidation(
+                key, is_head_on_get, res.observed_epoch, res.known_vary_names, res.response);
+            serve_cached_hit(
+                std::move(res.response), false, false, {}, std::nullopt, false, age, ttl,
+                "stale-while-revalidate");
             return true;
         }
         if (action == cache::ReuseAction::OnlyIfCachedMiss) {
@@ -1120,7 +1147,8 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
                                     : 0;
             const auto reuse = cache::evaluate_reuse(
                 req, req_base, result.response->freshness_lifetime_s, age,
-                result.response->requires_revalidation, result.response->forbid_stale, cfg.cache);
+                result.response->requires_revalidation, result.response->forbid_stale, cfg.cache,
+                result.response->stale_while_revalidate_s);
 
             if (reuse == cache::ReuseAction::ServeFresh) {
                 // PERF5-H3: Only promote an L2 hit back into L1 on its 2nd hit on this worker
@@ -1159,6 +1187,15 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
                                      std::nullopt, false, age, ttl);
                     return;
                 }
+            } else if (reuse == cache::ReuseAction::ServeStaleWhileRevalidate && !orphaned_) {
+                WorkerStats::inc(worker_.stats().stale_while_revalidate_hits);
+                release_singleflight_pass_if_leader();
+                launch_swr_revalidation(
+                    primary_key_, /*is_head_on_get=*/false, start_inval_epoch_,
+                    result.response->vary.header_names, result.response);
+                serve_cached_hit(std::move(result.response), /*is_l2_hit=*/true, false, {},
+                                 std::nullopt, false, age, ttl, "stale-while-revalidate");
+                return;
             } else if (reuse == cache::ReuseAction::OnlyIfCachedMiss) {
                 release_singleflight_pass_if_leader();
                 if (orphaned_) {
@@ -1227,7 +1264,8 @@ void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
                                 : 0;
         const auto reuse = cache::evaluate_reuse(
             req, req_base, notif.response->freshness_lifetime_s, age,
-            notif.response->requires_revalidation, notif.response->forbid_stale, cfg.cache);
+            notif.response->requires_revalidation, notif.response->forbid_stale, cfg.cache,
+            notif.response->stale_while_revalidate_s);
 
         if (vary_ok && reuse == cache::ReuseAction::ServeFresh) {
             serve_cached_hit(std::move(notif.response), false, /*collapsed_waiter=*/true,
@@ -1438,7 +1476,8 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                                   std::optional<uint16_t> fwd_status,
                                   bool stored_flag,
                                   std::optional<int64_t> precomputed_age_s,
-                                  std::optional<int64_t> precomputed_ttl_s) {
+                                  std::optional<int64_t> precomputed_ttl_s,
+                                  std::string_view detail_override) {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
     const auto& req = req_parser_.head();
@@ -1519,6 +1558,10 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                   up_name, ep, age_s, ttl_s, dur_us);
     }
 
+    const std::string_view eff_detail =
+        detail_override.empty() ? (is_l2_hit ? std::string_view("l2-hit") : std::string_view{})
+                                : detail_override;
+
     if (cond != cache::ClientConditionalAction::ServeFull) {
         cs_scratch_.clear();
         if (cfg.cache.cache_status_header) {
@@ -1530,7 +1573,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                 .fwd_status = fwd_status,
                 .stored = stored_flag,
                 .collapsed = collapsed_waiter,
-                .detail = is_l2_hit ? "l2-hit" : "",
+                .detail = eff_detail,
             });
         }
         if (cond == cache::ClientConditionalAction::Return412) {
@@ -1565,7 +1608,8 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     // with 0 divisions and 0 string compares while inside [sec_start_ns, sec_end_ns).
     // Strictly memory-safe: headroom is only mutated when lr.refcount <= 2 (no other in-flight conn!).
     if (auto* l0_ptr = std::get_if<cache::LocalResponsePtr>(&handle);
-        l0_ptr && *l0_ptr && pure_hit && keep_alive_client_ && req.minor_version == 1 && !is_l2_hit) {
+        l0_ptr && *l0_ptr && pure_hit && keep_alive_client_ && req.minor_version == 1 && !is_l2_hit &&
+        detail_override.empty()) {
         const auto& lr = **l0_ptr;
         const bool valid_inline =
             lr.cached_prefix_len > 0 &&
@@ -1645,7 +1689,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                 .fwd_status = fwd_status,
                 .stored = stored_flag,
                 .collapsed = collapsed_waiter,
-                .detail = is_l2_hit ? "l2-hit" : "",
+                .detail = eff_detail,
             });
         }
         http::format_dynamic_response_prefix_into(dynamic_prefix_, http::DynamicPrefixOptions{
@@ -1889,6 +1933,9 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     upstream::UpstreamPool::PooledConn pooled =
         is_retry ? upstream::UpstreamPool::PooledConn{}
                  : worker_.pool().acquire_by_id(up.backend_id, up.backend_endpoint_key);
+    if (pooled.fd.valid()) {
+        worker_.sync_idle_pool_gauge();
+    }
     up.pool_purge_epoch =
         pooled.fd.valid() ? pooled.purge_epoch
                           : worker_.pool().current_purge_epoch(up.backend_id, up.backend_endpoint_key);
@@ -2457,6 +2504,7 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
         const std::string_view name = h.name.view(resp_base);
         const std::string_view val = h.value.view(resp_base);
         if (http::is_fixed_hop_by_hop(name) || (!nominated.empty() && is_nom(name)) ||
+            is_proxy_internal_response_header(name) ||
             ascii_iequals(name, "Content-Length")) {
             continue;
         }
@@ -2583,7 +2631,7 @@ void ClientConn::handle_upstream_headers() {
             up.upstream_start_mono_ns > 0 ? up.upstream_start_mono_ns : req_start_mono_ns_;
         auto merged = cache::merge_304_response(
             *up.stale_entry, req, req_base, resp, resp_base,
-            up_req_mono, resp_mono, resp_wall, cfg.cache, target_.peer_is_trusted);
+            up_req_mono, resp_mono, resp_wall, cfg.cache, target_.peer_is_trusted, route_ttl_);
 
         const cache::PrimaryKey& store_key = up.head_revalidating_get ? get_key_ : primary_key_;
         const uint64_t reval_epoch =
@@ -2643,6 +2691,41 @@ void ClientConn::handle_upstream_headers() {
         return;
     }
 
+    // RFC 5861 §4 stale-if-error on upstream 500/502/503/504 before any client headers are sent.
+    const bool is_sie_status = (resp.status_code == 500 || resp.status_code == 502 ||
+                                resp.status_code == 503 || resp.status_code == 504);
+    if (is_sie_status && !orphaned_ && !up.client_headers_sent && up.stale_entry != nullptr) {
+        const MonotonicNs now_mono = worker_.reactor().cached_mono_ns();
+        const int64_t age = up.stale_entry->current_age_s(now_mono);
+        if (cache::evaluate_stale_if_error(*up.stale_entry, req, req_base, age, cfg.cache)) {
+            WorkerStats::inc(worker_.stats().stale_if_error_hits);
+            if (up.upstream_started_in_balancer) {
+                const double rtt_us =
+                    static_cast<double>(
+                        std::max<MonotonicNs>(1, now_mono - up.upstream_start_mono_ns)) /
+                    1000.0;
+                worker_.balancer().on_request_done(
+                    up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us,
+                    snap.clusters[cluster_idx_].cfg, now_mono, snap.generation);
+                up.upstream_started_in_balancer = false;
+            }
+            const bool body_done = (up.resp_parser.state() == http::HttpParser::State::Complete);
+            const bool recycle = body_done && resp.keep_alive &&
+                                 resp.framing != http::BodyFraming::CloseDelimited &&
+                                 up.upstream_req_body_done && !up.upstream_no_recycle &&
+                                 up.upstream_write_buf.empty() && up.upstream_read_buf.empty() &&
+                                 !worker_.is_draining();
+            const uint16_t err_status = resp.status_code;
+            release_singleflight_pass_if_leader();
+            teardown_upstream(recycle);
+            auto stale = std::move(up.stale_entry);
+            serve_cached_hit(std::move(stale), /*is_l2_hit=*/false, /*collapsed_waiter=*/false,
+                             "stale", err_status, /*stored_flag=*/false, age,
+                             /*precomputed_ttl_s=*/0, "stale-if-error");
+            return;
+        }
+    }
+
     const bool resp_already_complete =
         (up.resp_parser.state() == http::HttpParser::State::Complete);
     const size_t declared_len = resp.has_content_length ? static_cast<size_t>(resp.content_length) : 0;
@@ -2660,7 +2743,7 @@ void ClientConn::handle_upstream_headers() {
             up.upstream_start_mono_ns > 0 ? up.upstream_start_mono_ns : req_start_mono_ns_;
         up.prelim_decision = cache::evaluate_storability(
             req, req_base, resp, resp_base, body_len_for_policy, /*complete=*/true,
-            up_req_mono, now_mono, now_wall, cfg.cache, target_.peer_is_trusted);
+            up_req_mono, now_mono, now_wall, cfg.cache, target_.peer_is_trusted, route_ttl_);
         up.prelim_decision_valid = resp_already_complete || resp.has_content_length;
     } else {
         up.prelim_decision = cache::StoreDecision{};
@@ -2963,7 +3046,7 @@ void ClientConn::finish_upstream_response() {
                 : cache::evaluate_storability(req, req_base, resp, resp_base,
                                               up.cache_body_buf.size(), /*complete=*/true,
                                               up_req_mono, resp_mono, resp_wall, cfg.cache,
-                                              target_.peer_is_trusted);
+                                              target_.peer_is_trusted, route_ttl_);
         const MonotonicNs store_mono = fast_reuse ? up.upstream_headers_mono_ns : resp_mono;
 
         auto stored_resp = cache::build_stored_response(
@@ -3048,7 +3131,7 @@ void ClientConn::finish_upstream_response() {
     }
 }
 
-void ClientConn::handle_upstream_io_error(bool during_connect) {
+void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) {
     if (state_ == State::Closed || !up_) return;
     auto& up = *up_;
 
@@ -3067,8 +3150,8 @@ void ClientConn::handle_upstream_io_error(bool during_connect) {
 
     const bool body_safe_to_retry = !up.req_body_bytes_consumed;
     const bool can_retry_stale =
-        up.upstream_reused && !up.upstream_retried && !up.upstream_resp_bytes_received &&
-        body_safe_to_retry &&
+        !is_timeout && up.upstream_reused && !up.upstream_retried &&
+        !up.upstream_resp_bytes_received && body_safe_to_retry &&
         (http::is_idempotent_method(req_parser_.head().method) || !up.upstream_req_bytes_written);
     const bool can_failover =
         during_connect && !up.upstream_retried && !up.client_headers_sent && body_safe_to_retry &&
@@ -3088,10 +3171,14 @@ void ClientConn::handle_upstream_io_error(bool during_connect) {
     }
 
     if (debug_log_enabled()) [[unlikely]] {
-        log_debug("upstream", "worker={} event=error backend={} during_connect={}",
-                  worker_.id(), up.backend_endpoint_key, during_connect ? 1 : 0);
+        log_debug("upstream", "worker={} event=error backend={} during_connect={} timeout={}",
+                  worker_.id(), up.backend_endpoint_key, during_connect ? 1 : 0,
+                  is_timeout ? 1 : 0);
     }
     WorkerStats::inc(worker_.stats().upstream_errors);
+    if (is_timeout) {
+        WorkerStats::inc(worker_.stats().upstream_timeouts);
+    }
     const bool headers_sent = up.client_headers_sent;
     free_cache_body_buf();
     free_pending_body_buf();
@@ -3099,6 +3186,23 @@ void ClientConn::handle_upstream_io_error(bool during_connect) {
         worker_.cache_mgr().release_inflight_bytes(up.reserved_inflight_bytes);
         up.reserved_inflight_bytes = 0;
     }
+
+    // RFC 5861 §4 stale-if-error on upstream transport error or timeout before client headers sent.
+    if (!orphaned_ && !headers_sent && up.stale_entry != nullptr) {
+        const int64_t age = up.stale_entry->current_age_s(now_ns);
+        if (cache::evaluate_stale_if_error(
+                *up.stale_entry, req_parser_.head(), req_parser_.head_buf(), age,
+                snap.cfg->cache)) {
+            WorkerStats::inc(worker_.stats().stale_if_error_hits);
+            release_singleflight_pass_if_leader();
+            auto stale = std::move(up.stale_entry);
+            serve_cached_hit(std::move(stale), /*is_l2_hit=*/false, /*collapsed_waiter=*/false,
+                             "stale", std::nullopt, /*stored_flag=*/false, age,
+                             /*precomputed_ttl_s=*/0, "stale-if-error");
+            return;
+        }
+    }
+
     release_singleflight_error_if_leader();
 
     if (orphaned_ || headers_sent) {
@@ -3106,7 +3210,11 @@ void ClientConn::handle_upstream_io_error(bool during_connect) {
         return;
     }
 
-    send_local_error(502, "Bad Gateway\n", false);
+    if (is_timeout) {
+        send_local_error(504, "Gateway Timeout\n", false);
+    } else {
+        send_local_error(502, "Bad Gateway\n", false);
+    }
 }
 
 void ClientConn::teardown_upstream(bool recycle_to_pool) {
@@ -3350,12 +3458,25 @@ void ClientConn::flush_to_client() {
     update_client_interest();
 }
 
+void ClientConn::record_txn_latency() noexcept {
+    if (req_start_mono_ns_ > 0) {
+        const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+        const uint64_t dur_us =
+            now_ns > req_start_mono_ns_
+                ? static_cast<uint64_t>((now_ns - req_start_mono_ns_) / 1000LL)
+                : 0ULL;
+        worker_.stats().record_latency_us(dur_us);
+        req_start_mono_ns_ = 0;
+    }
+}
+
 void ClientConn::finish_transaction() {
     cancel_timer();
     if (orphaned_) {
         destroy_self();
         return;
     }
+    record_txn_latency();
     ++requests_served_;
     const auto& cfg = *worker_.snapshot()->cfg;
 
@@ -3396,6 +3517,7 @@ void ClientConn::reset_transaction_state() {
     header_timer_armed_ = false;
     route_strip_prefix_ = false;
     route_matched_prefix_ = {};
+    route_ttl_ = {};
     using_inline_l0_wire_ = false;
     inline_wire_ptr_ = nullptr;
     inline_prefix_len_ = 0;
@@ -3497,6 +3619,9 @@ void ClientConn::close_client_side_or_orphan() {
 
 void ClientConn::destroy_self() noexcept {
     if (state_ == State::Closed) return;
+    if (!orphaned_) {
+        record_txn_latency();
+    }
     state_ = State::Closed;
     orphan_deadline_ns_ = 0;
     timer_kind_ = TimerKind::None;
@@ -3535,6 +3660,743 @@ void ClientConn::destroy_self() noexcept {
     worker_.reactor().remove_fd(client_tok_);
     client_io_.close();
     worker_.close_connection(conn_id_);
+}
+
+void ClientConn::launch_swr_revalidation(
+    const cache::PrimaryKey& lookup_key,
+    bool is_head_on_get,
+    uint64_t observed_epoch,
+    std::span<const std::string> known_vary_names,
+    const std::shared_ptr<const cache::StoredResponse>& stale_entry) {
+    if (!stale_entry || worker_.is_draining() ||
+        req_cache_mode_ == cache::RequestCacheMode::NoCoalesce) {
+        return;
+    }
+    try {
+        const auto& req = req_parser_.head();
+        const std::string_view req_base = req_parser_.head_buf();
+        if (req_base.empty()) return;
+
+        BackgroundRevalParams rp;
+        rp.cluster_idx = cluster_idx_;
+        rp.primary_key = primary_key_;
+        rp.get_key = get_key_;
+        rp.head_revalidating_get = is_head_on_get;
+        rp.start_inval_epoch = is_head_on_get
+                                   ? worker_.cache_mgr().l1().current_epoch(primary_key_.hash)
+                                   : observed_epoch;
+        rp.get_inval_epoch = is_head_on_get ? observed_epoch : 0;
+        const bool unvaried = known_vary_names.empty() && stale_entry->vary.vary_sig_hash == 0;
+        if (unvaried) {
+            rp.flight_key = lookup_key.raw;
+            rp.flight_hash = lookup_key.hash;
+        } else {
+            rp.flight_key = cache::make_flight_key(
+                lookup_key, known_vary_names, req, req_base, stale_entry->vary.vary_sig_hash);
+            rp.flight_hash = hash64(rp.flight_key);
+        }
+        rp.stale_entry = stale_entry;
+        rp.route_ttl = route_ttl_;
+        rp.upstream_target_uri =
+            route_strip_prefix_
+                ? upstream::RouteTable::apply_strip_prefix(target_.target_uri, route_matched_prefix_)
+                : target_.target_uri;
+        rp.normalized_host = target_.normalized_authority;
+        rp.peer_ip = peer_ip_;
+        rp.scheme = target_.scheme;
+        rp.peer_is_trusted = target_.peer_is_trusted;
+        rp.raw_req_head.assign(req_base.data(), req_base.size());
+        worker_.start_background_reval(std::move(rp));
+    } catch (...) {
+        // Never fail client if background SWR cannot start.
+    }
+}
+
+// -----------------------------------------------------------------------------
+// BackgroundReval — RFC 5861 stale-while-revalidate singleflight background refresh
+// -----------------------------------------------------------------------------
+
+BackgroundReval::BackgroundReval(Worker& worker,
+                                 uint64_t reval_id,
+                                 BackgroundRevalParams params,
+                                 uint64_t flight_id,
+                                 uint64_t flight_leader_gen)
+    : worker_(worker),
+      reval_id_(reval_id),
+      params_(std::move(params)),
+      snap_(worker.pin_current_snapshot()),
+      flight_id_(flight_id),
+      flight_leader_gen_(flight_leader_gen),
+      is_flight_leader_(true) {}
+
+BackgroundReval::~BackgroundReval() {
+    deadline_ns_ = 0;
+    state_ = State::Done;
+    if (is_flight_leader_) {
+        is_flight_leader_ = false;
+        try {
+            worker_.cache_mgr().coalesce().leader_abort(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        } catch (...) {
+        }
+    }
+    if (reserved_inflight_bytes_ > 0) {
+        worker_.cache_mgr().release_inflight_bytes(reserved_inflight_bytes_);
+        reserved_inflight_bytes_ = 0;
+    }
+    teardown_upstream(/*recycle_to_pool=*/false);
+    if (snap_) {
+        worker_.unpin_snapshot(snap_);
+        snap_ = nullptr;
+    }
+}
+
+void BackgroundReval::start() {
+    try {
+        if (!snap_ || params_.cluster_idx >= snap_->clusters.size() ||
+            snap_->clusters[params_.cluster_idx].backends.empty()) {
+            close_self();
+            return;
+        }
+        const auto& cfg = *snap_->cfg;
+        req_parser_.set_limits(make_parser_limits(cfg));
+        req_parser_.reset(http::HttpParser::Mode::Request);
+        const auto pr = req_parser_.consume_head(std::as_bytes(
+            std::span<const char>{params_.raw_req_head.data(), params_.raw_req_head.size()}));
+        if (pr.status != http::HttpParser::StepStatus::HeadComplete) {
+            close_self();
+            return;
+        }
+        begin_fetch(/*is_retry=*/false);
+    } catch (...) {
+        fail(/*is_timeout=*/false);
+    }
+}
+
+void BackgroundReval::begin_fetch(bool is_retry) {
+    const auto& cfg = *snap_->cfg;
+    const auto& cluster = snap_->clusters[params_.cluster_idx];
+    const auto& req = req_parser_.head();
+    const std::string_view req_base = req_parser_.head_buf();
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+
+    start_mono_ns_ = now_ns;
+    headers_mono_ns_ = 0;
+    interim_1xx_count_ = 0;
+    resp_bytes_received_ = false;
+    upstream_no_recycle_ = false;
+    prelim_decision_valid_ = false;
+    write_buf_.clear();
+    read_buf_.clear();
+    body_buf_.clear();
+    if (reserved_inflight_bytes_ > 0) {
+        worker_.cache_mgr().release_inflight_bytes(reserved_inflight_bytes_);
+        reserved_inflight_bytes_ = 0;
+    }
+
+    resp_parser_.set_limits(make_parser_limits(cfg));
+    resp_parser_.reset(http::HttpParser::Mode::Response, req.method == http::Method::Head);
+
+    http::UpstreamRequestOptions uopts;
+    uopts.method = req.method_raw.view(req_base);
+    uopts.target_uri = params_.upstream_target_uri;
+    uopts.normalized_host = params_.normalized_host;
+    uopts.peer_ip = params_.peer_ip;
+    uopts.scheme = params_.scheme;
+    uopts.peer_is_trusted = params_.peer_is_trusted;
+    uopts.via_pseudonym = cfg.server.via_pseudonym;
+    uopts.keep_alive = true;
+    uopts.strip_client_conditionals = true;
+    uopts.strip_expect = true;
+    if (params_.stale_entry) {
+        if (!params_.stale_entry->etag.empty()) {
+            uopts.if_none_match = params_.stale_entry->etag;
+        }
+        if (!params_.stale_entry->last_modified.empty()) {
+            uopts.if_modified_since = params_.stale_entry->last_modified;
+        }
+    }
+
+    http::serialize_upstream_request_head_into(req_scratch_, req, req_base, uopts);
+    if (!write_buf_.append(req_scratch_)) {
+        close_self();
+        return;
+    }
+
+    size_t max_ep_len = 0;
+    for (const auto& b : cluster.backends) {
+        max_ep_len = std::max(max_ep_len, b.endpoint_key.size());
+    }
+    backend_endpoint_key_.reserve(max_ep_len);
+
+    const std::optional<size_t> exclude = is_retry ? std::optional<size_t>(backend_idx_) : std::nullopt;
+    bool claimed_half_open = false;
+    backend_idx_ = worker_.balancer().pick(
+        cluster, now_ns, exclude, snap_->generation, &claimed_half_open);
+    const auto& backend = cluster.backends[backend_idx_];
+    backend_id_ = backend.backend_id;
+    backend_endpoint_key_ = backend.endpoint_key;
+    is_half_open_probe_ = claimed_half_open;
+    worker_.balancer().on_request_start(backend_id_, backend_endpoint_key_, snap_->generation);
+    upstream_started_in_balancer_ = true;
+
+    upstream::UpstreamPool::PooledConn pooled =
+        is_retry ? upstream::UpstreamPool::PooledConn{}
+                 : worker_.pool().acquire_by_id(backend_id_, backend_endpoint_key_);
+    if (pooled.fd.valid()) {
+        worker_.sync_idle_pool_gauge();
+    }
+    pool_purge_epoch_ =
+        pooled.fd.valid() ? pooled.purge_epoch
+                          : worker_.pool().current_purge_epoch(backend_id_, backend_endpoint_key_);
+
+    bool connected_now = false;
+    if (pooled.fd.valid()) {
+        upstream_reused_ = true;
+        connected_now = true;
+        upstream_io_ = net::PlainTcpTransport(std::move(pooled.fd));
+        constexpr uint32_t kMask = EPOLLIN | EPOLLRDHUP;
+        if (pooled.tok.valid()) {
+            upstream_tok_ = pooled.tok;
+            if (!worker_.reactor().rebind_cb(
+                    upstream_tok_, kMask, [this](uint32_t ev) { on_event(ev); })) {
+                fail(/*is_timeout=*/false);
+                return;
+            }
+        } else {
+            auto tok = worker_.reactor().add_fd(
+                upstream_io_.fd(), kMask, [this](uint32_t ev) { on_event(ev); });
+            if (!tok) {
+                fail(/*is_timeout=*/false);
+                return;
+            }
+            upstream_tok_ = *tok;
+        }
+    } else {
+        upstream_reused_ = false;
+        auto conn_res = net::connect_nonblocking(backend.resolved, connected_now);
+        if (!conn_res) {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+        upstream_io_ = net::PlainTcpTransport(std::move(*conn_res));
+        const uint32_t init_ev =
+            connected_now ? (EPOLLIN | EPOLLRDHUP) : (EPOLLOUT | EPOLLERR | EPOLLHUP);
+        auto tok = worker_.reactor().add_fd(
+            upstream_io_.fd(), init_ev, [this](uint32_t ev) { on_event(ev); });
+        if (!tok) {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+        upstream_tok_ = *tok;
+    }
+
+    if (connected_now) {
+        state_ = State::Sending;
+        deadline_ns_ = now_ns + cluster.cfg.header_timeout.count() * 1'000'000LL;
+        send_request();
+    } else {
+        state_ = State::Connecting;
+        deadline_ns_ = now_ns + cluster.cfg.connect_timeout.count() * 1'000'000LL;
+    }
+}
+
+void BackgroundReval::on_timeout() noexcept {
+    if (state_ == State::Done) return;
+    try {
+        fail(/*is_timeout=*/true);
+    } catch (...) {
+        close_self();
+    }
+}
+
+void BackgroundReval::on_event(uint32_t events) noexcept {
+    try {
+        on_event_impl(events);
+    } catch (...) {
+        close_self();
+    }
+}
+
+void BackgroundReval::on_event_impl(uint32_t events) {
+    if (state_ == State::Done || !upstream_tok_.valid()) return;
+    const uint64_t orig_tok = upstream_tok_.pack();
+
+    if (state_ == State::Connecting) {
+        if ((events & (EPOLLERR | EPOLLHUP)) != 0u ||
+            net::check_connect_error(upstream_io_.fd()) != 0) {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+        state_ = State::Sending;
+        const auto& cluster = snap_->clusters[params_.cluster_idx];
+        deadline_ns_ =
+            worker_.reactor().cached_mono_ns() + cluster.cfg.header_timeout.count() * 1'000'000LL;
+        send_request();
+        return;
+    }
+
+    if ((events & EPOLLOUT) != 0u && !write_buf_.empty()) {
+        send_request();
+        if (state_ == State::Done || upstream_tok_.pack() != orig_tok) return;
+    }
+
+    if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0u) {
+        if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
+            upstream_no_recycle_ = true;
+        }
+        read_response();
+        if (state_ == State::Done || upstream_tok_.pack() != orig_tok) return;
+    }
+
+    update_interest();
+}
+
+void BackgroundReval::send_request() {
+    while (!write_buf_.empty()) {
+        const auto span = write_buf_.readable();
+        struct iovec iov{};
+        iov.iov_base = const_cast<std::byte*>(span.data());
+        iov.iov_len = span.size();
+        const auto io = upstream_io_.writev(std::span<const struct iovec>{&iov, 1});
+        if (io.status == net::IoStatus::Ok) {
+            write_buf_.consume(io.bytes);
+            if (io.bytes < span.size()) break;
+        } else if (io.status == net::IoStatus::WouldBlock) {
+            break;
+        } else {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+    }
+    if (write_buf_.empty() && state_ == State::Sending) {
+        state_ = State::ReadingHeaders;
+    }
+    update_interest();
+}
+
+void BackgroundReval::read_response() {
+    bool upstream_eof = false;
+    bool upstream_err = false;
+    while (read_buf_.remaining_capacity() > 0) {
+        auto dst = read_buf_.prepare_write(
+            std::min<size_t>(16 * 1024, read_buf_.remaining_capacity()));
+        if (dst.empty()) break;
+        const auto io = upstream_io_.read(dst);
+        if (io.status == net::IoStatus::Ok) {
+            resp_bytes_received_ = true;
+            read_buf_.commit(io.bytes);
+            if (io.bytes < dst.size()) break;
+        } else if (io.status == net::IoStatus::WouldBlock) {
+            break;
+        } else if (io.status == net::IoStatus::Eof) {
+            upstream_eof = true;
+            upstream_no_recycle_ = true;
+            break;
+        } else {
+            upstream_err = true;
+            upstream_no_recycle_ = true;
+            break;
+        }
+    }
+
+    while ((state_ == State::Sending || state_ == State::ReadingHeaders) && !read_buf_.empty()) {
+        const auto res = resp_parser_.consume_head(read_buf_.readable());
+        read_buf_.consume(res.consumed);
+        if (res.status == http::HttpParser::StepStatus::Error) {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+        if (res.status == http::HttpParser::StepStatus::HeadComplete) {
+            handle_headers();
+            if (state_ == State::Done) return;
+            if (state_ != State::ReadingHeaders && state_ != State::Sending) break;
+        } else {
+            break;
+        }
+    }
+
+    if (state_ == State::ReadingBody) {
+        if (!read_buf_.empty()) {
+            const size_t max_obj = static_cast<size_t>(snap_->cfg->cache.max_object_bytes);
+            bool aborted_budget = false;
+            const auto res = resp_parser_.consume_body(
+                read_buf_.readable(),
+                [this, max_obj, &aborted_budget](std::span<const std::byte> chunk) -> bool {
+                    const size_t new_len = body_buf_.size() + chunk.size();
+                    if (new_len > max_obj) {
+                        aborted_budget = true;
+                        return false;
+                    }
+                    if (new_len > reserved_inflight_bytes_) {
+                        const size_t delta = new_len - reserved_inflight_bytes_;
+                        if (!worker_.cache_mgr().try_reserve_inflight_bytes(delta)) {
+                            aborted_budget = true;
+                            return false;
+                        }
+                        reserved_inflight_bytes_ += delta;
+                    }
+                    body_buf_.insert(body_buf_.end(), chunk.begin(), chunk.end());
+                    return true;
+                });
+            read_buf_.consume(res.consumed);
+            if (aborted_budget) {
+                if (is_flight_leader_) {
+                    is_flight_leader_ = false;
+                    (void)worker_.cache_mgr().coalesce().finish_pass(
+                        params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+                }
+                close_self();
+                return;
+            }
+            if (res.status == http::HttpParser::StepStatus::Error) {
+                fail(/*is_timeout=*/false);
+                return;
+            }
+            if (res.status == http::HttpParser::StepStatus::BodyComplete) {
+                handle_complete();
+                return;
+            }
+        }
+        if (upstream_err || upstream_eof) {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+    } else if (upstream_err || upstream_eof) {
+        fail(/*is_timeout=*/false);
+        return;
+    }
+}
+
+void BackgroundReval::handle_headers() {
+    const auto& cfg = *snap_->cfg;
+    const auto& req = req_parser_.head();
+    const std::string_view req_base = req_parser_.head_buf();
+    const auto& resp = resp_parser_.head();
+    const std::string_view resp_base = resp_parser_.head_buf();
+
+    if (resp.status_code >= 100 && resp.status_code <= 199) {
+        if (++interim_1xx_count_ > 8) {
+            fail(/*is_timeout=*/false);
+            return;
+        }
+        resp_parser_.reset(http::HttpParser::Mode::Response, req.method == http::Method::Head);
+        return;
+    }
+
+    const MonotonicNs now_mono = worker_.reactor().cached_mono_ns();
+    const int64_t now_wall = worker_.reactor().cached_wall_epoch_s();
+
+    // 304 Not Modified conditional refresh
+    if (params_.stale_entry && resp.status_code == 304) {
+        auto merged = cache::merge_304_response(
+            *params_.stale_entry, req, req_base, resp, resp_base,
+            start_mono_ns_, now_mono, now_wall, cfg.cache, params_.peer_is_trusted,
+            params_.route_ttl);
+        const cache::PrimaryKey& store_key =
+            params_.head_revalidating_get ? params_.get_key : params_.primary_key;
+        const uint64_t reval_epoch =
+            params_.head_revalidating_get ? params_.get_inval_epoch : params_.start_inval_epoch;
+
+        if (merged.etag_mismatch || merged.should_evict || !merged.updated) {
+            invalidate_l1_and_l2_variant(
+                worker_.cache_mgr(), store_key, params_.stale_entry->vary, reval_epoch);
+            if (is_flight_leader_) {
+                is_flight_leader_ = false;
+                (void)worker_.cache_mgr().coalesce().finish_pass(
+                    params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+            }
+        } else {
+            WorkerStats::inc(worker_.stats().revalidations_304);
+            const cache::StoreStatus st = worker_.cache_mgr().store_detailed(
+                store_key, merged.updated, reval_epoch, &worker_.stats(), now_mono, now_wall);
+            if (is_flight_leader_) {
+                is_flight_leader_ = false;
+                if (st == cache::StoreStatus::Stored) {
+                    (void)worker_.cache_mgr().coalesce().finish_cached(
+                        params_.flight_key, flight_id_, std::move(merged.updated),
+                        flight_leader_gen_, params_.flight_hash);
+                } else if (st == cache::StoreStatus::EpochMismatch) {
+                    (void)worker_.cache_mgr().coalesce().finish_retry_lookup(
+                        params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+                } else {
+                    invalidate_l1_and_l2_variant(
+                        worker_.cache_mgr(), store_key, params_.stale_entry->vary, reval_epoch);
+                    (void)worker_.cache_mgr().coalesce().finish_pass(
+                        params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+                }
+            }
+        }
+
+        if (upstream_started_in_balancer_) {
+            const double rtt_us =
+                static_cast<double>(std::max<MonotonicNs>(1, now_mono - start_mono_ns_)) / 1000.0;
+            worker_.balancer().on_request_done(
+                backend_id_, backend_endpoint_key_, /*failure=*/false, rtt_us,
+                snap_->clusters[params_.cluster_idx].cfg, now_mono, snap_->generation);
+            upstream_started_in_balancer_ = false;
+        }
+        const bool recycle = resp.keep_alive && !upstream_no_recycle_ && write_buf_.empty() &&
+                             read_buf_.empty() && !worker_.is_draining();
+        teardown_upstream(recycle);
+        close_self();
+        return;
+    }
+
+    const bool resp_complete = (resp_parser_.state() == http::HttpParser::State::Complete);
+    const size_t declared_len =
+        resp.has_content_length ? static_cast<size_t>(resp.content_length) : 0;
+    const size_t body_len_for_policy = resp_complete ? 0u : declared_len;
+    headers_mono_ns_ = now_mono;
+    prelim_decision_ = cache::evaluate_storability(
+        req, req_base, resp, resp_base, body_len_for_policy, /*complete=*/true,
+        start_mono_ns_, now_mono, now_wall, cfg.cache, params_.peer_is_trusted, params_.route_ttl);
+    prelim_decision_valid_ = resp_complete || resp.has_content_length;
+
+    const bool can_buffer =
+        prelim_decision_.should_store && resp.framing != http::BodyFraming::CloseDelimited &&
+        (resp_complete || !resp.has_content_length ||
+         resp.content_length <= cfg.cache.max_object_bytes);
+
+    if (!can_buffer) {
+        const bool is_5xx = (resp.status_code >= 500 && resp.status_code <= 599);
+        if (params_.stale_entry && !is_5xx) {
+            const cache::PrimaryKey& stale_key =
+                params_.head_revalidating_get ? params_.get_key : params_.primary_key;
+            const uint64_t expected_ep =
+                params_.head_revalidating_get ? params_.get_inval_epoch : params_.start_inval_epoch;
+            invalidate_l1_and_l2_variant(
+                worker_.cache_mgr(), stale_key, params_.stale_entry->vary, expected_ep);
+        }
+        if (prelim_decision_.should_mark_hit_for_miss) {
+            worker_.cache_mgr().l1().put_hit_for_miss(params_.primary_key, 30, now_mono);
+        }
+        if (upstream_started_in_balancer_) {
+            const double rtt_us =
+                static_cast<double>(std::max<MonotonicNs>(1, now_mono - start_mono_ns_)) / 1000.0;
+            worker_.balancer().on_request_done(
+                backend_id_, backend_endpoint_key_, is_5xx, rtt_us,
+                snap_->clusters[params_.cluster_idx].cfg, now_mono, snap_->generation);
+            upstream_started_in_balancer_ = false;
+        }
+        if (is_flight_leader_) {
+            is_flight_leader_ = false;
+            (void)worker_.cache_mgr().coalesce().finish_pass(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        }
+        const bool recycle = resp_complete && resp.keep_alive && !upstream_no_recycle_ &&
+                             resp.framing != http::BodyFraming::CloseDelimited &&
+                             write_buf_.empty() && read_buf_.empty() && !worker_.is_draining();
+        teardown_upstream(recycle);
+        close_self();
+        return;
+    }
+
+    const size_t reserve_sz =
+        resp_complete ? 0u : (resp.has_content_length ? declared_len : 16 * 1024);
+    if (reserve_sz > 0) {
+        if (!worker_.cache_mgr().try_reserve_inflight_bytes(reserve_sz)) {
+            if (is_flight_leader_) {
+                is_flight_leader_ = false;
+                (void)worker_.cache_mgr().coalesce().finish_pass(
+                    params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+            }
+            close_self();
+            return;
+        }
+        reserved_inflight_bytes_ = reserve_sz;
+        if (resp.has_content_length && declared_len > 0) {
+            body_buf_.reserve(declared_len);
+        }
+    }
+
+    if (resp_complete) {
+        handle_complete();
+        return;
+    }
+
+    state_ = State::ReadingBody;
+    deadline_ns_ = now_mono + snap_->clusters[params_.cluster_idx].cfg.body_timeout.count() * 1'000'000LL;
+}
+
+void BackgroundReval::handle_complete() {
+    const auto& cfg = *snap_->cfg;
+    const auto& req = req_parser_.head();
+    const std::string_view req_base = req_parser_.head_buf();
+    const auto& resp = resp_parser_.head();
+    const std::string_view resp_base = resp_parser_.head_buf();
+
+    const bool recycle = resp.keep_alive && resp.framing != http::BodyFraming::CloseDelimited &&
+                         !upstream_no_recycle_ && write_buf_.empty() && read_buf_.empty() &&
+                         !worker_.is_draining();
+    const bool is_5xx = (resp.status_code >= 500 && resp.status_code <= 599);
+    const MonotonicNs resp_mono = worker_.reactor().cached_mono_ns();
+    const int64_t resp_wall = worker_.reactor().cached_wall_epoch_s();
+
+    if (upstream_started_in_balancer_) {
+        const double rtt_us =
+            static_cast<double>(std::max<MonotonicNs>(1, resp_mono - start_mono_ns_)) / 1000.0;
+        worker_.balancer().on_request_done(
+            backend_id_, backend_endpoint_key_, is_5xx, rtt_us,
+            snap_->clusters[params_.cluster_idx].cfg, resp_mono, snap_->generation);
+        upstream_started_in_balancer_ = false;
+    }
+    teardown_upstream(recycle);
+
+    const bool fast_reuse =
+        prelim_decision_valid_ &&
+        (req.method == http::Method::Head ||
+         (resp.has_content_length && body_buf_.size() == resp.content_length)) &&
+        (resp_mono - headers_mono_ns_) < 1'000'000'000LL;
+    const cache::StoreDecision decision =
+        fast_reuse
+            ? prelim_decision_
+            : cache::evaluate_storability(req, req_base, resp, resp_base, body_buf_.size(),
+                                          /*complete=*/true, start_mono_ns_, resp_mono, resp_wall,
+                                          cfg.cache, params_.peer_is_trusted, params_.route_ttl);
+    const MonotonicNs store_mono = fast_reuse ? headers_mono_ns_ : resp_mono;
+
+    auto stored_resp = cache::build_stored_response(
+        resp, resp_base, body_buf_, decision, store_mono, resp_wall,
+        req.method == http::Method::Head);
+
+    std::vector<std::byte>{}.swap(body_buf_);
+    if (reserved_inflight_bytes_ > 0) {
+        worker_.cache_mgr().release_inflight_bytes(reserved_inflight_bytes_);
+        reserved_inflight_bytes_ = 0;
+    }
+
+    if (params_.head_revalidating_get && params_.stale_entry &&
+        (resp.status_code < 500 || decision.should_store)) {
+        invalidate_l1_and_l2_variant(
+            worker_.cache_mgr(), params_.get_key, params_.stale_entry->vary,
+            params_.get_inval_epoch);
+    }
+
+    cache::StoreStatus store_st = cache::StoreStatus::Rejected;
+    if (decision.should_store) {
+        store_st = worker_.cache_mgr().store_detailed(
+            params_.primary_key, stored_resp, params_.start_inval_epoch, &worker_.stats(),
+            resp_mono, resp_wall);
+    }
+
+    if (is_flight_leader_) {
+        is_flight_leader_ = false;
+        if (store_st == cache::StoreStatus::Stored) {
+            (void)worker_.cache_mgr().coalesce().finish_cached(
+                params_.flight_key, flight_id_, std::move(stored_resp), flight_leader_gen_,
+                params_.flight_hash);
+        } else if (store_st == cache::StoreStatus::EpochMismatch) {
+            (void)worker_.cache_mgr().coalesce().finish_retry_lookup(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        } else {
+            (void)worker_.cache_mgr().coalesce().finish_pass(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        }
+    }
+
+    close_self();
+}
+
+void BackgroundReval::fail(bool is_timeout) {
+    if (state_ == State::Done) return;
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    if (upstream_started_in_balancer_) {
+        const double rtt_us =
+            static_cast<double>(std::max<MonotonicNs>(1, now_ns - start_mono_ns_)) / 1000.0;
+        worker_.balancer().on_request_done(
+            backend_id_, backend_endpoint_key_, /*failure=*/true, rtt_us,
+            snap_->clusters[params_.cluster_idx].cfg, now_ns, snap_->generation);
+        upstream_started_in_balancer_ = false;
+    }
+    teardown_upstream(/*recycle_to_pool=*/false);
+
+    if (!is_timeout && upstream_reused_ && !upstream_retried_ && !resp_bytes_received_) {
+        upstream_retried_ = true;
+        begin_fetch(/*is_retry=*/true);
+        return;
+    }
+
+    WorkerStats::inc(worker_.stats().upstream_errors);
+    if (is_timeout) {
+        WorkerStats::inc(worker_.stats().upstream_timeouts);
+    }
+    if (is_flight_leader_) {
+        is_flight_leader_ = false;
+        (void)worker_.cache_mgr().coalesce().finish_error(
+            params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+    }
+    close_self();
+}
+
+void BackgroundReval::teardown_upstream(bool recycle_to_pool) noexcept {
+    if (upstream_started_in_balancer_ && snap_) {
+        worker_.balancer().on_request_cancelled(
+            backend_id_, backend_endpoint_key_, snap_->generation, is_half_open_probe_);
+        upstream_started_in_balancer_ = false;
+        is_half_open_probe_ = false;
+    }
+
+    bool can_recycle = recycle_to_pool && upstream_io_.fd() >= 0 && snap_ != nullptr;
+    if (can_recycle) {
+        const bool snap_current = (snap_->generation == worker_.snapshot()->generation);
+        const bool backend_healthy =
+            backend_idx_ < snap_->clusters[params_.cluster_idx].backends.size() &&
+            snap_->clusters[params_.cluster_idx].backends[backend_idx_].health->active_healthy.load(
+                std::memory_order_acquire);
+        can_recycle = snap_current && backend_healthy;
+    }
+
+    if (can_recycle) {
+        try {
+            const auto& ucfg = snap_->clusters[params_.cluster_idx].cfg;
+            net::FdToken tok = upstream_tok_;
+            upstream_tok_ = net::FdToken{};
+            worker_.pool().release_by_id(backend_id_, backend_endpoint_key_,
+                                         upstream_io_.release_fd(), tok,
+                                         ucfg.pool_max_idle_per_worker, ucfg.pool_idle_timeout,
+                                         pool_purge_epoch_);
+            worker_.ensure_sweep_timer_armed();
+            return;
+        } catch (...) {
+        }
+    }
+    worker_.reactor().remove_fd(upstream_tok_);
+    upstream_io_.close();
+    write_buf_.clear();
+}
+
+void BackgroundReval::update_interest() {
+    if (state_ == State::Done || !upstream_tok_.valid()) return;
+    if (state_ == State::Connecting) {
+        worker_.reactor().mod_fd(upstream_tok_, EPOLLOUT | EPOLLERR | EPOLLHUP);
+        return;
+    }
+    uint32_t mask = EPOLLIN | EPOLLRDHUP;
+    if (!write_buf_.empty()) {
+        mask |= EPOLLOUT;
+    }
+    worker_.reactor().mod_fd(upstream_tok_, mask);
+}
+
+void BackgroundReval::close_self() noexcept {
+    if (state_ == State::Done) return;
+    state_ = State::Done;
+    deadline_ns_ = 0;
+    if (is_flight_leader_) {
+        is_flight_leader_ = false;
+        try {
+            worker_.cache_mgr().coalesce().leader_abort(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        } catch (...) {
+        }
+    }
+    if (reserved_inflight_bytes_ > 0) {
+        worker_.cache_mgr().release_inflight_bytes(reserved_inflight_bytes_);
+        reserved_inflight_bytes_ = 0;
+    }
+    teardown_upstream(/*recycle_to_pool=*/false);
+    worker_.close_bg_reval(reval_id_);
 }
 
 } // namespace httpccache::proxy

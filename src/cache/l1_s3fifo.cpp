@@ -198,11 +198,59 @@ L1S3FifoCache::~L1S3FifoCache() {
         std::scoped_lock lk(shard->mu_);
         while (auto* e = shard->small.pop_back()) delete e;
         while (auto* e = shard->main.pop_back()) delete e;
+        shard->tag_index.clear();
         shard->primary_index.clear();
     }
 }
 
+void L1S3FifoCache::index_tags(Shard& shard, CacheEntry* entry) {
+    if (!entry || !entry->response || entry->response->surrogate_keys.empty()) {
+        return;
+    }
+    try {
+        for (const auto& tag : entry->response->surrogate_keys) {
+            if (tag.empty()) continue;
+            auto it = shard.tag_index.find(tag);
+            if (it == shard.tag_index.end()) {
+                it = shard.tag_index.emplace(tag, std::vector<CacheEntry*>{}).first;
+            }
+            auto& vec = it->second;
+            if (vec.empty() || vec.back() != entry) {
+                vec.push_back(entry);
+            }
+        }
+    } catch (...) {
+        unlink_from_tag_index(shard, entry);
+        throw;
+    }
+}
+
+void L1S3FifoCache::unlink_from_tag_index(Shard& shard, const CacheEntry* entry) noexcept {
+    if (!entry || !entry->response || entry->response->surrogate_keys.empty()) {
+        return;
+    }
+    for (const auto& tag : entry->response->surrogate_keys) {
+        const auto it = shard.tag_index.find(tag);
+        if (it == shard.tag_index.end()) {
+            continue;
+        }
+        auto& vec = it->second;
+        for (size_t i = 0; i < vec.size();) {
+            if (vec[i] == entry) {
+                vec[i] = vec.back();
+                vec.pop_back();
+            } else {
+                ++i;
+            }
+        }
+        if (vec.empty()) {
+            shard.tag_index.erase(it);
+        }
+    }
+}
+
 void L1S3FifoCache::unlink_from_bucket(Shard& shard, CacheEntry* entry) noexcept {
+    unlink_from_tag_index(shard, entry);
     const auto it =
         shard.primary_index.find(PrehashedKeyView{entry->primary_key, entry->primary_hash});
     if (it == shard.primary_index.end()) {
@@ -416,6 +464,8 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
                     shard.main.unlink(existing);
                     shard.main_bytes -= existing->charge_bytes;
                 }
+                existing->queue = QueueTag::None;
+                unlink_from_tag_index(shard, existing);
                 bucket.erase_at(i);
                 deferred_drops.push(existing);
                 replaced_existing = true;
@@ -449,13 +499,21 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
                 shard.main.unlink(victim);
                 shard.main_bytes -= victim->charge_bytes;
             }
+            victim->queue = QueueTag::None;
+            unlink_from_tag_index(shard, victim);
             bucket.erase_at(victim_idx);
             deferred_drops.push(victim);
             replaced_existing = true;
         }
 
+        bucket.push(node.get());
+        try {
+            index_tags(shard, node.get());
+        } catch (...) {
+            unlink_from_bucket(shard, node.get());
+            throw;
+        }
         CacheEntry* raw = node.release();
-        bucket.push(raw);
 
         // S3-FIFO Admission: Ghost hit -> Main; otherwise -> Small.
         if (shard.ghost.erase_if_present(raw->variant_fp)) {
@@ -541,8 +599,13 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
 }
 
 void L1S3FifoCache::invalidate(const PrimaryKey& key) {
+    (void)invalidate_counted(key);
+}
+
+size_t L1S3FifoCache::invalidate_counted(const PrimaryKey& key) {
     auto& shard = *shards_[shard_index(key.hash)];
     SmallDropBuf deferred_drops;
+    size_t evicted_responses = 0;
 
     {
         std::scoped_lock lk(shard.mu_);
@@ -558,6 +621,11 @@ void L1S3FifoCache::invalidate(const PrimaryKey& key) {
                     shard.main.unlink(e);
                     shard.main_bytes -= e->charge_bytes;
                 }
+                e->queue = QueueTag::None;
+                unlink_from_tag_index(shard, e);
+                if (e->kind == EntryKind::Response) {
+                    ++evicted_responses;
+                }
                 deferred_drops.push(e);
             }
             shard.primary_index.erase(it);
@@ -568,6 +636,51 @@ void L1S3FifoCache::invalidate(const PrimaryKey& key) {
         inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.fetch_add(
             1, std::memory_order_seq_cst);
     }
+    return evicted_responses;
+}
+
+std::vector<PrimaryKey> L1S3FifoCache::purge_tag(std::string_view tag) {
+    std::vector<PrimaryKey> affected;
+    if (tag.empty()) {
+        return affected;
+    }
+
+    for (auto& shard : shards_) {
+        SmallDropBuf deferred_drops;
+        {
+            std::scoped_lock lk(shard->mu_);
+            const auto tit = shard->tag_index.find(tag);
+            if (tit == shard->tag_index.end()) {
+                continue;
+            }
+            std::vector<CacheEntry*> entries = std::move(tit->second);
+            shard->tag_index.erase(tit);
+            affected.reserve(affected.size() + entries.size());
+
+            for (CacheEntry* e : entries) {
+                if (!e || e->queue == QueueTag::None) {
+                    continue;
+                }
+                if (e->queue == QueueTag::Small) {
+                    shard->small.unlink(e);
+                    shard->small_bytes -= e->charge_bytes;
+                } else {
+                    shard->main.unlink(e);
+                    shard->main_bytes -= e->charge_bytes;
+                }
+                e->queue = QueueTag::None;
+                unlink_from_bucket(*shard, e);
+                inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(
+                    1, std::memory_order_seq_cst);
+                std::unique_ptr<CacheEntry> owned_e(e);
+                affected.push_back(PrimaryKey{.raw = owned_e->primary_key,
+                                              .hash = owned_e->primary_hash});
+                deferred_drops.push(owned_e.get());
+                (void)owned_e.release();
+            }
+        }
+    }
+    return affected;
 }
 
 bool L1S3FifoCache::invalidate_variant(const PrimaryKey& key,
@@ -596,6 +709,8 @@ bool L1S3FifoCache::invalidate_variant(const PrimaryKey& key,
                         shard.main.unlink(e);
                         shard.main_bytes -= e->charge_bytes;
                     }
+                    e->queue = QueueTag::None;
+                    unlink_from_tag_index(shard, e);
                     bucket.erase_at(i);
                     deferred_drops.push(e);
                     break;
@@ -704,6 +819,7 @@ void L1S3FifoCache::evict_from_small(Shard& shard,
         // unique_ptr before ghost.push() / deferred_drops.push() so OOM cannot leave a popped
         // entry dangling in primary_index (corrupting small list / underflowing small_bytes) or
         // leak raw CacheEntry*.
+        e->queue = QueueTag::None;
         unlink_from_bucket(shard, e);
         std::unique_ptr<CacheEntry> owned_e(e);
         if (owned_e->kind == EntryKind::Response) {
@@ -730,6 +846,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
         shard.main.push_front(e);
     } else {
         shard.main_bytes -= e->charge_bytes;
+        e->queue = QueueTag::None;
         unlink_from_bucket(shard, e);
         // V163-LOW-01: Guard unlinked entry against std::bad_alloc before handing to deferred_drops.
         std::unique_ptr<CacheEntry> owned_e(e);

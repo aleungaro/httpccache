@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::printf("httpccache 1.6.13 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 1.7.0 (C++23, zero-dep Linux epoll)\n");
             return 0;
         }
         if (arg == "-c" || arg == "--config") {
@@ -164,6 +164,9 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // Block control signals & SIGPIPE BEFORE spawning any background/worker/async-logger threads.
+    httpccache::net::block_daemon_signals();
+
     // Apply configured log level early so startup warnings respect log_level / --log-level.
     httpccache::Logger::instance().set_level(cfg_res->server.log_level);
 
@@ -179,8 +182,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Block control signals & SIGPIPE BEFORE spawning any background/worker threads.
-    httpccache::net::block_daemon_signals();
+    if (cfg_res->admin.enabled && cfg_res->admin.auth_token.empty()) {
+        const std::string_view ah = cfg_res->admin.listen.host;
+        const bool is_loopback =
+            ah == "127.0.0.1" || ah == "::1" || ah == "localhost" || ah.starts_with("127.");
+        if (!is_loopback) {
+            httpccache::log_warn(
+                "security",
+                "admin server enabled on non-loopback address '{}' with empty admin.auth_token; "
+                "/purge will return 403 and /metrics will be exposed without authentication",
+                cfg_res->admin.listen.to_string());
+        }
+    }
 
     auto cfg = std::make_shared<const httpccache::config::Config>(std::move(*cfg_res));
     httpccache::proxy::Server server(

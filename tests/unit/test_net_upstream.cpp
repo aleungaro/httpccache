@@ -4,6 +4,7 @@
 #include "net/reactor.hpp"
 #include "net/socket.hpp"
 #include "net/timer_heap.hpp"
+#include "upstream/dns_refresher.hpp"
 #include "upstream/health.hpp"
 #include "upstream/pool.hpp"
 #include "upstream/router.hpp"
@@ -603,5 +604,134 @@ TEST(UpstreamHealth, Split12ByteBadStatusDnsIpResetAndHalfOpenCancel) {
         const auto rt = RouteTable::build(rcfg);
         EXPECT_TRUE(rt.match("api.example.com:443", "/v1/items").has_value());
         EXPECT_TRUE(rt.match("api.example.com", "/v1/items").has_value());
+    }
+}
+
+TEST(NetSocket, ResolveEndpointAllDedupAndHelpers) {
+    EXPECT_TRUE(is_numeric_ip("127.0.0.1"));
+    EXPECT_TRUE(is_numeric_ip("::1"));
+    EXPECT_TRUE(is_numeric_ip("2001:db8::1"));
+    EXPECT_FALSE(is_numeric_ip("localhost"));
+    EXPECT_FALSE(is_numeric_ip("svc.default.svc.cluster.local"));
+    EXPECT_FALSE(is_numeric_ip(""));
+    EXPECT_FALSE(is_numeric_ip("[::1]"));
+
+    const config::EndpointAddr v4_ep{"127.0.0.1", 8080};
+    auto v4_all = resolve_endpoint_all(v4_ep);
+    ASSERT_OK(v4_all);
+    ASSERT_EQ(v4_all->size(), 1u);
+    EXPECT_EQ(format_resolved_ip((*v4_all)[0]), "127.0.0.1");
+    auto v4_one = resolve_endpoint(v4_ep);
+    ASSERT_OK(v4_one);
+    EXPECT_TRUE(resolved_addr_equal((*v4_all)[0], *v4_one));
+
+    const config::EndpointAddr v6_ep{"::1", 8443};
+    auto v6_all = resolve_endpoint_all(v6_ep);
+    ASSERT_OK(v6_all);
+    ASSERT_EQ(v6_all->size(), 1u);
+    EXPECT_EQ(format_resolved_ip((*v6_all)[0]), "::1");
+    auto v6_one = resolve_endpoint(v6_ep);
+    ASSERT_OK(v6_one);
+    EXPECT_TRUE(resolved_addr_equal((*v6_all)[0], *v6_one));
+    EXPECT_FALSE(resolved_addr_equal((*v4_all)[0], (*v6_all)[0]));
+
+    // Hostname resolution returns deduplicated A/AAAA list matching resolve_endpoint()[0].
+    const config::EndpointAddr local_ep{"localhost", 8080};
+    auto local_all = resolve_endpoint_all(local_ep);
+    ASSERT_OK(local_all);
+    ASSERT_GE(local_all->size(), 1u);
+    EXPECT_LE(local_all->size(), kMaxResolvedAddrs);
+    for (size_t i = 0; i < local_all->size(); ++i) {
+        EXPECT_FALSE(format_resolved_ip((*local_all)[i]).empty());
+        for (size_t j = i + 1; j < local_all->size(); ++j) {
+            EXPECT_FALSE(resolved_addr_equal((*local_all)[i], (*local_all)[j]));
+        }
+    }
+    auto local_one = resolve_endpoint(local_ep);
+    ASSERT_OK(local_one);
+    EXPECT_TRUE(resolved_addr_equal((*local_all)[0], *local_one));
+}
+
+TEST(DnsRefresher, LifecycleChangeDetectionAndTransientErrorRetention) {
+    auto make_addr = [](const std::string& ip, uint16_t port) -> ResolvedAddr {
+        auto r = resolve_endpoint(config::EndpointAddr{ip, port});
+        return r ? *r : ResolvedAddr{};
+    };
+
+    // 1. Numeric-only config triggers zero resolver calls and stops promptly.
+    {
+        auto cfg = std::make_shared<config::Config>();
+        config::UpstreamConfig u;
+        u.name = "num";
+        u.servers.push_back(config::EndpointAddr{"127.0.0.1", 8080});
+        u.dns_refresh_interval = std::chrono::milliseconds(10);
+        cfg->upstreams.push_back(std::move(u));
+
+        std::atomic<int> resolve_calls{0};
+        std::atomic<int> changes{0};
+        DnsRefresher refresher(
+            [&]() { changes.fetch_add(1, std::memory_order_relaxed); },
+            [&](const config::EndpointAddr& ep) -> Result<std::vector<ResolvedAddr>> {
+                resolve_calls.fetch_add(1, std::memory_order_relaxed);
+                return resolve_endpoint_all(ep);
+            });
+        ASSERT_OK(refresher.start(cfg));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const auto t0 = std::chrono::steady_clock::now();
+        refresher.stop();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+        EXPECT_LT(stop_ms, 200);
+        EXPECT_EQ(resolve_calls.load(), 0);
+        EXPECT_EQ(changes.load(), 0);
+    }
+
+    // 2. Hostname refresh: baseline -> rotation (no change) -> transient error (keep LKG) ->
+    //    recovery to same set (no change) -> IP set change (callback fires once) -> update_config.
+    {
+        const ResolvedAddr ip1 = make_addr("10.0.0.1", 8080);
+        const ResolvedAddr ip2 = make_addr("10.0.0.2", 8080);
+        const ResolvedAddr ip3 = make_addr("10.0.0.3", 8080);
+
+        std::atomic<int> call_num{0};
+        std::atomic<int> changes{0};
+        DnsRefresher refresher(
+            [&]() { changes.fetch_add(1, std::memory_order_release); },
+            [&](const config::EndpointAddr&) -> Result<std::vector<ResolvedAddr>> {
+                const int n = call_num.fetch_add(1, std::memory_order_acq_rel);
+                if (n == 0) return std::vector<ResolvedAddr>{ip1, ip2}; // baseline
+                if (n == 1) return std::vector<ResolvedAddr>{ip2, ip1}; // rotated order (same set)
+                if (n == 2) return std::unexpected(Error::make(ErrorCode::IoError, "SERVFAIL"));
+                if (n == 3) return std::vector<ResolvedAddr>{ip1, ip2}; // recovered same set
+                return std::vector<ResolvedAddr>{ip1, ip3};             // IP set changed!
+            });
+
+        auto cfg = std::make_shared<config::Config>();
+        config::UpstreamConfig u;
+        u.name = "svc";
+        u.servers.push_back(config::EndpointAddr{"svc.internal", 8080});
+        u.dns_refresh_interval = std::chrono::milliseconds(15);
+        cfg->upstreams.push_back(u);
+
+        ASSERT_OK(refresher.start(cfg));
+        for (int i = 0; i < 100 && changes.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(changes.load(std::memory_order_acquire), 1);
+        EXPECT_GE(call_num.load(std::memory_order_acquire), 5);
+
+        // Update config to disable refresh (0ms) and verify prompt stop.
+        auto disabled_cfg = std::make_shared<config::Config>();
+        u.dns_refresh_interval = std::chrono::milliseconds(0);
+        disabled_cfg->upstreams.push_back(u);
+        refresher.update_config(disabled_cfg);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        refresher.stop();
+        const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count();
+        EXPECT_LT(stop_ms, 200);
     }
 }

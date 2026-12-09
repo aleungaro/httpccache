@@ -1,10 +1,12 @@
 #include "http/cache_control.hpp"
 
+#include "util/hash.hpp"
 #include "util/string_util.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <unordered_set>
 
 namespace httpccache::http {
 
@@ -142,6 +144,89 @@ void parse_single_cc_header(std::string_view sv, CacheControl& out) {
                     merge_min(out.max_stale, 0);
                 }
             }
+        } else if (ascii_iequals(name, "stale-while-revalidate")) {
+            merge_min(out.stale_while_revalidate,
+                      has_val ? parse_delta_seconds_fail_closed(val) : 0);
+        } else if (ascii_iequals(name, "stale-if-error")) {
+            merge_min(out.stale_if_error,
+                      has_val ? parse_delta_seconds_fail_closed(val) : 0);
+        }
+    }
+}
+
+void parse_single_surrogate_control_header(std::string_view sv, CacheControl& out) {
+    size_t pos = 0;
+    const size_t n = sv.size();
+
+    while (pos < n) {
+        while (pos < n && (is_ows(sv[pos]) || sv[pos] == ',')) {
+            ++pos;
+        }
+        if (pos >= n) break;
+
+        const size_t name_start = pos;
+        while (pos < n && sv[pos] != '=' && sv[pos] != ',' && !is_ows(sv[pos])) {
+            ++pos;
+        }
+        const std::string_view name = sv.substr(name_start, pos - name_start);
+
+        while (pos < n && is_ows(sv[pos])) ++pos;
+
+        bool has_val = false;
+        std::string val_storage;
+        std::string_view val;
+
+        if (pos < n && sv[pos] == '=') {
+            has_val = true;
+            ++pos;
+            while (pos < n && is_ows(sv[pos])) ++pos;
+
+            if (pos < n && sv[pos] == '"') {
+                ++pos;
+                bool closed = false;
+                while (pos < n) {
+                    if (sv[pos] == '"') {
+                        closed = true;
+                        ++pos;
+                        break;
+                    }
+                    if (sv[pos] == '\\' && pos + 1 < n) {
+                        ++pos;
+                    }
+                    val_storage.push_back(sv[pos++]);
+                }
+                if (!closed) {
+                    // Fail closed on unterminated quote so subsequent directives aren't swallowed.
+                    out.no_store = true;
+                    return;
+                }
+                val = val_storage;
+            } else {
+                const size_t vs = pos;
+                while (pos < n && sv[pos] != ',' && !is_ows(sv[pos])) {
+                    ++pos;
+                }
+                val = sv.substr(vs, pos - vs);
+            }
+        }
+
+        while (pos < n && is_ows(sv[pos])) ++pos;
+        if (pos < n && sv[pos] == ',') {
+            ++pos;
+        }
+
+        if (name.empty()) continue;
+
+        if (ascii_iequals(name, "no-store")) {
+            out.no_store = true;
+        } else if (ascii_iequals(name, "max-age")) {
+            merge_min(out.max_age, has_val ? parse_delta_seconds_fail_closed(val) : 0);
+        } else if (ascii_iequals(name, "stale-while-revalidate")) {
+            merge_min(out.stale_while_revalidate,
+                      has_val ? parse_delta_seconds_fail_closed(val) : 0);
+        } else if (ascii_iequals(name, "stale-if-error")) {
+            merge_min(out.stale_if_error,
+                      has_val ? parse_delta_seconds_fail_closed(val) : 0);
         }
     }
 }
@@ -424,6 +509,82 @@ CacheControl parse_cache_control(std::span<const std::string_view> values) {
 CacheControl parse_cache_control(std::string_view single_value) {
     const std::array<std::string_view, 1> arr{single_value};
     return parse_cache_control(arr);
+}
+
+CacheControl parse_cdn_cache_control(std::span<const std::string_view> values) {
+    return parse_cache_control(values);
+}
+
+CacheControl parse_cdn_cache_control(std::string_view single_value) {
+    const std::array<std::string_view, 1> arr{single_value};
+    return parse_cdn_cache_control(arr);
+}
+
+CacheControl parse_surrogate_control(std::span<const std::string_view> values) {
+    CacheControl out;
+    for (std::string_view v : values) {
+        parse_single_surrogate_control_header(v, out);
+    }
+    return out;
+}
+
+CacheControl parse_surrogate_control(std::string_view single_value) {
+    const std::array<std::string_view, 1> arr{single_value};
+    return parse_surrogate_control(arr);
+}
+
+std::vector<std::string> parse_surrogate_keys(std::span<const std::string_view> values,
+                                              uint32_t max_tags,
+                                              uint32_t max_len) {
+    std::vector<std::string> out;
+    if (max_tags == 0 || max_len == 0 || values.empty()) {
+        return out;
+    }
+    std::unordered_set<std::string_view, TransparentStringHash, TransparentStringEqual> seen;
+
+    for (std::string_view hv : values) {
+        size_t pos = 0;
+        const size_t n = hv.size();
+        while (pos < n && out.size() < max_tags) {
+            while (pos < n && is_ows(hv[pos])) {
+                ++pos;
+            }
+            if (pos >= n) break;
+            const size_t start = pos;
+            while (pos < n && !is_ows(hv[pos])) {
+                ++pos;
+            }
+            const std::string_view tok = hv.substr(start, pos - start);
+            if (tok.empty() || tok.size() > max_len) {
+                continue;
+            }
+            bool valid = true;
+            for (char c : tok) {
+                const auto u = static_cast<unsigned char>(c);
+                if (u < 0x20 || u == 0x7F) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) {
+                continue;
+            }
+            if (seen.insert(tok).second) {
+                out.emplace_back(tok);
+            }
+        }
+        if (out.size() >= max_tags) {
+            break;
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> parse_surrogate_keys(std::string_view single_value,
+                                              uint32_t max_tags,
+                                              uint32_t max_len) {
+    const std::array<std::string_view, 1> arr{single_value};
+    return parse_surrogate_keys(arr, max_tags, max_len);
 }
 
 bool etag_strong_match(std::string_view a, std::string_view b) noexcept {

@@ -461,3 +461,285 @@ TEST(Config, StrictAuthorityValidationAndWildcardAllowedHosts) {
     ASSERT_OK(valid_cidr);
     EXPECT_FALSE(valid_cidr->matches_ip(std::string_view("127.0.0.1\0junk", 14)));
 }
+
+TEST(Config, V170FieldsDefaultsAndParsing) {
+    // Verify v1.7.0 defaults on minimal config.
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_FALSE(def_cfg->admin.enabled);
+    EXPECT_EQ(def_cfg->admin.listen.host, "127.0.0.1");
+    EXPECT_EQ(def_cfg->admin.listen.port, 9090u);
+    EXPECT_EQ(def_cfg->admin.auth_token, "");
+    EXPECT_TRUE(def_cfg->cache.stale_while_revalidate_enabled);
+    EXPECT_TRUE(def_cfg->cache.stale_if_error_enabled);
+    EXPECT_EQ(def_cfg->cache.max_tags_per_object, 32u);
+    EXPECT_EQ(def_cfg->cache.max_tag_length, 128u);
+    EXPECT_EQ(def_cfg->cache.l2.dir_mode, 0700u);
+    EXPECT_EQ(def_cfg->upstreams[0].dns_refresh_interval.count(), 30'000);
+    EXPECT_FALSE(def_cfg->routes[0].default_ttl.has_value());
+    EXPECT_FALSE(def_cfg->routes[0].min_ttl.has_value());
+    EXPECT_FALSE(def_cfg->routes[0].max_ttl.has_value());
+
+    // Parse all v1.7.0 TOML fields explicitly.
+    constexpr std::string_view kV170Config = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[admin]
+enabled = true
+listen = "[::1]:9191"
+auth_token = "tok-secret-123"
+
+[cache]
+stale_while_revalidate_enabled = false
+stale_if_error_enabled = false
+max_tags_per_object = 64
+max_tag_length = 256
+
+[cache.l2]
+enabled = false
+dir_mode = "0750"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+dns_refresh_interval = "15s"
+
+[[upstreams]]
+name = "static_origin"
+servers = ["127.0.0.1:9001"]
+dns_refresh_interval = 0
+
+[[routes]]
+host = "*"
+prefix = "/api"
+upstream = "app"
+default_ttl = "60s"
+min_ttl = "5s"
+max_ttl = "10m"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "static_origin"
+min_ttl = "0s"
+max_ttl = "0s"
+)toml";
+
+    auto cfg = parse_config_string(kV170Config);
+    ASSERT_OK(cfg);
+    EXPECT_TRUE(cfg->admin.enabled);
+    EXPECT_EQ(cfg->admin.listen.host, "::1");
+    EXPECT_EQ(cfg->admin.listen.port, 9191u);
+    EXPECT_EQ(cfg->admin.auth_token, "tok-secret-123");
+    EXPECT_FALSE(cfg->cache.stale_while_revalidate_enabled);
+    EXPECT_FALSE(cfg->cache.stale_if_error_enabled);
+    EXPECT_EQ(cfg->cache.max_tags_per_object, 64u);
+    EXPECT_EQ(cfg->cache.max_tag_length, 256u);
+    EXPECT_EQ(cfg->cache.l2.dir_mode, 0750u);
+    ASSERT_EQ(cfg->upstreams.size(), 2u);
+    EXPECT_EQ(cfg->upstreams[0].dns_refresh_interval.count(), 15'000);
+    EXPECT_EQ(cfg->upstreams[1].dns_refresh_interval.count(), 0);
+    ASSERT_EQ(cfg->routes.size(), 2u);
+    ASSERT_TRUE(cfg->routes[0].default_ttl.has_value());
+    ASSERT_TRUE(cfg->routes[0].min_ttl.has_value());
+    ASSERT_TRUE(cfg->routes[0].max_ttl.has_value());
+    EXPECT_EQ(cfg->routes[0].default_ttl->count(), 60'000);
+    EXPECT_EQ(cfg->routes[0].min_ttl->count(), 5'000);
+    EXPECT_EQ(cfg->routes[0].max_ttl->count(), 600'000);
+    ASSERT_TRUE(cfg->routes[1].min_ttl.has_value());
+    ASSERT_TRUE(cfg->routes[1].max_ttl.has_value());
+    EXPECT_EQ(cfg->routes[1].min_ttl->count(), 0);
+    EXPECT_EQ(cfg->routes[1].max_ttl->count(), 0);
+
+    // Valid dir_mode forms: "0770", "0o750", and integer 488 (== 0750).
+    auto mode_770 = parse_config_string(std::string(kMinimalValidConfig) +
+                                        "\n[cache.l2]\ndir_mode = \"0770\"\n");
+    ASSERT_OK(mode_770);
+    EXPECT_EQ(mode_770->cache.l2.dir_mode, 0770u);
+
+    auto mode_0o = parse_config_string(std::string(kMinimalValidConfig) +
+                                       "\n[cache.l2]\ndir_mode = \"0o750\"\n");
+    ASSERT_OK(mode_0o);
+    EXPECT_EQ(mode_0o->cache.l2.dir_mode, 0750u);
+
+    auto mode_int = parse_config_string(std::string(kMinimalValidConfig) +
+                                        "\n[cache.l2]\ndir_mode = 488\n");
+    ASSERT_OK(mode_int);
+    EXPECT_EQ(mode_int->cache.l2.dir_mode, 0750u);
+
+    // dns_refresh_interval = "0s" also disables refresh cleanly.
+    auto dns_zero_str = parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+dns_refresh_interval = "0s"
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml");
+    ASSERT_OK(dns_zero_str);
+    EXPECT_EQ(dns_zero_str->upstreams[0].dns_refresh_interval.count(), 0);
+}
+
+TEST(Config, V170ValidationRejectsInvalidValues) {
+    // Reject world-accessible or unsupported dir_mode values.
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\ndir_mode = \"0755\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\ndir_mode = \"0777\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\ndir_mode = \"0701\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\ndir_mode = \"0644\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\ndir_mode = \"0800\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\ndir_mode = 493\n")); // 0755 decimal
+
+    // Reject min_ttl > max_ttl on routes.
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+min_ttl = "60s"
+max_ttl = "30s"
+)toml"));
+
+    // Reject programmatic negative TTLs and negative dns_refresh_interval.
+    auto base = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(base);
+    {
+        Config bad = *base;
+        bad.routes[0].default_ttl = std::chrono::milliseconds{-1};
+        EXPECT_ERR(validate_config(bad));
+    }
+    {
+        Config bad = *base;
+        bad.routes[0].min_ttl = std::chrono::milliseconds{-100};
+        EXPECT_ERR(validate_config(bad));
+    }
+    {
+        Config bad = *base;
+        bad.upstreams[0].dns_refresh_interval = std::chrono::milliseconds{-1};
+        EXPECT_ERR(validate_config(bad));
+    }
+    {
+        Config bad = *base;
+        bad.admin.auth_token = "bad\r\ntoken";
+        EXPECT_ERR(validate_config(bad));
+    }
+
+    // Reject out-of-range tag caps.
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache]\nmax_tags_per_object = 0\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache]\nmax_tags_per_object = 2048\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache]\nmax_tag_length = 0\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache]\nmax_tag_length = 2048\n"));
+
+    // Reject unknown keys and bad endpoints in [admin].
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[admin]\nunknown = true\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[admin]\nlisten = \"127.0.0.1\"\n"));
+}
+
+TEST(Reloader, V170HotReloadDiffAndMerge) {
+    auto active = parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+auth_token = "old-token"
+
+[cache.l2]
+enabled = false
+dir_mode = "0700"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+dns_refresh_interval = "30s"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+default_ttl = "10s"
+)toml");
+    ASSERT_OK(active);
+
+    auto candidate = parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[admin]
+enabled = false
+listen = "127.0.0.1:9999"
+auth_token = "new-token"
+
+[cache]
+stale_while_revalidate_enabled = false
+stale_if_error_enabled = false
+max_tags_per_object = 16
+max_tag_length = 64
+
+[cache.l2]
+enabled = false
+dir_mode = "0750"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+dns_refresh_interval = "5s"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+default_ttl = "30s"
+min_ttl = "5s"
+max_ttl = "60s"
+)toml");
+    ASSERT_OK(candidate);
+
+    auto plan_res = merge_for_hot_reload(*active, *candidate);
+    ASSERT_OK(plan_res);
+    const ReloadPlan& plan = *plan_res;
+
+    // Restart-required fields flagged and preserved from active.
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "admin.enabled"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "admin.listen"));
+    EXPECT_TRUE(contains_str(plan.diff.restart_required, "cache.l2"));
+    EXPECT_TRUE(plan.effective->admin.enabled);
+    EXPECT_EQ(plan.effective->admin.listen.port, 9090u);
+    EXPECT_EQ(plan.effective->cache.l2.dir_mode, 0700u);
+
+    // Live-reloadable fields flagged and applied from candidate.
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "admin.auth_token"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "cache.policy"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "upstreams"));
+    EXPECT_TRUE(contains_str(plan.diff.live_changes, "routes"));
+    EXPECT_EQ(plan.effective->admin.auth_token, "new-token");
+    EXPECT_FALSE(plan.effective->cache.stale_while_revalidate_enabled);
+    EXPECT_FALSE(plan.effective->cache.stale_if_error_enabled);
+    EXPECT_EQ(plan.effective->cache.max_tags_per_object, 16u);
+    EXPECT_EQ(plan.effective->cache.max_tag_length, 64u);
+    EXPECT_EQ(plan.effective->upstreams[0].dns_refresh_interval.count(), 5'000);
+    ASSERT_TRUE(plan.effective->routes[0].default_ttl.has_value());
+    EXPECT_EQ(plan.effective->routes[0].default_ttl->count(), 30'000);
+    ASSERT_TRUE(plan.effective->routes[0].min_ttl.has_value());
+    EXPECT_EQ(plan.effective->routes[0].min_ttl->count(), 5'000);
+    ASSERT_TRUE(plan.effective->routes[0].max_ttl.has_value());
+    EXPECT_EQ(plan.effective->routes[0].max_ttl->count(), 60'000);
+}

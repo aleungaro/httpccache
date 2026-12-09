@@ -130,6 +130,57 @@ VoidResult read_duration(const TomlTable& tbl, std::string_view key, std::chrono
     return {};
 }
 
+VoidResult read_optional_duration(const TomlTable& tbl,
+                                  std::string_view key,
+                                  std::optional<std::chrono::milliseconds>& out) {
+    const auto* v = tbl.find_value(key);
+    if (!v) return {};
+    auto parsed = parse_duration_ms(*v);
+    if (!parsed) return std::unexpected(parsed.error());
+    out = *parsed;
+    return {};
+}
+
+VoidResult read_octal_mode(const TomlTable& tbl, std::string_view key, uint32_t& out) {
+    const auto* v = tbl.find_value(key);
+    if (!v) return {};
+    if (v->is_int()) {
+        const int64_t val = v->as_int();
+        if (val < 0 || val > 07777) {
+            return std::unexpected(Error::make_at(
+                ErrorCode::OutOfRange, v->line, v->col,
+                std::format("key '{}' mode out of range", key)));
+        }
+        out = static_cast<uint32_t>(val);
+        return {};
+    }
+    if (v->is_string()) {
+        std::string_view sv = v->as_string();
+        if (sv.starts_with("0o") || sv.starts_with("0O")) {
+            sv.remove_prefix(2);
+        }
+        if (sv.empty() || sv.size() > 4) {
+            return std::unexpected(Error::make_at(
+                ErrorCode::ConfigError, v->line, v->col,
+                std::format("key '{}' expects octal mode string (e.g. \"0700\")", key)));
+        }
+        uint32_t mode = 0;
+        for (char c : sv) {
+            if (c < '0' || c > '7') {
+                return std::unexpected(Error::make_at(
+                    ErrorCode::ConfigError, v->line, v->col,
+                    std::format("key '{}' contains non-octal digit '{}'", key, c)));
+            }
+            mode = (mode << 3u) | static_cast<uint32_t>(c - '0');
+        }
+        out = mode;
+        return {};
+    }
+    return std::unexpected(Error::make_at(
+        ErrorCode::ConfigError, v->line, v->col,
+        std::format("key '{}' expects octal string or integer mode", key)));
+}
+
 VoidResult read_string_array(const TomlTable& tbl, std::string_view key, std::vector<std::string>& out) {
     const auto* v = tbl.find_value(key);
     if (!v) return {};
@@ -224,6 +275,29 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
     return {};
 }
 
+VoidResult parse_admin_section(const TomlTable& tbl, AdminConfig& out) {
+    if (auto r = check_allowed_keys(tbl, "admin", {"enabled", "listen", "auth_token"}); !r) {
+        return r;
+    }
+
+    if (auto r = read_bool(tbl, "enabled", out.enabled); !r) return r;
+    if (const auto* listen = tbl.find_value("listen")) {
+        if (!listen->is_string()) {
+            return std::unexpected(Error::make_at(
+                ErrorCode::ConfigError, listen->line, listen->col,
+                "admin.listen expects host:port string"));
+        }
+        auto ep = parse_endpoint(listen->as_string(), /*allow_zero_port=*/true);
+        if (!ep) {
+            return std::unexpected(Error::make_at(
+                ep.error().code, listen->line, listen->col, ep.error().message));
+        }
+        out.listen = std::move(*ep);
+    }
+    if (auto r = read_string(tbl, "auth_token", out.auth_token); !r) return r;
+    return {};
+}
+
 VoidResult parse_limits_section(const TomlTable& tbl, LimitsConfig& out) {
     if (auto r = check_allowed_keys(
             tbl, "limits",
@@ -255,7 +329,9 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
              "set_cookie_policy", "respect_client_cache_control", "cache_5xx",
              "reject_dot_segments", "cache_status_header", "max_vary_fields",
              "max_variants_per_key", "singleflight_wait_timeout", "orphan_fetch_timeout",
-             "max_waiters_per_flight", "max_inflight_fetch_bytes"},
+             "max_waiters_per_flight", "max_inflight_fetch_bytes",
+             "stale_while_revalidate_enabled", "stale_if_error_enabled",
+             "max_tags_per_object", "max_tag_length"},
             {"l0", "l1", "l2"});
         !r) {
         return r;
@@ -295,6 +371,10 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
     if (auto r = read_duration(tbl, "orphan_fetch_timeout", out.orphan_fetch_timeout); !r) return r;
     if (auto r = read_u32(tbl, "max_waiters_per_flight", out.max_waiters_per_flight); !r) return r;
     if (auto r = read_bytes(tbl, "max_inflight_fetch_bytes", out.max_inflight_fetch_bytes); !r) return r;
+    if (auto r = read_bool(tbl, "stale_while_revalidate_enabled", out.stale_while_revalidate_enabled); !r) return r;
+    if (auto r = read_bool(tbl, "stale_if_error_enabled", out.stale_if_error_enabled); !r) return r;
+    if (auto r = read_u32(tbl, "max_tags_per_object", out.max_tags_per_object); !r) return r;
+    if (auto r = read_u32(tbl, "max_tag_length", out.max_tag_length); !r) return r;
 
     if (const auto* l0 = tbl.find_table("l0")) {
         if (auto r = check_allowed_keys(
@@ -321,7 +401,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
         if (auto r = check_allowed_keys(
                 *l2, "cache.l2",
                 {"enabled", "dir", "max_bytes", "segment_size", "min_ttl", "reader_threads",
-                 "max_pending_write_bytes", "max_index_entries"});
+                 "max_pending_write_bytes", "max_index_entries", "dir_mode"});
             !r) {
             return r;
         }
@@ -333,6 +413,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
         if (auto r = read_u32(*l2, "reader_threads", out.l2.reader_threads); !r) return r;
         if (auto r = read_bytes(*l2, "max_pending_write_bytes", out.l2.max_pending_write_bytes); !r) return r;
         if (auto r = read_u64(*l2, "max_index_entries", out.l2.max_index_entries); !r) return r;
+        if (auto r = read_octal_mode(*l2, "dir_mode", out.l2.dir_mode); !r) return r;
     }
 
     return {};
@@ -344,7 +425,7 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
             {"name", "servers", "balancer", "connect_timeout", "header_timeout", "body_timeout",
              "pool_max_idle_per_worker", "pool_idle_timeout", "health_check_path",
              "health_check_interval", "health_check_timeout", "health_fall", "health_rise",
-             "passive_fail_threshold", "passive_eject_duration"});
+             "passive_fail_threshold", "passive_eject_duration", "dns_refresh_interval"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -395,6 +476,15 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
     if (auto r = read_u32(tbl, "health_rise", out.health_rise); !r) return std::unexpected(r.error());
     if (auto r = read_u32(tbl, "passive_fail_threshold", out.passive_fail_threshold); !r) return std::unexpected(r.error());
     if (auto r = read_duration(tbl, "passive_eject_duration", out.passive_eject_duration); !r) return std::unexpected(r.error());
+    if (const auto* dri = tbl.find_value("dns_refresh_interval")) {
+        if (dri->is_int() && dri->as_int() == 0) {
+            out.dns_refresh_interval = std::chrono::milliseconds{0};
+        } else {
+            auto parsed = parse_duration_ms(*dri);
+            if (!parsed) return std::unexpected(parsed.error());
+            out.dns_refresh_interval = *parsed;
+        }
+    }
 
     return out;
 }
@@ -402,7 +492,8 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
 Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     if (auto r = check_allowed_keys(
             tbl, "routes",
-            {"host", "prefix", "upstream", "strip_prefix", "cache_enabled"});
+            {"host", "prefix", "upstream", "strip_prefix", "cache_enabled",
+             "default_ttl", "min_ttl", "max_ttl"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -414,6 +505,9 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     if (auto r = read_string(tbl, "upstream", out.upstream); !r) return std::unexpected(r.error());
     if (auto r = read_bool(tbl, "strip_prefix", out.strip_prefix); !r) return std::unexpected(r.error());
     if (auto r = read_bool(tbl, "cache_enabled", out.cache_enabled); !r) return std::unexpected(r.error());
+    if (auto r = read_optional_duration(tbl, "default_ttl", out.default_ttl); !r) return std::unexpected(r.error());
+    if (auto r = read_optional_duration(tbl, "min_ttl", out.min_ttl); !r) return std::unexpected(r.error());
+    if (auto r = read_optional_duration(tbl, "max_ttl", out.max_ttl); !r) return std::unexpected(r.error());
     return out;
 }
 
@@ -550,6 +644,21 @@ VoidResult validate_config(const Config& cfg) {
         }
     }
 
+    // [admin]
+    if (cfg.admin.listen.host.empty()) {
+        return err("admin.listen host cannot be empty");
+    }
+    for (char c : cfg.admin.listen.host) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u <= 0x20 || u == 0x7F || c == '/' || c == '@') {
+            return err(std::format("admin.listen host '{}' contains invalid character",
+                                   cfg.admin.listen.host));
+        }
+    }
+    if (has_ctl_or_nul(cfg.admin.auth_token)) {
+        return err("admin.auth_token cannot contain control characters");
+    }
+
     // [limits]
     if (cfg.limits.max_request_line_bytes < 128) {
         return err("limits.max_request_line_bytes must be >= 128");
@@ -591,6 +700,12 @@ VoidResult validate_config(const Config& cfg) {
     if (cfg.cache.max_variants_per_key == 0 || cfg.cache.max_variants_per_key > 16) {
         return err("cache.max_variants_per_key must be in [1, 16]");
     }
+    if (cfg.cache.max_tags_per_object == 0 || cfg.cache.max_tags_per_object > 1024) {
+        return err("cache.max_tags_per_object must be in [1, 1024]");
+    }
+    if (cfg.cache.max_tag_length == 0 || cfg.cache.max_tag_length > 1024) {
+        return err("cache.max_tag_length must be in [1, 1024]");
+    }
     if (cfg.cache.l0.enabled) {
         if (cfg.cache.l0.max_bytes_per_worker < 64 * 1024) {
             return err("cache.l0.max_bytes_per_worker must be >= 64KiB when enabled");
@@ -627,6 +742,13 @@ VoidResult validate_config(const Config& cfg) {
         if (cfg.cache.max_inflight_fetch_bytes < cfg.cache.max_object_bytes) {
             return err("cache.max_inflight_fetch_bytes must be >= cache.max_object_bytes");
         }
+    }
+
+    if (cfg.cache.l2.dir_mode != 0700u && cfg.cache.l2.dir_mode != 0750u &&
+        cfg.cache.l2.dir_mode != 0770u) {
+        return err(std::format(
+            "cache.l2.dir_mode (0{:03o}) must be one of 0700, 0750, or 0770 (world access forbidden)",
+            cfg.cache.l2.dir_mode));
     }
 
     if (cfg.cache.l2.enabled) {
@@ -696,6 +818,9 @@ VoidResult validate_config(const Config& cfg) {
         if (u.passive_fail_threshold == 0 || u.passive_eject_duration.count() < 100) {
             return err(std::format("upstream '{}' passive health settings invalid", u.name));
         }
+        if (u.dns_refresh_interval.count() < 0) {
+            return err(std::format("upstream '{}' dns_refresh_interval cannot be negative", u.name));
+        }
     }
 
     // [[routes]]
@@ -717,13 +842,25 @@ VoidResult validate_config(const Config& cfg) {
         if (!upstream_names.contains(rt.upstream)) {
             return err(std::format("route references unknown upstream '{}'", rt.upstream));
         }
+        if (rt.default_ttl && rt.default_ttl->count() < 0) {
+            return err("route.default_ttl cannot be negative");
+        }
+        if (rt.min_ttl && rt.min_ttl->count() < 0) {
+            return err("route.min_ttl cannot be negative");
+        }
+        if (rt.max_ttl && rt.max_ttl->count() < 0) {
+            return err("route.max_ttl cannot be negative");
+        }
+        if (rt.min_ttl && rt.max_ttl && *rt.min_ttl > *rt.max_ttl) {
+            return err("route.min_ttl must be <= route.max_ttl");
+        }
     }
 
     return {};
 }
 
 Result<Config> build_config(const TomlTable& root) {
-    if (auto r = check_allowed_keys(root, "root", {}, {"server", "limits", "cache"},
+    if (auto r = check_allowed_keys(root, "root", {}, {"server", "admin", "limits", "cache"},
                                     {"upstreams", "routes"});
         !r) {
         return std::unexpected(r.error());
@@ -733,6 +870,9 @@ Result<Config> build_config(const TomlTable& root) {
 
     if (const auto* srv = root.find_table("server")) {
         if (auto r = parse_server_section(*srv, cfg.server); !r) return std::unexpected(r.error());
+    }
+    if (const auto* adm = root.find_table("admin")) {
+        if (auto r = parse_admin_section(*adm, cfg.admin); !r) return std::unexpected(r.error());
     }
     if (const auto* lim = root.find_table("limits")) {
         if (auto r = parse_limits_section(*lim, cfg.limits); !r) return std::unexpected(r.error());

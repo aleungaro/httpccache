@@ -232,6 +232,9 @@ struct alignas(64) StoredResponse {
     int64_t expires_at_wall_s{0};
     bool requires_revalidation{false}; // Response had Cache-Control: no-cache
     bool forbid_stale{false};          // must-revalidate | proxy-revalidate | s-maxage | no-cache
+    int64_t stale_while_revalidate_s{0};
+    int64_t stale_if_error_s{0};
+    std::vector<std::string> surrogate_keys{};
     static constexpr uint64_t kNoWireContentLength = std::numeric_limits<uint64_t>::max();
     uint64_t wire_content_length{0};   // Original Content-Length (kNoWireContentLength = unsized HEAD)
     // PERF4-H1: Non-zero when this exact object was read from L2 at (l2_seg_id, l2_generation),
@@ -297,10 +300,14 @@ struct alignas(64) StoredResponse {
     }
 
     [[nodiscard]] size_t total_charge_bytes() const noexcept {
+        size_t tags_bytes = surrogate_keys.capacity() * sizeof(std::string);
+        for (const auto& t : surrogate_keys) {
+            tags_bytes += t.capacity();
+        }
         return sizeof(StoredResponse) + 64 + static_hdr_len + body_len +
                reason_phrase.capacity() + etag.capacity() +
                last_modified.capacity() + upstream_via.capacity() +
-               vary.approx_bytes();
+               vary.approx_bytes() + tags_bytes;
     }
 
     void pack_storage(std::string_view static_headers, std::span<const std::byte> body) {

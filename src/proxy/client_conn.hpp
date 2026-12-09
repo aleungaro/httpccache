@@ -147,6 +147,104 @@ struct UpstreamTxn {
     }
 };
 
+struct BackgroundRevalParams {
+    size_t cluster_idx{0};
+    cache::PrimaryKey primary_key;
+    cache::PrimaryKey get_key;
+    bool head_revalidating_get{false};
+    uint64_t start_inval_epoch{0};
+    uint64_t get_inval_epoch{0};
+    std::string flight_key;
+    uint64_t flight_hash{0};
+    std::shared_ptr<const cache::StoredResponse> stale_entry;
+    cache::RouteTtlOverrides route_ttl{};
+    std::string upstream_target_uri;
+    std::string normalized_host;
+    std::string peer_ip;
+    std::string scheme;
+    bool peer_is_trusted{false};
+    std::string raw_req_head;
+};
+
+// Singleflight-deduped background conditional revalidation for RFC 5861 stale-while-revalidate.
+// Owned exclusively by one Worker thread and cleanly torn down on drain/shutdown.
+class BackgroundReval {
+public:
+    BackgroundReval(Worker& worker,
+                    uint64_t reval_id,
+                    BackgroundRevalParams params,
+                    uint64_t flight_id,
+                    uint64_t flight_leader_gen);
+    ~BackgroundReval();
+
+    BackgroundReval(const BackgroundReval&) = delete;
+    BackgroundReval& operator=(const BackgroundReval&) = delete;
+
+    void start();
+    void on_timeout() noexcept;
+    [[nodiscard]] MonotonicNs deadline_ns() const noexcept { return deadline_ns_; }
+
+private:
+    enum class State : uint8_t {
+        Connecting = 0,
+        Sending,
+        ReadingHeaders,
+        ReadingBody,
+        Done,
+    };
+
+    void begin_fetch(bool is_retry);
+    void on_event(uint32_t events) noexcept;
+    void on_event_impl(uint32_t events);
+    void send_request();
+    void read_response();
+    void handle_headers();
+    void handle_complete();
+    void fail(bool is_timeout);
+    void teardown_upstream(bool recycle_to_pool) noexcept;
+    void update_interest();
+    void close_self() noexcept;
+
+    Worker& worker_;
+    uint64_t reval_id_{0};
+    BackgroundRevalParams params_;
+    const RuntimeSnapshot* snap_{nullptr};
+
+    uint64_t flight_id_{0};
+    uint64_t flight_leader_gen_{0};
+    bool is_flight_leader_{false};
+
+    State state_{State::Connecting};
+    MonotonicNs deadline_ns_{0};
+    MonotonicNs start_mono_ns_{0};
+    MonotonicNs headers_mono_ns_{0};
+
+    http::HttpParser req_parser_;
+    http::HttpParser resp_parser_;
+    IoBuffer write_buf_{64 * 1024};
+    IoBuffer read_buf_{64 * 1024};
+    std::string req_scratch_;
+    std::vector<std::byte> body_buf_;
+    cache::StoreDecision prelim_decision_{};
+    bool prelim_decision_valid_{false};
+    size_t reserved_inflight_bytes_{0};
+
+    size_t backend_idx_{0};
+    uint32_t backend_id_{0};
+    uint64_t pool_purge_epoch_{0};
+    std::string backend_endpoint_key_;
+    net::PlainTcpTransport upstream_io_{UniqueFd{}};
+    net::FdToken upstream_tok_{};
+
+    uint8_t interim_1xx_count_{0};
+    bool upstream_reused_{false};
+    bool upstream_retried_{false};
+    bool resp_bytes_received_{false};
+    bool upstream_no_recycle_{false};
+    bool upstream_started_in_balancer_{false};
+    bool is_half_open_probe_{false};
+};
+
 // Per-client HTTP/1.1 keep-alive connection and active transaction state machine.
 // Owned exclusively by one Worker thread; never accessed from another thread.
 class ClientConn {
@@ -244,7 +342,13 @@ private:
                           std::optional<uint16_t> fwd_status,
                           bool stored_flag,
                           std::optional<int64_t> precomputed_age_s = std::nullopt,
-                          std::optional<int64_t> precomputed_ttl_s = std::nullopt);
+                          std::optional<int64_t> precomputed_ttl_s = std::nullopt,
+                          std::string_view detail_override = {});
+    void launch_swr_revalidation(const cache::PrimaryKey& lookup_key,
+                                 bool is_head_on_get,
+                                 uint64_t observed_epoch,
+                                 std::span<const std::string> known_vary_names,
+                                 const std::shared_ptr<const cache::StoredResponse>& stale_entry);
     void send_local_error(uint16_t status,
                           std::string_view body,
                           bool keep_alive = false,
@@ -275,11 +379,12 @@ private:
     void handle_upstream_body_chunk(std::span<const std::byte> data);
     void switch_buffered_to_passthrough(bool oversized);
     void finish_upstream_response();
-    void handle_upstream_io_error(bool during_connect);
+    void handle_upstream_io_error(bool during_connect, bool is_timeout = false);
     void teardown_upstream(bool recycle_to_pool);
     void update_upstream_interest();
 
     // Lifecycle & cleanup
+    void record_txn_latency() noexcept;
     void finish_transaction();
     void reset_transaction_state();
     void close_client_side_or_orphan();
@@ -338,6 +443,7 @@ private:
     cache::NormalizedTarget target_;
     size_t cluster_idx_{0};
     std::string_view route_matched_prefix_; // GAP-LOW-09: zero-alloc view into pinned snap.routes
+    cache::RouteTtlOverrides route_ttl_{};
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
     cache::PrimaryKey primary_key_;
     cache::PrimaryKey get_key_;

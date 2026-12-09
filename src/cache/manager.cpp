@@ -1,5 +1,7 @@
 #include "cache/manager.hpp"
 
+#include <unordered_set>
+
 namespace httpccache::cache {
 
 namespace {
@@ -148,6 +150,68 @@ void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats
             WorkerStats::inc(stats->invalidations);
         }
     }
+}
+
+uint64_t CacheManager::purge_tag(std::string_view tag, WorkerStats* stats) {
+    if (stats) {
+        WorkerStats::inc(stats->purge_requests);
+    }
+    if (tag.empty()) {
+        return 0;
+    }
+    const std::vector<PrimaryKey> affected = l1_.purge_tag(tag);
+    const uint64_t evicted = static_cast<uint64_t>(affected.size());
+    if (l2_ && !affected.empty()) {
+        std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen;
+        seen.reserve(affected.size());
+        for (const auto& k : affected) {
+            if (seen.emplace(PrehashedKeyView{k.raw, k.hash}).second) {
+                l2_->invalidate(k);
+            }
+        }
+    }
+    if (stats && evicted > 0) {
+        WorkerStats::inc(stats->purge_evictions, evicted);
+    }
+    return evicted;
+}
+
+uint64_t CacheManager::purge_uri(std::string_view scheme,
+                                 std::string_view normalized_authority,
+                                 std::string_view target_uri,
+                                 WorkerStats* stats) {
+    if (stats) {
+        WorkerStats::inc(stats->purge_requests);
+    }
+    const PrimaryKey get_key =
+        build_primary_key(http::Method::Get, scheme, normalized_authority, target_uri);
+    const PrimaryKey head_key =
+        build_primary_key(http::Method::Head, scheme, normalized_authority, target_uri);
+
+    uint64_t evicted = 0;
+    const int64_t now_wall = l2_ ? clock_.now_wall_epoch_s() : 0;
+
+    auto purge_one = [&](const PrimaryKey& k) {
+        const size_t l1_evicted = l1_.invalidate_counted(k);
+        bool l2_had = false;
+        if (l2_) {
+            l2_had = l2_->may_contain(k.hash, now_wall);
+            l2_->invalidate(k);
+        }
+        if (l1_evicted > 0) {
+            evicted += l1_evicted;
+        } else if (l2_had) {
+            ++evicted;
+        }
+    };
+
+    purge_one(get_key);
+    purge_one(head_key);
+
+    if (stats && evicted > 0) {
+        WorkerStats::inc(stats->purge_evictions, evicted);
+    }
+    return evicted;
 }
 
 void CacheManager::apply_live_config(const config::CacheConfig& cfg) {

@@ -287,3 +287,96 @@ TEST(IoBuffer, PrepareWriteClampsToDesiredCap) {
     auto sp2 = buf.prepare_write(16384);
     EXPECT_EQ(sp2.size(), 16384u);
 }
+
+TEST(Logger, AsyncAllLevelsAndPriorityHeadroom) {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe2(fds, O_CLOEXEC), 0);
+    UniqueFd rfd(fds[0]);
+
+    // Pre-fill the kernel pipe buffer completely so the async writer blocks on its first fwrite,
+    // verifying that producer threads never stall and that Warn/Error preserve 512-slot headroom
+    // during a Debug/Info burst.
+    const int orig_flags = ::fcntl(fds[1], F_GETFL, 0);
+    ASSERT_GE(orig_flags, 0);
+    ASSERT_EQ(::fcntl(fds[1], F_SETFL, orig_flags | O_NONBLOCK), 0);
+    std::array<char, 4096> filler{};
+    filler.fill('P');
+    size_t prefill_bytes = 0;
+    while (true) {
+        const ssize_t n = ::write(fds[1], filler.data(), filler.size());
+        if (n > 0) {
+            prefill_bytes += static_cast<size_t>(n);
+        } else {
+            ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+            break;
+        }
+    }
+    ASSERT_EQ(::fcntl(fds[1], F_SETFL, orig_flags), 0);
+
+    std::FILE* pipe_out = ::fdopen(fds[1], "w");
+    ASSERT_TRUE(pipe_out != nullptr);
+    (void)std::setvbuf(pipe_out, nullptr, _IONBF, 0);
+
+    auto& logger = Logger::instance();
+    const LogLevel prev_level = logger.level();
+    const uint64_t prev_norm_drops = logger.dropped_normal_total();
+    const uint64_t prev_prio_drops = logger.dropped_priority_total();
+
+    logger.set_sink_for_test(pipe_out, /*allow_async=*/true);
+    logger.set_level(LogLevel::Debug);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    log_info("async_test", "info_sentinel_before");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    // Burst 4000 Debug + 20 Info lines (> kMaxAsyncLines - kReservedPriorityLines = 3584).
+    for (int i = 0; i < 4000; ++i) {
+        log_debug("async_test", "burst_dbg_{}", i);
+    }
+    for (int i = 0; i < 20; ++i) {
+        log_info("async_test", "burst_info_{}", i);
+    }
+    // Emit 50 Warn + 50 Error lines; all 100 must fit cleanly in the 512 reserved priority slots.
+    for (int i = 0; i < 50; ++i) {
+        log_warn("async_test", "prio_warn_{}", i);
+        log_error("async_test", "prio_err_{}", i);
+    }
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    EXPECT_LT(elapsed_ms, 2000);
+
+    // Drain the read end on a helper thread so flush() can drain the writer completely.
+    std::string raw_read;
+    std::jthread reader([&]() {
+        char buf[8192];
+        while (true) {
+            const ssize_t n = ::read(rfd.get(), buf, sizeof(buf));
+            if (n > 0) {
+                raw_read.append(buf, static_cast<size_t>(n));
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    });
+
+    logger.flush();
+    logger.set_sink_for_test(nullptr);
+    logger.set_level(prev_level);
+    (void)std::fclose(pipe_out); // Closes write end -> EOF for reader thread
+    reader.join();
+
+    ASSERT_GE(raw_read.size(), prefill_bytes);
+    const std::string_view log_output = std::string_view(raw_read).substr(prefill_bytes);
+
+    EXPECT_TRUE(log_output.find("info_sentinel_before") != std::string_view::npos);
+    EXPECT_TRUE(log_output.find("dropped_async_lines") != std::string_view::npos);
+    for (int i = 0; i < 50; ++i) {
+        EXPECT_TRUE(log_output.find("prio_warn_" + std::to_string(i)) != std::string_view::npos);
+        EXPECT_TRUE(log_output.find("prio_err_" + std::to_string(i)) != std::string_view::npos);
+    }
+    EXPECT_GT(logger.dropped_normal_total(), prev_norm_drops);
+    EXPECT_EQ(logger.dropped_priority_total(), prev_prio_drops);
+}

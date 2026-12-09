@@ -26,16 +26,32 @@ Logger::~Logger() {
     stop_async_thread();
 }
 
-void Logger::set_sink_for_test(std::FILE* sink) noexcept {
-    // SEC4-LOW-05: Flip custom_sink_ under async_mu_ BEFORE flush() so no concurrent log_debug()
-    // can enqueue a new async line after flush() drains.
+void Logger::set_async_enabled(bool enabled) noexcept {
     {
         std::scoped_lock lk(async_mu_);
-        custom_sink_.store(sink != nullptr, std::memory_order_release);
+        async_enabled_.store(enabled, std::memory_order_release);
+    }
+    if (!enabled) {
+        flush();
+    }
+}
+
+void Logger::set_sink_for_test(std::FILE* sink, bool allow_async) noexcept {
+    // SEC4-LOW-05: Temporarily force custom_sink_ = true under async_mu_ BEFORE flush() so no
+    // concurrent write_line() can enqueue into the async queue targeting the old sink during swap.
+    {
+        std::scoped_lock lk(async_mu_);
+        custom_sink_.store(true, std::memory_order_release);
     }
     flush();
-    std::scoped_lock lk(mu_);
-    sink_ = sink ? sink : stderr;
+    {
+        std::scoped_lock lk(mu_);
+        sink_ = sink ? sink : stderr;
+    }
+    {
+        std::scoped_lock lk(async_mu_);
+        custom_sink_.store((sink != nullptr) && !allow_async, std::memory_order_release);
+    }
 }
 
 void Logger::ensure_async_thread_locked() {
@@ -67,9 +83,11 @@ void Logger::flush() noexcept {
     std::unique_lock lk(async_mu_);
     if (!async_started_) return;
     async_cv_.notify_one();
-    // SEC3-MED-06: Wait until both the queue is empty AND any popped batch has finished fwrite/fflush.
+    // SEC3-MED-06: Wait until queue, pending drop counters, and any popped batch have flushed.
     async_empty_cv_.wait(lk, [this]() {
-        return (async_queue_.empty() && !async_in_flight_) || async_stop_;
+        return (async_queue_.empty() && async_dropped_normal_ == 0 &&
+                async_dropped_priority_ == 0 && !async_in_flight_) ||
+               async_stop_;
     });
 }
 
@@ -85,22 +103,52 @@ void Logger::async_writer_loop() {
             batch[i] = std::string{};
         }
         batch_len = 0;
-        uint64_t dropped = 0;
+        uint64_t dropped_normal = 0;
+        uint64_t dropped_priority = 0;
         {
             std::unique_lock lk(async_mu_);
-            async_cv_.wait(lk, [this]() { return !async_queue_.empty() || async_stop_; });
+            async_cv_.wait(lk, [this]() {
+                return !async_queue_.empty() || async_dropped_normal_ > 0 ||
+                       async_dropped_priority_ > 0 || async_stop_;
+            });
             while (!async_queue_.empty() && batch_len < batch.size()) {
                 batch[batch_len++] = std::move(async_queue_.front());
                 async_queue_.pop_front();
             }
-            dropped = async_dropped_;
-            async_dropped_ = 0;
-            if (batch_len == 0 && dropped == 0 && async_stop_) {
+            dropped_normal = async_dropped_normal_;
+            dropped_priority = async_dropped_priority_;
+            async_dropped_normal_ = 0;
+            async_dropped_priority_ = 0;
+            if (batch_len == 0 && dropped_normal == 0 && dropped_priority == 0 && async_stop_) {
                 async_in_flight_ = false;
                 async_empty_cv_.notify_all();
                 break;
             }
-            async_in_flight_ = (batch_len > 0) || dropped > 0;
+            async_in_flight_ = (batch_len > 0) || dropped_normal > 0 || dropped_priority > 0;
+        }
+
+        char drop_buf[224]{};
+        size_t drop_len = 0;
+        if (dropped_normal > 0 || dropped_priority > 0) {
+            const auto now = std::chrono::system_clock::now();
+            const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - secs).count();
+            const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
+            std::tm utc{};
+            ::gmtime_r(&tt, &utc);
+            const int n = std::snprintf(
+                drop_buf, sizeof(drop_buf),
+                "ts=%04d-%02d-%02dT%02d:%02d:%02d.%03lldZ level=warn comp=logger "
+                "msg=\"dropped_async_lines total=%llu normal=%llu priority=%llu\"\n",
+                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                utc.tm_sec, static_cast<long long>(ms),
+                static_cast<unsigned long long>(dropped_normal + dropped_priority),
+                static_cast<unsigned long long>(dropped_normal),
+                static_cast<unsigned long long>(dropped_priority));
+            if (n > 0) {
+                drop_len = std::min(static_cast<size_t>(n), sizeof(drop_buf) - 1);
+            }
         }
 
         // V165-HIGH-02 + V166-MED-03: Guard batch concatenation/formatting against std::bad_alloc
@@ -113,27 +161,8 @@ void Logger::async_writer_loop() {
             for (size_t i = 0; i < batch_len; ++i) {
                 combined.append(batch[i]);
             }
-            if (dropped > 0) {
-                const auto now = std::chrono::system_clock::now();
-                const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
-                const auto ms =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(now - secs).count();
-                const std::time_t tt = std::chrono::system_clock::to_time_t(secs);
-                std::tm utc{};
-                ::gmtime_r(&tt, &utc);
-                char drop_buf[160]{};
-                const int n = std::snprintf(
-                    drop_buf, sizeof(drop_buf),
-                    "ts=%04d-%02d-%02dT%02d:%02d:%02d.%03lldZ level=warn comp=logger "
-                    "msg=\"dropped_debug_lines=%llu\"\n",
-                    utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
-                    utc.tm_sec, static_cast<long long>(ms),
-                    static_cast<unsigned long long>(dropped));
-                if (n > 0) {
-                    const size_t len =
-                        std::min(static_cast<size_t>(n), sizeof(drop_buf) - 1);
-                    combined.append(drop_buf, len);
-                }
+            if (drop_len > 0) {
+                combined.append(drop_buf, drop_len);
             }
 
             if (!combined.empty()) {
@@ -149,13 +178,17 @@ void Logger::async_writer_loop() {
                     (void)std::fwrite(batch[i].data(), 1, batch[i].size(), sink_);
                 }
             }
+            if (drop_len > 0) {
+                (void)std::fwrite(drop_buf, 1, drop_len, sink_);
+            }
             (void)std::fflush(sink_);
         }
 
         {
             std::scoped_lock lk(async_mu_);
             async_in_flight_ = false;
-            if (async_queue_.empty()) {
+            if (async_queue_.empty() && async_dropped_normal_ == 0 &&
+                async_dropped_priority_ == 0) {
                 async_empty_cv_.notify_all();
             }
         }
@@ -255,29 +288,53 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         format_logfmt_value(component),
         format_logfmt_value(message));
 
-    // PERF2-09 + SEC3-MED-05 + SEC4-LOW-05: Route Debug lines through bounded async queue (when
-    // writing to stderr) without locking blocking mu_, re-checking custom_sink_ under async_mu_.
-    if (lvl == LogLevel::Debug && !custom_sink_.load(std::memory_order_acquire)) {
+    // Route all log levels through the bounded async writer queue when async mode is enabled and
+    // no synchronous custom test sink is installed. Top kReservedPriorityLines (512) slots are
+    // reserved for Warn/Error so Debug/Info floods never drop errors.
+    if (async_enabled_.load(std::memory_order_acquire) &&
+        !custom_sink_.load(std::memory_order_acquire)) {
+        const bool is_priority = (lvl == LogLevel::Warn || lvl == LogLevel::Error);
+        constexpr size_t kNormalLimit = kMaxAsyncLines - kReservedPriorityLines;
+        const size_t queue_limit = is_priority ? kMaxAsyncLines : kNormalLimit;
+
         bool notify = false;
         bool routed_async = false;
         {
             std::scoped_lock lk(async_mu_);
-            if (!custom_sink_.load(std::memory_order_acquire) && !async_stop_) {
-                // V166-MED-03: Catch thread-spawn (pids_limit/ENOMEM) and queue-push OOM so debug
+            if (async_enabled_.load(std::memory_order_acquire) &&
+                !custom_sink_.load(std::memory_order_acquire) && !async_stop_) {
+                // V166-MED-03: Catch thread-spawn (pids_limit/ENOMEM) and queue-push OOM so
                 // logging never escapes worker/health threads and terminates the daemon.
                 try {
                     ensure_async_thread_locked();
                     routed_async = true;
-                    if (async_queue_.size() < kMaxAsyncLines) {
-                        notify = async_queue_.empty();
+                    if (async_queue_.size() < queue_limit) {
+                        notify = async_queue_.empty() && async_dropped_normal_ == 0 &&
+                                 async_dropped_priority_ == 0;
                         async_queue_.push_back(std::move(line));
                     } else {
-                        ++async_dropped_;
+                        notify = async_queue_.empty() && async_dropped_normal_ == 0 &&
+                                 async_dropped_priority_ == 0;
+                        if (is_priority) {
+                            ++async_dropped_priority_;
+                            total_dropped_priority_.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            ++async_dropped_normal_;
+                            total_dropped_normal_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                 } catch (...) {
                     if (async_started_) {
                         routed_async = true;
-                        ++async_dropped_;
+                        notify = async_queue_.empty() && async_dropped_normal_ == 0 &&
+                                 async_dropped_priority_ == 0;
+                        if (is_priority) {
+                            ++async_dropped_priority_;
+                            total_dropped_priority_.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            ++async_dropped_normal_;
+                            total_dropped_normal_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     } else {
                         routed_async = false; // Fall back to non-allocating sync fwrite below
                     }

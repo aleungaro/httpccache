@@ -21,6 +21,12 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.server.backlog != candidate.server.backlog) {
         diff.restart_required.emplace_back("server.backlog");
     }
+    if (active.admin.enabled != candidate.admin.enabled) {
+        diff.restart_required.emplace_back("admin.enabled");
+    }
+    if (active.admin.listen != candidate.admin.listen) {
+        diff.restart_required.emplace_back("admin.listen");
+    }
     if (active.cache.l0 != candidate.cache.l0) {
         diff.restart_required.emplace_back("cache.l0");
     }
@@ -53,6 +59,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.server.log_level != candidate.server.log_level) {
         diff.live_changes.emplace_back("server.log_level");
     }
+    if (active.admin.auth_token != candidate.admin.auth_token) {
+        diff.live_changes.emplace_back("admin.auth_token");
+    }
     if (active.limits != candidate.limits) {
         diff.live_changes.emplace_back("limits");
     }
@@ -70,7 +79,11 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
         active.cache.singleflight_wait_timeout != candidate.cache.singleflight_wait_timeout ||
         active.cache.orphan_fetch_timeout != candidate.cache.orphan_fetch_timeout ||
         active.cache.max_waiters_per_flight != candidate.cache.max_waiters_per_flight ||
-        active.cache.max_inflight_fetch_bytes != candidate.cache.max_inflight_fetch_bytes) {
+        active.cache.max_inflight_fetch_bytes != candidate.cache.max_inflight_fetch_bytes ||
+        active.cache.stale_while_revalidate_enabled != candidate.cache.stale_while_revalidate_enabled ||
+        active.cache.stale_if_error_enabled != candidate.cache.stale_if_error_enabled ||
+        active.cache.max_tags_per_object != candidate.cache.max_tags_per_object ||
+        active.cache.max_tag_length != candidate.cache.max_tag_length) {
         diff.live_changes.emplace_back("cache.policy");
     }
     if (active.cache.l1.max_bytes != candidate.cache.l1.max_bytes) {
@@ -96,6 +109,8 @@ Result<ReloadPlan> merge_for_hot_reload(const Config& active, const Config& cand
     merged->server.reuseport = active.server.reuseport;
     merged->server.cpu_affinity = active.server.cpu_affinity;
     merged->server.backlog = active.server.backlog;
+    merged->admin.enabled = active.admin.enabled;
+    merged->admin.listen = active.admin.listen;
     merged->cache.l0 = active.cache.l0;
     merged->cache.l1.shards = active.cache.l1.shards;
     merged->cache.l2 = active.cache.l2;

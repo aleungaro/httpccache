@@ -59,6 +59,17 @@ public:
     // Invalidate all GET/HEAD PrimaryKeys across L1, L0 (via epoch bump), and L2 index.
     void invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats = nullptr);
 
+    // Purge all entries carrying a Surrogate-Key tag across L1, L0 (via epoch bump),
+    // and L2 (via tombstone). Returns number of evicted entries.
+    uint64_t purge_tag(std::string_view tag, WorkerStats* stats = nullptr);
+
+    // Purge GET and HEAD entries for (scheme, normalized_authority, target_uri) across
+    // L1, L0 (via epoch bump), and L2 (via tombstone). Returns number of evicted entries.
+    uint64_t purge_uri(std::string_view scheme,
+                       std::string_view normalized_authority,
+                       std::string_view target_uri,
+                       WorkerStats* stats = nullptr);
+
     // Live SIGHUP update of L1 memory ceiling & Singleflight/in-flight limits.
     void apply_live_config(const config::CacheConfig& cfg);
 

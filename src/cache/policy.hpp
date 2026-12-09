@@ -25,6 +25,12 @@ enum class RequestCacheMode : uint8_t {
 [[nodiscard]] RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
                                                            std::string_view req_base);
 
+struct RouteTtlOverrides {
+    std::optional<int64_t> default_ttl_s{std::nullopt};
+    std::optional<int64_t> min_ttl_s{std::nullopt};
+    std::optional<int64_t> max_ttl_s{std::nullopt};
+};
+
 struct StoreDecision {
     bool should_store{false};
     bool should_mark_hit_for_miss{false}; // True for uncacheable GET/HEAD (no-store/private/Set-Cookie/Vary:*)
@@ -33,10 +39,14 @@ struct StoreDecision {
     bool forbid_stale{false};
     int64_t freshness_lifetime_s{0};
     int64_t corrected_initial_age_s{0};
+    int64_t stale_while_revalidate_s{0};
+    int64_t stale_if_error_s{0};
+    std::vector<std::string> surrogate_keys{};
     VaryRule vary;
 };
 
-// RFC 9111 §3 storing decision + §4.2 freshness lifetime + §5.1 Age calculation.
+// RFC 9111 §3 storing decision + §4.2 freshness lifetime + §5.1 Age calculation
+// + RFC 9213 CDN-Cache-Control / Surrogate-Control / RouteTtlOverrides + RFC 5861 SWR/SIE.
 [[nodiscard]] StoreDecision evaluate_storability(const http::ParsedHead& req,
                                                  std::string_view req_base,
                                                  const http::ParsedHead& resp,
@@ -47,7 +57,8 @@ struct StoreDecision {
                                                  MonotonicNs resp_mono_ns,
                                                  int64_t resp_wall_s,
                                                  const config::CacheConfig& cfg,
-                                                 bool peer_is_trusted = false);
+                                                 bool peer_is_trusted = false,
+                                                 const RouteTtlOverrides& route_ttl = {});
 
 // Build an immutable StoredResponse from a storable upstream exchange.
 [[nodiscard]] std::shared_ptr<const StoredResponse> build_stored_response(
@@ -60,10 +71,11 @@ struct StoreDecision {
     bool is_head_request = false);
 
 enum class ReuseAction : uint8_t {
-    ServeFresh = 0,   // Satisfies freshness & client Cache-Control
-    Revalidate,       // Stale or client demanded revalidation -> send conditional GET/HEAD
-    Bypass,           // Client sent no-store
-    OnlyIfCachedMiss, // Client sent only-if-cached and entry is unusable -> 504
+    ServeFresh = 0,            // Satisfies freshness & client Cache-Control
+    Revalidate,                // Stale or client demanded revalidation -> send conditional GET/HEAD
+    Bypass,                    // Client sent no-store
+    OnlyIfCachedMiss,          // Client sent only-if-cached and entry is unusable -> 504
+    ServeStaleWhileRevalidate, // Stale within RFC 5861 SWR window -> serve stale + async revalidate
 };
 
 [[nodiscard]] ReuseAction evaluate_reuse(const http::ParsedHead& req,
@@ -72,7 +84,15 @@ enum class ReuseAction : uint8_t {
                                          int64_t current_age_s,
                                          bool requires_revalidation,
                                          bool forbid_stale,
-                                         const config::CacheConfig& cfg);
+                                         const config::CacheConfig& cfg,
+                                         int64_t stale_while_revalidate_s = 0);
+
+// RFC 5861 §4 stale-if-error eligibility check when upstream returns 5xx / error / timeout.
+[[nodiscard]] bool evaluate_stale_if_error(const StoredResponse& entry,
+                                           const http::ParsedHead& req,
+                                           std::string_view req_base,
+                                           int64_t current_age_s,
+                                           const config::CacheConfig& cfg);
 
 enum class ClientConditionalAction : uint8_t {
     ServeFull = 0,
@@ -123,7 +143,8 @@ struct Merge304Result {
                                                 MonotonicNs resp_mono_ns,
                                                 int64_t resp_wall_s,
                                                 const config::CacheConfig& cfg,
-                                                bool peer_is_trusted = false);
+                                                bool peer_is_trusted = false,
+                                                const RouteTtlOverrides& route_ttl = {});
 
 // RFC 9111 §4.4: collect all GET and HEAD PrimaryKeys to invalidate after a non-error
 // (200..399) response to an unsafe method.

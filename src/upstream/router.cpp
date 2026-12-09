@@ -23,6 +23,9 @@ RouteTable RouteTable::build(const config::Config& cfg) {
             .cluster_idx = it->second,
             .strip_prefix = r.strip_prefix,
             .cache_enabled = r.cache_enabled,
+            .default_ttl = r.default_ttl,
+            .min_ttl = r.min_ttl,
+            .max_ttl = r.max_ttl,
         };
         if (r.host == "*") {
             if (!rt.default_host_) rt.default_host_.emplace();
@@ -113,6 +116,9 @@ std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
                 .strip_prefix = r.strip_prefix,
                 .cache_enabled = r.cache_enabled,
                 .matched_prefix = r.path_prefix,
+                .default_ttl = r.default_ttl,
+                .min_ttl = r.min_ttl,
+                .max_ttl = r.max_ttl,
             };
         }
     }
