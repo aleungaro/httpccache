@@ -190,7 +190,7 @@ void UpstreamPool::release_to_bucket(uint32_t bid,
 
     const uint64_t eid = next_id_++;
     // PERF2-07: Capture only (this, uint32_t bid, uint64_t eid) = 24B (fits SBO -> 0 mallocs!).
-    auto idle_cb = [this, bid, eid](uint32_t) { evict_entry(bid, eid); };
+    auto idle_cb = [this, bid, eid](uint32_t events) { evict_entry(bid, eid, events); };
 
     net::FdToken reg_tok = tok;
     if (reg_tok.valid()) {
@@ -322,11 +322,19 @@ void UpstreamPool::sweep_expired(MonotonicNs now_ns) {
     }
 }
 
-void UpstreamPool::evict_entry(uint32_t bucket_id, uint64_t entry_id) {
+void UpstreamPool::evict_entry(uint32_t bucket_id, uint64_t entry_id, uint32_t events) {
     if (bucket_id >= buckets_.size()) return;
     auto& entries = buckets_[bucket_id].entries;
     for (size_t i = 0; i < entries.size(); ++i) {
         if (entries[i].id == entry_id) {
+            // #62 MED-06: Preserve warm idle TLS 1.3 sockets when an EPOLLIN wakeup only delivered
+            // post-handshake control records (e.g. NewSessionTicket) and is_idle_clean() drains
+            // them cleanly with no error/hangup or unsolicited application data.
+            if ((events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) == 0u &&
+                entries[i].transport && entries[i].transport->is_tls() &&
+                entries[i].transport->is_idle_clean()) {
+                return;
+            }
             teardown_entry(entries[i]);
             entries.erase(entries.begin() + static_cast<ptrdiff_t>(i));
             --total_idle_;

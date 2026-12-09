@@ -155,12 +155,19 @@ VoidResult ClientConn::start() {
     }
     const auto& snap = *worker_.snapshot();
     const auto& cfg = *snap.cfg;
-    req_parser_.set_limits(make_parser_limits(cfg));
+    const bool virtual_stream = is_virtual_stream();
+    auto req_lim = make_parser_limits(cfg);
+    if (virtual_stream) {
+        // #63 MED-04: Http2ClientSession already enforces exact cfg.limits on H2 headers;
+        // grant small headroom for proxy-synthesized HTTP/1.1 bridge headers (Host/Connection/TE).
+        req_lim.max_headers_count += 8;
+        req_lim.max_header_bytes += 4096;
+    }
+    req_parser_.set_limits(req_lim);
     limits_snap_gen_ = snap.generation;
     refresh_peer_trusted_if_needed(snap);
     req_parser_.reset(http::HttpParser::Mode::Request);
 
-    const bool virtual_stream = is_virtual_stream();
     const bool need_handshake = !is_plain_tcp_ && !virtual_stream && !custom_client_io_->handshake_done();
     state_ = need_handshake ? State::TlsHandshake : State::ReadingReqHeaders;
     header_timer_armed_ = !need_handshake;
@@ -328,6 +335,9 @@ void ClientConn::on_timeout_impl() {
                     up_->flight_key, up_->flight_id, up_->waiter_id, up_->flight_hash);
                 up_->is_flight_waiter = false;
             }
+            if (try_serve_waiter_stale_if_error(nullptr, /*collapsed_waiter=*/true)) {
+                return;
+            }
             send_local_error(504, "Gateway Timeout\n", false);
             return;
         case TimerKind::ClientBody:
@@ -401,21 +411,44 @@ void ClientConn::advance_client_handshake() {
     destroy_self();
 }
 
+void ClientConn::schedule_deferred_client_read() noexcept {
+    if (client_read_deferred_ || state_ == State::Closed || orphaned_) {
+        return;
+    }
+    client_read_deferred_ = true;
+    const uint64_t cid = conn_id_;
+    Worker* wptr = &worker_;
+    try {
+        worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
+    } catch (...) {
+        client_read_deferred_ = false;
+    }
+}
+
+void ClientConn::schedule_deferred_upstream_read() noexcept {
+    if (!up_ || up_->upstream_read_deferred || state_ == State::Closed || !up_->upstream_io ||
+        !up_->upstream_tok.valid() || is_client_backpressured() || up_->want_write_for_read ||
+        !up_->upstream_io->has_pending_read_bytes()) {
+        return;
+    }
+    up_->upstream_read_deferred = true;
+    const uint64_t cid = conn_id_;
+    Worker* wptr = &worker_;
+    try {
+        worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
+    } catch (...) {
+        up_->upstream_read_deferred = false;
+    }
+}
+
 void ClientConn::update_client_interest() noexcept {
     client_interest_updated_ = true;
     if (orphaned_ || state_ == State::Closed) return;
     if (is_virtual_stream()) {
         if (state_ == State::StreamingToUpstream && up_ && !up_->upstream_req_body_done &&
             up_->upstream_write_buf.size() < kHighWater && client_read_buf_.remaining_capacity() > 0 &&
-            client_has_pending_read_bytes() && !virtual_read_scheduled_) {
-            virtual_read_scheduled_ = true;
-            const uint64_t cid = conn_id_;
-            Worker* wptr = &worker_;
-            try {
-                worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
-            } catch (...) {
-                virtual_read_scheduled_ = false;
-            }
+            client_has_pending_read_bytes()) {
+            schedule_deferred_client_read();
         }
         return;
     }
@@ -447,14 +480,26 @@ void ClientConn::update_client_interest() noexcept {
     if (want_read && !client_eof_) {
         mask |= client_want_write_for_read_ ? EPOLLOUT : EPOLLIN;
     }
-    // SEC2-HIGH-01 + SEC3-HIGH-03: Arm EPOLLRDHUP only when !client_eof_ and read buffer has space
-    // (or in ReadingReqHeaders) so full read_buf + FIN never spins AND unread kernel bytes aren't skipped.
-    if (!client_eof_ &&
+    // SEC2-HIGH-01 + SEC3-HIGH-03 + V200-HIGH-10: Arm EPOLLRDHUP only when !client_eof_,
+    // !client_want_write_for_read_ (avoids TLS WantWrite+FIN 100% CPU spin), and read buffer
+    // has space (or in ReadingReqHeaders).
+    if (!client_eof_ && !client_want_write_for_read_ &&
         (client_read_buf_.remaining_capacity() > 0 || state_ == State::ReadingReqHeaders)) {
         mask |= EPOLLRDHUP;
     }
 
     worker_.reactor().mod_fd(client_tok_, mask);
+
+    // V200-HIGH-01: Level-triggered epoll never wakes for userspace OpenSSL SSL_pending() bytes.
+    // When a TLS client upload (>64 KiB) or header read drains buffer space while plaintext
+    // remains buffered inside OpenSSL, schedule a coalesced deferred read continuation.
+    if (!is_plain_tcp_ && !client_eof_ && !client_want_write_for_read_ &&
+        client_read_buf_.remaining_capacity() > 0 && client_has_pending_read_bytes() &&
+        (state_ == State::ReadingReqHeaders ||
+         (state_ == State::StreamingToUpstream && up_ && !up_->upstream_req_body_done &&
+          up_->upstream_write_buf.size() < kHighWater))) {
+        schedule_deferred_client_read();
+    }
 }
 
 void ClientConn::on_client_event(uint32_t events) noexcept {
@@ -503,7 +548,8 @@ void ClientConn::on_client_event_impl(uint32_t events) {
         if (state_ == State::Closed || orphaned_) return;
     }
 
-    if ((events & (EPOLLIN | EPOLLRDHUP)) != 0u && !client_want_read_for_write_) {
+    if ((events & (EPOLLIN | EPOLLRDHUP)) != 0u && !client_want_read_for_write_ &&
+        !client_want_write_for_read_) {
         if ((events & EPOLLRDHUP) != 0u && client_read_buf_.remaining_capacity() == 0) {
             // SEC3-HIGH-03: Never set client_eof_ = true from EPOLLRDHUP alone while read_buf is
             // full — unread request-body bytes may still sit in the kernel recv queue on a valid
@@ -567,10 +613,34 @@ void ClientConn::on_pipelined_resume() noexcept {
 }
 
 void ClientConn::on_pipelined_resume_impl() {
-    virtual_read_scheduled_ = false;
+    client_read_deferred_ = false;
+    if (state_ == State::Closed) return;
+
+    // V200-HIGH-01: Resume deferred TLS upstream reads when SSL_pending() bytes remain buffered
+    // after a per-tick/buffer cap or after client backpressure cleared.
+    if (up_ && up_->upstream_read_deferred) {
+        up_->upstream_read_deferred = false;
+        if (up_->upstream_io && up_->upstream_tok.valid() && !is_client_backpressured() &&
+            !up_->want_write_for_read && up_->upstream_io->has_pending_read_bytes() &&
+            (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+             state_ == State::StreamingUpstreamBody)) {
+            (void)read_from_upstream();
+            if (state_ == State::Closed) return;
+            if (up_) {
+                update_upstream_interest();
+                if (state_ == State::Closed) return;
+            }
+            if (!orphaned_) {
+                update_client_interest();
+            }
+        }
+    }
+
     if (state_ == State::Closed || orphaned_) return;
-    if ((state_ == State::ReadingReqHeaders ||
-         (is_virtual_stream() && state_ == State::StreamingToUpstream)) &&
+    const bool can_resume_client_upload =
+        !is_plain_tcp_ && state_ == State::StreamingToUpstream && up_ &&
+        !up_->upstream_req_body_done && up_->upstream_write_buf.size() < kHighWater;
+    if ((state_ == State::ReadingReqHeaders || can_resume_client_upload) &&
         (!client_read_buf_.empty() || client_has_pending_read_bytes())) {
         client_interest_updated_ = false;
         read_from_client();
@@ -879,7 +949,12 @@ void ClientConn::finish_transaction() {
 void ClientConn::reset_transaction_state() {
     const auto& snap = *worker_.snapshot();
     if (limits_snap_gen_ != snap.generation) [[unlikely]] {
-        req_parser_.set_limits(make_parser_limits(*snap.cfg));
+        auto req_lim = make_parser_limits(*snap.cfg);
+        if (is_virtual_stream()) {
+            req_lim.max_headers_count += 8;
+            req_lim.max_header_bytes += 4096;
+        }
+        req_parser_.set_limits(req_lim);
         limits_snap_gen_ = snap.generation;
     }
     // PERF3-H3: Consume zero-copy parsed request bytes directly (0 head_buf_ copies on L0 hits!).

@@ -86,6 +86,7 @@ void Logger::flush() noexcept {
     // SEC3-MED-06: Wait until queue, pending drop counters, and any popped batch have flushed.
     async_empty_cv_.wait(lk, [this]() {
         return (async_queue_.empty() && async_dropped_normal_ == 0 &&
+                fast_dropped_normal_.load(std::memory_order_acquire) == 0 &&
                 async_dropped_priority_ == 0 && !async_in_flight_) ||
                async_stop_;
     });
@@ -109,13 +110,16 @@ void Logger::async_writer_loop() {
             std::unique_lock lk(async_mu_);
             async_cv_.wait(lk, [this]() {
                 return !async_queue_.empty() || async_dropped_normal_ > 0 ||
+                       fast_dropped_normal_.load(std::memory_order_acquire) > 0 ||
                        async_dropped_priority_ > 0 || async_stop_;
             });
             while (!async_queue_.empty() && batch_len < batch.size()) {
                 batch[batch_len++] = std::move(async_queue_.front());
                 async_queue_.pop_front();
             }
-            dropped_normal = async_dropped_normal_;
+            approx_async_depth_.store(async_queue_.size(), std::memory_order_relaxed);
+            dropped_normal =
+                async_dropped_normal_ + fast_dropped_normal_.exchange(0, std::memory_order_relaxed);
             dropped_priority = async_dropped_priority_;
             async_dropped_normal_ = 0;
             async_dropped_priority_ = 0;
@@ -188,6 +192,7 @@ void Logger::async_writer_loop() {
             std::scoped_lock lk(async_mu_);
             async_in_flight_ = false;
             if (async_queue_.empty() && async_dropped_normal_ == 0 &&
+                fast_dropped_normal_.load(std::memory_order_acquire) == 0 &&
                 async_dropped_priority_ == 0) {
                 async_empty_cv_.notify_all();
             }
@@ -195,7 +200,7 @@ void Logger::async_writer_loop() {
     }
 }
 
-std::string format_logfmt_value(std::string_view val) {
+void append_logfmt_value(std::string& out, std::string_view val) {
     bool needs_quote = val.empty();
     for (char c : val) {
         const auto u = static_cast<unsigned char>(c);
@@ -205,24 +210,23 @@ std::string format_logfmt_value(std::string_view val) {
         }
     }
     if (!needs_quote) {
-        return std::string(val);
+        out.append(val);
+        return;
     }
 
-    std::string out;
-    out.reserve(val.size() + 2);
     out.push_back('"');
     for (char c : val) {
         const auto u = static_cast<unsigned char>(c);
         switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"':  out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
             default:
                 if (u < 0x20 || u == 0x7F) {
                     static constexpr char kHex[] = "0123456789abcdef";
-                    out += "\\x";
+                    out.append("\\x");
                     out.push_back(kHex[(u >> 4) & 0x0Fu]);
                     out.push_back(kHex[u & 0x0Fu]);
                 } else {
@@ -232,6 +236,12 @@ std::string format_logfmt_value(std::string_view val) {
         }
     }
     out.push_back('"');
+}
+
+std::string format_logfmt_value(std::string_view val) {
+    std::string out;
+    out.reserve(val.size() + 2);
+    append_logfmt_value(out, val);
     return out;
 }
 
@@ -262,9 +272,16 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
         return;
     }
 
+    // #61 PERF-03: Fast-path drop Debug/Info lines BEFORE formatting when the async queue is full.
+    if ((lvl == LogLevel::Debug || lvl == LogLevel::Info) &&
+        should_fast_drop_normal()) [[unlikely]] {
+        return;
+    }
+
     // Per-thread cached UTC YYYY-MM-DDTHH:MM:SS prefix (avoids gmtime_r on every log line).
     thread_local std::time_t tl_cached_sec = -1;
     thread_local char tl_sec_prefix[80]{};
+    thread_local size_t tl_sec_prefix_len = 0;
 
     const auto now = std::chrono::system_clock::now();
     const auto secs = std::chrono::time_point_cast<std::chrono::seconds>(now);
@@ -273,20 +290,37 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
     if (tt != tl_cached_sec) {
         std::tm utc{};
         ::gmtime_r(&tt, &utc);
-        (void)std::snprintf(tl_sec_prefix, sizeof(tl_sec_prefix),
-                            "%04d-%02d-%02dT%02d:%02d:%02d",
-                            utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
-                            utc.tm_hour, utc.tm_min, utc.tm_sec);
+        const int n = std::snprintf(tl_sec_prefix, sizeof(tl_sec_prefix),
+                                    "%04d-%02d-%02dT%02d:%02d:%02d",
+                                    utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+                                    utc.tm_hour, utc.tm_min, utc.tm_sec);
+        tl_sec_prefix_len =
+            (n > 0) ? std::min(static_cast<size_t>(n), sizeof(tl_sec_prefix) - 1) : 0u;
         tl_cached_sec = tt;
     }
 
-    std::string line = std::format(
-        "ts={}.{:03d}Z level={} comp={} msg={}\n",
-        tl_sec_prefix,
-        ms,
-        to_string(lvl),
-        format_logfmt_value(component),
-        format_logfmt_value(message));
+    // #61 PERF-03: Format into a single pre-reserved std::string instead of 3 temporary strings.
+    const std::string_view lvl_sv = to_string(lvl);
+    std::string line;
+    line.reserve(64 + lvl_sv.size() + component.size() + message.size());
+    line.append("ts=");
+    line.append(tl_sec_prefix, tl_sec_prefix_len);
+    const unsigned int ms_u = static_cast<unsigned int>(std::clamp<long long>(ms, 0, 999));
+    char ms_buf[5]{
+        '.',
+        static_cast<char>('0' + (ms_u / 100u) % 10u),
+        static_cast<char>('0' + (ms_u / 10u) % 10u),
+        static_cast<char>('0' + (ms_u % 10u)),
+        'Z',
+    };
+    line.append(ms_buf, sizeof(ms_buf));
+    line.append(" level=");
+    line.append(lvl_sv);
+    line.append(" comp=");
+    append_logfmt_value(line, component);
+    line.append(" msg=");
+    append_logfmt_value(line, message);
+    line.push_back('\n');
 
     // Route all log levels through the bounded async writer queue when async mode is enabled and
     // no synchronous custom test sink is installed. Top kReservedPriorityLines (512) slots are
@@ -312,6 +346,7 @@ void Logger::write_line(LogLevel lvl, std::string_view component, std::string_vi
                         notify = async_queue_.empty() && async_dropped_normal_ == 0 &&
                                  async_dropped_priority_ == 0;
                         async_queue_.push_back(std::move(line));
+                        approx_async_depth_.store(async_queue_.size(), std::memory_order_relaxed);
                     } else {
                         notify = async_queue_.empty() && async_dropped_normal_ == 0 &&
                                  async_dropped_priority_ == 0;

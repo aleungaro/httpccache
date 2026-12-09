@@ -9,6 +9,12 @@ namespace httpccache::upstream {
 
 RouteTable RouteTable::build(const config::Config& cfg) {
     RouteTable rt;
+    // #62 MED-07: Normalize configured route hosts against the effective ingress scheme so TLS
+    // ingress (server.tls.enabled=true) strips :443 and retains :80 identically to ClientConn.
+    const std::string_view effective_scheme =
+        cfg.server.tls.enabled ? std::string_view{"https"}
+                               : std::string_view{cfg.server.default_scheme};
+
     std::unordered_map<std::string_view, size_t> name_to_idx;
     for (size_t i = 0; i < cfg.upstreams.size(); ++i) {
         name_to_idx.emplace(cfg.upstreams[i].name, i);
@@ -35,7 +41,7 @@ RouteTable RouteTable::build(const config::Config& cfg) {
             // not bare example.com), ordered longest-suffix first.
             std::string norm_base;
             if (!http::HttpParser::validate_and_normalize_host(
-                    r.host.substr(2), cfg.server.default_scheme, norm_base)) {
+                    r.host.substr(2), effective_scheme, norm_base)) {
                 norm_base = ascii_to_lower(r.host.substr(2));
             }
             std::string suffix;
@@ -61,7 +67,7 @@ RouteTable RouteTable::build(const config::Config& cfg) {
             };
             std::string norm_host;
             if (!http::HttpParser::validate_and_normalize_host(
-                    r.host, cfg.server.default_scheme, norm_host)) {
+                    r.host, effective_scheme, norm_host)) {
                 norm_host = ascii_to_lower(r.host);
             }
             if (authority_has_port(norm_host)) {
@@ -69,7 +75,7 @@ RouteTable RouteTable::build(const config::Config& cfg) {
             }
             if (!cfg.server.trusted_proxies.empty()) {
                 const std::string_view alt_scheme =
-                    (cfg.server.default_scheme == "https") ? "http" : "https";
+                    (effective_scheme == "https") ? "http" : "https";
                 std::string norm_alt;
                 if (http::HttpParser::validate_and_normalize_host(r.host, alt_scheme, norm_alt) &&
                     norm_alt != norm_host) {

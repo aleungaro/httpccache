@@ -1571,4 +1571,198 @@ TEST(CacheL1L2, L2DirModePermissionsAndWorldBitRejection) {
         EXPECT_FALSE(res.has_value());
         std::filesystem::remove_all(dir);
     }
+
+    // 4. MED-03: Preserve S_ISGID on directory when group mode is enabled (0750 / 0770),
+    //    and strip S_ISGID when dir_mode == 0700.
+    {
+        const std::string dir = temp_l2_dir("dirmode_sgid");
+        std::filesystem::remove_all(dir);
+        ASSERT_TRUE(std::filesystem::create_directories(dir));
+        ASSERT_EQ(::chmod(dir.c_str(), 02770u), 0);
+
+        struct stat pre_st{};
+        ASSERT_EQ(::stat(dir.c_str(), &pre_st), 0);
+        if ((pre_st.st_mode & S_ISGID) != 0u) {
+            config::CacheL2Config cfg;
+            cfg.enabled = true;
+            cfg.dir = dir;
+            cfg.dir_mode = 0770u;
+            cfg.segment_size = 64 * 1024;
+            cfg.max_bytes = 128 * 1024;
+            cfg.reader_threads = 1;
+
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            struct stat post_st{};
+            ASSERT_EQ(::stat(dir.c_str(), &post_st), 0);
+            EXPECT_NE(static_cast<unsigned>(post_st.st_mode & S_ISGID), 0u);
+            EXPECT_EQ(static_cast<unsigned>(post_st.st_mode & 0777u), 0770u);
+            l2.shutdown();
+
+            // dir_mode == 0700 on a fresh S_ISGID directory must NOT keep S_ISGID
+            const std::string dir_strict = temp_l2_dir("dirmode_sgid_0700");
+            std::filesystem::remove_all(dir_strict);
+            ASSERT_TRUE(std::filesystem::create_directories(dir_strict));
+            ASSERT_EQ(::chmod(dir_strict.c_str(), 02770u), 0);
+            cfg.dir = dir_strict;
+            cfg.dir_mode = 0700u;
+            L2DiskCache l2_strict(cfg, clk);
+            ASSERT_OK(l2_strict.open());
+            struct stat strict_st{};
+            ASSERT_EQ(::stat(dir_strict.c_str(), &strict_st), 0);
+            EXPECT_EQ(static_cast<unsigned>(strict_st.st_mode & S_ISGID), 0u);
+            EXPECT_EQ(static_cast<unsigned>(strict_st.st_mode & 0777u), 0700u);
+            l2_strict.shutdown();
+            std::filesystem::remove_all(dir_strict);
+        }
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST(CacheL1L2, Wave1AL2MetadataPersistenceL2PurgeTagAndPurgeUriCanonicalization) {
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    const std::string dir = temp_l2_dir("wave1a_l2_tags");
+    std::filesystem::remove_all(dir);
+
+    config::CacheConfig cfg;
+    cfg.l1.shards = 4;
+    cfg.l1.max_bytes = 128 * 1024;
+    cfg.max_object_bytes = 4096;
+    cfg.l0.max_object_bytes = 4096;
+    cfg.reject_dot_segments = false;
+    cfg.l2.enabled = true;
+    cfg.l2.dir = dir;
+    cfg.l2.max_bytes = 512 * 1024;
+    cfg.l2.segment_size = 256 * 1024;
+    cfg.l2.reader_threads = 1;
+
+    const PrimaryKey k1 = build_primary_key(Method::Get, "http", "a.com", "/l2-tagged/1");
+    const PrimaryKey k2 = build_primary_key(Method::Get, "http", "a.com", "/l2-tagged/2");
+
+    auto make_rich = [&](std::string_view body, std::vector<std::string> tags) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->etag = "\"t1\"";
+        r->freshness_lifetime_s = 300;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + 300;
+        r->stale_while_revalidate_s = 45;
+        r->stale_if_error_s = 180;
+        r->cdn_cache_control = "max-age=300, stale-while-revalidate=45, stale-if-error=180";
+        r->surrogate_control = "max-age=200";
+        r->surrogate_keys = std::move(tags);
+        r->update_fresh_until();
+        const std::string hdrs = std::format("Content-Length: {}\r\n\r\n", body.size());
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    // 1. Write two tagged entries directly to L2 (absent from L1), verify metadata round-trip
+    //    and L2-only purge_tag + L0 epoch invalidation.
+    {
+        CacheManager mgr(cfg, clk);
+        ASSERT_OK(mgr.start());
+        auto l0 = mgr.create_l0_cache();
+
+        auto r1 = make_rich("one", {"tag-l2-only", "shared-tag"});
+        auto r2 = make_rich("two", {"tag-persist", "shared-tag"});
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(k1, r1, std::nullopt, clk.now_wall_epoch_s(), 1),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(k2, r2, std::nullopt, clk.now_wall_epoch_s(), 2),
+                  L2DiskCache::WriteStatus::Enqueued);
+        mgr.l2()->flush_writes_for_test();
+
+        // Read back k1 from L2 and verify SWR/SIE/CDN-CC/Surrogate-Control/Surrogate-Keys survived!
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        ASSERT_TRUE(mgr.l2()->try_enqueue_read(
+            k1, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+        const auto res = fut.get();
+        ASSERT_TRUE(res.hit && res.response != nullptr);
+        EXPECT_EQ(res.response->stale_while_revalidate_s, 45);
+        EXPECT_EQ(res.response->stale_if_error_s, 180);
+        EXPECT_EQ(res.response->cdn_cache_control,
+                  "max-age=300, stale-while-revalidate=45, stale-if-error=180");
+        EXPECT_EQ(res.response->surrogate_control, "max-age=200");
+        ASSERT_EQ(res.response->surrogate_keys.size(), 2u);
+        EXPECT_EQ(res.response->surrogate_keys[0], "tag-l2-only");
+        EXPECT_EQ(res.response->surrogate_keys[1], "shared-tag");
+
+        // Promote k1 into L0 (still absent from L1!) to confirm L2-only purge_tag bumps epoch!
+        const uint64_t ep1 = mgr.l1().current_epoch(k1.hash);
+        l0->promote(k1, ep1, *res.response);
+        auto req1 = make_get("/l2-tagged/1");
+        ASSERT_TRUE(
+            static_cast<bool>(l0->lookup(k1, req1.head(), req1.head_buf(), clk.now_mono_ns())));
+
+        // Purge "tag-l2-only": k1 is absent from L1, so ONLY L2 tag index finds it!
+        WorkerStats stats;
+        EXPECT_EQ(mgr.purge_tag("tag-l2-only", &stats), 1u);
+        EXPECT_FALSE(
+            static_cast<bool>(l0->lookup(k1, req1.head(), req1.head_buf(), clk.now_mono_ns())));
+        EXPECT_FALSE(mgr.l2()->may_contain(k1.hash, clk.now_wall_epoch_s()));
+        EXPECT_TRUE(mgr.l2()->may_contain(k2.hash, clk.now_wall_epoch_s()));
+
+        // MED-12: purge_uri canonicalizes //, unreserved %61->a, lowercase %2a->%2A, and dot segments
+        const PrimaryKey k_canon =
+            build_primary_key(Method::Get, "http", "a.com", "/dir/a%2A?q=1");
+        ASSERT_TRUE(mgr.store(k_canon, make_rich("canon", {}), std::nullopt));
+        EXPECT_EQ(mgr.purge_uri("http", "a.com", "/dir//sub/..//%61%2a?q=1", &stats), 1u);
+        auto req_c = make_get("/dir/a%2A?q=1");
+        EXPECT_EQ(mgr.l1().lookup(k_canon, req_c.head(), req_c.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Miss);
+
+        mgr.l2()->flush_writes_for_test();
+        mgr.shutdown();
+    }
+
+    // 2. Restart L2 from disk: k1 must stay tombstoned, k2 must rebuild its tag index and be
+    //    purgeable via purge_tag("tag-persist")!
+    {
+        CacheManager mgr2(cfg, clk);
+        ASSERT_OK(mgr2.start());
+        EXPECT_FALSE(mgr2.l2()->may_contain(k1.hash, clk.now_wall_epoch_s()));
+        EXPECT_TRUE(mgr2.l2()->may_contain(k2.hash, clk.now_wall_epoch_s()));
+
+        EXPECT_EQ(mgr2.purge_tag("tag-persist"), 1u);
+        EXPECT_FALSE(mgr2.l2()->may_contain(k2.hash, clk.now_wall_epoch_s()));
+        mgr2.l2()->flush_writes_for_test();
+        mgr2.shutdown();
+    }
+
+    // 3. Third reopen: k2's purge_tag tombstone must survive restart too!
+    {
+        CacheManager mgr3(cfg, clk);
+        ASSERT_OK(mgr3.start());
+        EXPECT_FALSE(mgr3.l2()->may_contain(k2.hash, clk.now_wall_epoch_s()));
+        mgr3.shutdown();
+    }
+
+    // 4. CoalesceTable Wave 2 helpers: finish_timeout() & finish_stale_if_error()
+    {
+        std::vector<CoalesceNotification> got;
+        CoalesceTable tbl(16, [&](uint16_t, CoalesceNotification n) { got.push_back(std::move(n)); });
+
+        const auto t_lead = tbl.join_or_lead("k-timeout", 0, 1);
+        ASSERT_EQ(t_lead.role, JoinResult::Role::Leader);
+        ASSERT_EQ(tbl.join_or_lead("k-timeout", 0, 2).role, JoinResult::Role::Waiter);
+        EXPECT_EQ(tbl.finish_timeout("k-timeout", t_lead.flight_id, t_lead.leader_gen), 1u);
+        ASSERT_EQ(got.size(), 1u);
+        EXPECT_EQ(got[0].outcome, CoalesceOutcome::UpstreamTimeout);
+
+        const auto s_lead = tbl.join_or_lead("k-sie", 0, 3);
+        ASSERT_EQ(s_lead.role, JoinResult::Role::Leader);
+        ASSERT_EQ(tbl.join_or_lead("k-sie", 0, 4).role, JoinResult::Role::Waiter);
+        auto stale = make_rich("stale-body", {});
+        EXPECT_EQ(tbl.finish_stale_if_error("k-sie", s_lead.flight_id, stale, s_lead.leader_gen),
+                  1u);
+        ASSERT_EQ(got.size(), 2u);
+        EXPECT_EQ(got[1].outcome, CoalesceOutcome::StaleIfError);
+        ASSERT_TRUE(got[1].response != nullptr);
+        EXPECT_EQ(got[1].response->body_len, 10u);
+    }
+
+    std::filesystem::remove_all(dir);
 }

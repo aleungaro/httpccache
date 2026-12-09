@@ -504,4 +504,36 @@ TEST(Serializer, ProtectedSecurityAndCorsHeadersResistConnectionStripping) {
     EXPECT_TRUE(serialized.find("Access-Control-Allow-Headers: Content-Type\r\n") !=
                 std::string::npos);
     EXPECT_TRUE(serialized.find("X-Hop-Only:") == std::string::npos);
+
+    // MED-07: Newly added targeted cache-control, range, CORS, and security headers are protected
+    constexpr std::array<std::string_view, 8> kMed07ProtectedHeaders = {
+        "CDN-Cache-Control",
+        "Surrogate-Control",
+        "Surrogate-Key",
+        "Clear-Site-Data",
+        "Content-Range",
+        "Access-Control-Expose-Headers",
+        "Access-Control-Max-Age",
+        "Content-Security-Policy-Report-Only",
+    };
+    for (std::string_view hdr : kMed07ProtectedHeaders) {
+        EXPECT_TRUE(is_protected_end_to_end_header(hdr));
+    }
+    EXPECT_TRUE(is_protected_end_to_end_header("cdn-cache-control"));
+    EXPECT_TRUE(is_protected_end_to_end_header("SURROGATE-CONTROL"));
+    EXPECT_TRUE(is_protected_end_to_end_header("surrogate-key"));
+
+    HttpParser p2(HttpParser::Mode::Response);
+    constexpr std::string_view resp2 =
+        "HTTP/1.1 304 Not Modified\r\n"
+        "Connection: CDN-Cache-Control, Surrogate-Control, Surrogate-Key, Clear-Site-Data, "
+        "Content-Range, Access-Control-Expose-Headers, Access-Control-Max-Age, "
+        "Content-Security-Policy-Report-Only, X-Drop\r\n"
+        "CDN-Cache-Control: no-store\r\n"
+        "X-Drop: bye\r\n"
+        "\r\n";
+    ASSERT_EQ(p2.consume_head(as_bytes_sv(resp2)).status, HttpParser::StepStatus::HeadComplete);
+    const auto nom2 = collect_connection_nominated(p2.head(), p2.head_buf());
+    ASSERT_EQ(nom2.size(), 1u);
+    EXPECT_EQ(nom2[0], "x-drop");
 }

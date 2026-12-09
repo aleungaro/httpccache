@@ -875,6 +875,10 @@ VoidResult validate_config(const Config& cfg) {
         if (u.dns_refresh_interval.count() < 0) {
             return err(std::format("upstream '{}' dns_refresh_interval cannot be negative", u.name));
         }
+        if (u.dns_refresh_interval.count() > 0 && u.dns_refresh_interval.count() < 100) {
+            return err(std::format(
+                "upstream '{}' dns_refresh_interval must be 0 (disabled) or >= 100ms", u.name));
+        }
         if (has_ctl_or_nul(u.tls_sni) || has_ctl_or_nul(u.tls_ca_file) ||
             has_ctl_or_nul(u.tls_client_cert) || has_ctl_or_nul(u.tls_client_key)) {
             return err(std::format("upstream '{}' TLS fields cannot contain control characters",

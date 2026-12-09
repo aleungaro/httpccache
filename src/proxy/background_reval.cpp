@@ -84,12 +84,14 @@ void BackgroundReval::begin_fetch(bool is_retry) {
     start_mono_ns_ = now_ns;
     headers_mono_ns_ = 0;
     interim_1xx_count_ = 0;
+    epollerr_zero_reads_ = 0;
     resp_bytes_received_ = false;
     upstream_no_recycle_ = false;
     prelim_decision_valid_ = false;
     want_read_for_write_ = false;
     want_write_for_read_ = false;
     handshake_want_write_ = false;
+    read_deferred_ = false;
     write_buf_.clear();
     read_buf_.clear();
     body_buf_.clear();
@@ -292,14 +294,14 @@ void BackgroundReval::on_event_impl(uint32_t events) {
         return;
     }
 
-    if (want_read_for_write_ && (events & (EPOLLIN | EPOLLRDHUP)) != 0u) {
+    if (want_read_for_write_ && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0u) {
         want_read_for_write_ = false;
         send_request();
         if (state_ == State::Done || upstream_tok_.pack() != orig_tok) return;
     }
     if (want_write_for_read_ && (events & EPOLLOUT) != 0u) {
         want_write_for_read_ = false;
-        read_response();
+        (void)read_response();
         if (state_ == State::Done || upstream_tok_.pack() != orig_tok) return;
     }
 
@@ -309,14 +311,55 @@ void BackgroundReval::on_event_impl(uint32_t events) {
     }
 
     if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0u && !want_read_for_write_) {
-        if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
+        const bool has_err_or_hup = (events & (EPOLLERR | EPOLLHUP)) != 0u;
+        if (has_err_or_hup) {
             upstream_no_recycle_ = true;
         }
-        read_response();
+        const auto ro = read_response();
         if (state_ == State::Done || upstream_tok_.pack() != orig_tok) return;
+        if (has_err_or_hup) {
+            if (ro.bytes > 0) {
+                epollerr_zero_reads_ = 0;
+            } else if (!ro.hit_would_block || ++epollerr_zero_reads_ > 2) {
+                fail(/*is_timeout=*/false);
+                return;
+            }
+        }
     }
 
     update_interest();
+}
+
+void BackgroundReval::schedule_deferred_read() noexcept {
+    if (read_deferred_ || state_ == State::Done || !upstream_io_ || !upstream_tok_.valid() ||
+        want_write_for_read_ || !upstream_io_->has_pending_read_bytes()) {
+        return;
+    }
+    read_deferred_ = true;
+    const uint64_t rid = reval_id_;
+    Worker* wptr = &worker_;
+    try {
+        worker_.reactor().defer([wptr, rid]() { wptr->resume_bg_reval(rid); });
+    } catch (...) {
+        read_deferred_ = false;
+    }
+}
+
+void BackgroundReval::on_deferred_read() noexcept {
+    read_deferred_ = false;
+    if (state_ == State::Done || !upstream_io_ || !upstream_tok_.valid() || want_write_for_read_) {
+        return;
+    }
+    try {
+        if (upstream_io_->has_pending_read_bytes()) {
+            (void)read_response();
+            if (state_ != State::Done) {
+                update_interest();
+            }
+        }
+    } catch (...) {
+        close_self();
+    }
 }
 
 void BackgroundReval::send_request() {
@@ -349,106 +392,130 @@ void BackgroundReval::send_request() {
     update_interest();
 }
 
-void BackgroundReval::read_response() {
-    if (!upstream_io_) return;
-    bool upstream_eof = false;
-    bool upstream_err = false;
-    while (read_buf_.remaining_capacity() > 0) {
-        auto dst = read_buf_.prepare_write(
-            std::min<size_t>(16 * 1024, read_buf_.remaining_capacity()));
-        if (dst.empty()) break;
-        const auto io = upstream_io_->read(dst);
-        if (io.status == net::IoStatus::Ok) {
-            want_write_for_read_ = false;
-            resp_bytes_received_ = true;
-            read_buf_.commit(io.bytes);
-            if (io.bytes < dst.size() && !upstream_io_->has_pending_read_bytes()) break;
-        } else if (io.status == net::IoStatus::WouldBlock ||
-                   io.status == net::IoStatus::WantRead) {
-            want_write_for_read_ = false;
-            break;
-        } else if (io.status == net::IoStatus::WantWrite) {
-            want_write_for_read_ = true;
-            break;
-        } else if (io.status == net::IoStatus::Eof) {
-            want_write_for_read_ = false;
-            upstream_eof = true;
-            upstream_no_recycle_ = true;
-            break;
-        } else {
-            want_write_for_read_ = false;
-            upstream_err = true;
-            upstream_no_recycle_ = true;
-            break;
-        }
-    }
+BackgroundReval::ReadOutcome BackgroundReval::read_response() {
+    if (!upstream_io_) return {};
+    constexpr size_t kMaxTickRead = 256 * 1024;
+    size_t total_read = 0;
+    bool hit_would_block = false;
 
-    while ((state_ == State::Sending || state_ == State::ReadingHeaders) && !read_buf_.empty()) {
-        const auto res = resp_parser_.consume_head(read_buf_.readable());
-        read_buf_.consume(res.consumed);
-        if (res.status == http::HttpParser::StepStatus::Error) {
-            fail(/*is_timeout=*/false);
-            return;
-        }
-        if (res.status == http::HttpParser::StepStatus::HeadComplete) {
-            handle_headers();
-            if (state_ == State::Done) return;
-            if (state_ != State::ReadingHeaders && state_ != State::Sending) break;
-        } else {
-            break;
-        }
-    }
+    while (state_ != State::Done && upstream_io_ && total_read < kMaxTickRead) {
+        bool upstream_eof = false;
+        bool upstream_err = false;
+        size_t iter_read = 0;
 
-    if (state_ == State::ReadingBody) {
-        if (!read_buf_.empty()) {
-            const size_t max_obj = static_cast<size_t>(snap_->cfg->cache.max_object_bytes);
-            bool aborted_budget = false;
-            const auto res = resp_parser_.consume_body(
-                read_buf_.readable(),
-                [this, max_obj, &aborted_budget](std::span<const std::byte> chunk) -> bool {
-                    const size_t new_len = body_buf_.size() + chunk.size();
-                    if (new_len > max_obj) {
-                        aborted_budget = true;
-                        return false;
-                    }
-                    if (new_len > reserved_inflight_bytes_) {
-                        const size_t delta = new_len - reserved_inflight_bytes_;
-                        if (!worker_.cache_mgr().try_reserve_inflight_bytes(delta)) {
+        while (read_buf_.remaining_capacity() > 0 && total_read < kMaxTickRead) {
+            auto dst = read_buf_.prepare_write(
+                std::min<size_t>({16 * 1024, read_buf_.remaining_capacity(),
+                                  kMaxTickRead - total_read}));
+            if (dst.empty()) break;
+            const auto io = upstream_io_->read(dst);
+            if (io.status == net::IoStatus::Ok) {
+                want_write_for_read_ = false;
+                resp_bytes_received_ = true;
+                read_buf_.commit(io.bytes);
+                iter_read += io.bytes;
+                total_read += io.bytes;
+                if (io.bytes < dst.size() && !upstream_io_->has_pending_read_bytes()) break;
+            } else if (io.status == net::IoStatus::WouldBlock ||
+                       io.status == net::IoStatus::WantRead) {
+                want_write_for_read_ = false;
+                hit_would_block = true;
+                break;
+            } else if (io.status == net::IoStatus::WantWrite) {
+                want_write_for_read_ = true;
+                hit_would_block = true;
+                break;
+            } else if (io.status == net::IoStatus::Eof) {
+                want_write_for_read_ = false;
+                upstream_eof = true;
+                upstream_no_recycle_ = true;
+                break;
+            } else {
+                want_write_for_read_ = false;
+                upstream_err = true;
+                upstream_no_recycle_ = true;
+                break;
+            }
+        }
+
+        while ((state_ == State::Sending || state_ == State::ReadingHeaders) &&
+               !read_buf_.empty()) {
+            const auto res = resp_parser_.consume_head(read_buf_.readable());
+            read_buf_.consume(res.consumed);
+            if (res.status == http::HttpParser::StepStatus::Error) {
+                fail(/*is_timeout=*/false);
+                return {.bytes = total_read, .hit_would_block = hit_would_block};
+            }
+            if (res.status == http::HttpParser::StepStatus::HeadComplete) {
+                handle_headers();
+                if (state_ == State::Done) {
+                    return {.bytes = total_read, .hit_would_block = hit_would_block};
+                }
+                if (state_ != State::ReadingHeaders && state_ != State::Sending) break;
+            } else {
+                break;
+            }
+        }
+
+        if (state_ == State::ReadingBody) {
+            if (!read_buf_.empty()) {
+                const size_t max_obj = static_cast<size_t>(snap_->cfg->cache.max_object_bytes);
+                bool aborted_budget = false;
+                const auto res = resp_parser_.consume_body(
+                    read_buf_.readable(),
+                    [this, max_obj, &aborted_budget](std::span<const std::byte> chunk) -> bool {
+                        const size_t new_len = body_buf_.size() + chunk.size();
+                        if (new_len > max_obj) {
                             aborted_budget = true;
                             return false;
                         }
-                        reserved_inflight_bytes_ += delta;
+                        if (new_len > reserved_inflight_bytes_) {
+                            const size_t delta = new_len - reserved_inflight_bytes_;
+                            if (!worker_.cache_mgr().try_reserve_inflight_bytes(delta)) {
+                                aborted_budget = true;
+                                return false;
+                            }
+                            reserved_inflight_bytes_ += delta;
+                        }
+                        body_buf_.insert(body_buf_.end(), chunk.begin(), chunk.end());
+                        return true;
+                    });
+                read_buf_.consume(res.consumed);
+                if (aborted_budget) {
+                    if (is_flight_leader_) {
+                        is_flight_leader_ = false;
+                        (void)worker_.cache_mgr().coalesce().finish_pass(
+                            params_.flight_key, flight_id_, flight_leader_gen_,
+                            params_.flight_hash);
                     }
-                    body_buf_.insert(body_buf_.end(), chunk.begin(), chunk.end());
-                    return true;
-                });
-            read_buf_.consume(res.consumed);
-            if (aborted_budget) {
-                if (is_flight_leader_) {
-                    is_flight_leader_ = false;
-                    (void)worker_.cache_mgr().coalesce().finish_pass(
-                        params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+                    close_self();
+                    return {.bytes = total_read, .hit_would_block = hit_would_block};
                 }
-                close_self();
-                return;
+                if (res.status == http::HttpParser::StepStatus::Error) {
+                    fail(/*is_timeout=*/false);
+                    return {.bytes = total_read, .hit_would_block = hit_would_block};
+                }
+                if (res.status == http::HttpParser::StepStatus::BodyComplete) {
+                    handle_complete();
+                    return {.bytes = total_read, .hit_would_block = hit_would_block};
+                }
             }
-            if (res.status == http::HttpParser::StepStatus::Error) {
+            if (upstream_err || upstream_eof) {
                 fail(/*is_timeout=*/false);
-                return;
+                return {.bytes = total_read, .hit_would_block = hit_would_block};
             }
-            if (res.status == http::HttpParser::StepStatus::BodyComplete) {
-                handle_complete();
-                return;
-            }
-        }
-        if (upstream_err || upstream_eof) {
+        } else if (upstream_err || upstream_eof) {
             fail(/*is_timeout=*/false);
-            return;
+            return {.bytes = total_read, .hit_would_block = hit_would_block};
         }
-    } else if (upstream_err || upstream_eof) {
-        fail(/*is_timeout=*/false);
-        return;
+
+        if (hit_would_block || iter_read == 0 || !upstream_io_ ||
+            !upstream_io_->has_pending_read_bytes()) {
+            break;
+        }
     }
+
+    return {.bytes = total_read, .hit_would_block = hit_would_block};
 }
 
 void BackgroundReval::handle_headers() {
@@ -665,11 +732,15 @@ void BackgroundReval::handle_complete() {
 
     if (is_flight_leader_) {
         is_flight_leader_ = false;
-        if (store_st == cache::StoreStatus::Stored) {
+        // V200-CRIT-03 defense-in-depth: Never deliver a bodyless HEAD StoredResponse onto a GET
+        // singleflight key (even if a caller ever mis-keyed flight_key).
+        const bool head_on_get_flight =
+            (req.method == http::Method::Head && params_.flight_key.starts_with("GET"));
+        if (store_st == cache::StoreStatus::Stored && !head_on_get_flight) {
             (void)worker_.cache_mgr().coalesce().finish_cached(
                 params_.flight_key, flight_id_, std::move(stored_resp), flight_leader_gen_,
                 params_.flight_hash);
-        } else if (store_st == cache::StoreStatus::EpochMismatch) {
+        } else if (store_st == cache::StoreStatus::EpochMismatch || head_on_get_flight) {
             (void)worker_.cache_mgr().coalesce().finish_retry_lookup(
                 params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
         } else {
@@ -706,8 +777,13 @@ void BackgroundReval::fail(bool is_timeout) {
     }
     if (is_flight_leader_) {
         is_flight_leader_ = false;
-        (void)worker_.cache_mgr().coalesce().finish_error(
-            params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        if (is_timeout) {
+            (void)worker_.cache_mgr().coalesce().finish_timeout(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        } else {
+            (void)worker_.cache_mgr().coalesce().finish_error(
+                params_.flight_key, flight_id_, flight_leader_gen_, params_.flight_hash);
+        }
     }
     close_self();
 }
@@ -723,6 +799,7 @@ void BackgroundReval::teardown_upstream(bool recycle_to_pool) noexcept {
     want_read_for_write_ = false;
     want_write_for_read_ = false;
     handshake_want_write_ = false;
+    read_deferred_ = false;
 
     bool can_recycle = recycle_to_pool && upstream_io_ && upstream_io_->fd() >= 0 &&
                        upstream_io_->handshake_done() && snap_ != nullptr;
@@ -774,6 +851,10 @@ void BackgroundReval::update_interest() {
         mask |= want_read_for_write_ ? EPOLLIN : EPOLLOUT;
     }
     worker_.reactor().mod_fd(upstream_tok_, mask);
+
+    if (!want_write_for_read_ && upstream_io_ && upstream_io_->has_pending_read_bytes()) {
+        schedule_deferred_read();
+    }
 }
 
 void BackgroundReval::close_self() noexcept {

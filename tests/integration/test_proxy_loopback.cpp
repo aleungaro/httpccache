@@ -953,3 +953,261 @@ upstream = "origin"
     server.shutdown_gracefully();
     origin.stop();
 }
+
+TEST(ProxyLoopback, V201HeadSwrCoalesceSieProtectionWaiter504AndDualSchemePurge) {
+    // Regression test covering:
+    // - V200-CRIT-03: HEAD-on-stale-GET SWR never delivers bodyless HEAD response to GET waiters
+    // - V200-HIGH-09: no-cache client on 503 never wipes SIE entry; coalesced waiters get SIE & 504
+    // - V200-HIGH-08: dual-scheme POST /purge with trusted_proxies + explicit X-Purge-Scheme
+    std::atomic<int> swr_head_ver{1};
+    std::atomic<bool> swr_head_delay{false};
+    std::atomic<bool> sie_origin_down{false};
+    std::atomic<int> sie_down_hits{0};
+    std::atomic<int> dual_ver{1};
+
+    const std::string body_v1(4096, 'X');
+    const std::string body_v2(4096, 'Y');
+
+    MockOrigin origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view uri = req.path.view(base);
+        const bool is_head = (req.method == Method::Head);
+        if (uri == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (uri == "/swr-head") {
+            if (swr_head_delay.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            const std::string& b = (swr_head_ver.load(std::memory_order_acquire) == 1) ? body_v1
+                                                                                       : body_v2;
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=1, stale-while-revalidate=60\r\n"
+                "Content-Length: {}\r\n\r\n{}",
+                b.size(), is_head ? std::string_view{} : std::string_view(b));
+        }
+        if (uri == "/sie-shared") {
+            if (sie_origin_down.load(std::memory_order_acquire)) {
+                sie_down_hits.fetch_add(1, std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                return "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\ndown";
+            }
+            return "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=1, stale-if-error=60\r\n"
+                   "Content-Length: 8\r\n\r\nsie-good";
+        }
+        if (uri == "/timeout-coalesce") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            return "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate";
+        }
+        if (uri == "/dual") {
+            const std::string_view proto = req.find_header(base, "X-Forwarded-Proto").value_or("http");
+            const std::string b = std::format("{}-v{}", proto, dual_ver.load(std::memory_order_acquire));
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\n\r\n{}",
+                b.size(), b);
+        }
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Warn;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    auto cidr = config::parse_cidr("127.0.0.1/32");
+    ASSERT_OK(cidr);
+    cfg->server.trusted_proxies.push_back(*cidr);
+
+    cfg->admin.enabled = true;
+    cfg->admin.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->admin.auth_token = "v201-tok";
+
+    cfg->cache.l0.enabled = true;
+    cfg->cache.l1.shards = 4;
+    cfg->cache.l1.max_bytes = 8ULL * 1024 * 1024;
+    cfg->cache.max_object_bytes = 256 * 1024;
+
+    config::UpstreamConfig up;
+    up.name = "origin";
+    up.servers.push_back(config::EndpointAddr{"127.0.0.1", origin_port});
+    up.header_timeout = std::chrono::milliseconds(200);
+    up.body_timeout = std::chrono::milliseconds(2000);
+    up.health_check_path = "/healthz";
+    up.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(up);
+
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "app.local", .prefix = "/", .upstream = "origin", .cache_enabled = true});
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    const uint16_t admin_port = server.admin_bound_port();
+
+    auto admin_req = [&](std::string_view raw) -> SimpleResponse {
+        TestClient ac;
+        if (!ac.connect_to(admin_port)) return {};
+        return ac.request(raw);
+    };
+
+    // 1. Seed /swr-head and /sie-shared early so we only pay one >1.1s wait.
+    const auto seed_t = std::chrono::steady_clock::now();
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r1 = c.request("GET /swr-head HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r1.status, 200u);
+        EXPECT_EQ(r1.body, body_v1);
+
+        const auto r2 = c.request("GET /sie-shared HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r2.status, 200u);
+        EXPECT_EQ(r2.body, "sie-good");
+    }
+
+    // 2. Dual-scheme POST /purge with trusted_proxies (V200-HIGH-08)
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        ASSERT_EQ(
+            c.request("GET /dual HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-Proto: http\r\n\r\n")
+                .body,
+            "http-v1");
+        ASSERT_EQ(
+            c.request("GET /dual HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-Proto: https\r\n\r\n")
+                .body,
+            "https-v1");
+
+        // Explicit X-Purge-Scheme: https purges ONLY https, leaving http cached!
+        dual_ver.store(2, std::memory_order_release);
+        const auto p_https = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v201-tok\r\n"
+            "X-Purge-Host: app.local\r\nX-Purge-URI: /dual\r\nX-Purge-Scheme: https\r\n"
+            "Content-Length: 0\r\n\r\n");
+        ASSERT_EQ(p_https.status, 200u);
+        EXPECT_EQ(p_https.body, "{\"purged\":1}\n");
+
+        EXPECT_EQ(
+            c.request("GET /dual HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-Proto: http\r\n\r\n")
+                .body,
+            "http-v1");
+        EXPECT_EQ(
+            c.request("GET /dual HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-Proto: https\r\n\r\n")
+                .body,
+            "https-v2");
+
+        // Omitted X-Purge-Scheme with trusted_proxies purges BOTH http and https!
+        dual_ver.store(3, std::memory_order_release);
+        const auto p_both = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v201-tok\r\n"
+            "X-Purge-Host: app.local\r\nX-Purge-URI: /dual\r\nContent-Length: 0\r\n\r\n");
+        ASSERT_EQ(p_both.status, 200u);
+        EXPECT_EQ(p_both.body, "{\"purged\":2}\n");
+        EXPECT_EQ(
+            c.request("GET /dual HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-Proto: http\r\n\r\n")
+                .body,
+            "http-v3");
+        EXPECT_EQ(
+            c.request("GET /dual HTTP/1.1\r\nHost: app.local\r\nX-Forwarded-Proto: https\r\n\r\n")
+                .body,
+            "https-v3");
+        EXPECT_EQ(server.stats_snapshot().purge_requests, 2ULL);
+    }
+
+    // 3. Coalesced waiters on upstream timeout all receive 504 (NOT 502) (V200-HIGH-09)
+    {
+        std::vector<SimpleResponse> resps(3);
+        std::vector<std::thread> threads;
+        std::barrier sync_start(3);
+        for (size_t i = 0; i < 3; ++i) {
+            threads.emplace_back([&, i]() {
+                TestClient c;
+                if (!c.connect_to(proxy_port)) return;
+                sync_start.arrive_and_wait();
+                resps[i] = c.request(
+                    "GET /timeout-coalesce HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n");
+            });
+        }
+        for (auto& t : threads) t.join();
+        for (const auto& r : resps) {
+            EXPECT_EQ(r.status, 504u);
+        }
+    }
+
+    // Wait for /swr-head and /sie-shared (max-age=1) to enter stale window
+    const auto stale_ready = seed_t + std::chrono::milliseconds(1150);
+    if (std::chrono::steady_clock::now() < stale_ready) {
+        std::this_thread::sleep_until(stale_ready);
+    }
+
+    // 4. HEAD-on-stale-GET SWR never corrupts concurrent GET waiters with bodyless HEAD (V200-CRIT-03)
+    {
+        swr_head_ver.store(2, std::memory_order_release);
+        swr_head_delay.store(true, std::memory_order_release);
+
+        TestClient hc;
+        ASSERT_TRUE(hc.connect_to(proxy_port));
+        const auto h_resp = hc.request(
+            "HEAD /swr-head HTTP/1.1\r\nHost: app.local\r\n\r\n", /*is_head=*/true);
+        ASSERT_EQ(h_resp.status, 200u);
+        EXPECT_TRUE(h_resp.body.empty());
+
+        // Immediately send GET with min-fresh=10 (forces Revalidate + singleflight join on GET:...)
+        // while HEAD BackgroundReval is in flight: must NEVER coalesce onto HEAD's flight or
+        // receive a bodyless HEAD response with Content-Length: 4096!
+        TestClient gc;
+        ASSERT_TRUE(gc.connect_to(proxy_port));
+        const auto g_resp1 = gc.request(
+            "GET /swr-head HTTP/1.1\r\nHost: app.local\r\nCache-Control: min-fresh=10\r\n\r\n");
+        ASSERT_EQ(g_resp1.status, 200u);
+        EXPECT_EQ(g_resp1.body.size(), 4096u);
+        EXPECT_EQ(g_resp1.body, body_v2);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const auto g_resp2 = gc.request("GET /swr-head HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(g_resp2.status, 200u);
+        EXPECT_EQ(g_resp2.body.size(), 4096u);
+        EXPECT_EQ(g_resp2.body, body_v2);
+    }
+
+    // 5. no-cache client on 503 does NOT wipe SIE; coalesced waiters receive SIE without stampede (V200-HIGH-09)
+    {
+        sie_origin_down.store(true, std::memory_order_release);
+        sie_down_hits.store(0, std::memory_order_release);
+
+        TestClient nc;
+        ASSERT_TRUE(nc.connect_to(proxy_port));
+        const auto nc_resp = nc.request(
+            "GET /sie-shared HTTP/1.1\r\nHost: app.local\r\nCache-Control: no-cache\r\n\r\n");
+        ASSERT_EQ(nc_resp.status, 503u);
+
+        sie_down_hits.store(0, std::memory_order_release);
+        std::vector<SimpleResponse> resps(3);
+        std::vector<std::thread> threads;
+        std::barrier sync_start(3);
+        for (size_t i = 0; i < 3; ++i) {
+            threads.emplace_back([&, i]() {
+                TestClient c;
+                if (!c.connect_to(proxy_port)) return;
+                sync_start.arrive_and_wait();
+                resps[i] = c.request(
+                    "GET /sie-shared HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n");
+            });
+        }
+        for (auto& t : threads) t.join();
+
+        for (const auto& r : resps) {
+            ASSERT_EQ(r.status, 200u);
+            EXPECT_EQ(r.body, "sie-good");
+            EXPECT_TRUE(r.header("Cache-Status").find("detail=\"stale-if-error\"") !=
+                        std::string::npos);
+        }
+        // Coalesced waiters must NOT stampede the down origin!
+        EXPECT_LE(sie_down_hits.load(std::memory_order_acquire), 1);
+    }
+
+    server.shutdown_gracefully();
+    origin.stop();
+}

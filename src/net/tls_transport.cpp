@@ -67,6 +67,28 @@ constexpr size_t kTlsSingleWriteCap = 1024 * 1024;
     }
 }
 
+// #63 PERF-01: Isolate the 16 KiB coalescing stack buffer into a non-inlined helper with
+// [[gnu::uninitialized]] so single-iovec / >=16 KiB writes pay zero stack-clash probe overhead
+// and coalesced writes pay zero 16 KiB zero-fill overhead.
+[[gnu::noinline]] IoResult ssl_write_coalesce_16k(SSL* ssl,
+                                                  std::span<const struct iovec> iovs,
+                                                  size_t first) noexcept {
+    [[gnu::uninitialized]] std::byte coalesce_buf[kTlsRecordCoalesceCap];
+    size_t copied = 0;
+    for (size_t i = first; i < iovs.size() && copied < kTlsRecordCoalesceCap; ++i) {
+        if (iovs[i].iov_len == 0) continue;
+        const size_t take = std::min(iovs[i].iov_len, kTlsRecordCoalesceCap - copied);
+        std::memcpy(coalesce_buf + copied, iovs[i].iov_base, take);
+        copied += take;
+    }
+
+    const int rc = SSL_write(ssl, coalesce_buf, static_cast<int>(copied));
+    if (rc > 0) {
+        return IoResult::ok(static_cast<size_t>(rc));
+    }
+    return map_ssl_io_error(ssl, rc, EPIPE);
+}
+
 } // namespace
 
 TlsTransport::~TlsTransport() noexcept {
@@ -260,20 +282,7 @@ IoResult TlsTransport::writev(std::span<const struct iovec> iovs) noexcept {
 
     // Coalesce multiple small iovecs up to one TLS 1.3 max plaintext record (16 KiB) to avoid
     // fragmented TLS records and extra per-record AEAD overhead.
-    std::array<std::byte, kTlsRecordCoalesceCap> coalesce_buf;
-    size_t copied = 0;
-    for (size_t i = first; i < iovs.size() && copied < kTlsRecordCoalesceCap; ++i) {
-        if (iovs[i].iov_len == 0) continue;
-        const size_t take = std::min(iovs[i].iov_len, kTlsRecordCoalesceCap - copied);
-        std::memcpy(coalesce_buf.data() + copied, iovs[i].iov_base, take);
-        copied += take;
-    }
-
-    const int rc = SSL_write(ssl_, coalesce_buf.data(), static_cast<int>(copied));
-    if (rc > 0) {
-        return IoResult::ok(static_cast<size_t>(rc));
-    }
-    return map_ssl_io_error(ssl_, rc, EPIPE);
+    return ssl_write_coalesce_16k(ssl_, iovs, first);
 }
 
 void TlsTransport::shutdown_write() noexcept {
@@ -298,27 +307,34 @@ bool TlsTransport::has_pending_read_bytes() const noexcept {
 }
 
 bool TlsTransport::is_idle_clean() const noexcept {
-    if (!ssl_ || !fd_.valid() || !handshake_done_ || has_pending_read_bytes()) {
+    if (!ssl_ || !fd_.valid() || !handshake_done_) {
+        return false;
+    }
+    // Already-decrypted application bytes buffered in OpenSSL -> not idle clean.
+    if (SSL_pending(ssl_) > 0) {
         return false;
     }
     char peek_byte = 0;
-    const ssize_t prc = ::recv(fd_.get(), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
-    if (prc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        return true;
-    }
-    if (prc > 0) {
-        // Handle TLS 1.3 post-handshake control records (e.g. NewSessionTicket) arriving on an
-        // otherwise clean idle pooled connection without consuming any application bytes.
-        ERR_clear_error();
-        char tls_byte = 0;
-        const int src = SSL_peek(ssl_, &tls_byte, 1);
-        if (src <= 0 && SSL_get_error(ssl_, src) == SSL_ERROR_WANT_READ &&
-            !has_pending_read_bytes()) {
-            const ssize_t prc2 = ::recv(fd_.get(), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
-            return prc2 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    if (SSL_has_pending(ssl_) == 0) {
+        const ssize_t prc = ::recv(fd_.get(), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (prc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return true;
         }
-        ERR_clear_error();
+        if (prc <= 0) {
+            return false;
+        }
     }
+    // #63 LOW-04: Either OpenSSL buffered unprocessed records (SSL_has_pending) or the kernel
+    // socket has readable bytes (e.g. TLS 1.3 post-handshake NewSessionTicket). Probe with
+    // non-blocking SSL_peek() to drain control records cleanly without consuming application data.
+    ERR_clear_error();
+    char tls_byte = 0;
+    const int src = SSL_peek(ssl_, &tls_byte, 1);
+    if (src <= 0 && SSL_get_error(ssl_, src) == SSL_ERROR_WANT_READ && !has_pending_read_bytes()) {
+        const ssize_t prc2 = ::recv(fd_.get(), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
+        return prc2 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    }
+    ERR_clear_error();
     return false;
 }
 

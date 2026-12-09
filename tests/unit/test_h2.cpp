@@ -300,6 +300,7 @@ private:
                 const std::string head = buf.substr(0, hend);
 
                 size_t cl = 0;
+                bool is_chunked = false;
                 const std::string lower_head = [&]() {
                     std::string s = head;
                     for (char& c : s) {
@@ -307,8 +308,11 @@ private:
                     }
                     return s;
                 }();
-                if (const size_t cl_pos = lower_head.find("content-length:");
-                    cl_pos != std::string::npos) {
+                if (lower_head.find("transfer-encoding:") != std::string::npos &&
+                    lower_head.find("chunked") != std::string::npos) {
+                    is_chunked = true;
+                } else if (const size_t cl_pos = lower_head.find("content-length:");
+                           cl_pos != std::string::npos) {
                     const size_t eol = lower_head.find("\r\n", cl_pos);
                     std::string val = lower_head.substr(
                         cl_pos + 15,
@@ -319,10 +323,34 @@ private:
                     cl = static_cast<size_t>(std::stoull(val));
                 }
 
-                const size_t total = hend + 4 + cl;
-                if (buf.size() < total) break;
-                const std::string body_in = buf.substr(hend + 4, cl);
-                buf.erase(0, total);
+                std::string body_in;
+                if (is_chunked) {
+                    size_t pos = hend + 4;
+                    bool done = false;
+                    while (true) {
+                        const size_t crlf = buf.find("\r\n", pos);
+                        if (crlf == std::string::npos) break;
+                        const size_t csz =
+                            static_cast<size_t>(std::stoull(buf.substr(pos, crlf - pos), nullptr, 16));
+                        pos = crlf + 2;
+                        if (csz == 0) {
+                            if (buf.size() < pos + 2) break;
+                            pos += 2;
+                            done = true;
+                            break;
+                        }
+                        if (buf.size() < pos + csz + 2) break;
+                        body_in.append(buf.data() + pos, csz);
+                        pos += csz + 2;
+                    }
+                    if (!done) break;
+                    buf.erase(0, pos);
+                } else {
+                    const size_t total = hend + 4 + cl;
+                    if (buf.size() < total) break;
+                    body_in = buf.substr(hend + 4, cl);
+                    buf.erase(0, total);
+                }
 
                 const size_t sp1 = head.find(' ');
                 const size_t sp2 = (sp1 != std::string::npos) ? head.find(' ', sp1 + 1) : std::string::npos;
@@ -342,6 +370,21 @@ private:
                 std::string extra_hdrs = "Cache-Control: public, max-age=60\r\n";
                 if (path == "/healthz") {
                     resp_body = "ok\n";
+                    extra_hdrs = "Cache-Control: no-store\r\n";
+                } else if (path == "/large-192k" || path == "/large-192k-nostore") {
+                    std::scoped_lock lk(mu_);
+                    ++path_hits_[path];
+                    resp_body.resize(192u * 1024u);
+                    for (size_t i = 0; i < resp_body.size(); ++i) {
+                        resp_body[i] = static_cast<char>('A' + (i % 26));
+                    }
+                    extra_hdrs = (path == "/large-192k-nostore")
+                                     ? "Cache-Control: no-store\r\n"
+                                     : "Cache-Control: public, max-age=60\r\n";
+                } else if (method == "POST" && path == "/echo-large") {
+                    std::scoped_lock lk(mu_);
+                    ++path_hits_[path];
+                    resp_body = body_in;
                     extra_hdrs = "Cache-Control: no-store\r\n";
                 } else if (method == "POST") {
                     std::scoped_lock lk(mu_);
@@ -592,6 +635,31 @@ public:
         return sid;
     }
 
+    int32_t submit_request_with_trailers(
+        std::string_view method,
+        std::string_view path,
+        std::string body,
+        const std::vector<std::pair<std::string, std::string>>& trailers) {
+        std::vector<nghttp2_nv> nva;
+        nva.push_back(make_nv(":method", method));
+        nva.push_back(make_nv(":scheme", "https"));
+        nva.push_back(make_nv(":path", path));
+        nva.push_back(make_nv(":authority", "localhost"));
+
+        auto payload = std::make_unique<UploadState>(std::move(body));
+        payload->trailers = trailers;
+        nghttp2_data_provider prd{};
+        prd.source.ptr = payload.get();
+        prd.read_callback = upload_with_trailers_read_cb;
+        const int32_t sid =
+            nghttp2_submit_request(sess_.get(), nullptr, nva.data(), nva.size(), &prd, nullptr);
+        if (sid > 0) {
+            uploads_[sid] = std::move(payload);
+            responses_[sid] = H2Response{};
+        }
+        return sid;
+    }
+
     bool submit_rst_stream(int32_t stream_id, uint32_t error_code = NGHTTP2_CANCEL) {
         return nghttp2_submit_rst_stream(sess_.get(), NGHTTP2_FLAG_NONE, stream_id, error_code) == 0;
     }
@@ -677,8 +745,35 @@ private:
     struct UploadState {
         std::string data;
         size_t off{0};
+        std::vector<std::pair<std::string, std::string>> trailers;
         explicit UploadState(std::string d) : data(std::move(d)) {}
     };
+
+    static ssize_t upload_with_trailers_read_cb(nghttp2_session* session,
+                                                int32_t stream_id,
+                                                uint8_t* buf,
+                                                size_t length,
+                                                uint32_t* data_flags,
+                                                nghttp2_data_source* source,
+                                                void* /*user_data*/) {
+        auto* up = static_cast<UploadState*>(source->ptr);
+        const size_t rem = up->data.size() - up->off;
+        const size_t take = std::min(rem, length);
+        if (take > 0) {
+            std::memcpy(buf, up->data.data() + up->off, take);
+            up->off += take;
+        }
+        if (up->off >= up->data.size()) {
+            *data_flags |= NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM;
+            std::vector<nghttp2_nv> tnva;
+            tnva.reserve(up->trailers.size());
+            for (const auto& [k, v] : up->trailers) {
+                tnva.push_back(make_nv(k, v));
+            }
+            (void)nghttp2_submit_trailer(session, stream_id, tnva.data(), tnva.size());
+        }
+        return static_cast<ssize_t>(take);
+    }
 
     static ssize_t upload_read_cb(nghttp2_session* /*session*/,
                                   int32_t /*stream_id*/,
@@ -1020,6 +1115,200 @@ TEST(Http2, ConfigHttp2FalseDisablesH2AlpnAdvertisement) {
     H2TestClient client;
     ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2", "http/1.1"}));
     EXPECT_EQ(client.negotiated_alpn(), "http/1.1");
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, Large192KiBResponseAnd160KiBUploadNoReentrancyOrCorruption) {
+    // V200-CRIT-01 + V200-HIGH-03: >= 128 KiB H2 passthrough & cached hit responses must never
+    // trigger synchronous H2StreamTransport::writev() re-entrancy / IoBuffer underflow; >128 KiB
+    // H2 POST upload must advance manual flow-control windows via nghttp2_session_consume().
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = std::make_shared<const config::Config>(make_tls_h2_config(origin.port(), pki));
+    proxy::Server server(cfg);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    std::string expected(192u * 1024u, '\0');
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<char>('A' + (i % 26));
+    }
+
+    // 1. 192 KiB uncached passthrough response (exercises Path B >= 64 KiB high-water backpressure)
+    const int32_t s_pass = client.submit_request("GET", "/large-192k-nostore");
+    ASSERT_TRUE(s_pass > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_pass).closed; }, 8000));
+    EXPECT_EQ(client.response(s_pass).status, 200);
+    EXPECT_FALSE(client.response(s_pass).got_rst);
+    EXPECT_EQ(client.response(s_pass).body.size(), expected.size());
+    EXPECT_EQ(client.response(s_pass).body, expected);
+
+    // 2. 192 KiB cached miss -> stored -> cached hit (exercises Path A1 >= 64 KiB high-water cap)
+    const int32_t s_miss = client.submit_request("GET", "/large-192k");
+    ASSERT_TRUE(s_miss > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_miss).closed; }, 8000));
+    EXPECT_EQ(client.response(s_miss).status, 200);
+    EXPECT_EQ(client.response(s_miss).body, expected);
+
+    const int32_t s_hit = client.submit_request("GET", "/large-192k");
+    ASSERT_TRUE(s_hit > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_hit).closed; }, 8000));
+    EXPECT_EQ(client.response(s_hit).status, 200);
+    EXPECT_EQ(client.response(s_hit).body, expected);
+    EXPECT_TRUE(client.response(s_hit).header_value("cache-status").find("hit") != std::string::npos);
+    EXPECT_EQ(origin.get_count("/large-192k"), 1u);
+
+    // 3. 160 KiB H2 POST upload (> 128 KiB initial stream window -> verifies manual WINDOW_UPDATE)
+    std::string upload_payload(160u * 1024u, '\0');
+    for (size_t i = 0; i < upload_payload.size(); ++i) {
+        upload_payload[i] = static_cast<char>('a' + (i % 26));
+    }
+    const int32_t s_up = client.submit_request("POST", "/echo-large", {}, upload_payload);
+    ASSERT_TRUE(s_up > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_up).closed; }, 8000));
+    EXPECT_EQ(client.response(s_up).status, 200);
+    EXPECT_EQ(client.response(s_up).body.size(), upload_payload.size());
+    EXPECT_EQ(client.response(s_up).body, upload_payload);
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, WithheldSettingsAckEnforcesMaxConcurrentStreams) {
+    // V200-HIGH-02: Opening > max_concurrent_streams before ACKing server SETTINGS must still
+    // enforce the cap explicitly with RST_STREAM(NGHTTP2_REFUSED_STREAM).
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+    origin.set_delay_ms(120);
+
+    auto cfg = std::make_shared<const config::Config>(
+        make_tls_h2_config(origin.port(), pki, /*enable_h2=*/true, /*max_streams=*/2));
+    proxy::Server server(cfg);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    // Submit 5 concurrent streams BEFORE ever reading or ACKing the server's SETTINGS frame!
+    std::vector<int32_t> sids;
+    for (int i = 0; i < 5; ++i) {
+        const int32_t sid = client.submit_request("GET", std::format("/pre-ack-{}", i));
+        ASSERT_TRUE(sid > 0);
+        sids.push_back(sid);
+    }
+    ASSERT_TRUE(client.flush_send());
+
+    ASSERT_TRUE(client.pump_until([&]() {
+        for (int32_t sid : sids) {
+            if (!client.response(sid).closed) return false;
+        }
+        return true;
+    }, 5000));
+
+    int ok_count = 0;
+    int refused_count = 0;
+    for (int32_t sid : sids) {
+        const auto& r = client.response(sid);
+        if (r.status == 200 && !r.got_rst) {
+            ++ok_count;
+        } else if (r.got_rst && r.rst_error_code == static_cast<uint32_t>(NGHTTP2_REFUSED_STREAM)) {
+            ++refused_count;
+        }
+    }
+    EXPECT_EQ(ok_count, 2);
+    EXPECT_EQ(refused_count, 3);
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, RequestTrailersEndStreamCompletesPostAndBodylessGet) {
+    // #63 MED-01 + LOW-03: Request trailers (NGHTTP2_HCAT_HEADERS + END_STREAM) must cleanly
+    // terminate chunked POST requests and allow bodyless GET requests without chunked framing.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = std::make_shared<const config::Config>(make_tls_h2_config(origin.port(), pki));
+    proxy::Server server(cfg);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    const int32_t s_post = client.submit_request_with_trailers(
+        "POST", "/trailer-post", "hello-trailers", {{"x-checksum", "abc123"}});
+    ASSERT_TRUE(s_post > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_post).closed; }, 5000));
+    EXPECT_EQ(client.response(s_post).status, 200);
+    EXPECT_EQ(client.response(s_post).body, "updated:v2:hello-trailers");
+
+    // Bodyless GET terminated by trailing HEADERS(END_STREAM) -> cacheable (no TE: chunked)!
+    const int32_t s_get1 = client.submit_request_with_trailers(
+        "GET", "/trailer-get", "", {{"x-client-trailer", "ok"}});
+    ASSERT_TRUE(s_get1 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_get1).closed; }, 5000));
+    EXPECT_EQ(client.response(s_get1).status, 200);
+    EXPECT_EQ(origin.get_count("/trailer-get"), 1u);
+
+    const int32_t s_get2 = client.submit_request("GET", "/trailer-get");
+    ASSERT_TRUE(s_get2 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_get2).closed; }, 5000));
+    EXPECT_EQ(client.response(s_get2).status, 200);
+    EXPECT_TRUE(client.response(s_get2).header_value("cache-status").find("hit") !=
+                std::string::npos);
+    EXPECT_EQ(origin.get_count("/trailer-get"), 1u);
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, MadeYouResetServerInitiatedErrorsTriggerGoaway) {
+    // V200-HIGH-04: Client forcing >100 server-initiated RST_STREAMs within 1s (without sending
+    // any client RST_STREAM frames) must trigger GOAWAY(NGHTTP2_ENHANCE_YOUR_CALM).
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = std::make_shared<const config::Config>(make_tls_h2_config(origin.port(), pki));
+    proxy::Server server(cfg);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"},
+                               /*disable_client_http_messaging=*/true));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    // Send 110 invalid streams (forbidden connection header) forcing server-initiated RST_STREAM.
+    for (int i = 0; i < 110; ++i) {
+        const int32_t sid = client.submit_request(
+            "GET", std::format("/myr-{}", i), {{"connection", "close"}});
+        ASSERT_TRUE(sid > 0);
+        if (!client.flush_send()) break;
+    }
+
+    ASSERT_TRUE(
+        client.pump_until([&]() { return client.got_goaway() || client.peer_closed(); }, 5000));
+    EXPECT_TRUE(client.got_goaway());
+    EXPECT_EQ(client.goaway_error_code(), static_cast<uint32_t>(NGHTTP2_ENHANCE_YOUR_CALM));
 
     client.close();
     server.shutdown_gracefully();

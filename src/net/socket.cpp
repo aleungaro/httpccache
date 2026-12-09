@@ -99,7 +99,18 @@ Result<std::vector<ResolvedAddr>> resolve_endpoint_all(const config::EndpointAdd
     const std::string port_str = std::to_string(ep.port);
     struct addrinfo* res = nullptr;
     int gai = ::getaddrinfo(ep.host.c_str(), port_str.c_str(), &hints, &res);
-    if (gai != 0 || !res) {
+    // #61 HIGH-01: Only retry without AI_ADDRCONFIG when address-family filtering caused
+    // EAI_NONAME/EAI_ADDRFAMILY/EAI_NODATA — NEVER retry on EAI_AGAIN (avoids doubling 30s hangs).
+    const bool retry_without_addrconfig =
+        (gai == EAI_NONAME)
+#ifdef EAI_ADDRFAMILY
+        || (gai == EAI_ADDRFAMILY)
+#endif
+#ifdef EAI_NODATA
+        || (gai == EAI_NODATA)
+#endif
+        ;
+    if (retry_without_addrconfig) {
         if (res) {
             ::freeaddrinfo(res);
             res = nullptr;

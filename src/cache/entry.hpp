@@ -103,13 +103,26 @@ struct VaryRule {
                         comma == std::string_view::npos ? sv.substr(pos)
                                                         : sv.substr(pos, comma - pos));
                     if (!tok.empty()) {
-                        if (ascii_iequals(tok, "br")) has_br = true;
-                        else if (ascii_iequals(tok, "zstd")) has_zstd = true;
-                        else if (ascii_iequals(tok, "gzip") || ascii_iequals(tok, "x-gzip"))
+                        // MED-11: Fall back to canonicalize_vary_value() on duplicate codings
+                        // ("gzip, gzip", "gzip, x-gzip", etc.) for exact parity with extract().
+                        if (ascii_iequals(tok, "br")) {
+                            if (has_br) return false;
+                            has_br = true;
+                        } else if (ascii_iequals(tok, "zstd")) {
+                            if (has_zstd) return false;
+                            has_zstd = true;
+                        } else if (ascii_iequals(tok, "gzip") || ascii_iequals(tok, "x-gzip")) {
+                            if (has_gzip) return false;
                             has_gzip = true;
-                        else if (ascii_iequals(tok, "deflate")) has_deflate = true;
-                        else if (ascii_iequals(tok, "identity")) seen_identity = true;
-                        else return false; // Unknown coding -> fallback
+                        } else if (ascii_iequals(tok, "deflate")) {
+                            if (has_deflate) return false;
+                            has_deflate = true;
+                        } else if (ascii_iequals(tok, "identity")) {
+                            if (seen_identity) return false;
+                            seen_identity = true;
+                        } else {
+                            return false; // Unknown coding -> fallback
+                        }
                     }
                     if (comma == std::string_view::npos) break;
                     pos = comma + 1;
@@ -234,6 +247,8 @@ struct alignas(64) StoredResponse {
     bool forbid_stale{false};          // must-revalidate | proxy-revalidate | s-maxage | no-cache
     int64_t stale_while_revalidate_s{0};
     int64_t stale_if_error_s{0};
+    std::string cdn_cache_control{};
+    std::string surrogate_control{};
     std::vector<std::string> surrogate_keys{};
     static constexpr uint64_t kNoWireContentLength = std::numeric_limits<uint64_t>::max();
     uint64_t wire_content_length{0};   // Original Content-Length (kNoWireContentLength = unsized HEAD)
@@ -307,6 +322,7 @@ struct alignas(64) StoredResponse {
         return sizeof(StoredResponse) + 64 + static_hdr_len + body_len +
                reason_phrase.capacity() + etag.capacity() +
                last_modified.capacity() + upstream_via.capacity() +
+               cdn_cache_control.capacity() + surrogate_control.capacity() +
                vary.approx_bytes() + tags_bytes;
     }
 

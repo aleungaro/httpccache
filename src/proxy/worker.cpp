@@ -144,14 +144,25 @@ void Worker::post_coalesce_batch(std::span<cache::CoalesceNotification> items) {
     reactor_.notify_wakeup();
 }
 
+ClientSession* Worker::find_session(uint64_t conn_id) noexcept {
+    if (auto it = conns_.find(conn_id); it != conns_.end()) {
+        return it->second.get();
+    }
+    if (auto it = virtual_conns_.find(conn_id); it != virtual_conns_.end()) {
+        return it->second.get();
+    }
+    return nullptr;
+}
+
 bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSession> session) {
     if (!session || draining_) {
         return false;
     }
     // V166-MED-01: Pre-reserve close reaper BEFORE inserting into conns_ so
     // close_connection() is guaranteed non-allocating / noexcept.
-    if (pending_close_ids_.capacity() < conns_.size() + 1) {
-        pending_close_ids_.reserve(std::max<size_t>(64, (conns_.size() + 1) * 2));
+    const size_t needed_cap = conns_.size() + virtual_conns_.size() + 1;
+    if (pending_close_ids_.capacity() < needed_cap) {
+        pending_close_ids_.reserve(std::max<size_t>(64, needed_cap * 2));
     }
     if (auto started = session->start(); !started) {
         return false;
@@ -165,6 +176,29 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
             // V166-LOW-01: Roll back adopted session if sweep timer failed to arm.
             conns_.erase(conn_id);
             sync_connection_gauges();
+            throw;
+        }
+    }
+    return true;
+}
+
+bool Worker::adopt_virtual_session(uint64_t conn_id, std::unique_ptr<ClientSession> session) {
+    if (!session || draining_) {
+        return false;
+    }
+    const size_t needed_cap = conns_.size() + virtual_conns_.size() + 1;
+    if (pending_close_ids_.capacity() < needed_cap) {
+        pending_close_ids_.reserve(std::max<size_t>(64, needed_cap * 2));
+    }
+    if (auto started = session->start(); !started) {
+        return false;
+    }
+    virtual_conns_.emplace(conn_id, std::move(session));
+    if (!sweep_timer_.valid()) {
+        try {
+            schedule_timeout_sweep();
+        } catch (...) {
+            virtual_conns_.erase(conn_id);
             throw;
         }
     }
@@ -223,7 +257,7 @@ void Worker::run_thread() {
         if (drain_requested_.load(std::memory_order_acquire) && !draining_) {
             start_drain(drain_deadline_ns_.load(std::memory_order_relaxed));
         }
-        if (draining_ && conns_.empty()) {
+        if (draining_ && conns_.empty() && virtual_conns_.empty()) {
             break;
         }
     }
@@ -237,7 +271,10 @@ void Worker::run_thread() {
     bg_revals_.clear();
     pending_close_bg_revals_.clear();
     pool_.close_all();
+    // Clear physical sessions (including Http2ClientSession) BEFORE virtual_conns_ so
+    // Http2ClientSession::~Http2ClientSession() abort_virtual_client() sees valid pointers.
     conns_.clear();
+    virtual_conns_.clear();
     pending_close_ids_.clear();
     sync_connection_gauges();
     retired_snaps_.clear();
@@ -310,9 +347,13 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
             ++it;
         }
     }
+    for (auto& [vcid, vconn] : virtual_conns_) {
+        (void)vcid;
+        vconn->mark_force_close();
+    }
     sync_connection_gauges();
 
-    if (conns_.empty()) {
+    if (conns_.empty() && virtual_conns_.empty()) {
         check_drain_complete();
         return;
     }
@@ -326,7 +367,12 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
                 (void)cid;
                 conn->force_abort_now();
             }
+            for (auto& [vcid, vconn] : virtual_conns_) {
+                (void)vcid;
+                vconn->force_abort_now();
+            }
             conns_.clear();
+            virtual_conns_.clear();
             sync_connection_gauges();
             reactor_.stop();
         });
@@ -338,7 +384,12 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
             (void)cid;
             conn->force_abort_now();
         }
+        for (auto& [vcid, vconn] : virtual_conns_) {
+            (void)vcid;
+            vconn->force_abort_now();
+        }
         conns_.clear();
+        virtual_conns_.clear();
         sync_connection_gauges();
         reactor_.stop();
     }
@@ -385,8 +436,8 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                     pool_.purge_endpoint(e.endpoint_key);
                     sync_idle_pool_gauge();
                 } else if constexpr (std::is_same_v<T, EvCoalesceDone>) {
-                    if (auto it = conns_.find(e.notif.conn_id); it != conns_.end()) {
-                        it->second->on_coalesce_done(std::move(e.notif));
+                    if (ClientSession* sess = find_session(e.notif.conn_id)) {
+                        sess->on_coalesce_done(std::move(e.notif));
                     } else if (e.notif.outcome == cache::CoalesceOutcome::PromotedToLeader &&
                                !e.notif.flight_key.empty()) {
                         // SEC-04 + SEC2-CRIT-03: re-abort with exact leader_gen!
@@ -395,8 +446,8 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                             e.notif.flight_hash);
                     }
                 } else if constexpr (std::is_same_v<T, EvDiskReadDone>) {
-                    if (auto it = conns_.find(e.conn_id); it != conns_.end()) {
-                        it->second->on_disk_read_done(e.flight_id, std::move(e.result));
+                    if (ClientSession* sess = find_session(e.conn_id)) {
+                        sess->on_disk_read_done(e.flight_id, std::move(e.result));
                     }
                 }
             },
@@ -488,7 +539,9 @@ void Worker::on_accept_ready() {
 
 void Worker::ensure_sweep_timer_armed() {
     sync_idle_pool_gauge();
-    if (!sweep_timer_.valid() && (!conns_.empty() || !bg_revals_.empty() || pool_.total_idle() > 0)) {
+    if (!sweep_timer_.valid() &&
+        (!conns_.empty() || !virtual_conns_.empty() || !bg_revals_.empty() ||
+         pool_.total_idle() > 0)) {
         try {
             schedule_timeout_sweep();
         } catch (const std::exception& ex) {
@@ -502,8 +555,8 @@ void Worker::ensure_sweep_timer_armed() {
 }
 
 void Worker::schedule_timeout_sweep() {
-    // SEC3-MED-07: Keep sweep timer armed while client conns, background revals, OR idle sockets exist!
-    if (conns_.empty() && bg_revals_.empty() && pool_.total_idle() == 0) {
+    // SEC3-MED-07: Keep sweep timer armed while client conns, virtual streams, background revals, OR idle sockets exist!
+    if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() && pool_.total_idle() == 0) {
         reactor_.cancel_timer(sweep_timer_);
         return;
     }
@@ -543,33 +596,38 @@ void Worker::run_timeout_sweep() {
         }
     }
     // V166-LOW-01: Stack-buffered expired ID batches (0 heap allocations) + unconditional re-arm.
-    std::array<uint64_t, 64> expired{};
-    for (size_t batch_idx = 0; batch_idx < 1024; ++batch_idx) {
-        size_t count = 0;
-        for (const auto& [cid, conn] : conns_) {
-            const MonotonicNs dl = conn->deadline_ns();
-            if (dl > 0 && now_ns >= dl) {
-                expired[count++] = cid;
-                if (count == expired.size()) break;
-            }
-        }
-        if (count == 0) break;
-        for (size_t i = 0; i < count; ++i) {
-            if (auto it = conns_.find(expired[i]); it != conns_.end()) {
-                const MonotonicNs dl = it->second->deadline_ns();
+    auto sweep_session_map = [&](std::unordered_map<uint64_t, std::unique_ptr<ClientSession>>& map) {
+        std::array<uint64_t, 64> expired{};
+        for (size_t batch_idx = 0; batch_idx < 1024; ++batch_idx) {
+            size_t count = 0;
+            for (const auto& [cid, conn] : map) {
+                const MonotonicNs dl = conn->deadline_ns();
                 if (dl > 0 && now_ns >= dl) {
-                    it->second->on_timeout();
+                    expired[count++] = cid;
+                    if (count == expired.size()) break;
                 }
             }
+            if (count == 0) break;
+            for (size_t i = 0; i < count; ++i) {
+                if (auto it = map.find(expired[i]); it != map.end()) {
+                    const MonotonicNs dl = it->second->deadline_ns();
+                    if (dl > 0 && now_ns >= dl) {
+                        it->second->on_timeout();
+                    }
+                }
+            }
+            // PERF-V1612: Reap closed connections between batches so mass idle expiration doesn't
+            // quadratically rescan already-closed entries.
+            reap_pending_closes();
+            if (count < expired.size()) break;
         }
-        // PERF-V1612: Reap closed connections between batches so mass idle expiration doesn't
-        // quadratically rescan already-closed entries in conns_.
-        reap_pending_closes();
-        if (count < expired.size()) break;
-    }
+    };
+    sweep_session_map(conns_);
+    sweep_session_map(virtual_conns_);
     reap_pending_closes();
     sync_connection_gauges();
-    if (!conns_.empty() || !bg_revals_.empty() || pool_.total_idle() > 0) {
+    if (!conns_.empty() || !virtual_conns_.empty() || !bg_revals_.empty() ||
+        pool_.total_idle() > 0) {
         try {
             schedule_timeout_sweep();
         } catch (const std::exception& ex) {
@@ -619,6 +677,12 @@ void Worker::start_background_reval(BackgroundRevalParams params) noexcept {
     }
 }
 
+void Worker::resume_bg_reval(uint64_t reval_id) {
+    if (auto it = bg_revals_.find(reval_id); it != bg_revals_.end()) {
+        it->second->on_deferred_read();
+    }
+}
+
 void Worker::close_bg_reval(uint64_t reval_id) noexcept {
     if (pending_close_bg_revals_.size() < pending_close_bg_revals_.capacity()) {
         pending_close_bg_revals_.push_back(reval_id);
@@ -632,8 +696,8 @@ void Worker::close_bg_reval(uint64_t reval_id) noexcept {
 }
 
 void Worker::resume_pipelined(uint64_t conn_id) {
-    if (auto it = conns_.find(conn_id); it != conns_.end()) {
-        it->second->on_pipelined_resume();
+    if (ClientSession* sess = find_session(conn_id)) {
+        sess->on_pipelined_resume();
     }
 }
 
@@ -646,10 +710,13 @@ void Worker::close_connection(uint64_t conn_id) noexcept {
     try {
         pending_close_ids_.push_back(conn_id);
     } catch (...) {
-        // Unreachable while pre-reserved >= conns_.size()+1; safe fallback if ever exceeded.
-        conns_.erase(conn_id);
+        // Unreachable while pre-reserved >= conns_.size()+virtual_conns_.size()+1; safe fallback.
+        if (conns_.erase(conn_id) == 0) {
+            virtual_conns_.erase(conn_id);
+        }
         sync_connection_gauges();
-        if (conns_.empty() && bg_revals_.empty() && pool_.total_idle() == 0) {
+        if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() &&
+            pool_.total_idle() == 0) {
             reactor_.cancel_timer(sweep_timer_);
         }
         check_drain_complete();
@@ -659,7 +726,9 @@ void Worker::close_connection(uint64_t conn_id) noexcept {
 void Worker::reap_pending_closes() noexcept {
     if (!pending_close_ids_.empty()) {
         for (size_t i = 0; i < pending_close_ids_.size(); ++i) {
-            conns_.erase(pending_close_ids_[i]);
+            if (conns_.erase(pending_close_ids_[i]) == 0) {
+                virtual_conns_.erase(pending_close_ids_[i]);
+            }
         }
         pending_close_ids_.clear();
     }
@@ -670,7 +739,8 @@ void Worker::reap_pending_closes() noexcept {
         pending_close_bg_revals_.clear();
     }
     sync_connection_gauges();
-    if (conns_.empty() && bg_revals_.empty() && pool_.total_idle() == 0) {
+    if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() &&
+        pool_.total_idle() == 0) {
         reactor_.cancel_timer(sweep_timer_);
     }
     check_drain_complete();
@@ -683,7 +753,7 @@ void Worker::on_connection_idle_change() {
 }
 
 void Worker::check_drain_complete() noexcept {
-    if (draining_ && conns_.empty()) {
+    if (draining_ && conns_.empty() && virtual_conns_.empty()) {
         reactor_.cancel_timer(drain_timer_);
         reactor_.stop();
     }

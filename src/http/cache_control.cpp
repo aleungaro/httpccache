@@ -217,8 +217,16 @@ void parse_single_surrogate_control_header(std::string_view sv, CacheControl& ou
 
         if (name.empty()) continue;
 
-        if (ascii_iequals(name, "no-store")) {
+        if (ascii_iequals(name, "no-store") || ascii_iequals(name, "no-store-remote")) {
             out.no_store = true;
+        } else if (ascii_iequals(name, "private")) {
+            out.is_private = true;
+        } else if (ascii_iequals(name, "no-cache")) {
+            out.no_cache = true;
+        } else if (ascii_iequals(name, "must-revalidate")) {
+            out.must_revalidate = true;
+        } else if (ascii_iequals(name, "proxy-revalidate")) {
+            out.proxy_revalidate = true;
         } else if (ascii_iequals(name, "max-age")) {
             merge_min(out.max_age, has_val ? parse_delta_seconds_fail_closed(val) : 0);
         } else if (ascii_iequals(name, "stale-while-revalidate")) {
@@ -229,6 +237,270 @@ void parse_single_surrogate_control_header(std::string_view sv, CacheControl& ou
                       has_val ? parse_delta_seconds_fail_closed(val) : 0);
         }
     }
+}
+
+bool is_sf_key_start(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '*';
+}
+
+bool is_sf_key_char(char c) noexcept {
+    return is_sf_key_start(c) || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+}
+
+bool is_sf_token_char(char c) noexcept {
+    return is_tchar(c) || c == ':' || c == '/';
+}
+
+bool is_base64_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '+' || c == '/' || c == '=';
+}
+
+enum class SfBareKind : uint8_t {
+    Integer = 0,
+    Decimal,
+    String,
+    Token,
+    ByteSeq,
+    Boolean,
+};
+
+struct SfBareItem {
+    SfBareKind kind{SfBareKind::Token};
+    std::string_view raw{};
+    bool bool_val{true};
+};
+
+// Parse an RFC 8941 §4.2.3.1 bare item starting at sv[pos], advancing pos past the item.
+bool parse_sf_bare_item(std::string_view sv, size_t& pos, SfBareItem& out) noexcept {
+    const size_t n = sv.size();
+    if (pos >= n) return false;
+    const char c = sv[pos];
+
+    // 1. Boolean: ?0 or ?1
+    if (c == '?') {
+        if (pos + 1 >= n) return false;
+        const char b = sv[pos + 1];
+        if (b != '0' && b != '1') return false;
+        out.kind = SfBareKind::Boolean;
+        out.raw = sv.substr(pos, 2);
+        out.bool_val = (b == '1');
+        pos += 2;
+        return true;
+    }
+
+    // 2. String: "..." with RFC 8941 §3.3.3 printable ASCII & \\ / \" escapes
+    if (c == '"') {
+        const size_t start = pos;
+        ++pos;
+        while (pos < n) {
+            const unsigned char u = static_cast<unsigned char>(sv[pos]);
+            if (sv[pos] == '"') {
+                ++pos;
+                out.kind = SfBareKind::String;
+                out.raw = sv.substr(start, pos - start);
+                return true;
+            }
+            if (sv[pos] == '\\') {
+                if (pos + 1 >= n) return false;
+                const char esc = sv[pos + 1];
+                if (esc != '"' && esc != '\\') return false;
+                pos += 2;
+                continue;
+            }
+            if (u < 0x20u || u > 0x7Eu) return false;
+            ++pos;
+        }
+        return false; // Unterminated string
+    }
+
+    // 3. Byte sequence: :<base64>:
+    if (c == ':') {
+        const size_t start = pos;
+        ++pos;
+        while (pos < n && sv[pos] != ':') {
+            if (!is_base64_char(sv[pos])) return false;
+            ++pos;
+        }
+        if (pos >= n || sv[pos] != ':') return false;
+        ++pos;
+        out.kind = SfBareKind::ByteSeq;
+        out.raw = sv.substr(start, pos - start);
+        return true;
+    }
+
+    // 4. Integer or Decimal: ["-"] 1*DIGIT ["." 1*3DIGIT]
+    if (c == '-' || is_ascii_digit(c)) {
+        const size_t start = pos;
+        if (c == '-') ++pos;
+        const size_t int_start = pos;
+        while (pos < n && is_ascii_digit(sv[pos])) ++pos;
+        if (pos == int_start) return false; // Bare '-' without digits
+        if (pos < n && sv[pos] == '.') {
+            ++pos;
+            const size_t frac_start = pos;
+            while (pos < n && is_ascii_digit(sv[pos])) ++pos;
+            const size_t frac_len = pos - frac_start;
+            if (frac_len == 0 || frac_len > 3) return false;
+            out.kind = SfBareKind::Decimal;
+        } else {
+            out.kind = SfBareKind::Integer;
+        }
+        out.raw = sv.substr(start, pos - start);
+        return true;
+    }
+
+    // 5. Token: (ALPHA / "*") *(tchar / ":" / "/")
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '*') {
+        const size_t start = pos;
+        ++pos;
+        while (pos < n && is_sf_token_char(sv[pos])) ++pos;
+        out.kind = SfBareKind::Token;
+        out.raw = sv.substr(start, pos - start);
+        return true;
+    }
+
+    return false;
+}
+
+// Parse RFC 8941 §4.2.3.2 parameters: *( ";" *SP param-key [ "=" bare-item ] )
+bool parse_sf_parameters(std::string_view sv, size_t& pos) noexcept {
+    const size_t n = sv.size();
+    while (pos < n && sv[pos] == ';') {
+        ++pos;
+        while (pos < n && sv[pos] == ' ') ++pos;
+        if (pos >= n || !is_sf_key_start(sv[pos])) return false;
+        ++pos;
+        while (pos < n && is_sf_key_char(sv[pos])) ++pos;
+        if (pos < n && sv[pos] == '=') {
+            ++pos;
+            SfBareItem param_val;
+            if (!parse_sf_bare_item(sv, pos, param_val)) return false;
+        }
+    }
+    return true;
+}
+
+// Parse RFC 8941 §4.2.1.2 inner list: "(" *( *SP bare-item parameters ) *SP ")" parameters
+bool parse_sf_inner_list(std::string_view sv, size_t& pos) noexcept {
+    const size_t n = sv.size();
+    if (pos >= n || sv[pos] != '(') return false;
+    ++pos;
+    while (pos < n) {
+        while (pos < n && sv[pos] == ' ') ++pos;
+        if (pos >= n) return false;
+        if (sv[pos] == ')') {
+            ++pos;
+            return parse_sf_parameters(sv, pos);
+        }
+        SfBareItem elem;
+        if (!parse_sf_bare_item(sv, pos, elem)) return false;
+        if (!parse_sf_parameters(sv, pos)) return false;
+        if (pos >= n) return false;
+        if (sv[pos] != ' ' && sv[pos] != ')') return false;
+    }
+    return false;
+}
+
+bool parse_single_cdn_cc_header(std::string_view sv, CacheControl& out, size_t& member_count) {
+    sv = trim_ows(sv);
+    if (sv.empty()) {
+        return true;
+    }
+    size_t pos = 0;
+    const size_t n = sv.size();
+
+    while (pos < n) {
+        if (!is_sf_key_start(sv[pos])) {
+            return false;
+        }
+        const size_t key_start = pos;
+        ++pos;
+        while (pos < n && is_sf_key_char(sv[pos])) {
+            ++pos;
+        }
+        const std::string_view name = sv.substr(key_start, pos - key_start);
+
+        bool has_explicit_val = false;
+        bool is_inner_list = false;
+        SfBareItem item{};
+
+        if (pos < n && sv[pos] == '=') {
+            has_explicit_val = true;
+            ++pos;
+            if (pos >= n) return false;
+            if (sv[pos] == '(') {
+                is_inner_list = true;
+                if (!parse_sf_inner_list(sv, pos)) return false;
+            } else {
+                if (!parse_sf_bare_item(sv, pos, item)) return false;
+                if (!parse_sf_parameters(sv, pos)) return false;
+            }
+        } else {
+            // Bare dictionary member (boolean true) with optional ;param=val parameters
+            if (!parse_sf_parameters(sv, pos)) return false;
+        }
+
+        ++member_count;
+
+        const bool bool_directive_true =
+            !has_explicit_val || is_inner_list ||
+            item.kind != SfBareKind::Boolean || item.bool_val;
+
+        if (ascii_iequals(name, "no-store")) {
+            if (bool_directive_true) out.no_store = true;
+        } else if (ascii_iequals(name, "no-cache")) {
+            if (bool_directive_true) out.no_cache = true;
+        } else if (ascii_iequals(name, "private")) {
+            if (bool_directive_true) out.is_private = true;
+        } else if (ascii_iequals(name, "public")) {
+            if (bool_directive_true) out.is_public = true;
+        } else if (ascii_iequals(name, "must-revalidate")) {
+            if (bool_directive_true) out.must_revalidate = true;
+        } else if (ascii_iequals(name, "proxy-revalidate")) {
+            if (bool_directive_true) out.proxy_revalidate = true;
+        } else if (ascii_iequals(name, "no-transform")) {
+            if (bool_directive_true) out.no_transform = true;
+        } else if (ascii_iequals(name, "max-age")) {
+            const int64_t v = (has_explicit_val && !is_inner_list &&
+                               item.kind == SfBareKind::Integer)
+                                  ? parse_delta_seconds_fail_closed(item.raw)
+                                  : 0;
+            merge_min(out.max_age, v);
+        } else if (ascii_iequals(name, "s-maxage")) {
+            const int64_t v = (has_explicit_val && !is_inner_list &&
+                               item.kind == SfBareKind::Integer)
+                                  ? parse_delta_seconds_fail_closed(item.raw)
+                                  : 0;
+            merge_min(out.s_maxage, v);
+        } else if (ascii_iequals(name, "stale-while-revalidate")) {
+            const int64_t v = (has_explicit_val && !is_inner_list &&
+                               item.kind == SfBareKind::Integer)
+                                  ? parse_delta_seconds_fail_closed(item.raw)
+                                  : 0;
+            merge_min(out.stale_while_revalidate, v);
+        } else if (ascii_iequals(name, "stale-if-error")) {
+            const int64_t v = (has_explicit_val && !is_inner_list &&
+                               item.kind == SfBareKind::Integer)
+                                  ? parse_delta_seconds_fail_closed(item.raw)
+                                  : 0;
+            merge_min(out.stale_if_error, v);
+        }
+
+        while (pos < n && is_ows(sv[pos])) ++pos;
+        if (pos == n) {
+            break;
+        }
+        if (sv[pos] != ',') {
+            return false;
+        }
+        ++pos;
+        while (pos < n && is_ows(sv[pos])) ++pos;
+        if (pos == n) {
+            return false; // Trailing comma is invalid in RFC 8941
+        }
+    }
+    return true;
 }
 
 struct ParsedETag {
@@ -511,11 +783,21 @@ CacheControl parse_cache_control(std::string_view single_value) {
     return parse_cache_control(arr);
 }
 
-CacheControl parse_cdn_cache_control(std::span<const std::string_view> values) {
-    return parse_cache_control(values);
+std::optional<CacheControl> parse_cdn_cache_control(std::span<const std::string_view> values) {
+    CacheControl out;
+    size_t member_count = 0;
+    for (std::string_view v : values) {
+        if (!parse_single_cdn_cc_header(v, out, member_count)) {
+            return std::nullopt;
+        }
+    }
+    if (member_count == 0) {
+        return std::nullopt;
+    }
+    return out;
 }
 
-CacheControl parse_cdn_cache_control(std::string_view single_value) {
+std::optional<CacheControl> parse_cdn_cache_control(std::string_view single_value) {
     const std::array<std::string_view, 1> arr{single_value};
     return parse_cdn_cache_control(arr);
 }
@@ -540,7 +822,12 @@ std::vector<std::string> parse_surrogate_keys(std::span<const std::string_view> 
     if (max_tags == 0 || max_len == 0 || values.empty()) {
         return out;
     }
-    std::unordered_set<std::string_view, TransparentStringHash, TransparentStringEqual> seen;
+    // PERF-02: Stack-backed linear dedup for <=32 tags avoids heap unordered_set allocation.
+    constexpr size_t kLinearDedupCap = 32;
+    std::array<std::string_view, kLinearDedupCap> linear_seen{};
+    size_t linear_n = 0;
+    std::optional<std::unordered_set<std::string_view, TransparentStringHash, TransparentStringEqual>>
+        seen;
 
     for (std::string_view hv : values) {
         size_t pos = 0;
@@ -569,7 +856,28 @@ std::vector<std::string> parse_surrogate_keys(std::span<const std::string_view> 
             if (!valid) {
                 continue;
             }
-            if (seen.insert(tok).second) {
+            if (!seen) {
+                bool dup = false;
+                for (size_t i = 0; i < linear_n; ++i) {
+                    if (linear_seen[i] == tok) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    out.emplace_back(tok);
+                    if (linear_n < kLinearDedupCap) {
+                        linear_seen[linear_n++] = tok;
+                    } else {
+                        seen.emplace();
+                        seen->reserve(std::min<size_t>(max_tags, 64));
+                        for (size_t i = 0; i < linear_n; ++i) {
+                            seen->insert(linear_seen[i]);
+                        }
+                        seen->insert(tok);
+                    }
+                }
+            } else if (seen->insert(tok).second) {
                 out.emplace_back(tok);
             }
         }

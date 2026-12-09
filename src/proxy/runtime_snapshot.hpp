@@ -4,10 +4,12 @@
 #ifdef HTTPCCACHE_ENABLE_TLS
 #include "net/tls_context.hpp"
 #endif
+#include "upstream/dns_refresher.hpp"
 #include "upstream/health.hpp"
 #include "upstream/router.hpp"
 #include "util/error.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -34,10 +36,27 @@ struct RuntimeSnapshot {
 #endif
 };
 
+struct SnapshotBuildOptions {
+    // Optional pre-resolved hostname -> ResolvedAddr map (e.g. from DnsRefresher).
+    const upstream::DnsRefresher::ResolvedMap* pre_resolved{nullptr};
+    // On DNS refresh, fall back to `prev` resolved addresses for endpoints missing/failing DNS
+    // instead of aborting the entire snapshot.
+    bool allow_prev_dns_fallback{false};
+    // On DNS-only refreshes (config unchanged), reuse TLS contexts from `prev`.
+    bool reuse_prev_tls{false};
+    // Optional atomic shutdown/cancel flag checked after blocking DNS completes so a detached
+    // reload thread skips OpenSSL SSL_CTX creation during SIGTERM teardown.
+    const std::atomic<bool>* cancel_flag{nullptr};
+};
+
 [[nodiscard]] Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::shared_ptr<const config::Config> cfg,
     const RuntimeSnapshot* prev = nullptr,
-    std::vector<std::string> server_alpn_protocols = {"http/1.1"});
+    std::vector<std::string> server_alpn_protocols = {"http/1.1"},
+    SnapshotBuildOptions opts = {});
+
+[[nodiscard]] upstream::DnsRefresher::ResolvedMap extract_dns_baselines(
+    const RuntimeSnapshot& snap);
 
 [[nodiscard]] std::vector<upstream::ProbeTarget> build_probe_targets(
     const RuntimeSnapshot& snap);

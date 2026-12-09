@@ -207,17 +207,28 @@ void L1S3FifoCache::index_tags(Shard& shard, CacheEntry* entry) {
     if (!entry || !entry->response || entry->response->surrogate_keys.empty()) {
         return;
     }
+    const auto& keys = entry->response->surrogate_keys;
+    entry->tag_positions.assign(keys.size(), CacheEntry::kNoTagPos);
     try {
-        for (const auto& tag : entry->response->surrogate_keys) {
+        for (size_t ti = 0; ti < keys.size(); ++ti) {
+            const auto& tag = keys[ti];
             if (tag.empty()) continue;
+            bool dup = false;
+            for (size_t prev = 0; prev < ti; ++prev) {
+                if (keys[prev] == tag) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
             auto it = shard.tag_index.find(tag);
             if (it == shard.tag_index.end()) {
-                it = shard.tag_index.emplace(tag, std::vector<CacheEntry*>{}).first;
+                it = shard.tag_index.emplace(tag, std::vector<TagSlotRef>{}).first;
             }
             auto& vec = it->second;
-            if (vec.empty() || vec.back() != entry) {
-                vec.push_back(entry);
-            }
+            const size_t pos = vec.size();
+            vec.push_back(TagSlotRef{.entry = entry, .tag_idx = static_cast<uint32_t>(ti)});
+            entry->tag_positions[ti] = pos;
         }
     } catch (...) {
         unlink_from_tag_index(shard, entry);
@@ -225,23 +236,31 @@ void L1S3FifoCache::index_tags(Shard& shard, CacheEntry* entry) {
     }
 }
 
-void L1S3FifoCache::unlink_from_tag_index(Shard& shard, const CacheEntry* entry) noexcept {
-    if (!entry || !entry->response || entry->response->surrogate_keys.empty()) {
+void L1S3FifoCache::unlink_from_tag_index(Shard& shard, CacheEntry* entry) noexcept {
+    if (!entry || !entry->response || entry->tag_positions.empty()) {
         return;
     }
-    for (const auto& tag : entry->response->surrogate_keys) {
-        const auto it = shard.tag_index.find(tag);
+    const auto& keys = entry->response->surrogate_keys;
+    const size_t n = std::min(entry->tag_positions.size(), keys.size());
+    for (size_t ti = 0; ti < n; ++ti) {
+        const size_t pos = entry->tag_positions[ti];
+        if (pos == CacheEntry::kNoTagPos) {
+            continue;
+        }
+        entry->tag_positions[ti] = CacheEntry::kNoTagPos;
+        const auto it = shard.tag_index.find(keys[ti]);
         if (it == shard.tag_index.end()) {
             continue;
         }
         auto& vec = it->second;
-        for (size_t i = 0; i < vec.size();) {
-            if (vec[i] == entry) {
-                vec[i] = vec.back();
-                vec.pop_back();
-            } else {
-                ++i;
+        if (pos < vec.size()) {
+            const size_t last = vec.size() - 1;
+            if (pos != last) {
+                const TagSlotRef moved = vec[last];
+                vec[pos] = moved;
+                moved.entry->tag_positions[moved.tag_idx] = pos;
             }
+            vec.pop_back();
         }
         if (vec.empty()) {
             shard.tag_index.erase(it);
@@ -355,6 +374,7 @@ L1LookupResult L1S3FifoCache::lookup(const PrimaryKey& key,
             if (bucket.size() == 0) {
                 shard.primary_index.erase(it);
             }
+            shard.sync_atomics();
         }
     }
 
@@ -511,6 +531,7 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
             index_tags(shard, node.get());
         } catch (...) {
             unlink_from_bucket(shard, node.get());
+            shard.sync_atomics();
             throw;
         }
         CacheEntry* raw = node.release();
@@ -532,6 +553,7 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
         }
 
         evict_until_within_budget(shard, now_mono_ns, deferred_drops, demote_out, evict_out);
+        shard.sync_atomics();
     }
 
     return L1PutResult{
@@ -595,6 +617,7 @@ void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
         shard.small_bytes += raw->charge_bytes;
 
         evict_until_within_budget(shard, now_mono_ns, deferred_drops, nullptr, nullptr);
+        shard.sync_atomics();
     }
 }
 
@@ -629,6 +652,7 @@ size_t L1S3FifoCache::invalidate_counted(const PrimaryKey& key) {
                 deferred_drops.push(e);
             }
             shard.primary_index.erase(it);
+            shard.sync_atomics();
         }
         // Always bump invalidation epoch under shard.mu_ for L0 linearizability and
         // in-flight GET write-back protection (even if key wasn't currently in L1!).
@@ -653,12 +677,19 @@ std::vector<PrimaryKey> L1S3FifoCache::purge_tag(std::string_view tag) {
             if (tit == shard->tag_index.end()) {
                 continue;
             }
-            std::vector<CacheEntry*> entries = std::move(tit->second);
+            std::vector<TagSlotRef> entries = std::move(tit->second);
             shard->tag_index.erase(tit);
             affected.reserve(affected.size() + entries.size());
 
-            for (CacheEntry* e : entries) {
-                if (!e || e->queue == QueueTag::None) {
+            for (const TagSlotRef& ref : entries) {
+                CacheEntry* e = ref.entry;
+                if (!e) {
+                    continue;
+                }
+                if (ref.tag_idx < e->tag_positions.size()) {
+                    e->tag_positions[ref.tag_idx] = CacheEntry::kNoTagPos;
+                }
+                if (e->queue == QueueTag::None) {
                     continue;
                 }
                 if (e->queue == QueueTag::Small) {
@@ -673,11 +704,12 @@ std::vector<PrimaryKey> L1S3FifoCache::purge_tag(std::string_view tag) {
                 inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(
                     1, std::memory_order_seq_cst);
                 std::unique_ptr<CacheEntry> owned_e(e);
-                affected.push_back(PrimaryKey{.raw = owned_e->primary_key,
+                affected.push_back(PrimaryKey{.raw = std::move(owned_e->primary_key),
                                               .hash = owned_e->primary_hash});
                 deferred_drops.push(owned_e.get());
                 (void)owned_e.release();
             }
+            shard->sync_atomics();
         }
     }
     return affected;
@@ -719,6 +751,7 @@ bool L1S3FifoCache::invalidate_variant(const PrimaryKey& key,
             if (bucket.size() == 0) {
                 shard.primary_index.erase(it);
             }
+            shard.sync_atomics();
         }
         epoch_slot.epoch.fetch_add(1, std::memory_order_release);
     }
@@ -742,6 +775,7 @@ void L1S3FifoCache::set_max_bytes(uint64_t new_max_bytes,
             shard->budget_bytes = per_shard;
             shard->small_budget_bytes = small_budget;
             evict_until_within_budget(*shard, now_mono_ns, deferred_drops, demote_out, nullptr);
+            shard->sync_atomics();
         }
     }
 }
@@ -881,8 +915,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
 size_t L1S3FifoCache::total_bytes_used() const noexcept {
     size_t total = 0;
     for (const auto& s : shards_) {
-        std::shared_lock lk(s->mu_);
-        total += s->small_bytes + s->main_bytes;
+        total += s->atomic_bytes.load(std::memory_order_relaxed);
     }
     return total;
 }
@@ -890,8 +923,7 @@ size_t L1S3FifoCache::total_bytes_used() const noexcept {
 size_t L1S3FifoCache::total_entries() const noexcept {
     size_t total = 0;
     for (const auto& s : shards_) {
-        std::shared_lock lk(s->mu_);
-        total += s->small.count + s->main.count;
+        total += s->atomic_entries.load(std::memory_order_relaxed);
     }
     return total;
 }

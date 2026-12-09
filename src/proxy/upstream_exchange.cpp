@@ -86,6 +86,14 @@ void ClientConn::update_upstream_interest() {
     }
 
     worker_.reactor().mod_fd(up_->upstream_tok, mask);
+
+    // V200-HIGH-01: Level-triggered epoll never wakes for userspace OpenSSL SSL_pending() bytes.
+    if (!backpressured && !up_->want_write_for_read && up_->upstream_io &&
+        up_->upstream_io->has_pending_read_bytes() &&
+        (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+         state_ == State::StreamingUpstreamBody)) {
+        schedule_deferred_upstream_read();
+    }
 }
 
 void ClientConn::pump_request_body_to_upstream() {
@@ -170,6 +178,7 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     up.want_read_for_write = false;
     up.want_write_for_read = false;
     up.handshake_want_write = false;
+    up.upstream_read_deferred = false;
     up.upstream_write_buf.clear();
     up.upstream_read_buf.clear();
     free_cache_body_buf();
@@ -481,7 +490,8 @@ void ClientConn::on_upstream_event_impl(uint32_t events) {
         // V161-MED-02: Never recycle an upstream FD that observed EPOLLERR.
         up_->upstream_no_recycle = true;
 
-        if ((state_ == State::ReadingUpstreamHeaders || state_ == State::StreamingUpstreamBody) &&
+        if ((state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+             state_ == State::StreamingUpstreamBody) &&
             is_client_backpressured()) {
             worker_.reactor().remove_fd(up_->upstream_tok);
             up_->upstream_err_deferred = true;
@@ -535,10 +545,12 @@ void ClientConn::on_upstream_event_impl(uint32_t events) {
         return;
     }
 
-    // V163-HIGH-01: Detach EPOLLHUP while backpressured to prevent 100% CPU spin.
+    // V163-HIGH-01 + V200-HIGH-10: Detach EPOLLHUP while backpressured (including
+    // StreamingToUpstream) to prevent 100% CPU spin.
     if ((events & EPOLLHUP) != 0u) {
         up_->upstream_no_recycle = true;
-        if ((state_ == State::ReadingUpstreamHeaders || state_ == State::StreamingUpstreamBody) &&
+        if ((state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
+             state_ == State::StreamingUpstreamBody) &&
             is_client_backpressured()) {
             worker_.reactor().remove_fd(up_->upstream_tok);
             up_->upstream_err_deferred = true;
@@ -549,7 +561,7 @@ void ClientConn::on_upstream_event_impl(uint32_t events) {
     }
 
     // Wave B TLS cross-interest on upstream transport: satisfy pending WantRead/WantWrite first.
-    if (up_->want_read_for_write && (events & (EPOLLIN | EPOLLRDHUP)) != 0u) {
+    if (up_->want_read_for_write && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) != 0u) {
         up_->want_read_for_write = false;
         send_to_upstream();
         if (state_ == State::Closed || !up_ || up_->upstream_tok.pack() != orig_tok_packed) return;
@@ -868,7 +880,7 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
                 *up.stale_entry, req_parser_.head(), req_parser_.head_buf(), age,
                 snap.cfg->cache)) {
             WorkerStats::inc(worker_.stats().stale_if_error_hits);
-            release_singleflight_pass_if_leader();
+            release_singleflight_stale_if_error_if_leader(up.stale_entry);
             auto stale = std::move(up.stale_entry);
             serve_cached_hit(std::move(stale), /*is_l2_hit=*/false, /*collapsed_waiter=*/false,
                              "stale", std::nullopt, /*stored_flag=*/false, age,
@@ -877,7 +889,11 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
         }
     }
 
-    release_singleflight_error_if_leader();
+    if (is_timeout) {
+        release_singleflight_timeout_if_leader();
+    } else {
+        release_singleflight_error_if_leader();
+    }
 
     if (orphaned_ || headers_sent) {
         destroy_self();
@@ -906,6 +922,7 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
     up.want_read_for_write = false;
     up.want_write_for_read = false;
     up.handshake_want_write = false;
+    up.upstream_read_deferred = false;
 
     bool can_recycle = recycle_to_pool && up.upstream_io && up.upstream_io->fd() >= 0 &&
                        up.upstream_io->handshake_done() && txn_snap_ != nullptr;

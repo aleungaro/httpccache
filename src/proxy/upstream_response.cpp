@@ -350,7 +350,7 @@ void ClientConn::handle_upstream_headers() {
                                  up.upstream_write_buf.empty() && up.upstream_read_buf.empty() &&
                                  !worker_.is_draining();
             const uint16_t err_status = resp.status_code;
-            release_singleflight_pass_if_leader();
+            release_singleflight_stale_if_error_if_leader(up.stale_entry);
             teardown_upstream(recycle);
             auto stale = std::move(up.stale_entry);
             serve_cached_hit(std::move(stale), /*is_l2_hit=*/false, /*collapsed_waiter=*/false,
@@ -406,20 +406,28 @@ void ClientConn::handle_upstream_headers() {
     }
 
     if (!up.buffering_for_cache) {
-        if (up.stale_entry) {
+        const bool is_5xx = (resp.status_code >= 500 && resp.status_code <= 599);
+        // V200-HIGH-09 (#60 HIGH-06 / #62 HIGH-04): Never evict a valid stale entry on 5xx
+        // (preserves SIE for other clients) and always pass expected_epoch atomically.
+        if (up.stale_entry && !is_5xx) {
+            const uint64_t expected_ep =
+                up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
             invalidate_l1_and_l2_variant(
                 worker_.cache_mgr(), up.head_revalidating_get ? get_key_ : primary_key_,
-                up.stale_entry->vary);
+                up.stale_entry->vary, expected_ep);
         }
         if (up.prelim_decision.should_mark_hit_for_miss &&
             req_cache_mode_ == cache::RequestCacheMode::Cacheable) {
             worker_.cache_mgr().l1().put_hit_for_miss(primary_key_, 30, now_mono);
         }
-        release_singleflight_pass_if_leader();
+        if (is_sie_status && up.stale_entry != nullptr) {
+            release_singleflight_stale_if_error_if_leader(up.stale_entry);
+        } else {
+            release_singleflight_pass_if_leader();
+        }
 
         if (orphaned_) {
             if (up.upstream_started_in_balancer) {
-                const bool is_5xx = (resp.status_code >= 500 && resp.status_code <= 599);
                 const double rtt_us =
                     static_cast<double>(
                         std::max<MonotonicNs>(1, now_mono - up.upstream_start_mono_ns)) /
@@ -515,9 +523,14 @@ void ClientConn::switch_buffered_to_passthrough(bool oversized) {
     up.buffering_for_cache = false;
 
     if (up.stale_entry) {
-        invalidate_l1_and_l2_variant(
-            worker_.cache_mgr(), up.head_revalidating_get ? get_key_ : primary_key_,
-            up.stale_entry->vary);
+        const uint16_t sc = up.resp_parser.head().status_code;
+        if (!(sc >= 500 && sc <= 599)) {
+            const uint64_t expected_ep =
+                up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
+            invalidate_l1_and_l2_variant(
+                worker_.cache_mgr(), up.head_revalidating_get ? get_key_ : primary_key_,
+                up.stale_entry->vary, expected_ep);
+        }
     }
     if (oversized && req_cache_mode_ == cache::RequestCacheMode::Cacheable) {
         worker_.cache_mgr().l1().put_hit_for_miss(

@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <format>
 #include <string>
@@ -41,6 +42,10 @@ RunnerOptions parse_args(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Match production server (src/main.cpp): ignore SIGPIPE so OpenSSL socket BIO
+    // write()/SSL_shutdown() racing with peer close returns EPIPE instead of killing the runner.
+    std::signal(SIGPIPE, SIG_IGN);
+
     const RunnerOptions opts = parse_args(argc, argv);
     const auto& tests = httpccache::test::registry();
 

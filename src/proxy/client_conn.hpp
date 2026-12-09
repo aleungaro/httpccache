@@ -94,6 +94,7 @@ struct UpstreamTxn {
     bool want_read_for_write{false};
     bool want_write_for_read{false};
     bool handshake_want_write{false};
+    bool upstream_read_deferred{false};
 
     void reset_for_reuse() noexcept {
         stale_entry.reset();
@@ -145,6 +146,7 @@ struct UpstreamTxn {
         want_read_for_write = false;
         want_write_for_read = false;
         handshake_want_write = false;
+        upstream_read_deferred = false;
         // PERF3-M4: Retain <=32 KiB cache_body_buf capacity across misses to avoid malloc/free thrash.
         if (cache_body_buf.capacity() <= 32 * 1024) {
             cache_body_buf.clear();
@@ -196,6 +198,7 @@ public:
 
     void start();
     void on_timeout() noexcept;
+    void on_deferred_read() noexcept;
     [[nodiscard]] MonotonicNs deadline_ns() const noexcept { return deadline_ns_; }
 
 private:
@@ -208,12 +211,18 @@ private:
         Done,
     };
 
+    struct ReadOutcome {
+        size_t bytes{0};
+        bool hit_would_block{false};
+    };
+
     void begin_fetch(bool is_retry);
     void advance_handshake();
     void on_event(uint32_t events) noexcept;
     void on_event_impl(uint32_t events);
     void send_request();
-    void read_response();
+    ReadOutcome read_response();
+    void schedule_deferred_read() noexcept;
     void handle_headers();
     void handle_complete();
     void fail(bool is_timeout);
@@ -253,6 +262,7 @@ private:
     net::FdToken upstream_tok_{};
 
     uint8_t interim_1xx_count_{0};
+    uint8_t epollerr_zero_reads_{0};
     bool upstream_reused_{false};
     bool upstream_retried_{false};
     bool resp_bytes_received_{false};
@@ -262,6 +272,7 @@ private:
     bool want_read_for_write_{false};
     bool want_write_for_read_{false};
     bool handshake_want_write_{false};
+    bool read_deferred_{false};
 };
 
 // Per-client HTTP/1.1 keep-alive connection and active transaction state machine.
@@ -403,6 +414,8 @@ private:
     void read_from_client();
     void flush_to_client();
     void update_client_interest() noexcept;
+    void schedule_deferred_client_read() noexcept;
+    void schedule_deferred_upstream_read() noexcept;
 
     // Request dispatch & cached wire delivery (src/proxy/client_conn.cpp)
     void handle_parsed_request();
@@ -433,7 +446,13 @@ private:
     void release_singleflight_retry_if_leader();
     void release_singleflight_abort_if_leader();
     void release_singleflight_error_if_leader();
+    void release_singleflight_timeout_if_leader();
+    void release_singleflight_stale_if_error_if_leader(
+        std::shared_ptr<const cache::StoredResponse> stale_resp);
     void release_singleflight_cached_if_leader(std::shared_ptr<const cache::StoredResponse> resp);
+    [[nodiscard]] bool try_serve_waiter_stale_if_error(
+        std::shared_ptr<const cache::StoredResponse> candidate,
+        bool collapsed_waiter);
 
     // Upstream connection, TLS handshake & streaming (src/proxy/upstream_exchange.cpp)
     struct UpstreamReadOutcome {
@@ -492,7 +511,7 @@ private:
     bool client_want_read_for_write_{false};
     bool client_want_write_for_read_{false};
     bool client_handshake_want_write_{false};
-    bool virtual_read_scheduled_{false};
+    bool client_read_deferred_{false};
     uint32_t requests_served_{0};
 
     MonotonicNs deadline_ns_{0};

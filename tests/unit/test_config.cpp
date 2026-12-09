@@ -629,6 +629,26 @@ max_ttl = "30s"
         bad.upstreams[0].dns_refresh_interval = std::chrono::milliseconds{-1};
         EXPECT_ERR(validate_config(bad));
     }
+    // #61 LOW-03: Positive dns_refresh_interval must be >= 100ms (0 disables refresh).
+    {
+        Config bad = *base;
+        bad.upstreams[0].dns_refresh_interval = std::chrono::milliseconds{1};
+        EXPECT_ERR(validate_config(bad));
+        bad.upstreams[0].dns_refresh_interval = std::chrono::milliseconds{99};
+        EXPECT_ERR(validate_config(bad));
+        bad.upstreams[0].dns_refresh_interval = std::chrono::milliseconds{100};
+        EXPECT_OK(validate_config(bad));
+    }
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+dns_refresh_interval = "50ms"
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml"));
     {
         Config bad = *base;
         bad.admin.auth_token = "bad\r\ntoken";

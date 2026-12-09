@@ -328,6 +328,23 @@ size_t CoalesceTable::finish_error(std::string_view flight_key,
                                expected_leader_gen, precomputed_hash);
 }
 
+size_t CoalesceTable::finish_timeout(std::string_view flight_key,
+                                     uint64_t flight_id,
+                                     uint64_t expected_leader_gen,
+                                     uint64_t precomputed_hash) {
+    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::UpstreamTimeout, nullptr,
+                               expected_leader_gen, precomputed_hash);
+}
+
+size_t CoalesceTable::finish_stale_if_error(std::string_view flight_key,
+                                            uint64_t flight_id,
+                                            std::shared_ptr<const StoredResponse> stale_resp,
+                                            uint64_t expected_leader_gen,
+                                            uint64_t precomputed_hash) {
+    return finish_with_outcome(flight_key, flight_id, CoalesceOutcome::StaleIfError,
+                               std::move(stale_resp), expected_leader_gen, precomputed_hash);
+}
+
 bool CoalesceTable::detach_leader(std::string_view flight_key,
                                   uint64_t flight_id,
                                   uint64_t expected_leader_gen,

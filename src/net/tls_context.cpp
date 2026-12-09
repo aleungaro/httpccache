@@ -2,13 +2,138 @@
 
 #ifdef HTTPCCACHE_ENABLE_TLS
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
 #include <format>
+#include <mutex>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
 namespace httpccache::net {
+
+namespace {
+
+constexpr const char* kModernTls12Ciphers =
+    "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20";
+
+void ensure_openssl_initialized() noexcept {
+    // #61 MED-04: Disable OpenSSL's atexit() handler so detached DNS/reload threads on SIGTERM
+    // cannot race with OPENSSL_cleanup() during process exit.
+    static std::once_flag init_once;
+    std::call_once(init_once, []() noexcept {
+        (void)OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr);
+    });
+}
+
+struct EvpMdCtxDeleter {
+    void operator()(EVP_MD_CTX* p) const noexcept {
+        if (p != nullptr) {
+            EVP_MD_CTX_free(p);
+        }
+    }
+};
+
+void hash_bytes(EVP_MD_CTX* md, const void* data, size_t len) noexcept {
+    if (len > 0) {
+        (void)EVP_DigestUpdate(md, data, len);
+    }
+}
+
+void hash_string(EVP_MD_CTX* md, std::string_view sv) noexcept {
+    const uint64_t sz = static_cast<uint64_t>(sv.size());
+    hash_bytes(md, &sz, sizeof(sz));
+    hash_bytes(md, sv.data(), sv.size());
+}
+
+void hash_file_contents(EVP_MD_CTX* md, const std::string& path) noexcept {
+    hash_string(md, path);
+    if (path.empty()) {
+        return;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const uint8_t missing = 0;
+        hash_bytes(md, &missing, sizeof(missing));
+        return;
+    }
+    const uint8_t present = 1;
+    hash_bytes(md, &present, sizeof(present));
+
+    struct stat st{};
+    if (::fstat(fd, &st) == 0) {
+        const uint64_t size_u64 = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
+        hash_bytes(md, &size_u64, sizeof(size_u64));
+    }
+
+    // Stream file bytes (up to 4 MiB safety cap) so in-place cert/CA rotation changes fingerprint
+    // even within the same inode or filesystem mtime granularity.
+    constexpr size_t kMaxHashedFileBytes = 4 * 1024 * 1024;
+    std::array<unsigned char, 4096> buf;
+    size_t total = 0;
+    while (total < kMaxHashedFileBytes) {
+        const size_t want = std::min(buf.size(), kMaxHashedFileBytes - total);
+        const ssize_t n = ::read(fd, buf.data(), want);
+        if (n > 0) {
+            hash_bytes(md, buf.data(), static_cast<size_t>(n));
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    (void)::close(fd);
+}
+
+[[nodiscard]] uint64_t compute_client_tls_fingerprint(
+    const config::UpstreamConfig& cfg,
+    const std::vector<std::string>& alpn_protocols) noexcept {
+    static std::atomic<uint64_t> fallback_seq{1};
+    std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> md(EVP_MD_CTX_new());
+    if (!md || EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr) != 1) {
+        return fallback_seq.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const uint8_t verify_flag = cfg.tls_verify ? 1u : 0u;
+    hash_bytes(md.get(), &verify_flag, sizeof(verify_flag));
+    hash_string(md.get(), cfg.tls_sni);
+
+    if (cfg.tls_verify) {
+        hash_file_contents(md.get(), cfg.tls_ca_file);
+    } else {
+        hash_string(md.get(), "");
+    }
+    hash_file_contents(md.get(), cfg.tls_client_cert);
+    hash_file_contents(md.get(), cfg.tls_client_key);
+
+    const uint64_t alpn_count = static_cast<uint64_t>(alpn_protocols.size());
+    hash_bytes(md.get(), &alpn_count, sizeof(alpn_count));
+    for (const auto& p : alpn_protocols) {
+        hash_string(md.get(), p);
+    }
+
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int digest_len = 0;
+    if (EVP_DigestFinal_ex(md.get(), digest, &digest_len) != 1 || digest_len < sizeof(uint64_t)) {
+        return fallback_seq.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t out = 0;
+    std::memcpy(&out, digest, sizeof(out));
+    return out;
+}
+
+} // namespace
 
 std::string format_openssl_errors() {
     std::string out;
@@ -97,6 +222,7 @@ VoidResult TlsServerContext::set_alpn_protocols(std::vector<std::string> protoco
 Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
     const config::ServerTlsConfig& cfg,
     std::vector<std::string> alpn_protocols) {
+    ensure_openssl_initialized();
     ERR_clear_error();
 
     std::shared_ptr<TlsServerContext> obj(new TlsServerContext());
@@ -123,6 +249,30 @@ Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
         obj->ctx_,
         static_cast<long>(SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                           SSL_MODE_RELEASE_BUFFERS));
+
+    // #63 LOW-04: Restrict TLS 1.2 cipher suites to modern AEAD + PFS suites.
+    if (SSL_CTX_set_cipher_list(obj->ctx_, kModernTls12Ciphers) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("SSL_CTX_set_cipher_list failed: {}", format_openssl_errors())));
+    }
+
+    // #63 MED-03: Assign a unique per-context session ID context so TLS 1.2 mTLS session
+    // resumption succeeds without SSL_R_SESSION_ID_CONTEXT_UNINITIALIZED.
+    {
+        static std::atomic<uint64_t> g_sid_ctx_seq{1};
+        const uint64_t seq = g_sid_ctx_seq.fetch_add(1, std::memory_order_relaxed);
+        std::array<unsigned char, 16> sid_ctx{};
+        static constexpr char kSidPrefix[8] = {'h', 't', 't', 'p', 'c', 'c', ':', '1'};
+        std::memcpy(sid_ctx.data(), kSidPrefix, 8);
+        std::memcpy(sid_ctx.data() + 8, &seq, sizeof(seq));
+        if (SSL_CTX_set_session_id_context(
+                obj->ctx_, sid_ctx.data(), static_cast<unsigned int>(sid_ctx.size())) != 1) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("SSL_CTX_set_session_id_context failed: {}", format_openssl_errors())));
+        }
+    }
 
     if (SSL_CTX_use_certificate_chain_file(obj->ctx_, cfg.cert_file.c_str()) != 1) {
         return std::unexpected(Error::make(
@@ -187,6 +337,7 @@ TlsClientContext::~TlsClientContext() noexcept {
 Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
     const config::UpstreamConfig& cfg,
     std::vector<std::string> alpn_protocols) {
+    ensure_openssl_initialized();
     ERR_clear_error();
 
     std::shared_ptr<TlsClientContext> obj(new TlsClientContext());
@@ -208,11 +359,20 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
                         cfg.name, format_openssl_errors())));
     }
 
-    (void)SSL_CTX_set_options(obj->ctx_, static_cast<uint64_t>(SSL_OP_NO_COMPRESSION));
+    // #63 LOW-04: Disable TLS 1.2 renegotiation and restrict ciphers to modern AEAD + PFS suites.
+    (void)SSL_CTX_set_options(
+        obj->ctx_, static_cast<uint64_t>(SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION));
     (void)SSL_CTX_set_mode(
         obj->ctx_,
         static_cast<long>(SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
                           SSL_MODE_RELEASE_BUFFERS));
+
+    if (SSL_CTX_set_cipher_list(obj->ctx_, kModernTls12Ciphers) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("SSL_CTX_set_cipher_list failed for upstream '{}': {}",
+                        cfg.name, format_openssl_errors())));
+    }
 
     if (cfg.tls_verify) {
         if (!cfg.tls_ca_file.empty()) {
@@ -271,6 +431,7 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
         }
     }
 
+    obj->content_fingerprint_ = compute_client_tls_fingerprint(cfg, alpn_protocols);
     return obj;
 }
 

@@ -61,7 +61,7 @@ public:
     static constexpr uint32_t kSegmentMagic = 0x48434332u;   // "HCC2"
     static constexpr uint32_t kRecordMagic = 0x52454331u;    // "REC1"
     static constexpr uint32_t kTombstoneMagic = 0x544F4D42u; // "TOMB" (SEC2-HIGH-07)
-    static constexpr uint32_t kFormatVersion = 3u;           // v3: drop redundant headers vector
+    static constexpr uint32_t kFormatVersion = 4u;           // v4: persist SWR/SIE, Surrogate-Key, CDN/Surrogate-Control
     static constexpr uint16_t kTombstoneVariantFlag = 1u;    // Variant-scoped tombstone (meta = VaryRule)
     static constexpr uint32_t kDataStartOffset = 4096u;
 
@@ -118,6 +118,10 @@ public:
     // restarts never resurrect invalidated responses (SEC2-HIGH-07).
     void invalidate(const PrimaryKey& key);
     void invalidate(uint64_t primary_hash);
+    // HIGH-02: Purge all L2 entries carrying a Surrogate-Key tag (cancelling queued writes,
+    // erasing indexed slots across shards, and writing on-disk tombstones). Returns all
+    // affected PrimaryKeys so CacheManager can also bump inval_epochs_ / evict L0/L1.
+    [[nodiscard]] std::vector<PrimaryKey> purge_tag(std::string_view tag);
     // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06: Variant-scoped, reverse-pipeline
     // sequence-ordered invalidation on fresh L1 overwrites — preserves sibling Vary variants,
     // cancels queued older demotions, records a bounded overwrite fence when stack-local demotes
@@ -255,10 +259,40 @@ private:
         uint64_t max_put_seq{0};
     };
 
+    struct L2SlotKey {
+        uint64_t primary_hash{0};
+        uint64_t vary_sig_hash{0};
+        [[nodiscard]] bool operator==(const L2SlotKey&) const noexcept = default;
+    };
+
+    struct L2SlotKeyHash {
+        [[nodiscard]] size_t operator()(const L2SlotKey& k) const noexcept {
+            return static_cast<size_t>(mix64(k.primary_hash, k.vary_sig_hash));
+        }
+    };
+
+    struct L2TaggedSlot {
+        static constexpr size_t kNoTagPos = std::numeric_limits<size_t>::max();
+        PrimaryKey key;
+        std::vector<std::string> tags;
+        std::vector<size_t> tag_positions;
+    };
+
+    struct L2TagRef {
+        L2SlotKey slot_key{};
+        L2TaggedSlot* slot{nullptr}; // Stable pointer into IndexShard::tagged_slots
+        uint32_t tag_idx{0};
+    };
+
     struct alignas(64) IndexShard {
         static constexpr size_t kOverwriteFenceCap = 16;
         mutable std::shared_mutex mu; // PERF5-H3: shared_mutex enables concurrent L2 index lookups
         std::unordered_map<uint64_t, L2Bucket> map;
+        std::unordered_map<L2SlotKey, L2TaggedSlot, L2SlotKeyHash> tagged_slots;
+        std::unordered_map<std::string, std::vector<L2TagRef>, TransparentStringHash,
+                           TransparentStringEqual>
+            tag_index;
+        std::atomic<bool> has_tags{false};
         std::array<OverwriteFence, kOverwriteFenceCap> overwrite_fences{};
         uint8_t overwrite_fence_head{0};
         uint8_t overwrite_fence_count{0};
@@ -333,10 +367,21 @@ private:
                                      uint32_t seg_id,
                                      uint64_t gen,
                                      int64_t now_wall_s) const noexcept;
+    static void index_slot_tags(IndexShard& shard,
+                                uint64_t primary_hash,
+                                uint64_t vary_sig_hash,
+                                std::string_view primary_key_raw,
+                                std::span<const std::string> tags);
+    static void unlink_slot_tags(IndexShard& shard,
+                                 uint64_t primary_hash,
+                                 uint64_t vary_sig_hash) noexcept;
+    void enqueue_whole_key_tombstone(const PrimaryKey& key);
     bool advance_writer_segment();
     bool upsert_index(uint64_t primary_hash,
                       const L2Slot& slot,
-                      std::optional<uint64_t> expected_epoch = std::nullopt);
+                      std::optional<uint64_t> expected_epoch = std::nullopt,
+                      std::string_view primary_key_raw = {},
+                      std::span<const std::string> tags = {});
     void erase_from_index(uint64_t primary_hash, std::optional<uint64_t> max_gen = std::nullopt);
     bool erase_variant_from_index(uint64_t primary_hash,
                                   uint64_t vary_sig_hash,
@@ -386,8 +431,13 @@ private:
     alignas(64) std::mutex write_mu_;
     std::condition_variable write_cv_;
     std::condition_variable write_empty_cv_;
+    static constexpr size_t kWriteBatchCap = 32;
     std::deque<WriteJob> write_queue_;
-    std::vector<uint64_t> active_batch_hashes_; // Non-tombstone hashes currently in process_write_batch()
+    // Fixed-size batch trackers avoid heap allocations/exceptions inside writer_loop()'s lock.
+    std::array<uint64_t, kWriteBatchCap> active_batch_hashes_{};
+    size_t active_batch_hash_count_{0};
+    std::array<const WriteJob*, kWriteBatchCap> active_batch_writes_{};
+    size_t active_batch_write_count_{0};
     size_t pending_write_bytes_{0};
     bool write_stopping_{false};
 

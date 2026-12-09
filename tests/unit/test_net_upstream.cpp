@@ -4,6 +4,9 @@
 #include "net/reactor.hpp"
 #include "net/socket.hpp"
 #include "net/timer_heap.hpp"
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_context.hpp"
+#endif
 #include "upstream/dns_refresher.hpp"
 #include "upstream/health.hpp"
 #include "upstream/pool.hpp"
@@ -15,14 +18,24 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#endif
 
 using namespace httpccache;
 using namespace httpccache::net;
@@ -886,3 +899,392 @@ TEST(NetTransport, MockTlsHandshakeCrossInterestAndPoolReuse) {
     (void)s2;
     (void)s3;
 }
+
+TEST(UpstreamRouter, TlsIngressNormalizesRoutesUnderHttpsScheme) {
+    // #62 MED-07: When server.tls.enabled=true, RouteTable::build() must normalize configured
+    // route hosts under "https" (stripping :443, keeping :80) to match ClientConn.
+    config::Config cfg;
+    cfg.server.default_scheme = "http";
+    cfg.server.tls.enabled = true;
+
+    config::UpstreamConfig u1;
+    u1.name = "tls_app";
+    config::UpstreamConfig u2;
+    u2.name = "port80_app";
+    cfg.upstreams.push_back(u1);
+    cfg.upstreams.push_back(u2);
+
+    cfg.routes.push_back(config::RouteConfig{
+        .host = "example.com:443",
+        .prefix = "/",
+        .upstream = "tls_app",
+        .strip_prefix = false,
+        .cache_enabled = true,
+    });
+    cfg.routes.push_back(config::RouteConfig{
+        .host = "legacy.example.com:80",
+        .prefix = "/",
+        .upstream = "port80_app",
+        .strip_prefix = false,
+        .cache_enabled = true,
+    });
+
+    const auto rt = RouteTable::build(cfg);
+    // HTTPS request to example.com:443 arrives normalized as "example.com" -> matches!
+    auto m1 = rt.match("example.com", "/index.html");
+    ASSERT_TRUE(m1.has_value());
+    EXPECT_EQ(m1->cluster_idx, 0u);
+
+    // HTTPS request to legacy.example.com (port 443 stripped) must NOT match :80 route!
+    auto m2 = rt.match("legacy.example.com", "/index.html");
+    EXPECT_FALSE(m2.has_value());
+    // Explicit :80 authority still matches :80 route.
+    auto m3 = rt.match("legacy.example.com:80", "/index.html");
+    ASSERT_TRUE(m3.has_value());
+    EXPECT_EQ(m3->cluster_idx, 1u);
+}
+
+TEST(UpstreamPool, RetainsWarmTlsSocketOnSessionTicketEpollIn) {
+    // #62 MED-06: When an idle TLS 1.3 socket wakes with EPOLLIN for a post-handshake control
+    // record (NewSessionTicket) and is_idle_clean() drains it cleanly, keep the entry warm.
+    class TicketDrainingTlsTransport final : public Transport {
+    public:
+        explicit TicketDrainingTlsTransport(UniqueFd fd) noexcept : inner_(std::move(fd)) {}
+        [[nodiscard]] int fd() const noexcept override { return inner_.fd(); }
+        void set_fd(UniqueFd fd) noexcept override { inner_.set_fd(std::move(fd)); }
+        [[nodiscard]] UniqueFd release_fd() noexcept override { return inner_.release_fd(); }
+        [[nodiscard]] IoResult read(std::span<std::byte> dst) noexcept override {
+            return inner_.read(dst);
+        }
+        [[nodiscard]] IoResult writev(std::span<const struct iovec> iovs) noexcept override {
+            return inner_.writev(iovs);
+        }
+        void shutdown_write() noexcept override { inner_.shutdown_write(); }
+        void close() noexcept override { inner_.close(); }
+        [[nodiscard]] bool is_tls() const noexcept override { return true; }
+        [[nodiscard]] bool is_idle_clean() const noexcept override {
+            ++clean_checks;
+            if (drain_ticket_on_peek) {
+                char buf[64];
+                while (::recv(inner_.fd(), buf, sizeof(buf), MSG_DONTWAIT) > 0) {
+                }
+                return true;
+            }
+            return inner_.is_idle_clean();
+        }
+        mutable int clean_checks{0};
+        bool drain_ticket_on_peek{true};
+
+    private:
+        PlainTcpTransport inner_;
+    };
+
+    Reactor r(SystemClock::instance());
+    ASSERT_OK(r.init());
+    UpstreamPool pool(r);
+
+    auto [c1, s1] = make_socketpair_nb();
+    ASSERT_TRUE(c1.valid());
+    auto t1 = std::make_unique<TicketDrainingTlsTransport>(std::move(c1));
+    TicketDrainingTlsTransport* raw_t1 = t1.get();
+    pool.release_transport_with_token(
+        "tls13.origin:443", std::move(t1), FdToken{}, 4, std::chrono::seconds(30));
+    EXPECT_EQ(pool.total_idle(), 1u);
+
+    // Send a simulated post-handshake ticket byte -> EPOLLIN fires -> is_idle_clean() drains it
+    // -> socket stays warm in the pool! Then close peer -> EPOLLRDHUP/EPOLLHUP must evict!
+    const char ticket = 'T';
+    ASSERT_EQ(::send(s1.get(), &ticket, 1, MSG_NOSIGNAL), 1);
+    size_t idle_after_ticket = 99;
+    int checks_after_ticket = 0;
+    (void)r.schedule_after(std::chrono::milliseconds(15), [&]() {
+        checks_after_ticket = raw_t1->clean_checks;
+        idle_after_ticket = pool.total_idle();
+        s1.reset();
+        (void)r.schedule_after(std::chrono::milliseconds(15), [&]() { r.stop(); });
+    });
+    r.run();
+    EXPECT_GE(checks_after_ticket, 1);
+    EXPECT_EQ(idle_after_ticket, 1u);
+    EXPECT_EQ(pool.total_idle(), 0u);
+}
+
+TEST(DnsRefresher, SeededBaselinesRetryOnPublishFailSighupRaceAndBoundedDetach) {
+    auto make_addr = [](const std::string& ip, uint16_t port) -> ResolvedAddr {
+        auto r = resolve_endpoint(config::EndpointAddr{ip, port});
+        return r ? *r : ResolvedAddr{};
+    };
+    const ResolvedAddr ip1 = make_addr("10.0.0.1", 8080);
+    const ResolvedAddr ip2 = make_addr("10.0.0.2", 8080);
+
+    // 1. Seeded baseline + first check failure + publish failure retry:
+    //    - Call 0 fails (transient DNS error) -> seeded baseline ip1 is preserved!
+    //    - Call 1 returns ip2 -> on_publish returns false -> last_ips NOT committed!
+    //    - Call 2 returns ip2 -> on_publish returns true -> commits ip2 & snapshot_resolved() updated!
+    {
+        std::atomic<int> resolve_calls{0};
+        std::atomic<int> publish_attempts{0};
+        std::atomic<bool> saw_ip2_in_map{false};
+
+        DnsRefresher refresher(
+            [&](const DnsRefresher::ResolvedMap& resolved) -> bool {
+                const int attempt = publish_attempts.fetch_add(1, std::memory_order_acq_rel);
+                if (const auto it = resolved.find("svc.seeded:8080");
+                    it != resolved.end() && !it->second.empty() &&
+                    format_resolved_ip(it->second[0]) == "10.0.0.2") {
+                    saw_ip2_in_map.store(true, std::memory_order_release);
+                }
+                return attempt >= 1; // Fail first publish attempt, succeed on retry
+            },
+            [&](const config::EndpointAddr&) -> Result<std::vector<ResolvedAddr>> {
+                const int n = resolve_calls.fetch_add(1, std::memory_order_acq_rel);
+                if (n == 0) {
+                    return std::unexpected(Error::make(ErrorCode::IoError, "EAI_AGAIN"));
+                }
+                return std::vector<ResolvedAddr>{ip2};
+            });
+
+        auto cfg = std::make_shared<config::Config>();
+        config::UpstreamConfig u;
+        u.name = "svc";
+        u.servers.push_back(config::EndpointAddr{"svc.seeded", 8080});
+        u.dns_refresh_interval = std::chrono::milliseconds(15);
+        cfg->upstreams.push_back(u);
+
+        DnsRefresher::ResolvedMap seed;
+        seed.emplace("svc.seeded:8080", std::vector<ResolvedAddr>{ip1});
+        ASSERT_OK(refresher.start(cfg, seed));
+
+        for (int i = 0; i < 100 && publish_attempts.load(std::memory_order_acquire) < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_GE(publish_attempts.load(std::memory_order_acquire), 2);
+        EXPECT_TRUE(saw_ip2_in_map.load(std::memory_order_acquire));
+
+        const auto snap = refresher.snapshot_resolved();
+        const auto it = snap.find("svc.seeded:8080");
+        ASSERT_TRUE(it != snap.end());
+        ASSERT_EQ(it->second.size(), 1u);
+        EXPECT_EQ(format_resolved_ip(it->second[0]), "10.0.0.2");
+
+        EXPECT_TRUE(refresher.stop());
+        EXPECT_FALSE(refresher.detached_on_stop());
+    }
+
+    // 2. Concurrent SIGHUP (update_config) during IP resolution must NEVER drop the IP change.
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool in_resolve_second = false;
+        bool release_resolve = false;
+        std::atomic<int> resolve_calls{0};
+        std::atomic<int> published{0};
+
+        DnsRefresher refresher(
+            [&](const DnsRefresher::ResolvedMap& resolved) -> bool {
+                if (const auto it = resolved.find("svc.race:8080");
+                    it != resolved.end() && !it->second.empty() &&
+                    format_resolved_ip(it->second[0]) == "10.0.0.2") {
+                    published.fetch_add(1, std::memory_order_release);
+                }
+                return true;
+            },
+            [&](const config::EndpointAddr&) -> Result<std::vector<ResolvedAddr>> {
+                const int n = resolve_calls.fetch_add(1, std::memory_order_acq_rel);
+                if (n == 0) {
+                    return std::vector<ResolvedAddr>{ip1};
+                }
+                if (n == 1) {
+                    std::unique_lock lk(gate_mu);
+                    in_resolve_second = true;
+                    gate_cv.notify_all();
+                    gate_cv.wait(lk, [&]() { return release_resolve; });
+                }
+                return std::vector<ResolvedAddr>{ip2};
+            });
+
+        auto cfg = std::make_shared<config::Config>();
+        config::UpstreamConfig u;
+        u.name = "svc";
+        u.servers.push_back(config::EndpointAddr{"svc.race", 8080});
+        u.dns_refresh_interval = std::chrono::milliseconds(15);
+        cfg->upstreams.push_back(u);
+
+        ASSERT_OK(refresher.start(cfg));
+        {
+            std::unique_lock lk(gate_mu);
+            ASSERT_TRUE(gate_cv.wait_for(
+                lk, std::chrono::seconds(2), [&]() { return in_resolve_second; }));
+        }
+        // Simulate concurrent SIGHUP bumping config_gen_ while IP change ip1->ip2 is in flight.
+        refresher.update_config(cfg);
+        {
+            std::scoped_lock lk(gate_mu);
+            release_resolve = true;
+        }
+        gate_cv.notify_all();
+
+        for (int i = 0; i < 100 && published.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(published.load(std::memory_order_acquire), 1);
+        EXPECT_TRUE(refresher.stop());
+    }
+
+    // 3. Stuck resolver detaches cleanly within wait_timeout on stop() without hanging or UAF.
+    {
+        struct HangGate {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool entered{false};
+            bool release{false};
+        };
+        auto gate = std::make_shared<HangGate>();
+
+        {
+            DnsRefresher refresher(
+                [](const DnsRefresher::ResolvedMap&) -> bool { return true; },
+                [gate](const config::EndpointAddr&) -> Result<std::vector<ResolvedAddr>> {
+                    std::unique_lock lk(gate->mu);
+                    gate->entered = true;
+                    gate->cv.notify_all();
+                    gate->cv.wait(lk, [&]() { return gate->release; });
+                    return std::unexpected(Error::make(ErrorCode::IoError, "cancelled"));
+                });
+
+            auto cfg = std::make_shared<config::Config>();
+            config::UpstreamConfig u;
+            u.name = "stuck";
+            u.servers.push_back(config::EndpointAddr{"stuck.invalid", 8080});
+            u.dns_refresh_interval = std::chrono::milliseconds(15);
+            cfg->upstreams.push_back(u);
+
+            ASSERT_OK(refresher.start(cfg));
+            {
+                std::unique_lock lk(gate->mu);
+                ASSERT_TRUE(gate->cv.wait_for(
+                    lk, std::chrono::seconds(2), [&]() { return gate->entered; }));
+            }
+
+            refresher.request_stop();
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool joined = refresher.stop(std::chrono::milliseconds(40));
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            EXPECT_FALSE(joined);
+            EXPECT_TRUE(refresher.detached_on_stop());
+            EXPECT_LT(elapsed_ms, 500);
+        }
+        // DnsRefresher object is now DESTROYED; releasing the detached thread must not UAF!
+        {
+            std::scoped_lock lk(gate->mu);
+            gate->release = true;
+        }
+        gate->cv.notify_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+TEST(TlsContext, ClientContentFingerprintDetectsInPlaceRotationAndHardening) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() /
+                             ("httpccache_tls_fp_test_" + std::to_string(::getpid()));
+    fs::create_directories(tmp_dir);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() noexcept {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    auto write_self_signed = [](const fs::path& cert_path,
+                                const fs::path& key_path,
+                                const char* cn,
+                                long serial) -> bool {
+        EVP_PKEY* pkey = EVP_EC_gen("P-256");
+        if (!pkey) return false;
+        X509* x = X509_new();
+        if (!x) {
+            EVP_PKEY_free(pkey);
+            return false;
+        }
+        (void)X509_set_version(x, 2);
+        (void)ASN1_INTEGER_set(X509_get_serialNumber(x), serial);
+        (void)X509_gmtime_adj(X509_getm_notBefore(x), 0);
+        (void)X509_gmtime_adj(X509_getm_notAfter(x), 86400L);
+        (void)X509_set_pubkey(x, pkey);
+        X509_NAME* name = X509_NAME_new();
+        if (!name) {
+            X509_free(x);
+            EVP_PKEY_free(pkey);
+            return false;
+        }
+        (void)X509_NAME_add_entry_by_txt(
+            name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
+        (void)X509_set_subject_name(x, name);
+        (void)X509_set_issuer_name(x, name);
+        X509_NAME_free(name);
+        const bool signed_ok = (X509_sign(x, pkey, EVP_sha256()) > 0);
+        bool ok = false;
+        if (signed_ok) {
+            std::FILE* cf = std::fopen(cert_path.c_str(), "wb");
+            std::FILE* kf = std::fopen(key_path.c_str(), "wb");
+            if (cf && kf) {
+                ok = (PEM_write_X509(cf, x) == 1) &&
+                     (PEM_write_PrivateKey(kf, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1);
+            }
+            if (cf) (void)std::fclose(cf);
+            if (kf) (void)std::fclose(kf);
+        }
+        X509_free(x);
+        EVP_PKEY_free(pkey);
+        return ok;
+    };
+
+    const fs::path ca_path = tmp_dir / "ca.pem";
+    const fs::path key_path = tmp_dir / "ca.key";
+    ASSERT_TRUE(write_self_signed(ca_path, key_path, "ca-v1.local", 1));
+
+    // 1. TlsClientContext: SSL_OP_NO_RENEGOTIATION, SNI/verify differences, and in-place CA rotation.
+    config::UpstreamConfig u1;
+    u1.name = "tls_a";
+    u1.tls = true;
+    u1.tls_verify = true;
+    u1.tls_sni = "a.internal";
+    u1.tls_ca_file = ca_path.string();
+    auto ctx1 = TlsClientContext::create(u1);
+    ASSERT_OK(ctx1);
+    EXPECT_NE(SSL_CTX_get_options((*ctx1)->native_handle()) & SSL_OP_NO_RENEGOTIATION, 0u);
+
+    auto ctx1_dup = TlsClientContext::create(u1);
+    ASSERT_OK(ctx1_dup);
+    EXPECT_EQ((*ctx1)->content_fingerprint(), (*ctx1_dup)->content_fingerprint());
+
+    config::UpstreamConfig u2 = u1;
+    u2.tls_sni = "b.internal";
+    auto ctx2 = TlsClientContext::create(u2);
+    ASSERT_OK(ctx2);
+    EXPECT_NE((*ctx1)->content_fingerprint(), (*ctx2)->content_fingerprint());
+
+    // Overwrite ca.pem IN PLACE at the exact same path -> fingerprint MUST change!
+    ASSERT_TRUE(write_self_signed(ca_path, key_path, "ca-v2.local", 2));
+    auto ctx1_rotated = TlsClientContext::create(u1);
+    ASSERT_OK(ctx1_rotated);
+    EXPECT_NE((*ctx1)->content_fingerprint(), (*ctx1_rotated)->content_fingerprint());
+
+    // 2. TlsServerContext: TLS 1.2 mTLS context creation succeeds with session ID context & ciphers.
+    config::ServerTlsConfig scfg;
+    scfg.enabled = true;
+    scfg.cert_file = ca_path.string();
+    scfg.key_file = key_path.string();
+    scfg.client_ca_file = ca_path.string();
+    scfg.require_client_cert = true;
+    scfg.min_version = "1.2";
+    auto sctx = TlsServerContext::create(scfg, {"h2", "http/1.1"});
+    ASSERT_OK(sctx);
+    EXPECT_NE(SSL_CTX_get_options((*sctx)->native_handle()) & SSL_OP_NO_RENEGOTIATION, 0u);
+}
+#endif

@@ -245,6 +245,14 @@ private:
         size_t charge_bytes{0};
         uint64_t put_seq{0};
         std::shared_ptr<const StoredResponse> response;
+        static constexpr size_t kNoTagPos = std::numeric_limits<size_t>::max();
+        // PERF-01: Back-indices parallel to response->surrogate_keys for O(1) swap-pop unlink.
+        std::vector<size_t> tag_positions;
+    };
+
+    struct TagSlotRef {
+        CacheEntry* entry{nullptr};
+        uint32_t tag_idx{0};
     };
 
     // PERF5-H4: Compact 16-byte PrimaryBucket (10x smaller than inline 16-slot array for the
@@ -385,6 +393,8 @@ private:
         size_t small_budget_bytes{0};
         size_t small_bytes{0};
         size_t main_bytes{0};
+        std::atomic<size_t> atomic_bytes{0};
+        std::atomic<size_t> atomic_entries{0};
         uint64_t next_put_seq{1}; // Strictly monotonic per shard (all same-key ops serialize here)
 
         IntrusiveList small;
@@ -392,9 +402,14 @@ private:
         GhostQueue ghost{0};
         std::unordered_map<PrehashedKey, PrimaryBucket, PrehashedKeyHash, PrehashedKeyEqual>
             primary_index;
-        std::unordered_map<std::string, std::vector<CacheEntry*>, TransparentStringHash,
+        std::unordered_map<std::string, std::vector<TagSlotRef>, TransparentStringHash,
                            TransparentStringEqual>
             tag_index;
+
+        void sync_atomics() noexcept {
+            atomic_bytes.store(small_bytes + main_bytes, std::memory_order_relaxed);
+            atomic_entries.store(small.count + main.count, std::memory_order_relaxed);
+        }
     };
 
     [[nodiscard]] size_t shard_index(uint64_t primary_hash) const noexcept {
@@ -402,7 +417,7 @@ private:
     }
 
     static void index_tags(Shard& shard, CacheEntry* entry);
-    static void unlink_from_tag_index(Shard& shard, const CacheEntry* entry) noexcept;
+    static void unlink_from_tag_index(Shard& shard, CacheEntry* entry) noexcept;
     static void unlink_from_bucket(Shard& shard, CacheEntry* entry) noexcept;
     void evict_until_within_budget(Shard& shard,
                                    MonotonicNs now_mono_ns,

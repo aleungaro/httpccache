@@ -98,6 +98,18 @@ public:
         return total_dropped_priority_.load(std::memory_order_relaxed);
     }
 
+    [[nodiscard]] bool should_fast_drop_normal() noexcept {
+        constexpr size_t kNormalLimit = kMaxAsyncLines - kReservedPriorityLines;
+        if (async_enabled_.load(std::memory_order_relaxed) &&
+            !custom_sink_.load(std::memory_order_relaxed) &&
+            approx_async_depth_.load(std::memory_order_relaxed) >= kNormalLimit) [[unlikely]] {
+            fast_dropped_normal_.fetch_add(1, std::memory_order_relaxed);
+            total_dropped_normal_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
     void write_line(LogLevel lvl, std::string_view component, std::string_view message);
 
     template <typename... Args>
@@ -106,6 +118,10 @@ public:
              std::format_string<Args...> fmt,
              Args&&... args) {
         if (!log_enabled(lvl)) [[likely]] {
+            return;
+        }
+        if ((lvl == LogLevel::Debug || lvl == LogLevel::Info) &&
+            should_fast_drop_normal()) [[unlikely]] {
             return;
         }
         write_line(lvl, component, std::format(fmt, std::forward<Args>(args)...));
@@ -122,6 +138,8 @@ private:
     // SEC3-MED-05: Atomic flags so async logging never locks blocking mu_ when stderr stalls.
     std::atomic<bool> custom_sink_{false};
     std::atomic<bool> async_enabled_{true};
+    std::atomic<size_t> approx_async_depth_{0};
+    std::atomic<uint64_t> fast_dropped_normal_{0};
     std::atomic<uint64_t> total_dropped_normal_{0};
     std::atomic<uint64_t> total_dropped_priority_{0};
 
@@ -138,6 +156,9 @@ private:
     std::thread async_thread_;
 };
 
+// Append a single logfmt value (quoting values containing spaces/quotes/control chars).
+void append_logfmt_value(std::string& out, std::string_view val);
+
 // Format a single logfmt key=value pair (quoting values containing spaces/quotes/control chars).
 [[nodiscard]] std::string format_logfmt_value(std::string_view val);
 
@@ -150,15 +171,21 @@ inline void log_debug(std::string_view comp, std::format_string<Args...> fmt, Ar
     if (!debug_log_enabled()) [[likely]] {
         return;
     }
-    Logger::instance().write_line(
-        LogLevel::Debug, comp, std::format(fmt, std::forward<Args>(args)...));
+    auto& logger = Logger::instance();
+    if (logger.should_fast_drop_normal()) [[unlikely]] {
+        return;
+    }
+    logger.write_line(LogLevel::Debug, comp, std::format(fmt, std::forward<Args>(args)...));
 }
 
 template <typename... Args>
 inline void log_info(std::string_view comp, std::format_string<Args...> fmt, Args&&... args) {
     if (!log_enabled(LogLevel::Info)) return;
-    Logger::instance().write_line(
-        LogLevel::Info, comp, std::format(fmt, std::forward<Args>(args)...));
+    auto& logger = Logger::instance();
+    if (logger.should_fast_drop_normal()) [[unlikely]] {
+        return;
+    }
+    logger.write_line(LogLevel::Info, comp, std::format(fmt, std::forward<Args>(args)...));
 }
 
 template <typename... Args>

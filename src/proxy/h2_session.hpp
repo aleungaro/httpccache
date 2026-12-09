@@ -24,14 +24,21 @@ class ClientConn;
 
 // Opt-in HTTP/2 ingress session (compiled when -DHTTPCCACHE_ENABLE_H2=ON, requires TLS).
 // Adopted into Worker::conns_ upon ALPN "h2" handoff. Owns the TLS transport and libnghttp2
-// session, enforces RFC 9113 & CVE-2023-44487 rapid-reset limits, and multiplexes concurrent
-// streams through the full L0/L1/L2/Singleflight/Upstream pipeline via stream-scoped virtual
-// ClientConn instances.
+// session, enforces RFC 9113, CVE-2023-44487 rapid-reset, MadeYouReset, and CONTINUATION flood
+// limits, and multiplexes concurrent streams through the full L0/L1/L2/Singleflight/Upstream
+// pipeline via stream-scoped virtual ClientConn instances tracked in Worker::virtual_conns_.
 class Http2ClientSession final : public ClientSession {
 public:
     static constexpr size_t kMaxRstStreamsPerSec = 100;
+    static constexpr size_t kMaxCtrlFramesPerSec = 200;
+    static constexpr uint32_t kMaxConsecutiveContinuations = 8;
     static constexpr size_t kStreamBodyHighWater = 64 * 1024;
     static constexpr size_t kStreamBodyLowWater = 16 * 1024;
+    static constexpr size_t kStreamReqBufCap = 256 * 1024;
+    static constexpr size_t kStreamRespBodyCap = 128 * 1024;
+    static constexpr uint32_t kStreamInitialWindow = 128 * 1024;
+    static constexpr int32_t kConnLocalWindow = 512 * 1024;
+    static constexpr MonotonicNs kSettingsAckTimeoutNs = 5'000'000'000LL;
 
     Http2ClientSession(Worker& worker,
                        uint64_t conn_id,
@@ -75,12 +82,23 @@ private:
     void dispatch_pending_streams();
     void schedule_flush() noexcept;
     void submit_local_error_response(int32_t stream_id, uint16_t status, std::string_view body);
+    void submit_interim_100(StreamState& st);
     void submit_parsed_response_headers(StreamState& st);
     void notify_stream_body_ready(StreamState& st);
     void notify_stream_backend_closed(StreamState& st, bool clean_eof);
+    [[nodiscard]] bool synthesize_request_head(StreamState& st, bool end_stream);
+    void enqueue_data_stream(StreamState& st);
+    void enqueue_writable_stream(StreamState& st);
+    [[nodiscard]] bool is_peer_trusted() noexcept;
+    [[nodiscard]] bool record_abnormal_reset(nghttp2_session* session);
+    [[nodiscard]] bool record_control_frame(nghttp2_session* session, std::string_view reason);
+    void submit_calm_goaway(nghttp2_session* session, std::string_view reason);
     void destroy_self() noexcept;
 
     // libnghttp2 C callbacks
+    static int on_begin_frame_cb(nghttp2_session* session,
+                                 const nghttp2_frame_hd* hd,
+                                 void* user_data);
     static int on_begin_headers_cb(nghttp2_session* session,
                                    const nghttp2_frame* frame,
                                    void* user_data);
@@ -142,14 +160,21 @@ private:
     std::vector<int32_t> pending_writable_streams_;
     std::vector<std::shared_ptr<StreamState>> pending_closed_streams_;
 
-    // CVE-2023-44487 1-second rolling window for client RST_STREAM frames.
+    // CVE-2023-44487 & MadeYouReset 1-second rolling window for abnormal stream resets/closes.
     std::deque<MonotonicNs> rst_timestamps_;
+    // Rolling 1-second window for control frame floods (non-ACK PING/SETTINGS/empty DATA).
+    std::deque<MonotonicNs> ctrl_timestamps_;
+    uint32_t consecutive_continuations_{0};
 
     // Outbound TLS write buffer for partial writes from nghttp2_session_mem_send.
     std::vector<std::byte> out_buf_;
     size_t out_off_{0};
 
     MonotonicNs deadline_ns_{0};
+    MonotonicNs settings_ack_deadline_ns_{0};
+    uint64_t trusted_snap_gen_{0};
+    bool peer_is_trusted_{false};
+    bool settings_acked_{false};
     bool want_read_for_write_{false};
     bool want_write_for_read_{false};
     bool client_eof_{false};

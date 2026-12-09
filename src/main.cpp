@@ -5,6 +5,7 @@
 #include "util/logger.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <optional>
@@ -32,30 +33,43 @@ int run_healthcheck(std::string_view target) {
                      static_cast<int>(target.size()), target.data(), ep.error().message.c_str());
         return 1;
     }
-    auto resolved = httpccache::net::resolve_endpoint(*ep);
-    if (!resolved) {
-        std::fprintf(stderr, "Healthcheck resolve failed: %s\n", resolved.error().message.c_str());
+    auto resolved_all = httpccache::net::resolve_endpoint_all(*ep);
+    if (!resolved_all || resolved_all->empty()) {
+        std::fprintf(stderr, "Healthcheck resolve failed: %s\n",
+                     resolved_all ? "no addresses returned" : resolved_all.error().message.c_str());
         return 1;
     }
-    bool connected = false;
-    auto fd = httpccache::net::connect_nonblocking(*resolved, connected);
-    if (!fd) {
-        return 1;
+
+    // #61 LOW-02: Try all resolved addresses (e.g. ::1 and 127.0.0.1 for dual-stack localhost)
+    // within a bounded 1500ms total deadline.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    for (const auto& addr : *resolved_all) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        bool connected = false;
+        auto fd = httpccache::net::connect_nonblocking(addr, connected);
+        if (!fd) {
+            continue;
+        }
+        if (connected) {
+            return 0;
+        }
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int timeout_ms = static_cast<int>(std::max<int64_t>(1, rem_ms));
+        struct pollfd pfd{};
+        pfd.fd = fd->get();
+        pfd.events = POLLOUT;
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1, timeout_ms);
+        } while (prc < 0 && errno == EINTR);
+        if (prc > 0 && httpccache::net::check_connect_error(fd->get()) == 0) {
+            return 0;
+        }
     }
-    if (connected) {
-        return 0;
-    }
-    struct pollfd pfd{};
-    pfd.fd = fd->get();
-    pfd.events = POLLOUT;
-    int prc = 0;
-    do {
-        prc = ::poll(&pfd, 1, 1500);
-    } while (prc < 0 && errno == EINTR);
-    if (prc <= 0) {
-        return 1;
-    }
-    return httpccache::net::check_connect_error(fd->get()) == 0 ? 0 : 1;
+    return 1;
 }
 
 } // namespace
@@ -79,11 +93,11 @@ int main(int argc, char** argv) {
         }
         if (arg == "--version") {
 #if defined(HTTPCCACHE_ENABLE_TLS) && defined(HTTPCCACHE_ENABLE_H2)
-            std::printf("httpccache 2.0.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
+            std::printf("httpccache 2.0.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
 #elif defined(HTTPCCACHE_ENABLE_TLS)
-            std::printf("httpccache 2.0.0+tls (C++23, Linux epoll, OpenSSL TLS)\n");
+            std::printf("httpccache 2.0.1+tls (C++23, Linux epoll, OpenSSL TLS)\n");
 #else
-            std::printf("httpccache 2.0.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 2.0.1 (C++23, zero-dep Linux epoll)\n");
 #endif
             return 0;
         }

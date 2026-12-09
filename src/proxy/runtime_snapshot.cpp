@@ -8,6 +8,7 @@
 #include <cstring>
 #include <format>
 #include <unordered_map>
+#include <utility>
 
 namespace httpccache::proxy {
 
@@ -15,12 +16,71 @@ namespace {
 
 std::atomic<uint64_t> g_snapshot_gen{1};
 
+// V200-CRIT-02: Canonical per-profile TLS suffix so clusters sharing host:port with different
+// TLS settings (tls=false vs tls=true, tls_verify, tls_sni, CA, or mTLS client cert/key paths)
+// never share UpstreamPool buckets, backend_ids, or SharedBackendHealth. Plaintext endpoints
+// keep the exact "ip:port" / "host:port@ip" key format unchanged.
+std::string make_tls_profile_suffix(const config::UpstreamConfig& u) {
+    if (!u.tls) {
+        return {};
+    }
+    std::string canonical;
+    canonical.reserve(32 + u.tls_sni.size() + u.tls_ca_file.size() + u.tls_client_cert.size() +
+                      u.tls_client_key.size());
+    canonical.push_back(u.tls_verify ? '1' : '0');
+    canonical.push_back('\0');
+    canonical.append(u.tls_sni);
+    canonical.push_back('\0');
+    canonical.append(u.tls_ca_file);
+    canonical.push_back('\0');
+    canonical.append(u.tls_client_cert);
+    canonical.push_back('\0');
+    canonical.append(u.tls_client_key);
+    return std::format("|tls:{:016x}", hash64(canonical));
+}
+
+struct ProbeKeyHash {
+    [[nodiscard]] size_t operator()(
+        const std::pair<std::string_view, std::string_view>& p) const noexcept {
+        const uint64_t h1 = hash64(p.first);
+        const uint64_t h2 = hash64(p.second);
+        return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
+    }
+};
+
 } // namespace
+
+upstream::DnsRefresher::ResolvedMap extract_dns_baselines(const RuntimeSnapshot& snap) {
+    upstream::DnsRefresher::ResolvedMap out;
+    for (const auto& cl : snap.clusters) {
+        for (const auto& b : cl.backends) {
+            const std::string base_key = b.endpoint.to_string();
+            auto& vec = out[base_key];
+            bool exists = false;
+            for (const auto& existing : vec) {
+                if (net::resolved_addr_equal(existing, b.resolved)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                vec.push_back(b.resolved);
+            }
+        }
+    }
+    return out;
+}
 
 Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::shared_ptr<const config::Config> cfg,
     const RuntimeSnapshot* prev,
-    std::vector<std::string> server_alpn_protocols) {
+    std::vector<std::string> server_alpn_protocols,
+    SnapshotBuildOptions opts) {
+    auto is_cancelled = [&]() noexcept {
+        return opts.cancel_flag != nullptr &&
+               opts.cancel_flag->load(std::memory_order_acquire);
+    };
+
     struct PrevTlsParams {
         bool tls{false};
         std::string tls_sni;
@@ -28,6 +88,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         bool tls_verify{true};
         std::string tls_client_cert;
         std::string tls_client_key;
+        uint64_t content_fingerprint{0};
 
         [[nodiscard]] bool operator==(const PrevTlsParams&) const noexcept = default;
     };
@@ -38,8 +99,21 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     };
 
     std::unordered_map<std::string_view, PrevBackend> prev_backends;
+    upstream::DnsRefresher::ResolvedMap prev_resolved_by_base;
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::unordered_map<std::string_view, std::shared_ptr<const net::TlsClientContext>>
+        prev_cluster_tls;
+#endif
     if (prev) {
+        prev_resolved_by_base = extract_dns_baselines(*prev);
         for (const auto& cl : prev->clusters) {
+            uint64_t fp = 0;
+#ifdef HTTPCCACHE_ENABLE_TLS
+            if (cl.tls_ctx) {
+                fp = cl.tls_ctx->content_fingerprint();
+                prev_cluster_tls.emplace(cl.name, cl.tls_ctx);
+            }
+#endif
             const PrevTlsParams tp{
                 .tls = cl.cfg.tls,
                 .tls_sni = cl.cfg.tls_sni,
@@ -47,6 +121,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 .tls_verify = cl.cfg.tls_verify,
                 .tls_client_cert = cl.cfg.tls_client_cert,
                 .tls_client_key = cl.cfg.tls_client_key,
+                .content_fingerprint = fp,
             };
             for (const auto& b : cl.backends) {
                 prev_backends.emplace(b.endpoint_key,
@@ -57,6 +132,57 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         }
     }
 
+    // Phase 1 (#61 MED-04 + #61 HIGH-02): Resolve all unique upstream base endpoints BEFORE
+    // creating any OpenSSL SSL_CTX so a detached reload_thread cancelled during blocking DNS
+    // exits immediately without touching OpenSSL during SIGTERM teardown.
+    upstream::DnsRefresher::ResolvedMap resolved_by_base;
+    for (const auto& u : cfg->upstreams) {
+        for (const auto& ep : u.servers) {
+            if (is_cancelled()) {
+                return std::unexpected(
+                    Error::make(ErrorCode::InternalError, "snapshot build cancelled during shutdown"));
+            }
+            const std::string base_key = ep.to_string();
+            if (resolved_by_base.contains(base_key)) {
+                continue;
+            }
+            if (opts.pre_resolved != nullptr) {
+                if (const auto it = opts.pre_resolved->find(base_key);
+                    it != opts.pre_resolved->end() && !it->second.empty()) {
+                    resolved_by_base.emplace(base_key, it->second);
+                    continue;
+                }
+                // On DNS-refresher updates, avoid re-resolving unchanged/untracked endpoints if
+                // `prev` already holds their resolved addresses.
+                if (opts.allow_prev_dns_fallback) {
+                    if (const auto pit = prev_resolved_by_base.find(base_key);
+                        pit != prev_resolved_by_base.end() && !pit->second.empty()) {
+                        resolved_by_base.emplace(base_key, pit->second);
+                        continue;
+                    }
+                }
+            }
+
+            auto resolved_all = net::resolve_endpoint_all(ep);
+            if (!resolved_all) {
+                if (opts.allow_prev_dns_fallback) {
+                    if (const auto pit = prev_resolved_by_base.find(base_key);
+                        pit != prev_resolved_by_base.end() && !pit->second.empty()) {
+                        resolved_by_base.emplace(base_key, pit->second);
+                        continue;
+                    }
+                }
+                return std::unexpected(std::move(resolved_all.error()));
+            }
+            resolved_by_base.emplace(base_key, std::move(*resolved_all));
+        }
+    }
+
+    if (is_cancelled()) {
+        return std::unexpected(
+            Error::make(ErrorCode::InternalError, "snapshot build cancelled during shutdown"));
+    }
+
     auto snap = std::make_shared<RuntimeSnapshot>();
     snap->generation = g_snapshot_gen.fetch_add(1, std::memory_order_relaxed);
     snap->cfg = cfg;
@@ -65,15 +191,20 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
 
 #ifdef HTTPCCACHE_ENABLE_TLS
     if (cfg->server.tls.enabled) {
-        auto srv_ctx = net::TlsServerContext::create(
-            cfg->server.tls, std::move(server_alpn_protocols));
-        if (!srv_ctx) {
-            return std::unexpected(std::move(srv_ctx.error()));
+        if (opts.reuse_prev_tls && prev && prev->server_tls_ctx) {
+            snap->server_tls_ctx = prev->server_tls_ctx;
+        } else {
+            auto srv_ctx = net::TlsServerContext::create(
+                cfg->server.tls, std::move(server_alpn_protocols));
+            if (!srv_ctx) {
+                return std::unexpected(std::move(srv_ctx.error()));
+            }
+            snap->server_tls_ctx = std::move(*srv_ctx);
         }
-        snap->server_tls_ctx = std::move(*srv_ctx);
     }
 #else
     (void)server_alpn_protocols;
+    (void)opts.reuse_prev_tls;
     if (cfg->server.tls.enabled) {
         return std::unexpected(Error::make(
             ErrorCode::ConfigError,
@@ -119,9 +250,6 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         std::string endpoint_key;
         std::shared_ptr<upstream::SharedBackendHealth> health;
     };
-    std::unordered_map<std::string, std::vector<ExpandedBackend>, TransparentStringHash,
-                       TransparentStringEqual>
-        dedup_by_base;
     std::unordered_map<std::string, ExpandedBackend, TransparentStringHash, TransparentStringEqual>
         dedup_by_key;
     uint32_t next_backend_id = 0;
@@ -129,18 +257,32 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::unordered_set<std::string> purged_keys;
 
     for (const auto& u : cfg->upstreams) {
+        if (is_cancelled()) {
+            return std::unexpected(
+                Error::make(ErrorCode::InternalError, "snapshot build cancelled during shutdown"));
+        }
+
         upstream::ClusterInfo ci;
         ci.name = u.name;
         ci.cfg = u;
         ci.backends.reserve(u.servers.size());
 
+        uint64_t cur_tls_fp = 0;
 #ifdef HTTPCCACHE_ENABLE_TLS
         if (u.tls) {
-            auto cli_ctx = net::TlsClientContext::create(u);
-            if (!cli_ctx) {
-                return std::unexpected(std::move(cli_ctx.error()));
+            if (opts.reuse_prev_tls) {
+                if (const auto pit = prev_cluster_tls.find(u.name); pit != prev_cluster_tls.end()) {
+                    ci.tls_ctx = pit->second;
+                }
             }
-            ci.tls_ctx = std::move(*cli_ctx);
+            if (!ci.tls_ctx) {
+                auto cli_ctx = net::TlsClientContext::create(u);
+                if (!cli_ctx) {
+                    return std::unexpected(std::move(cli_ctx.error()));
+                }
+                ci.tls_ctx = std::move(*cli_ctx);
+            }
+            cur_tls_fp = ci.tls_ctx->content_fingerprint();
         }
 #else
         if (u.tls) {
@@ -152,6 +294,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         }
 #endif
 
+        const std::string tls_suffix = make_tls_profile_suffix(u);
         const PrevTlsParams cur_tp{
             .tls = u.tls,
             .tls_sni = u.tls_sni,
@@ -159,35 +302,24 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
             .tls_verify = u.tls_verify,
             .tls_client_cert = u.tls_client_cert,
             .tls_client_key = u.tls_client_key,
+            .content_fingerprint = cur_tls_fp,
         };
 
         for (const auto& ep : u.servers) {
             const std::string base_key = ep.to_string();
+            const auto& resolved_all = resolved_by_base.at(base_key);
+            const bool multi_ip = resolved_all.size() > 1;
 
-            // GAP-MED-16: Deduplicate BEFORE DNS resolution so duplicate endpoints across
-            // clusters share one consistent resolved IP set instead of diverging on round-robin DNS.
-            auto base_it = dedup_by_base.find(base_key);
-            if (base_it == dedup_by_base.end()) {
-                auto resolved_all = net::resolve_endpoint_all(ep);
-                if (!resolved_all) {
-                    return std::unexpected(std::move(resolved_all.error()));
-                }
+            for (const auto& resolved_addr : resolved_all) {
+                std::string key =
+                    multi_ip ? std::format("{}@{}{}", base_key,
+                                           net::format_resolved_ip(resolved_addr), tls_suffix)
+                             : (base_key + tls_suffix);
 
-                const bool multi_ip = resolved_all->size() > 1;
-                std::vector<ExpandedBackend> expanded;
-                expanded.reserve(resolved_all->size());
-
-                for (const auto& resolved_addr : *resolved_all) {
-                    std::string key =
-                        multi_ip ? std::format("{}@{}", base_key,
-                                               net::format_resolved_ip(resolved_addr))
-                                 : base_key;
-
-                    if (const auto kit = dedup_by_key.find(key); kit != dedup_by_key.end()) {
-                        expanded.push_back(kit->second);
-                        continue;
-                    }
-
+                ExpandedBackend eb;
+                if (const auto kit = dedup_by_key.find(key); kit != dedup_by_key.end()) {
+                    eb = kit->second;
+                } else {
                     const uint32_t bid = next_backend_id++;
                     std::shared_ptr<upstream::SharedBackendHealth> health_ptr;
                     if (const auto pit = prev_backends.find(key); pit != prev_backends.end()) {
@@ -204,23 +336,19 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                         health_ptr = std::make_shared<upstream::SharedBackendHealth>();
                     }
 
-                    ExpandedBackend entry{
+                    eb = ExpandedBackend{
                         .backend_id = bid,
                         .resolved = resolved_addr,
                         .endpoint_key = key,
                         .health = std::move(health_ptr),
                     };
-                    dedup_by_key.emplace(key, entry);
-                    expanded.push_back(std::move(entry));
+                    dedup_by_key.emplace(key, eb);
                 }
 
-                base_it = dedup_by_base.emplace(base_key, std::move(expanded)).first;
-            }
-
-            for (const auto& eb : base_it->second) {
                 if (const auto pit = prev_backends.find(eb.endpoint_key);
                     pit != prev_backends.end() && pit->second.tls_params != cur_tp) {
-                    // Upstream TLS parameters changed on SIGHUP -> purge idle pool sockets.
+                    // V200-CRIT-02 (#63 MED-02): Upstream TLS parameters or CA/client-cert file
+                    // contents changed on SIGHUP -> purge idle pool sockets!
                     if (purged_keys.insert(eb.endpoint_key).second) {
                         snap->changed_ip_endpoints.push_back(eb.endpoint_key);
                     }
@@ -248,11 +376,11 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
 
 std::vector<upstream::ProbeTarget> build_probe_targets(const RuntimeSnapshot& snap) {
     std::vector<upstream::ProbeTarget> out;
-    std::unordered_set<std::string_view> seen;
+    std::unordered_set<std::pair<std::string_view, std::string_view>, ProbeKeyHash> seen;
 
     for (const auto& cl : snap.clusters) {
         for (const auto& b : cl.backends) {
-            if (!seen.insert(b.endpoint_key).second) {
+            if (!seen.emplace(b.endpoint_key, cl.cfg.health_check_path).second) {
                 continue;
             }
             out.push_back(upstream::ProbeTarget{

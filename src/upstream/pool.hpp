@@ -124,7 +124,7 @@ private:
         std::vector<IdleEntry> entries;
     };
 
-    void evict_entry(uint32_t bucket_id, uint64_t entry_id);
+    void evict_entry(uint32_t bucket_id, uint64_t entry_id, uint32_t events);
     void teardown_entry(IdleEntry& e);
     [[nodiscard]] uint32_t get_or_create_bucket(const std::string& endpoint_key);
     [[nodiscard]] PooledConn acquire_from_bucket(uint32_t bid);

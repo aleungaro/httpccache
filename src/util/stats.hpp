@@ -53,7 +53,6 @@ struct alignas(64) WorkerStats {
     // v1.7.0 12-bucket request latency histogram (non-cumulative per-bucket counts)
     std::array<std::atomic<uint64_t>, kLatencyBucketCount> latency_buckets{};
     std::atomic<uint64_t> latency_sum_us{0};
-    std::atomic<uint64_t> latency_count{0};
 
     static void inc(std::atomic<uint64_t>& counter, uint64_t delta = 1) noexcept {
         // Single-writer per-worker counter: plain load+store avoids x86 `lock addq`.
@@ -78,7 +77,6 @@ struct alignas(64) WorkerStats {
         }
         inc(latency_buckets[bucket]);
         inc(latency_sum_us, us);
-        inc(latency_count);
     }
 };
 
@@ -149,10 +147,11 @@ struct StatsSnapshot {
             out.active_connections          += load_i64(w.active_connections);
             out.idle_pool_connections       += load_i64(w.idle_pool_connections);
             for (size_t i = 0; i < kLatencyBucketCount; ++i) {
-                out.latency_buckets[i] += load_u64(w.latency_buckets[i]);
+                const uint64_t b = load_u64(w.latency_buckets[i]);
+                out.latency_buckets[i] += b;
+                out.latency_count += b;
             }
             out.latency_sum_us              += load_u64(w.latency_sum_us);
-            out.latency_count               += load_u64(w.latency_count);
         }
         return out;
     }

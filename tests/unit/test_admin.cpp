@@ -15,6 +15,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -344,19 +345,30 @@ TEST(AdminServer, PurgeAuthUriTagAndLiveTokenRotation) {
     cfg.auth_token = ""; // Start fail-closed
 
     std::mutex call_mu;
-    std::vector<std::pair<std::string, std::string>> uri_calls;
+    struct UriCall {
+        std::string host;
+        std::string uri;
+        std::string scheme;
+    };
+    std::vector<UriCall> uri_calls;
     std::vector<std::string> tag_calls;
+    std::atomic<uint64_t> purge_req_count{0};
 
     proxy::AdminHooks hooks;
-    hooks.purge_uri = [&](std::string_view host, std::string_view uri) -> uint64_t {
+    hooks.purge_uri = [&](std::string_view host,
+                          std::string_view uri,
+                          std::string_view scheme) -> uint64_t {
         std::scoped_lock lk(call_mu);
-        uri_calls.emplace_back(std::string(host), std::string(uri));
+        uri_calls.push_back(UriCall{std::string(host), std::string(uri), std::string(scheme)});
         return 3;
     };
     hooks.purge_tag = [&](std::string_view tag) -> uint64_t {
         std::scoped_lock lk(call_mu);
         tag_calls.emplace_back(std::string(tag));
         return 2;
+    };
+    hooks.record_purge_request = [&]() {
+        purge_req_count.fetch_add(1, std::memory_order_relaxed);
     };
 
     admin::AdminServer srv(cfg, std::move(hooks));
@@ -426,8 +438,9 @@ TEST(AdminServer, PurgeAuthUriTagAndLiveTokenRotation) {
 
         std::scoped_lock lk(call_mu);
         ASSERT_EQ(uri_calls.size(), 1u);
-        EXPECT_EQ(uri_calls[0].first, "example.com");
-        EXPECT_EQ(uri_calls[0].second, "/assets/app.js");
+        EXPECT_EQ(uri_calls[0].host, "example.com");
+        EXPECT_EQ(uri_calls[0].uri, "/assets/app.js");
+        EXPECT_EQ(uri_calls[0].scheme, "");
     }
 
     // 6. Valid token + query params ?host=...&uri=... (percent-encoded) -> 200 OK
@@ -442,8 +455,9 @@ TEST(AdminServer, PurgeAuthUriTagAndLiveTokenRotation) {
 
         std::scoped_lock lk(call_mu);
         ASSERT_EQ(uri_calls.size(), 2u);
-        EXPECT_EQ(uri_calls[1].first, "cdn.example.com");
-        EXPECT_EQ(uri_calls[1].second, "/api/v1?q=c++");
+        EXPECT_EQ(uri_calls[1].host, "cdn.example.com");
+        EXPECT_EQ(uri_calls[1].uri, "/api/v1?q=c++");
+        EXPECT_EQ(uri_calls[1].scheme, "");
     }
 
     // 7. Valid token + Surrogate-Key header (multi-tag) -> 200 OK
@@ -532,6 +546,214 @@ TEST(AdminServer, PurgeAuthUriTagAndLiveTokenRotation) {
             "Host: localhost\r\n"
             "Authorization: Bearer rotated-token-v2\r\n\r\n");
         EXPECT_EQ(r.status, 403);
+    }
+
+    // Valid requests above: #5 (URI), #6 (URI), #7 (2 tags), #8 (1 tag), #10 (1 tag) = 5 total.
+    EXPECT_EQ(purge_req_count.load(std::memory_order_relaxed), 5u);
+
+    srv.stop();
+}
+
+TEST(AdminServer, V201PurgeHardeningMetricsDedupFastReadyzAnd100Continue) {
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = "secret-v201";
+
+    std::atomic<bool> fast_healthy{true};
+    std::atomic<uint64_t> backend_health_calls{0};
+    std::atomic<uint64_t> purge_req_count{0};
+    std::mutex call_mu;
+    std::vector<std::tuple<std::string, std::string, std::string>> uri_calls;
+    std::vector<std::string> tag_calls;
+
+    proxy::AdminHooks hooks;
+    hooks.is_draining = []() { return false; };
+    hooks.has_healthy_backend = [&]() { return fast_healthy.load(std::memory_order_acquire); };
+    hooks.backend_health = [&]() -> std::vector<proxy::BackendHealthMetric> {
+        backend_health_calls.fetch_add(1, std::memory_order_relaxed);
+        return {
+            {.cluster = "api", .backend = "10.0.0.1:8080", .up = true},
+            {.cluster = "api", .backend = "10.0.0.1:8080", .up = true}, // duplicate!
+            {.cluster = "api", .backend = "10.0.0.2:8080", .up = false},
+        };
+    };
+    hooks.purge_uri = [&](std::string_view host,
+                          std::string_view uri,
+                          std::string_view scheme) -> uint64_t {
+        std::scoped_lock lk(call_mu);
+        uri_calls.emplace_back(std::string(host), std::string(uri), std::string(scheme));
+        return 1;
+    };
+    hooks.purge_tag = [&](std::string_view tag) -> uint64_t {
+        std::scoped_lock lk(call_mu);
+        tag_calls.emplace_back(std::string(tag));
+        return 1;
+    };
+    hooks.record_purge_request = [&]() {
+        purge_req_count.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    // 1. /readyz uses zero-alloc has_healthy_backend() fast path without calling backend_health().
+    {
+        EXPECT_EQ(send_raw_request(port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status,
+                  200);
+        fast_healthy.store(false, std::memory_order_release);
+        EXPECT_EQ(send_raw_request(port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status,
+                  503);
+        EXPECT_EQ(backend_health_calls.load(std::memory_order_relaxed), 0u);
+        fast_healthy.store(true, std::memory_order_release);
+    }
+
+    // 2. /metrics deduplicates (cluster, backend) series.
+    {
+        const auto r = send_raw_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        ASSERT_EQ(r.status, 200);
+        const std::string needle =
+            "httpccache_upstream_backend_up{cluster=\"api\",backend=\"10.0.0.1:8080\"} 1";
+        const size_t first = r.body.find(needle);
+        ASSERT_NE(first, std::string::npos);
+        EXPECT_EQ(r.body.find(needle, first + 1), std::string::npos);
+    }
+
+    // 3. X-Purge-Scheme & ?scheme= support + validation.
+    {
+        const auto r1 = send_raw_request(
+            port,
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v201\r\n"
+            "X-Purge-Host: example.com\r\n"
+            "X-Purge-URI: /secure\r\n"
+            "X-Purge-Scheme: HTTPS\r\n\r\n");
+        EXPECT_EQ(r1.status, 200);
+
+        const auto r2 = send_raw_request(
+            port,
+            "POST /purge?host=example.com&uri=%2Ffiles%2Fmy%2520doc.pdf&scheme=http HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v201\r\n\r\n");
+        EXPECT_EQ(r2.status, 200);
+
+        std::scoped_lock lk(call_mu);
+        ASSERT_EQ(uri_calls.size(), 2u);
+        EXPECT_EQ(std::get<0>(uri_calls[0]), "example.com");
+        EXPECT_EQ(std::get<1>(uri_calls[0]), "/secure");
+        EXPECT_EQ(std::get<2>(uri_calls[0]), "https");
+        EXPECT_EQ(std::get<1>(uri_calls[1]), "/files/my%20doc.pdf");
+        EXPECT_EQ(std::get<2>(uri_calls[1]), "http");
+    }
+
+    // Invalid scheme, scheme without host/uri, duplicate/conflicting params, bad host, bad URI -> 400.
+    {
+        const char* bad_reqs[] = {
+            "POST /purge?host=example.com&uri=/a&scheme=ftp HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?tag=t1&scheme=https HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?host=a.com&host=b.com&uri=/x HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?host=a.com&uri=/x&uri=/y HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?host=a.com&uri=/x HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n"
+            "X-Purge-Host: b.com\r\n\r\n",
+            "POST /purge?tag=q HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n"
+            "Surrogate-Key: h\r\n\r\n",
+            "POST /purge?host=bad%20host&uri=/x HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?host=example.com:080&uri=/x HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?host=example.com&uri=relative/path HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge?host=example.com&uri=%2Fhas%20space HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n\r\n",
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v201\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-URI: /bad space\r\n\r\n",
+        };
+        for (const char* req : bad_reqs) {
+            EXPECT_EQ(send_raw_request(port, req).status, 400);
+        }
+    }
+
+    // 4. Tag deduplication, single record_purge_request per HTTP request, and 128-tag cap.
+    {
+        const uint64_t reqs_before = purge_req_count.load(std::memory_order_relaxed);
+        const auto r = send_raw_request(
+            port,
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v201\r\n"
+            "Surrogate-Key: dup1 dup2 dup1 dup2 dup1\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":2}\n");
+        EXPECT_EQ(purge_req_count.load(std::memory_order_relaxed), reqs_before + 1u);
+        {
+            std::scoped_lock lk(call_mu);
+            ASSERT_EQ(tag_calls.size(), 2u);
+            EXPECT_EQ(tag_calls[0], "dup1");
+            EXPECT_EQ(tag_calls[1], "dup2");
+        }
+
+        // 129 unique tags -> 400 Bad Request
+        std::string too_many =
+            "POST /purge HTTP/1.1\r\nHost: localhost\r\n"
+            "Authorization: Bearer secret-v201\r\nSurrogate-Key: ";
+        for (size_t i = 0; i < admin::AdminServer::kMaxPurgeTagsPerRequest + 1; ++i) {
+            if (i > 0) too_many.push_back(' ');
+            too_many.append("t" + std::to_string(i));
+        }
+        too_many.append("\r\n\r\n");
+        EXPECT_EQ(send_raw_request(port, too_many).status, 400);
+    }
+
+    // 5. Expect: 100-continue sends interim 100 Continue before body arrives.
+    {
+        UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(fd.valid());
+        struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+        (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons(port);
+        ASSERT_EQ(::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr), 1);
+        ASSERT_EQ(::connect(fd.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)), 0);
+
+        const std::string head =
+            "POST /purge?tag=expect100 HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v201\r\n"
+            "Expect: 100-continue\r\n"
+            "Content-Length: 5\r\n\r\n";
+        ASSERT_EQ(::send(fd.get(), head.data(), head.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(head.size()));
+
+        char interim_buf[128]{};
+        const ssize_t n1 = ::recv(fd.get(), interim_buf, sizeof(interim_buf), 0);
+        ASSERT_GT(n1, 0);
+        const std::string interim(interim_buf, static_cast<size_t>(n1));
+        EXPECT_NE(interim.find("HTTP/1.1 100 Continue\r\n\r\n"), std::string::npos);
+
+        const char body[] = "hello";
+        ASSERT_EQ(::send(fd.get(), body, 5, MSG_NOSIGNAL), 5);
+        std::string final_resp;
+        char rbuf[512];
+        while (true) {
+            const ssize_t n = ::recv(fd.get(), rbuf, sizeof(rbuf), 0);
+            if (n > 0) {
+                final_resp.append(rbuf, static_cast<size_t>(n));
+            } else {
+                break;
+            }
+        }
+        EXPECT_NE(final_resp.find("HTTP/1.1 200 OK"), std::string::npos);
+        EXPECT_NE(final_resp.find("{\"purged\":1}\n"), std::string::npos);
     }
 
     srv.stop();

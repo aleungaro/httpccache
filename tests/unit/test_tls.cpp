@@ -446,6 +446,32 @@ struct TestOrigin {
             const std::string req_head = buf.substr(0, end_pos + 4);
             buf.erase(0, end_pos + 4);
 
+            size_t content_len = 0;
+            {
+                std::string low = req_head;
+                for (char& ch : low) {
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                }
+                if (const size_t p = low.find("content-length:"); p != std::string::npos) {
+                    const size_t eol = low.find("\r\n", p);
+                    std::string v = low.substr(p + 15, eol == std::string::npos ? std::string::npos
+                                                                                : (eol - (p + 15)));
+                    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
+                        v.erase(v.begin());
+                    }
+                    content_len = static_cast<size_t>(std::stoull(v));
+                }
+            }
+            while (buf.size() < content_len) {
+                ssize_t n = 0;
+                if (!read_some(fd.get(), ssl.get(), tmp, sizeof(tmp), n)) {
+                    return;
+                }
+                buf.append(tmp, static_cast<size_t>(n));
+            }
+            const std::string req_body = buf.substr(0, content_len);
+            buf.erase(0, content_len);
+
             {
                 std::scoped_lock lk(req_mu);
                 last_request_head = req_head;
@@ -454,13 +480,28 @@ struct TestOrigin {
             const bool is_health = req_head.starts_with("GET /healthz ");
             if (!is_health) {
                 const uint32_t seq = requests_handled.fetch_add(1, std::memory_order_relaxed) + 1;
-                const std::string body = std::format("origin-body-{}", seq);
+                std::string body;
+                std::string cc = response_cache_control;
+                if (req_head.starts_with("POST /upload ")) {
+                    body = req_body;
+                    cc = "no-store";
+                } else if (req_head.starts_with("GET /big-down ") ||
+                           req_head.starts_with("GET /big-cached ")) {
+                    body.resize(128u * 1024u);
+                    for (size_t i = 0; i < body.size(); ++i) {
+                        body[i] = static_cast<char>('A' + (i % 26));
+                    }
+                    cc = req_head.starts_with("GET /big-down ") ? "no-store"
+                                                                : "public, max-age=60";
+                } else {
+                    body = std::format("origin-body-{}", seq);
+                }
                 const std::string resp = std::format(
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Length: {}\r\n"
                     "Cache-Control: {}\r\n"
                     "Connection: keep-alive\r\n\r\n{}",
-                    body.size(), response_cache_control, body);
+                    body.size(), cc, body);
                 if (!write_all(fd.get(), ssl.get(), resp)) return;
             } else {
                 const uint16_t code = health_status.load(std::memory_order_acquire);
@@ -1026,4 +1067,199 @@ TEST(TlsHealthCheck, HttpsActiveProbeHealthyAndUnhealthy) {
     EXPECT_TRUE(health->active_healthy.load(std::memory_order_acquire));
 
     hc.stop();
+}
+
+TEST(TlsUpstream, CrossClusterTlsPoolIsolationOnSharedHostPort) {
+    // V200-CRIT-02 (#62 CRIT-01 / #63 HIGH-01): Two clusters pointing at the exact same
+    // host:port with different TLS verification/mTLS profiles must NEVER share UpstreamPool
+    // sockets or bypass tls_verify=true / mTLS identity isolation.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin wrong_san_origin;
+    wrong_san_origin.use_tls = true;
+    wrong_san_origin.cert_file = pki.server_wrong_san.cert_path;
+    wrong_san_origin.key_file = pki.server_wrong_san.key_path;
+    wrong_san_origin.response_cache_control = "no-store";
+    ASSERT_TRUE(wrong_san_origin.start());
+
+    auto cfg = make_base_config(wrong_san_origin.port);
+    cfg.upstreams.clear();
+    cfg.routes.clear();
+
+    config::UpstreamConfig u_insecure;
+    u_insecure.name = "insecure_cluster";
+    u_insecure.servers.push_back(
+        config::EndpointAddr{.host = "127.0.0.1", .port = wrong_san_origin.port});
+    u_insecure.tls = true;
+    u_insecure.tls_verify = false;
+    u_insecure.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg.upstreams.push_back(u_insecure);
+
+    config::UpstreamConfig u_strict;
+    u_strict.name = "strict_cluster";
+    u_strict.servers.push_back(
+        config::EndpointAddr{.host = "127.0.0.1", .port = wrong_san_origin.port});
+    u_strict.tls = true;
+    u_strict.tls_verify = true;
+    u_strict.tls_sni = "localhost";
+    u_strict.tls_ca_file = pki.ca1.cert_path;
+    u_strict.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg.upstreams.push_back(u_strict);
+
+    cfg.routes.push_back(config::RouteConfig{
+        .host = "insecure.local", .prefix = "/", .upstream = "insecure_cluster", .cache_enabled = false});
+    cfg.routes.push_back(config::RouteConfig{
+        .host = "strict.local", .prefix = "/", .upstream = "strict_cluster", .cache_enabled = false});
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    // 1. Insecure cluster succeeds and recycles its TLS socket into UpstreamPool.
+    const std::string r1 = send_http_request(
+        port, "GET /a HTTP/1.1\r\nHost: insecure.local\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r1.find("HTTP/1.1 200 OK") != std::string::npos);
+    EXPECT_EQ(wrong_san_origin.requests_handled.load(), 1u);
+
+    // 2. Strict cluster on the EXACT SAME host:port MUST NOT reuse insecure's pooled socket;
+    //    must dial fresh with tls_verify=true and reject wrong SAN with 502!
+    const std::string r2 = send_http_request(
+        port, "GET /b HTTP/1.1\r\nHost: strict.local\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r2.find("HTTP/1.1 502 ") != std::string::npos);
+    EXPECT_EQ(wrong_san_origin.requests_handled.load(), 1u);
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsUpstream, InPlaceCertRotationPurgesPooledTlsSockets) {
+    // V200-CRIT-02 (#63 MED-02): Rotating tls_client_cert/key IN-PLACE at the same file path
+    // on reload must change content_fingerprint() and purge stale idle UpstreamPool sockets.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin mtls_origin;
+    mtls_origin.use_tls = true;
+    mtls_origin.cert_file = pki.server1.cert_path;
+    mtls_origin.key_file = pki.server1.key_path;
+    mtls_origin.client_ca_file = pki.ca1.cert_path;
+    mtls_origin.require_client_cert = true;
+    mtls_origin.response_cache_control = "no-store";
+    ASSERT_TRUE(mtls_origin.start());
+
+    const std::string active_cert = (pki.dir / "active_client.crt").string();
+    const std::string active_key = (pki.dir / "active_client.key").string();
+    fs::copy_file(pki.client1.cert_path, active_cert, fs::copy_options::overwrite_existing);
+    fs::copy_file(pki.client1.key_path, active_key, fs::copy_options::overwrite_existing);
+
+    auto cfg = make_base_config(mtls_origin.port);
+    cfg.upstreams[0].tls = true;
+    cfg.upstreams[0].tls_sni = "localhost";
+    cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    cfg.upstreams[0].tls_verify = true;
+    cfg.upstreams[0].tls_client_cert = active_cert;
+    cfg.upstreams[0].tls_client_key = active_key;
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    // 1. Valid client1 cert succeeds and leaves a warm mTLS socket in UpstreamPool.
+    const std::string r1 = send_http_request(
+        port, "GET /before-rot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(r1.find("HTTP/1.1 200 OK") != std::string::npos);
+    EXPECT_EQ(mtls_origin.requests_handled.load(), 1u);
+    EXPECT_EQ(mtls_origin.accepted_conns.load(), 1u);
+
+    // 2. Overwrite active_client.{crt,key} IN PLACE with untrusted client2 cert and hot-reload!
+    fs::copy_file(pki.client2.cert_path, active_cert, fs::copy_options::overwrite_existing);
+    fs::copy_file(pki.client2.key_path, active_key, fs::copy_options::overwrite_existing);
+    ASSERT_OK(server.reload_from_config(cfg));
+
+    // Poll briefly for worker to process EvReloadSnapshot & purge the stale pooled mTLS socket.
+    std::string r2;
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        r2 = send_http_request(
+            port, "GET /after-rot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        if (r2.find("HTTP/1.1 502 ") != std::string::npos) {
+            break;
+        }
+    }
+    EXPECT_TRUE(r2.find("HTTP/1.1 502 ") != std::string::npos);
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsIngress, Large128KiBUploadAndHttpsDownloadNoSslPendingDeadlock) {
+    // V200-HIGH-01 (#62 HIGH-03 / #63 HIGH-04): >96 KiB HTTPS upload & HTTPS upstream passthrough
+    // and cached download must drain OpenSSL SSL_pending() buffers cleanly without epoll deadlock.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin https_origin;
+    https_origin.use_tls = true;
+    https_origin.cert_file = pki.server1.cert_path;
+    https_origin.key_file = pki.server1.key_path;
+    ASSERT_TRUE(https_origin.start());
+
+    auto cfg = make_base_config(https_origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = pki.server1.cert_path;
+    cfg.server.tls.key_file = pki.server1.key_path;
+    cfg.server.tls.min_version = "1.3";
+    cfg.upstreams[0].tls = true;
+    cfg.upstreams[0].tls_sni = "localhost";
+    cfg.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+    cfg.upstreams[0].tls_verify = true;
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    std::string payload(128u * 1024u, '\0');
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>('A' + (i % 26));
+    }
+
+    // 1. 128 KiB HTTPS upload -> HTTPS upstream echo
+    const std::string up_req = std::format(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.size(), payload);
+    const auto up_reply = send_https_request(port, up_req, pki.ca1.cert_path);
+    ASSERT_TRUE(up_reply.handshake_ok);
+    EXPECT_TRUE(up_reply.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+    const size_t up_hdr_end = up_reply.raw_response.find("\r\n\r\n");
+    ASSERT_TRUE(up_hdr_end != std::string::npos);
+    EXPECT_EQ(up_reply.raw_response.substr(up_hdr_end + 4), payload);
+
+    // 2. 128 KiB HTTPS upstream passthrough download (no-store)
+    const auto down_reply = send_https_request(
+        port, "GET /big-down HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        pki.ca1.cert_path);
+    ASSERT_TRUE(down_reply.handshake_ok);
+    EXPECT_TRUE(down_reply.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+    const size_t down_hdr_end = down_reply.raw_response.find("\r\n\r\n");
+    ASSERT_TRUE(down_hdr_end != std::string::npos);
+    EXPECT_EQ(down_reply.raw_response.substr(down_hdr_end + 4), payload);
+
+    // 3. 128 KiB HTTPS cached miss + cached hit (exercises Path A1 TLS multi-record write loop)
+    const auto cache_miss = send_https_request(
+        port, "GET /big-cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        pki.ca1.cert_path);
+    ASSERT_TRUE(cache_miss.handshake_ok);
+    const size_t cm_end = cache_miss.raw_response.find("\r\n\r\n");
+    ASSERT_TRUE(cm_end != std::string::npos);
+    EXPECT_EQ(cache_miss.raw_response.substr(cm_end + 4), payload);
+
+    const auto cache_hit = send_https_request(
+        port, "GET /big-cached HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        pki.ca1.cert_path);
+    ASSERT_TRUE(cache_hit.handshake_ok);
+    EXPECT_TRUE(cache_hit.raw_response.find("; hit") != std::string::npos);
+    const size_t ch_end = cache_hit.raw_response.find("\r\n\r\n");
+    ASSERT_TRUE(ch_end != std::string::npos);
+    EXPECT_EQ(cache_hit.raw_response.substr(ch_end + 4), payload);
+
+    server.shutdown_gracefully();
 }

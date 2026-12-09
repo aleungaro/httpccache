@@ -486,7 +486,12 @@ bool ClientConn::send_response_body_chunk(std::span<const std::byte> data) {
         up_->pending_body_buf.insert(up_->pending_body_buf.end(), data.begin(), data.end());
         drain_pending_body_into_write_buf();
     }
-    flush_to_client();
+    // #62 PERF-02: Batch passthrough chunk writes into client_write_buf_ and only flush eagerly
+    // when reaching kHighWater (or overflowing into pending_body_buf); read_from_upstream()
+    // performs a single coalesced flush_to_client() per tick after consume_body().
+    if (client_write_buf_.size() >= kHighWater || (up_ && !up_->pending_body_buf.empty())) {
+        flush_to_client();
+    }
     return state_ != State::Closed && !orphaned_;
 }
 
@@ -601,6 +606,9 @@ void ClientConn::flush_to_client() {
                     break;
                 }
                 if (io.bytes < req_len) {
+                    if (!is_plain_tcp_ && io.bytes > 0) {
+                        continue;
+                    }
                     if (!retried_short && req_len >= 32 * 1024 && io.bytes > 0) {
                         retried_short = true;
                         continue;
@@ -687,6 +695,9 @@ void ClientConn::flush_to_client() {
                     break;
                 }
                 if (io.bytes < req_len) {
+                    if (!is_plain_tcp_ && io.bytes > 0) {
+                        continue;
+                    }
                     if (!retried_short && req_len >= 32 * 1024 && io.bytes > 0) {
                         retried_short = true;
                         continue;

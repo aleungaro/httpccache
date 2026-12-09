@@ -4,6 +4,7 @@
 #include "http/serializer.hpp"
 #include "net/socket.hpp"
 #include "net/transport.hpp"
+#include "util/hash.hpp"
 #include "util/logger.hpp"
 #include "util/string_util.hpp"
 
@@ -15,6 +16,7 @@
 #include <optional>
 #include <sys/epoll.h>
 #include <sys/uio.h>
+#include <unordered_set>
 #include <utility>
 
 namespace httpccache::admin {
@@ -108,7 +110,42 @@ void append_escaped_prom_label(std::string& out, std::string_view value) {
     return out;
 }
 
-void split_whitespace_tokens(std::string_view raw, std::vector<std::string>& out) {
+[[nodiscard]] bool is_valid_origin_form_uri(std::string_view uri) noexcept {
+    if (uri.empty() || uri.front() != '/') {
+        return false;
+    }
+    for (char c : uri) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20u || uc == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::optional<std::string> normalize_purge_scheme(std::string_view raw) {
+    if (ascii_iequals(raw, "http")) {
+        return std::string("http");
+    }
+    if (ascii_iequals(raw, "https")) {
+        return std::string("https");
+    }
+    return std::nullopt;
+}
+
+struct PairViewHash {
+    size_t operator()(const std::pair<std::string_view, std::string_view>& p) const noexcept {
+        const size_t h1 = std::hash<std::string_view>{}(p.first);
+        const size_t h2 = std::hash<std::string_view>{}(p.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+// Returns false if adding unique tokens would exceed AdminServer::kMaxPurgeTagsPerRequest.
+[[nodiscard]] bool append_unique_whitespace_tokens(
+    std::string_view raw,
+    std::vector<std::string>& out,
+    std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>& seen) {
     size_t i = 0;
     while (i < raw.size()) {
         while (i < raw.size() && is_ows(raw[i])) {
@@ -119,9 +156,18 @@ void split_whitespace_tokens(std::string_view raw, std::vector<std::string>& out
             ++i;
         }
         if (i > start) {
-            out.emplace_back(raw.substr(start, i - start));
+            const std::string_view tok = raw.substr(start, i - start);
+            if (!seen.contains(tok)) {
+                if (out.size() >= AdminServer::kMaxPurgeTagsPerRequest) {
+                    return false;
+                }
+                std::string owned(tok);
+                seen.insert(owned);
+                out.push_back(std::move(owned));
+            }
         }
     }
+    return true;
 }
 
 [[nodiscard]] http::ParserLimits make_admin_parser_limits() noexcept {
@@ -154,6 +200,7 @@ struct AdminServer::AdminConn {
     size_t body_bytes_read{0};
     std::string write_buf;
     size_t write_offset{0};
+    bool sent_100_continue{false};
     bool closed{false};
 
     AdminConn(uint64_t conn_id, UniqueFd fd)
@@ -349,15 +396,18 @@ void AdminServer::on_accept() {
         if (!acc) {
             log_warn("admin", "accept_failed error={}", acc.error().message);
             if (acc.error().sys_errno == EMFILE || acc.error().sys_errno == ENFILE) {
-                reactor_->mod_fd(listen_tok_, 0);
-                reactor_->cancel_timer(accept_resume_timer_);
-                accept_resume_timer_ = reactor_->schedule_after(
+                // #61 LOW-03: Schedule backoff timer BEFORE muting listen_tok_ so OOM in
+                // schedule_after() cannot leave the admin listener permanently muted.
+                auto new_timer = reactor_->schedule_after(
                     std::chrono::milliseconds(100), [this]() {
                         accept_resume_timer_ = net::TimerHandle{};
                         if (listen_tok_.valid() && !stop_requested_.load(std::memory_order_acquire)) {
                             reactor_->mod_fd(listen_tok_, EPOLLIN);
                         }
                     });
+                reactor_->cancel_timer(accept_resume_timer_);
+                accept_resume_timer_ = new_timer;
+                reactor_->mod_fd(listen_tok_, 0);
             }
             break;
         }
@@ -416,6 +466,13 @@ void AdminServer::on_conn_event(AdminConn& conn, uint32_t events) {
             on_conn_write(conn);
         }
         return;
+    }
+
+    if (!conn.write_buf.empty() && (events & EPOLLOUT) != 0u) {
+        flush_interim_write(conn);
+        if (conn.closed) {
+            return;
+        }
     }
 
     if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0u) {
@@ -510,6 +567,17 @@ void AdminServer::on_conn_read(AdminConn& conn) {
             switch (res.status) {
                 case http::HttpParser::StepStatus::NeedMore:
                 case http::HttpParser::StepStatus::HeadComplete:
+                    if (conn.parser.head().expect_100_continue && !conn.sent_100_continue) {
+                        // #61 LOW-03: Send interim 100 Continue so clients like curl (>1 KiB body)
+                        // do not stall for 1s waiting before sending the request body.
+                        conn.sent_100_continue = true;
+                        conn.write_buf = "HTTP/1.1 100 Continue\r\n\r\n";
+                        conn.write_offset = 0;
+                        flush_interim_write(conn);
+                        if (conn.closed) {
+                            return;
+                        }
+                    }
                     continue;
                 case http::HttpParser::StepStatus::BodyComplete:
                     dispatch_request(conn);
@@ -560,6 +628,40 @@ void AdminServer::on_conn_write(AdminConn& conn) {
     }
 }
 
+void AdminServer::flush_interim_write(AdminConn& conn) {
+    while (!conn.closed && conn.write_offset < conn.write_buf.size()) {
+        struct iovec iv{};
+        iv.iov_base = conn.write_buf.data() + conn.write_offset;
+        iv.iov_len = conn.write_buf.size() - conn.write_offset;
+
+        const net::IoResult wr = conn.transport.writev(std::span<const struct iovec>{&iv, 1});
+        switch (wr.status) {
+            case net::IoStatus::Ok:
+                conn.write_offset += wr.bytes;
+                if (wr.bytes == 0) {
+                    reactor_->mod_fd(conn.fd_tok, EPOLLIN | EPOLLOUT);
+                    return;
+                }
+                break;
+            case net::IoStatus::WouldBlock:
+            case net::IoStatus::WantWrite:
+            case net::IoStatus::WantRead:
+                reactor_->mod_fd(conn.fd_tok, EPOLLIN | EPOLLOUT);
+                return;
+            case net::IoStatus::Eof:
+            case net::IoStatus::Error:
+                close_conn(conn);
+                return;
+        }
+    }
+
+    if (!conn.closed) {
+        conn.write_buf.clear();
+        conn.write_offset = 0;
+        reactor_->mod_fd(conn.fd_tok, EPOLLIN);
+    }
+}
+
 void AdminServer::send_response(AdminConn& conn,
                                 uint16_t status,
                                 std::string_view content_type,
@@ -567,9 +669,13 @@ void AdminServer::send_response(AdminConn& conn,
                                 bool head_only,
                                 std::string_view extra_headers) {
     conn.state = AdminConn::State::Writing;
-    conn.write_offset = 0;
-    conn.write_buf.clear();
-    conn.write_buf.reserve(256 + extra_headers.size() + (head_only ? 0u : body.size()));
+    // Preserve any partially-flushed interim 100 Continue prefix to keep the HTTP/1.1 stream valid.
+    if (conn.write_offset == 0 || conn.write_offset >= conn.write_buf.size()) {
+        conn.write_offset = 0;
+        conn.write_buf.clear();
+    }
+    conn.write_buf.reserve(conn.write_buf.size() + 256 + extra_headers.size() +
+                           (head_only ? 0u : body.size()));
 
     std::format_to(std::back_inserter(conn.write_buf),
                    "HTTP/1.1 {} {}\r\n"
@@ -649,21 +755,28 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
         return;
     }
 
-    const std::vector<proxy::BackendHealthMetric> backends =
-        hooks_.backend_health ? hooks_.backend_health()
-                              : std::vector<proxy::BackendHealthMetric>{};
-    if (!backends.empty()) {
-        bool any_up = false;
-        for (const auto& b : backends) {
-            if (b.up) {
-                any_up = true;
-                break;
-            }
-        }
-        if (!any_up) {
+    // #61 PERF-02: Prefer zero-alloc has_healthy_backend() fast path when provided.
+    if (hooks_.has_healthy_backend) {
+        if (!hooks_.has_healthy_backend()) {
             send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
                           head_only);
             return;
+        }
+    } else if (hooks_.backend_health) {
+        const std::vector<proxy::BackendHealthMetric> backends = hooks_.backend_health();
+        if (!backends.empty()) {
+            bool any_up = false;
+            for (const auto& b : backends) {
+                if (b.up) {
+                    any_up = true;
+                    break;
+                }
+            }
+            if (!any_up) {
+                send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
+                              head_only);
+                return;
+            }
         }
     }
 
@@ -832,7 +945,14 @@ std::string AdminServer::format_prometheus_metrics() const {
 
     emit("# HELP httpccache_upstream_backend_up Upstream backend health status (1=up, 0=down).\n"
          "# TYPE httpccache_upstream_backend_up gauge\n");
+    // #61 MED-01: Deduplicate (cluster, backend) pairs so duplicate servers in config never break
+    // Prometheus scrapes with "duplicate sample for timestamp".
+    std::unordered_set<std::pair<std::string_view, std::string_view>, PairViewHash> seen_backends;
+    seen_backends.reserve(backends.size());
     for (const auto& b : backends) {
+        if (!seen_backends.emplace(b.cluster, b.backend).second) {
+            continue;
+        }
         out.append("httpccache_upstream_backend_up{cluster=\"");
         append_escaped_prom_label(out, b.cluster);
         out.append("\",backend=\"");
@@ -879,15 +999,18 @@ void AdminServer::handle_purge(AdminConn& conn) {
         return;
     }
 
-    // 2. Extract purge target from headers (X-Purge-Host + X-Purge-URI, Surrogate-Key)
-    //    or query params (?host=...&uri=..., ?tag=...).
+    // 2. Extract purge target from headers (X-Purge-Host + X-Purge-URI [+ X-Purge-Scheme],
+    //    Surrogate-Key) or query params (?host=...&uri=...[&scheme=...], ?tag=...).
     std::optional<std::string> host_param;
     std::optional<std::string> uri_param;
+    std::optional<std::string> scheme_param;
     std::vector<std::string> tag_params;
+    std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> seen_tags;
 
     const auto x_hosts = head.all_headers(base, "X-Purge-Host");
     const auto x_uris = head.all_headers(base, "X-Purge-URI");
-    if (x_hosts.size() > 1 || x_uris.size() > 1) {
+    const auto x_schemes = head.all_headers(base, "X-Purge-Scheme");
+    if (x_hosts.size() > 1 || x_uris.size() > 1 || x_schemes.size() > 1) {
         send_response(conn, 400, "text/plain; charset=utf-8",
                       "duplicate purge headers\n");
         return;
@@ -908,8 +1031,19 @@ void AdminServer::handle_purge(AdminConn& conn) {
         }
         uri_param = std::string(v);
     }
+    if (x_schemes.size() == 1) {
+        const std::string_view v = trim_ows(x_schemes[0]);
+        auto norm_scheme = normalize_purge_scheme(v);
+        if (!norm_scheme) {
+            send_response(conn, 400, "text/plain; charset=utf-8",
+                          "invalid X-Purge-Scheme: expected http or https\n");
+            return;
+        }
+        scheme_param = std::move(*norm_scheme);
+    }
 
-    for (std::string_view sk : head.all_headers(base, "Surrogate-Key")) {
+    const auto sk_headers = head.all_headers(base, "Surrogate-Key");
+    for (std::string_view sk : sk_headers) {
         for (char c : sk) {
             const auto uc = static_cast<unsigned char>(c);
             if ((uc < 0x20u && c != '\t') || uc == 0x7Fu) {
@@ -917,10 +1051,17 @@ void AdminServer::handle_purge(AdminConn& conn) {
                 return;
             }
         }
-        split_whitespace_tokens(sk, tag_params);
+        if (!append_unique_whitespace_tokens(sk, tag_params, seen_tags)) {
+            send_response(conn, 400, "text/plain; charset=utf-8",
+                          "too many purge tags (max 128)\n");
+            return;
+        }
     }
-    const bool saw_header_tag = !tag_params.empty();
+    const bool saw_header_tag = !sk_headers.empty();
 
+    // RFC 3986 query decoding: query values are percent-decoded once (e.g., %2F -> /, %2520 -> %20)
+    // and then strictly validated (spaces/CTLs in decoded URI are rejected below with 400).
+    // Duplicate or header-conflicting host/uri/scheme/tag parameters are rejected with 400.
     const std::string_view query = head.query.view(base);
     if (!query.empty()) {
         size_t pos = 0;
@@ -934,7 +1075,12 @@ void AdminServer::handle_purge(AdminConn& conn) {
                 if (eq != std::string_view::npos) {
                     const std::string_view key = pair.substr(0, eq);
                     const std::string_view raw_val = pair.substr(eq + 1);
-                    if (key == "host" && !host_param.has_value()) {
+                    if (key == "host") {
+                        if (host_param.has_value()) {
+                            send_response(conn, 400, "text/plain; charset=utf-8",
+                                          "duplicate or conflicting host parameter\n");
+                            return;
+                        }
                         auto decoded = percent_decode_param(raw_val);
                         if (!decoded || decoded->empty()) {
                             send_response(conn, 400, "text/plain; charset=utf-8",
@@ -942,7 +1088,12 @@ void AdminServer::handle_purge(AdminConn& conn) {
                             return;
                         }
                         host_param = std::move(*decoded);
-                    } else if (key == "uri" && !uri_param.has_value()) {
+                    } else if (key == "uri") {
+                        if (uri_param.has_value()) {
+                            send_response(conn, 400, "text/plain; charset=utf-8",
+                                          "duplicate or conflicting uri parameter\n");
+                            return;
+                        }
                         auto decoded = percent_decode_param(raw_val);
                         if (!decoded || decoded->empty()) {
                             send_response(conn, 400, "text/plain; charset=utf-8",
@@ -950,14 +1101,37 @@ void AdminServer::handle_purge(AdminConn& conn) {
                             return;
                         }
                         uri_param = std::move(*decoded);
-                    } else if (key == "tag" && !saw_header_tag) {
+                    } else if (key == "scheme") {
+                        if (scheme_param.has_value()) {
+                            send_response(conn, 400, "text/plain; charset=utf-8",
+                                          "duplicate or conflicting scheme parameter\n");
+                            return;
+                        }
+                        auto decoded = percent_decode_param(raw_val);
+                        auto norm_scheme = decoded ? normalize_purge_scheme(*decoded) : std::nullopt;
+                        if (!norm_scheme) {
+                            send_response(conn, 400, "text/plain; charset=utf-8",
+                                          "invalid scheme query parameter: expected http or https\n");
+                            return;
+                        }
+                        scheme_param = std::move(*norm_scheme);
+                    } else if (key == "tag") {
+                        if (saw_header_tag) {
+                            send_response(conn, 400, "text/plain; charset=utf-8",
+                                          "conflicting Surrogate-Key header and tag query parameter\n");
+                            return;
+                        }
                         auto decoded = percent_decode_param(raw_val);
                         if (!decoded || decoded->empty()) {
                             send_response(conn, 400, "text/plain; charset=utf-8",
                                           "invalid tag query parameter\n");
                             return;
                         }
-                        split_whitespace_tokens(*decoded, tag_params);
+                        if (!append_unique_whitespace_tokens(*decoded, tag_params, seen_tags)) {
+                            send_response(conn, 400, "text/plain; charset=utf-8",
+                                          "too many purge tags (max 128)\n");
+                            return;
+                        }
                     }
                 }
             }
@@ -970,12 +1144,18 @@ void AdminServer::handle_purge(AdminConn& conn) {
 
     const bool has_host = host_param.has_value();
     const bool has_uri = uri_param.has_value();
+    const bool has_scheme = scheme_param.has_value();
     const bool has_tags = !tag_params.empty();
 
-    // Reject partial URI specification (host without uri, or uri without host).
+    // Reject partial URI specification (host without uri, uri without host, or scheme without URI).
     if (has_host != has_uri) {
         send_response(conn, 400, "text/plain; charset=utf-8",
                       "both host and uri are required for URI purge\n");
+        return;
+    }
+    if (has_scheme && !has_host) {
+        send_response(conn, 400, "text/plain; charset=utf-8",
+                      "scheme parameter requires host and uri\n");
         return;
     }
 
@@ -986,9 +1166,31 @@ void AdminServer::handle_purge(AdminConn& conn) {
         return;
     }
 
+    if (has_host && has_uri) {
+        if (!is_valid_origin_form_uri(*uri_param)) {
+            send_response(conn, 400, "text/plain; charset=utf-8",
+                          "invalid purge URI: must be origin-form starting with '/' without whitespace\n");
+            return;
+        }
+        std::string norm_host_check;
+        const std::string_view validation_scheme =
+            has_scheme ? std::string_view{*scheme_param} : std::string_view{"http"};
+        if (!http::HttpParser::validate_and_normalize_host(
+                *host_param, validation_scheme, norm_host_check)) {
+            send_response(conn, 400, "text/plain; charset=utf-8", "invalid purge host\n");
+            return;
+        }
+    }
+
+    if (hooks_.record_purge_request) {
+        hooks_.record_purge_request();
+    }
+
     uint64_t total_purged = 0;
     if (has_host && has_uri && hooks_.purge_uri) {
-        total_purged += hooks_.purge_uri(*host_param, *uri_param);
+        const std::string_view scheme_arg =
+            has_scheme ? std::string_view{*scheme_param} : std::string_view{};
+        total_purged += hooks_.purge_uri(*host_param, *uri_param, scheme_arg);
     }
     if (has_tags && hooks_.purge_tag) {
         for (const auto& tag : tag_params) {

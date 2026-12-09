@@ -35,11 +35,15 @@ struct CacheControl {
 [[nodiscard]] CacheControl parse_cache_control(std::span<const std::string_view> values);
 [[nodiscard]] CacheControl parse_cache_control(std::string_view single_value);
 
-// RFC 9213 targeted CDN-Cache-Control header parsing (reuses parse_cache_control).
-[[nodiscard]] CacheControl parse_cdn_cache_control(std::span<const std::string_view> values);
-[[nodiscard]] CacheControl parse_cdn_cache_control(std::string_view single_value);
+// RFC 9213 targeted CDN-Cache-Control header parsing (RFC 8941 Dictionary with ;param=val
+// boundaries). Returns std::nullopt if the field is empty or has malformed RFC 8941 syntax so
+// callers ignore the unparseable targeted field per RFC 9213 §2.2.
+[[nodiscard]] std::optional<CacheControl> parse_cdn_cache_control(
+    std::span<const std::string_view> values);
+[[nodiscard]] std::optional<CacheControl> parse_cdn_cache_control(std::string_view single_value);
 
-// Surrogate-Control header parsing (max-age=N, no-store, stale-while-revalidate=N, stale-if-error=N).
+// Surrogate-Control header parsing (max-age=N, no-store, no-store-remote, private, no-cache,
+// must-revalidate, proxy-revalidate, stale-while-revalidate=N, stale-if-error=N).
 [[nodiscard]] CacheControl parse_surrogate_control(std::span<const std::string_view> values);
 [[nodiscard]] CacheControl parse_surrogate_control(std::string_view single_value);
 

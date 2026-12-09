@@ -21,8 +21,10 @@ enum class CoalesceOutcome : uint8_t {
     CachedHit = 0,    // Consume response after verifying Vary & request Cache-Control
     BypassToUpstream, // Uncacheable / oversized / Hit-for-Miss -> fetch independently
     PromotedToLeader, // Previous leader aborted -> this waiter is now the flight leader
-    UpstreamError,    // Upstream failed -> return 502/504 without retry storm
+    UpstreamError,    // Upstream failed -> return 502 without retry storm
     RetryLookup,      // PERF5-H1: Leader's store raced with invalidation -> re-enter L1/Singleflight
+    UpstreamTimeout,  // Upstream timed out -> return 504 without retry storm
+    StaleIfError,     // Leader served RFC 5861 stale-if-error -> waiters check evaluate_stale_if_error()
 };
 
 struct CoalesceNotification {
@@ -96,6 +98,15 @@ public:
                         uint64_t flight_id,
                         uint64_t expected_leader_gen = 0,
                         uint64_t precomputed_hash = 0);
+    size_t finish_timeout(std::string_view flight_key,
+                          uint64_t flight_id,
+                          uint64_t expected_leader_gen = 0,
+                          uint64_t precomputed_hash = 0);
+    size_t finish_stale_if_error(std::string_view flight_key,
+                                 uint64_t flight_id,
+                                 std::shared_ptr<const StoredResponse> stale_resp = nullptr,
+                                 uint64_t expected_leader_gen = 0,
+                                 uint64_t precomputed_hash = 0);
 
     // Called when the leader's client disconnects while upstream fetch is in flight.
     // Returns true if waiters remain (caller should continue as orphan fetch),

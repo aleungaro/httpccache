@@ -137,6 +137,11 @@ public:
     [[nodiscard]] uint64_t next_conn_id() noexcept { return next_conn_id_++; }
     [[nodiscard]] bool adopt_client_session(uint64_t conn_id,
                                             std::unique_ptr<ClientSession> session);
+    // V200-HIGH-02: Virtual multiplexed stream sessions (e.g. HTTP/2 streams) are tracked
+    // separately from physical connections so they never exhaust max_connections_per_worker
+    // or distort active_connections gauges.
+    [[nodiscard]] bool adopt_virtual_session(uint64_t conn_id,
+                                             std::unique_ptr<ClientSession> session);
     [[nodiscard]] bool accept_client_transport(std::unique_ptr<net::Transport> transport,
                                                std::string peer_ip);
     [[nodiscard]] bool handoff_alpn_transport(std::string_view alpn_protocol,
@@ -185,6 +190,7 @@ public:
     void on_connection_idle_change();
     void ensure_sweep_timer_armed();
     void start_background_reval(BackgroundRevalParams params) noexcept;
+    void resume_bg_reval(uint64_t reval_id);
     void close_bg_reval(uint64_t reval_id) noexcept;
     void sync_connection_gauges() noexcept {
         WorkerStats::set_gauge(stats_.active_connections, static_cast<int64_t>(conns_.size()));
@@ -231,6 +237,7 @@ private:
     void run_timeout_sweep();
     void reap_pending_closes() noexcept;
     void check_drain_complete() noexcept;
+    [[nodiscard]] ClientSession* find_session(uint64_t conn_id) noexcept;
 
     uint16_t worker_id_{0};
     int pin_cpu_{-1};
@@ -261,6 +268,7 @@ private:
 
     uint64_t next_conn_id_{1};
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> conns_;
+    std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> virtual_conns_;
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 
     uint64_t next_bg_reval_id_{1};

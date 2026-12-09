@@ -13,6 +13,7 @@
 #include <format>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace httpccache::cache {
 
@@ -141,8 +142,8 @@ bool deserialize_vary(std::span<const std::byte>& blob, VaryRule& vary) {
     return true;
 }
 
-// PERF2-05 + SEC2-MED-09: Serialize metadata directly into caller's scratch buffer (0 temp vector)
-// including wire_content_length (preserves HEAD Content-Length across L2 -> 304).
+// PERF2-05 + SEC2-MED-09 + HIGH-02: Serialize metadata directly into caller's scratch buffer
+// including wire_content_length, SWR/SIE windows, CDN/Surrogate-Control, and Surrogate-Keys.
 void serialize_meta_into(std::vector<std::byte>& out, const StoredResponse& resp) {
     append_str(out, resp.reason_phrase);
     append_str(out, resp.etag);
@@ -153,6 +154,15 @@ void serialize_meta_into(std::vector<std::byte>& out, const StoredResponse& resp
     append_u64(out, resp.wire_content_length);
 
     serialize_vary_into(out, resp.vary);
+
+    append_i64(out, resp.stale_while_revalidate_s);
+    append_i64(out, resp.stale_if_error_s);
+    append_str(out, resp.cdn_cache_control);
+    append_str(out, resp.surrogate_control);
+    append_u32(out, static_cast<uint32_t>(resp.surrogate_keys.size()));
+    for (const auto& tag : resp.surrogate_keys) {
+        append_str(out, tag);
+    }
 }
 
 bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
@@ -167,7 +177,44 @@ bool deserialize_meta(std::span<const std::byte> blob, StoredResponse& resp) {
     if (!read_u64(blob, resp.wire_content_length)) return false;
 
     if (!deserialize_vary(blob, resp.vary)) return false;
+
+    int64_t swr_s = 0;
+    int64_t sie_s = 0;
+    if (!read_i64(blob, swr_s) || !read_i64(blob, sie_s)) return false;
+    resp.stale_while_revalidate_s = std::clamp<int64_t>(swr_s, 0, http::kMaxDeltaSeconds);
+    resp.stale_if_error_s = std::clamp<int64_t>(sie_s, 0, http::kMaxDeltaSeconds);
+
+    constexpr size_t kMaxControlHeaderLen = 32u * 1024u;
+    if (!read_str(blob, resp.cdn_cache_control) ||
+        resp.cdn_cache_control.size() > kMaxControlHeaderLen) {
+        return false;
+    }
+    if (!read_str(blob, resp.surrogate_control) ||
+        resp.surrogate_control.size() > kMaxControlHeaderLen) {
+        return false;
+    }
+
+    uint32_t tag_cnt = 0;
+    constexpr uint32_t kMaxPersistedTags = 1024u;
+    constexpr size_t kMaxPersistedTagLen = 4096u;
+    if (!read_u32(blob, tag_cnt) || tag_cnt > kMaxPersistedTags) return false;
+    resp.surrogate_keys.clear();
+    resp.surrogate_keys.reserve(tag_cnt);
+    for (uint32_t i = 0; i < tag_cnt; ++i) {
+        std::string tag;
+        if (!read_str(blob, tag) || tag.empty() || tag.size() > kMaxPersistedTagLen) {
+            return false;
+        }
+        resp.surrogate_keys.push_back(std::move(tag));
+    }
     return blob.empty();
+}
+
+bool surrogate_keys_contain(std::span<const std::string> keys, std::string_view tag) noexcept {
+    for (const auto& k : keys) {
+        if (k == tag) return true;
+    }
+    return false;
 }
 
 bool vary_matches_owned(const VaryRule& vary,
@@ -241,7 +288,8 @@ VoidResult L2DiskCache::open() {
         {
             std::scoped_lock lk(write_mu_);
             write_queue_.clear();
-            active_batch_hashes_.clear();
+            active_batch_hash_count_ = 0;
+            active_batch_write_count_ = 0;
             pending_write_bytes_ = 0;
             pending_or_inflight_writes_.store(0, std::memory_order_relaxed);
             write_stopping_ = false;
@@ -249,6 +297,9 @@ VoidResult L2DiskCache::open() {
         for (auto& shard : index_shards_) {
             std::unique_lock lk(shard.mu);
             shard.map.clear();
+            shard.tag_index.clear();
+            shard.tagged_slots.clear();
+            shard.has_tags.store(false, std::memory_order_relaxed);
             shard.overwrite_fence_count = 0;
             shard.overwrite_fence_head = 0;
             shard.has_overwrite_fences.store(false, std::memory_order_relaxed);
@@ -305,9 +356,17 @@ VoidResult L2DiskCache::open() {
                         cfg_.dir, my_uid)));
     }
     if (dir_st.st_uid == my_uid) {
-        if (::fchmod(dir_fd.get(), dir_mode) != 0) {
+        // MED-03: Preserve S_ISGID when group mode is enabled and directory belongs to one of
+        // the process's GIDs (e.g., Kubernetes fsGroup PVC group inheritance).
+        mode_t effective_dir_mode = dir_mode;
+        if (group_mode_enabled && (dir_st.st_mode & S_ISGID) != 0u &&
+            is_current_process_gid(dir_st.st_gid)) {
+            effective_dir_mode |= S_ISGID;
+        }
+        if (::fchmod(dir_fd.get(), effective_dir_mode) != 0) {
             return std::unexpected(Error::from_errno(
-                errno, std::format("fchmod({:04o}) L2 dir '{}'", cfg_.dir_mode, cfg_.dir)));
+                errno, std::format("fchmod({:04o}) L2 dir '{}'",
+                                   static_cast<unsigned>(effective_dir_mode), cfg_.dir)));
         }
     } else if ((dir_st.st_mode & 0007u) != 0u || (dir_st.st_mode & forbidden_dir_bits) != 0u) {
         return std::unexpected(Error::make(
@@ -462,7 +521,8 @@ VoidResult L2DiskCache::open() {
     // try/catch with full rollback, and publish opened_ = true ONLY after all threads are live.
     try {
         write_stopping_ = false;
-        active_batch_hashes_.reserve(32);
+        active_batch_hash_count_ = 0;
+        active_batch_write_count_ = 0;
         reader_queues_.clear();
         reader_queues_.reserve(cfg_.reader_threads);
         reader_active_slots_.clear();
@@ -618,7 +678,7 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
                                            .total_record_bytes = total_rec,
                                            .expires_at_wall_s = rec.expires_at_wall_s,
                                        },
-                                       std::nullopt);
+                                       std::nullopt, key_str, tmp.surrogate_keys);
                 }
             }
         } else if (total_index_entries_.load(std::memory_order_relaxed) > 0) {
@@ -654,9 +714,111 @@ void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
     }
 }
 
+void L2DiskCache::index_slot_tags(IndexShard& shard,
+                                  uint64_t primary_hash,
+                                  uint64_t vary_sig_hash,
+                                  std::string_view primary_key_raw,
+                                  std::span<const std::string> tags) {
+    unlink_slot_tags(shard, primary_hash, vary_sig_hash);
+    if (tags.empty() || primary_key_raw.empty()) {
+        return;
+    }
+    const L2SlotKey sk{.primary_hash = primary_hash, .vary_sig_hash = vary_sig_hash};
+    auto [sit, inserted] = shard.tagged_slots.emplace(
+        sk, L2TaggedSlot{
+                .key = PrimaryKey{.raw = std::string(primary_key_raw), .hash = primary_hash},
+                .tags = {},
+                .tag_positions = {},
+            });
+    (void)inserted;
+    L2TaggedSlot& ts = sit->second;
+    try {
+        ts.tags.reserve(tags.size());
+        for (const auto& t : tags) {
+            if (t.empty()) continue;
+            bool dup = false;
+            for (const auto& existing : ts.tags) {
+                if (existing == t) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ts.tags.push_back(t);
+            }
+        }
+        if (ts.tags.empty()) {
+            shard.tagged_slots.erase(sit);
+            return;
+        }
+        ts.tag_positions.assign(ts.tags.size(), L2TaggedSlot::kNoTagPos);
+        for (size_t ti = 0; ti < ts.tags.size(); ++ti) {
+            auto it = shard.tag_index.find(ts.tags[ti]);
+            if (it == shard.tag_index.end()) {
+                it = shard.tag_index.emplace(ts.tags[ti], std::vector<L2TagRef>{}).first;
+            }
+            auto& vec = it->second;
+            const size_t pos = vec.size();
+            vec.push_back(L2TagRef{
+                .slot_key = sk,
+                .slot = &ts,
+                .tag_idx = static_cast<uint32_t>(ti),
+            });
+            ts.tag_positions[ti] = pos;
+        }
+        shard.has_tags.store(!shard.tag_index.empty(), std::memory_order_release);
+    } catch (...) {
+        unlink_slot_tags(shard, primary_hash, vary_sig_hash);
+        throw;
+    }
+}
+
+void L2DiskCache::unlink_slot_tags(IndexShard& shard,
+                                   uint64_t primary_hash,
+                                   uint64_t vary_sig_hash) noexcept {
+    if (shard.tagged_slots.empty()) {
+        return;
+    }
+    const L2SlotKey sk{.primary_hash = primary_hash, .vary_sig_hash = vary_sig_hash};
+    const auto sit = shard.tagged_slots.find(sk);
+    if (sit == shard.tagged_slots.end()) {
+        return;
+    }
+    L2TaggedSlot& ts = sit->second;
+    const size_t n = std::min(ts.tags.size(), ts.tag_positions.size());
+    for (size_t ti = 0; ti < n; ++ti) {
+        const size_t pos = ts.tag_positions[ti];
+        if (pos == L2TaggedSlot::kNoTagPos) {
+            continue;
+        }
+        ts.tag_positions[ti] = L2TaggedSlot::kNoTagPos;
+        const auto tit = shard.tag_index.find(ts.tags[ti]);
+        if (tit == shard.tag_index.end()) {
+            continue;
+        }
+        auto& vec = tit->second;
+        if (pos < vec.size()) {
+            const size_t last = vec.size() - 1;
+            if (pos != last) {
+                const L2TagRef moved = vec[last];
+                vec[pos] = moved;
+                moved.slot->tag_positions[moved.tag_idx] = pos;
+            }
+            vec.pop_back();
+        }
+        if (vec.empty()) {
+            shard.tag_index.erase(tit);
+        }
+    }
+    shard.tagged_slots.erase(sit);
+    shard.has_tags.store(!shard.tag_index.empty(), std::memory_order_release);
+}
+
 bool L2DiskCache::upsert_index(uint64_t primary_hash,
                                const L2Slot& slot,
-                               std::optional<uint64_t> expected_epoch) {
+                               std::optional<uint64_t> expected_epoch,
+                               std::string_view primary_key_raw,
+                               std::span<const std::string> tags) {
     auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
     std::unique_lock lk(shard.mu);
 
@@ -702,6 +864,7 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         b.push(slot);
         shard.map.emplace(primary_hash, std::move(b));
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
+        index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
         return true;
     }
 
@@ -721,6 +884,7 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
             uint8_t removed = 0;
             for (uint8_t i = 0; i < bucket.count;) {
                 if (bucket.at(i).vary_names_hash != slot.vary_names_hash) {
+                    unlink_slot_tags(shard, primary_hash, bucket.at(i).vary_sig_hash);
                     bucket.erase_at(i);
                     ++removed;
                 } else {
@@ -737,6 +901,7 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         if (bucket.at(i).vary_sig_hash == slot.vary_sig_hash) {
             if (slot_newer_or_eq(slot, bucket.at(i))) {
                 bucket.at(i) = slot;
+                index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
             }
             return true;
         }
@@ -751,6 +916,7 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         }
         bucket.push(slot);
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
+        index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
     } else {
         uint8_t victim = 0;
         for (uint8_t i = 1; i < bucket.count; ++i) {
@@ -758,7 +924,9 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
                 victim = i;
             }
         }
+        unlink_slot_tags(shard, primary_hash, bucket.at(victim).vary_sig_hash);
         bucket.at(victim) = slot;
+        index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
     }
     return true;
 }
@@ -769,6 +937,9 @@ void L2DiskCache::erase_from_index(uint64_t primary_hash, std::optional<uint64_t
     const auto it = shard.map.find(primary_hash);
     if (it == shard.map.end()) return;
     if (!max_gen.has_value()) {
+        for (uint8_t i = 0; i < it->second.count; ++i) {
+            unlink_slot_tags(shard, primary_hash, it->second.at(i).vary_sig_hash);
+        }
         total_index_entries_.fetch_sub(it->second.count, std::memory_order_relaxed);
         shard.map.erase(it);
         return;
@@ -777,6 +948,7 @@ void L2DiskCache::erase_from_index(uint64_t primary_hash, std::optional<uint64_t
     uint8_t removed = 0;
     for (uint8_t i = 0; i < bucket.count;) {
         if (bucket.at(i).generation <= *max_gen) {
+            unlink_slot_tags(shard, primary_hash, bucket.at(i).vary_sig_hash);
             bucket.erase_at(i);
             ++removed;
         } else {
@@ -809,6 +981,7 @@ bool L2DiskCache::erase_variant_from_index(uint64_t primary_hash,
         const bool gen_ok = !max_gen.has_value() || sl.generation <= *max_gen;
         const bool seq_ok = !max_put_seq_exclusive.has_value() || sl.put_seq < *max_put_seq_exclusive;
         if (vary_match && gen_ok && seq_ok) {
+            unlink_slot_tags(shard, primary_hash, sl.vary_sig_hash);
             bucket.erase_at(i);
             ++removed;
         } else {
@@ -914,8 +1087,8 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
             queue_became_empty = true;
         }
 
-        for (uint64_t h : active_batch_hashes_) {
-            if (h == key.hash) {
+        for (size_t i = 0; i < active_batch_hash_count_; ++i) {
+            if (active_batch_hashes_[i] == key.hash) {
                 in_active_batch = true;
                 break;
             }
@@ -962,6 +1135,7 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                     if (sl.put_seq < max_put_seq &&
                         (sl.vary_sig_hash == vary.vary_sig_hash ||
                          sl.vary_names_hash != vary.vary_names_hash)) {
+                        unlink_slot_tags(shard, key.hash, sl.vary_sig_hash);
                         bucket.erase_at(i);
                         ++removed;
                     } else {
@@ -1071,10 +1245,7 @@ void L2DiskCache::invalidate_if_present(const PrimaryKey& key) {
     invalidate(key);
 }
 
-void L2DiskCache::invalidate(const PrimaryKey& key) {
-    if (!opened_.load(std::memory_order_acquire)) return;
-    erase_from_index(key.hash, std::nullopt);
-
+void L2DiskCache::enqueue_whole_key_tombstone(const PrimaryKey& key) {
     // SEC2-HIGH-07: Enqueue lightweight on-disk Tombstone record so restarts cannot resurrect.
     const size_t est = key.raw.size() + sizeof(RecordHeader);
     if (est + kDataStartOffset > cfg_.segment_size) {
@@ -1117,6 +1288,109 @@ void L2DiskCache::invalidate(const PrimaryKey& key) {
     if (notify) {
         write_cv_.notify_one();
     }
+}
+
+void L2DiskCache::invalidate(const PrimaryKey& key) {
+    if (!opened_.load(std::memory_order_acquire)) return;
+    erase_from_index(key.hash, std::nullopt);
+    enqueue_whole_key_tombstone(key);
+}
+
+std::vector<PrimaryKey> L2DiskCache::purge_tag(std::string_view tag) {
+    std::vector<PrimaryKey> purged;
+    if (!opened_.load(std::memory_order_acquire) || tag.empty()) {
+        return purged;
+    }
+
+    std::unordered_set<PrehashedKey, PrehashedKeyHash, PrehashedKeyEqual> seen;
+    auto record_purged = [&](PrimaryKey k) {
+        if (seen.emplace(PrehashedKey{.raw = k.raw, .hash = k.hash}).second) {
+            purged.push_back(std::move(k));
+        }
+    };
+
+    // Step 1 (reverse pipeline order): cancel any queued tagged writes and note in-flight tagged
+    // writes so a trailing tombstone erases them after the active batch completes.
+    bool queue_became_empty = false;
+    if (pending_or_inflight_writes_.load(std::memory_order_acquire) > 0) {
+        std::scoped_lock lk(write_mu_);
+        if (!write_stopping_) {
+            bool erased_any = false;
+            for (auto it = write_queue_.begin(); it != write_queue_.end();) {
+                if (!it->is_tombstone && it->resp &&
+                    surrogate_keys_contain(it->resp->surrogate_keys, tag)) {
+                    record_purged(std::move(it->key));
+                    pending_write_bytes_ -= it->est_bytes;
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    it = write_queue_.erase(it);
+                    erased_any = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (erased_any && write_queue_.empty() && pending_write_bytes_ == 0) {
+                queue_became_empty = true;
+            }
+            for (size_t i = 0; i < active_batch_write_count_; ++i) {
+                const WriteJob* ab = active_batch_writes_[i];
+                if (ab && ab->resp && surrogate_keys_contain(ab->resp->surrogate_keys, tag)) {
+                    record_purged(ab->key);
+                }
+            }
+        }
+    }
+    if (queue_became_empty) {
+        write_empty_cv_.notify_all();
+    }
+
+    // Step 2: erase all matching tagged keys from sharded L2Index.
+    std::vector<PrimaryKey> shard_keys;
+    for (auto& shard : index_shards_) {
+        if (!shard.has_tags.load(std::memory_order_acquire)) {
+            continue;
+        }
+        shard_keys.clear();
+        {
+            std::unique_lock lk(shard.mu);
+            const auto tit = shard.tag_index.find(tag);
+            if (tit == shard.tag_index.end()) {
+                continue;
+            }
+            std::vector<L2TagRef> refs = std::move(tit->second);
+            shard.tag_index.erase(tit);
+            shard.has_tags.store(!shard.tag_index.empty(), std::memory_order_release);
+
+            shard_keys.reserve(refs.size());
+            for (const auto& ref : refs) {
+                const auto sit = shard.tagged_slots.find(ref.slot_key);
+                if (sit == shard.tagged_slots.end()) {
+                    continue; // Already removed via another slot of the same primary_hash
+                }
+                PrimaryKey pk = sit->second.key;
+                const uint64_t ph = ref.slot_key.primary_hash;
+                if (const auto mit = shard.map.find(ph); mit != shard.map.end()) {
+                    for (uint8_t i = 0; i < mit->second.count; ++i) {
+                        unlink_slot_tags(shard, ph, mit->second.at(i).vary_sig_hash);
+                    }
+                    total_index_entries_.fetch_sub(mit->second.count, std::memory_order_relaxed);
+                    shard.map.erase(mit);
+                } else {
+                    unlink_slot_tags(shard, ph, ref.slot_key.vary_sig_hash);
+                }
+                shard_keys.push_back(std::move(pk));
+            }
+        }
+        for (auto& pk : shard_keys) {
+            record_purged(std::move(pk));
+        }
+    }
+
+    // Step 3: write durable on-disk tombstones for all purged keys so restarts never resurrect.
+    for (const auto& k : purged) {
+        enqueue_whole_key_tombstone(k);
+    }
+
+    return purged;
 }
 
 bool L2DiskCache::is_safely_resident_in_index(uint64_t primary_hash,
@@ -1164,7 +1438,11 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
         }
     }
 
-    const size_t est = key.raw.size() + resp->static_hdr_len + resp->body_len + 512;
+    size_t extra_meta = resp->cdn_cache_control.size() + resp->surrogate_control.size();
+    for (const auto& t : resp->surrogate_keys) {
+        extra_meta += t.size() + sizeof(uint32_t);
+    }
+    const size_t est = key.raw.size() + resp->static_hdr_len + resp->body_len + extra_meta + 512;
     if (est + sizeof(RecordHeader) + kDataStartOffset > cfg_.segment_size) {
         return WriteStatus::Dropped;
     }
@@ -1360,6 +1638,7 @@ void L2DiskCache::prune_index_on_wrap(uint32_t wrapped_seg_id,
                 const auto& sl = bucket.at(i);
                 if ((sl.seg_id == wrapped_seg_id && sl.generation < new_gen) ||
                     sl.expires_at_wall_s <= now_wall_s) {
+                    unlink_slot_tags(shard, it->first, sl.vary_sig_hash);
                     bucket.erase_at(i);
                     ++removed;
                 } else {
@@ -1428,6 +1707,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
         uint64_t primary_hash{0};
         L2Slot slot{};
         std::optional<uint64_t> expected_epoch;
+        const WriteJob* src_job{nullptr};
     };
     std::vector<PendingIndexEntry> pending_idx;
     pending_idx.reserve(batch.size());
@@ -1453,10 +1733,27 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
         write_offset_ = batch_start_off + written;
         batch_start_off = write_offset_;
         uint64_t completed = 0;
+        std::array<const WriteJob*, kWriteBatchCap> rejected_unindexed{};
+        size_t rejected_cnt = 0;
         for (const auto& pe : pending_idx) {
             try {
-                if (upsert_index(pe.primary_hash, pe.slot, pe.expected_epoch)) {
+                const std::string_view key_sv =
+                    pe.src_job ? std::string_view(pe.src_job->key.raw) : std::string_view{};
+                const std::span<const std::string> tags_sp =
+                    (pe.src_job && pe.src_job->resp)
+                        ? std::span<const std::string>{pe.src_job->resp->surrogate_keys}
+                        : std::span<const std::string>{};
+                if (upsert_index(pe.primary_hash, pe.slot, pe.expected_epoch, key_sv, tags_sp)) {
                     ++completed;
+                } else if (pe.src_job && pe.src_job->resp &&
+                           rejected_cnt < rejected_unindexed.size() &&
+                           !has_newer_variant_in_index(pe.primary_hash, pe.slot.vary_sig_hash,
+                                                       pe.slot.vary_names_hash, pe.slot.put_seq)) {
+                    // V201-FIX: Record was already persisted by pwrite_all() above, but rejected
+                    // from L2Index (e.g. concurrent epoch bump on sibling variant / hash slot or
+                    // overwrite fence). Emit a trailing VariantTombstone so restart scan_segment()
+                    // can never resurrect this unindexed zombie record after a later overwrite!
+                    rejected_unindexed[rejected_cnt++] = pe.src_job;
                 }
             } catch (...) {
                 // Disk offset already advanced; skip indexing this entry under OOM without
@@ -1467,6 +1764,80 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
             writes_completed_.fetch_add(completed, std::memory_order_relaxed);
         }
         pending_idx.clear();
+
+        if (rejected_cnt > 0) {
+            try {
+                uint32_t tomb_staged = 0;
+                auto flush_tombs = [&]() -> bool {
+                    if (writer_scratch_.empty()) return true;
+                    auto& tseg = *segments_[active_seg_idx_];
+                    const uint32_t tw = static_cast<uint32_t>(writer_scratch_.size());
+                    const bool tok = pwrite_all(tseg.fd.get(), writer_scratch_.data(), tw,
+                                                static_cast<off_t>(batch_start_off));
+                    writer_scratch_.clear();
+                    tomb_staged = 0;
+                    if (!tok) return false;
+                    write_offset_ = batch_start_off + tw;
+                    batch_start_off = write_offset_;
+                    return true;
+                };
+                for (size_t ri = 0; ri < rejected_cnt; ++ri) {
+                    const WriteJob& rj = *rejected_unindexed[ri];
+                    std::vector<std::byte> vary_bytes;
+                    serialize_vary_into(vary_bytes, rj.resp->vary);
+                    const uint64_t kl64 = rj.key.raw.size();
+                    const uint64_t ml64 = vary_bytes.size();
+                    const uint64_t pl64 = kl64 + ml64;
+                    const uint64_t tl64 = align8_u64(sizeof(RecordHeader) + pl64);
+                    if (kl64 > UINT32_MAX || ml64 > UINT32_MAX || pl64 > UINT32_MAX ||
+                        tl64 > UINT32_MAX ||
+                        static_cast<uint64_t>(kDataStartOffset) + tl64 > cfg_.segment_size) {
+                        continue;
+                    }
+                    const uint32_t kl = static_cast<uint32_t>(kl64);
+                    const uint32_t ml = static_cast<uint32_t>(ml64);
+                    const uint32_t pl = static_cast<uint32_t>(pl64);
+                    const uint32_t tl = static_cast<uint32_t>(tl64);
+                    if (static_cast<uint64_t>(batch_start_off) + tomb_staged + tl64 >
+                        cfg_.segment_size) {
+                        if (!flush_tombs() || !advance_writer_segment()) {
+                            return false;
+                        }
+                        batch_start_off = write_offset_;
+                    }
+                    const size_t rb = writer_scratch_.size();
+                    writer_scratch_.resize(rb + tl);
+                    std::memcpy(writer_scratch_.data() + rb + sizeof(RecordHeader),
+                                rj.key.raw.data(), kl);
+                    if (ml > 0) {
+                        std::memcpy(writer_scratch_.data() + rb + sizeof(RecordHeader) + kl,
+                                    vary_bytes.data(), ml);
+                    }
+                    const size_t pad_off = sizeof(RecordHeader) + pl;
+                    if (pad_off < tl) {
+                        std::memset(writer_scratch_.data() + rb + pad_off, 0, tl - pad_off);
+                    }
+                    RecordHeader rec{};
+                    rec.magic = kTombstoneMagic;
+                    rec.flags = kTombstoneVariantFlag;
+                    rec.generation = active_generation_;
+                    rec.key_len = kl;
+                    rec.meta_len = ml;
+                    rec.payload_crc32c = crc32c(std::span<const std::byte>{
+                        writer_scratch_.data() + rb + sizeof(RecordHeader), pl});
+                    rec.header_crc32c = crc32c(std::span<const std::byte>{
+                        reinterpret_cast<const std::byte*>(&rec),
+                        sizeof(RecordHeader) - sizeof(uint32_t)});
+                    std::memcpy(writer_scratch_.data() + rb, &rec, sizeof(RecordHeader));
+                    tomb_staged += tl;
+                }
+                if (!flush_tombs()) {
+                    return false;
+                }
+            } catch (...) {
+                writer_scratch_.clear();
+            }
+        }
         return true;
     };
 
@@ -1715,6 +2086,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                         .expires_at_wall_s = resp.expires_at_wall_s,
                     },
                 .expected_epoch = job.expected_epoch,
+                .src_job = &job,
             });
             staged_bytes += total_len;
             continue;
@@ -1764,6 +2136,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                     .expires_at_wall_s = resp.expires_at_wall_s,
                 },
             .expected_epoch = job.expected_epoch,
+            .src_job = &job,
         });
         staged_bytes += total_len;
     }
@@ -1892,7 +2265,7 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
 
 void L2DiskCache::writer_loop(std::stop_token st) {
     // V167-HIGH-06: Stack-allocated batch array avoids heap allocation at thread start/pop time.
-    std::array<WriteJob, 32> batch{};
+    std::array<WriteJob, kWriteBatchCap> batch{};
     size_t batch_len = 0;
 
     while (true) {
@@ -1917,27 +2290,24 @@ void L2DiskCache::writer_loop(std::stop_token st) {
                 }
                 continue;
             }
-            active_batch_hashes_.clear();
+            active_batch_hash_count_ = 0;
+            active_batch_write_count_ = 0;
             // PERF2-05: Drain up to 32 jobs / 256 KiB per write_mu_ acquisition for batched pwrite.
             while (!write_queue_.empty() && batch_len < batch.size() &&
                    (batch_len == 0 ||
                     batch_est_bytes + write_queue_.front().est_bytes <= 256 * 1024)) {
-                auto& front = write_queue_.front();
-                const bool is_tomb = front.is_tombstone;
-                const size_t est = front.est_bytes;
-                if (!is_tomb) {
-                    // active_batch_hashes_ was pre-reserved to 32 in open(); update counters
-                    // strictly AFTER push_back succeeds so OOM can never underflow accounting.
-                    try {
-                        active_batch_hashes_.push_back(front.key.hash);
-                    } catch (...) {
-                        break;
+                batch[batch_len] = std::move(write_queue_.front());
+                write_queue_.pop_front();
+                const WriteJob& job = batch[batch_len];
+                ++batch_len;
+                if (!job.is_tombstone) {
+                    active_batch_hashes_[active_batch_hash_count_++] = job.key.hash;
+                    if (job.resp && !job.resp->surrogate_keys.empty()) {
+                        active_batch_writes_[active_batch_write_count_++] = &job;
                     }
                     ++batch_normal_writes;
                 }
-                batch_est_bytes += est;
-                batch[batch_len++] = std::move(front);
-                write_queue_.pop_front();
+                batch_est_bytes += job.est_bytes;
             }
         }
 
@@ -1954,7 +2324,8 @@ void L2DiskCache::writer_loop(std::stop_token st) {
 
             {
                 std::scoped_lock lk(write_mu_);
-                active_batch_hashes_.clear();
+                active_batch_hash_count_ = 0;
+                active_batch_write_count_ = 0;
                 if (batch_normal_writes > 0) {
                     pending_or_inflight_writes_.fetch_sub(batch_normal_writes,
                                                           std::memory_order_release);

@@ -71,7 +71,8 @@ private:
 
     [[nodiscard]] std::shared_ptr<const RuntimeSnapshot> load_active_snapshot() const noexcept;
     void store_active_snapshot(std::shared_ptr<const RuntimeSnapshot> snap) noexcept;
-    void apply_dns_refresh_sync();
+    [[nodiscard]] bool apply_dns_refresh_sync(
+        const upstream::DnsRefresher::ResolvedMap& resolved_map);
 
     std::string config_path_;
     std::optional<LogLevel> cli_log_level_override_;

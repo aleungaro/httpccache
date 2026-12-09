@@ -5,6 +5,7 @@
 #include "config/config.hpp"
 #include "util/error.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -79,6 +80,7 @@ public:
     [[nodiscard]] SSL_CTX* native_handle() const noexcept { return ctx_; }
     [[nodiscard]] bool verify_peer() const noexcept { return verify_peer_; }
     [[nodiscard]] const std::string& configured_sni() const noexcept { return sni_; }
+    [[nodiscard]] uint64_t content_fingerprint() const noexcept { return content_fingerprint_; }
 
 private:
     TlsClientContext() noexcept = default;
@@ -86,6 +88,7 @@ private:
     SSL_CTX* ctx_{nullptr};
     bool verify_peer_{true};
     std::string sni_;
+    uint64_t content_fingerprint_{0};
 };
 
 } // namespace httpccache::net

@@ -513,7 +513,60 @@ void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
         return;
     }
 
+    if (notif.outcome == cache::CoalesceOutcome::StaleIfError) {
+        if (try_serve_waiter_stale_if_error(notif.response, /*collapsed_waiter=*/true)) {
+            return;
+        }
+        send_local_error(502, "Bad Gateway\n", keep_alive_client_);
+        return;
+    }
+
+    if (notif.outcome == cache::CoalesceOutcome::UpstreamTimeout) {
+        if (try_serve_waiter_stale_if_error(nullptr, /*collapsed_waiter=*/true)) {
+            return;
+        }
+        send_local_error(504, "Gateway Timeout\n", keep_alive_client_);
+        return;
+    }
+
+    if (notif.outcome == cache::CoalesceOutcome::UpstreamError) {
+        if (try_serve_waiter_stale_if_error(nullptr, /*collapsed_waiter=*/true)) {
+            return;
+        }
+    }
+
     send_local_error(502, "Bad Gateway\n", keep_alive_client_);
+}
+
+bool ClientConn::try_serve_waiter_stale_if_error(
+    std::shared_ptr<const cache::StoredResponse> candidate,
+    bool collapsed_waiter) {
+    if (orphaned_) {
+        return false;
+    }
+    auto stale = candidate ? std::move(candidate) : (up_ ? up_->stale_entry : nullptr);
+    if (!stale) {
+        return false;
+    }
+    const auto& cfg = *active_snap().cfg;
+    const auto& req = req_parser_.head();
+    const std::string_view req_base = req_parser_.head_buf();
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    if (!stale->vary.matches(req, req_base)) {
+        return false;
+    }
+    const int64_t age = stale->current_age_s(now_ns);
+    if (!cache::evaluate_stale_if_error(*stale, req, req_base, age, cfg.cache)) {
+        return false;
+    }
+    WorkerStats::inc(worker_.stats().stale_if_error_hits);
+    if (up_) {
+        up_->stale_entry.reset();
+    }
+    serve_cached_hit(std::move(stale), /*is_l2_hit=*/false, collapsed_waiter, "stale",
+                     std::nullopt, /*stored_flag=*/false, age, /*precomputed_ttl_s=*/0,
+                     "stale-if-error");
+    return true;
 }
 
 void ClientConn::release_singleflight_pass_if_leader() {
@@ -548,6 +601,24 @@ void ClientConn::release_singleflight_error_if_leader() {
     }
 }
 
+void ClientConn::release_singleflight_timeout_if_leader() {
+    if (up_ && up_->is_flight_leader) {
+        up_->is_flight_leader = false;
+        (void)worker_.cache_mgr().coalesce().finish_timeout(
+            up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash);
+    }
+}
+
+void ClientConn::release_singleflight_stale_if_error_if_leader(
+    std::shared_ptr<const cache::StoredResponse> stale_resp) {
+    if (up_ && up_->is_flight_leader) {
+        up_->is_flight_leader = false;
+        (void)worker_.cache_mgr().coalesce().finish_stale_if_error(
+            up_->flight_key, up_->flight_id, std::move(stale_resp), up_->flight_leader_gen,
+            up_->flight_hash);
+    }
+}
+
 void ClientConn::release_singleflight_cached_if_leader(
     std::shared_ptr<const cache::StoredResponse> resp) {
     if (up_ && up_->is_flight_leader) {
@@ -559,7 +630,7 @@ void ClientConn::release_singleflight_cached_if_leader(
 }
 
 void ClientConn::launch_swr_revalidation(
-    const cache::PrimaryKey& lookup_key,
+    const cache::PrimaryKey& /*lookup_key*/,
     bool is_head_on_get,
     uint64_t observed_epoch,
     std::span<const std::string> known_vary_names,
@@ -579,16 +650,19 @@ void ClientConn::launch_swr_revalidation(
         rp.get_key = get_key_;
         rp.head_revalidating_get = is_head_on_get;
         rp.start_inval_epoch = is_head_on_get
-                                   ? worker_.cache_mgr().l1().current_epoch(primary_key_.hash)
+                                   ? worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash)
                                    : observed_epoch;
         rp.get_inval_epoch = is_head_on_get ? observed_epoch : 0;
+        // V200-CRIT-03 (#60 CRIT-01 / #62 HIGH-02): Always key singleflight off primary_key_
+        // (matching enter_singleflight_or_fetch()) so HEAD-on-stale-GET SWR never leads a GET
+        // flight and delivers a bodyless HEAD response to coalesced GET waiters!
         const bool unvaried = known_vary_names.empty() && stale_entry->vary.vary_sig_hash == 0;
         if (unvaried) {
-            rp.flight_key = lookup_key.raw;
-            rp.flight_hash = lookup_key.hash;
+            rp.flight_key = primary_key_.raw;
+            rp.flight_hash = primary_key_.hash;
         } else {
             rp.flight_key = cache::make_flight_key(
-                lookup_key, known_vary_names, req, req_base, stale_entry->vary.vary_sig_hash);
+                primary_key_, known_vary_names, req, req_base, stale_entry->vary.vary_sig_hash);
             rp.flight_hash = hash64(rp.flight_key);
         }
         rp.stale_entry = stale_entry;

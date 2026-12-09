@@ -95,7 +95,7 @@ constexpr size_t kStackCoalesceCap = 16 * 1024;
 // ::send() and >16 KiB ::sendmsg() paths in PlainTcpTransport::writev() pay ZERO 4-page
 // -fstack-clash-protection probe overhead!
 [[gnu::noinline]] IoResult writev_coalesce_16k(int fd, std::span<const struct iovec> iovs) noexcept {
-    std::byte stack_buf[kStackCoalesceCap];
+    [[gnu::uninitialized]] std::byte stack_buf[kStackCoalesceCap];
     const size_t total = iovs[0].iov_len + iovs[1].iov_len;
     if (iovs[0].iov_len > 0) {
         std::memcpy(stack_buf, iovs[0].iov_base, iovs[0].iov_len);

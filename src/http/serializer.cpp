@@ -112,36 +112,79 @@ bool is_proxy_rewritten_header(std::string_view name, bool peer_is_trusted) noex
 
 bool is_protected_end_to_end_header(std::string_view name) noexcept {
     // Prevent Connection-nominated stripping from erasing security, representation, forwarding,
-    // or Vary headers (GAP-LOW-03).
-    return ascii_iequals(name, "Host") || ascii_iequals(name, "Content-Length") ||
-           ascii_iequals(name, "Content-Type") || ascii_iequals(name, "Content-Encoding") ||
-           ascii_iequals(name, "Content-Disposition") || ascii_iequals(name, "Content-Location") ||
-           ascii_iequals(name, "Location") || ascii_iequals(name, "Date") ||
-           ascii_iequals(name, "Content-Security-Policy") ||
-           ascii_iequals(name, "Strict-Transport-Security") ||
-           ascii_iequals(name, "X-Content-Type-Options") ||
-           ascii_iequals(name, "X-Frame-Options") ||
-           ascii_iequals(name, "Referrer-Policy") ||
-           ascii_iequals(name, "Permissions-Policy") ||
-           ascii_iequals(name, "Cross-Origin-Opener-Policy") ||
-           ascii_iequals(name, "Cross-Origin-Embedder-Policy") ||
-           ascii_iequals(name, "Cross-Origin-Resource-Policy") ||
-           ascii_iequals(name, "Access-Control-Allow-Origin") ||
-           ascii_iequals(name, "Access-Control-Allow-Credentials") ||
-           ascii_iequals(name, "Access-Control-Allow-Methods") ||
-           ascii_iequals(name, "Access-Control-Allow-Headers") ||
-           ascii_iequals(name, "WWW-Authenticate") ||
-           ascii_iequals(name, "Via") || ascii_iequals(name, "X-Forwarded-For") ||
-           ascii_iequals(name, "X-Forwarded-Proto") || ascii_iequals(name, "Authorization") ||
-           ascii_iequals(name, "Cookie") || ascii_iequals(name, "Set-Cookie") ||
-           ascii_iequals(name, "Cache-Control") || ascii_iequals(name, "Pragma") ||
-           ascii_iequals(name, "Vary") || ascii_iequals(name, "ETag") ||
-           ascii_iequals(name, "Last-Modified") || ascii_iequals(name, "Expires") ||
-           ascii_iequals(name, "Accept") || ascii_iequals(name, "Accept-Encoding") ||
-           ascii_iequals(name, "Accept-Language") || ascii_iequals(name, "Origin") ||
-           ascii_iequals(name, "Range") || ascii_iequals(name, "If-Range") ||
-           ascii_iequals(name, "If-Match") || ascii_iequals(name, "If-None-Match") ||
-           ascii_iequals(name, "If-Modified-Since") || ascii_iequals(name, "If-Unmodified-Since");
+    // targeted cache-control, or Vary headers (GAP-LOW-03, MED-07, PERF-03).
+    switch (name.size()) {
+        case 3:
+            return ascii_iequals(name, "Via");
+        case 4:
+            return ascii_iequals(name, "Host") || ascii_iequals(name, "Date") ||
+                   ascii_iequals(name, "Vary") || ascii_iequals(name, "ETag");
+        case 5:
+            return ascii_iequals(name, "Range");
+        case 6:
+            return ascii_iequals(name, "Cookie") || ascii_iequals(name, "Pragma") ||
+                   ascii_iequals(name, "Accept") || ascii_iequals(name, "Origin");
+        case 7:
+            return ascii_iequals(name, "Expires");
+        case 8:
+            return ascii_iequals(name, "Location") || ascii_iequals(name, "If-Range") ||
+                   ascii_iequals(name, "If-Match");
+        case 10:
+            return ascii_iequals(name, "Set-Cookie");
+        case 12:
+            return ascii_iequals(name, "Content-Type");
+        case 13:
+            return ascii_iequals(name, "Authorization") || ascii_iequals(name, "Cache-Control") ||
+                   ascii_iequals(name, "Last-Modified") || ascii_iequals(name, "If-None-Match") ||
+                   ascii_iequals(name, "Surrogate-Key") || ascii_iequals(name, "Content-Range");
+        case 14:
+            return ascii_iequals(name, "Content-Length");
+        case 15:
+            return ascii_iequals(name, "X-Frame-Options") ||
+                   ascii_iequals(name, "Referrer-Policy") ||
+                   ascii_iequals(name, "X-Forwarded-For") ||
+                   ascii_iequals(name, "Accept-Encoding") ||
+                   ascii_iequals(name, "Accept-Language") ||
+                   ascii_iequals(name, "Clear-Site-Data");
+        case 16:
+            return ascii_iequals(name, "Content-Encoding") ||
+                   ascii_iequals(name, "Content-Location") ||
+                   ascii_iequals(name, "WWW-Authenticate");
+        case 17:
+            return ascii_iequals(name, "X-Forwarded-Proto") ||
+                   ascii_iequals(name, "If-Modified-Since") ||
+                   ascii_iequals(name, "CDN-Cache-Control") ||
+                   ascii_iequals(name, "Surrogate-Control");
+        case 18:
+            return ascii_iequals(name, "Permissions-Policy");
+        case 19:
+            return ascii_iequals(name, "Content-Disposition") ||
+                   ascii_iequals(name, "If-Unmodified-Since");
+        case 22:
+            return ascii_iequals(name, "X-Content-Type-Options") ||
+                   ascii_iequals(name, "Access-Control-Max-Age");
+        case 23:
+            return ascii_iequals(name, "Content-Security-Policy");
+        case 25:
+            return ascii_iequals(name, "Strict-Transport-Security");
+        case 26:
+            return ascii_iequals(name, "Cross-Origin-Opener-Policy");
+        case 27:
+            return ascii_iequals(name, "Access-Control-Allow-Origin");
+        case 28:
+            return ascii_iequals(name, "Cross-Origin-Embedder-Policy") ||
+                   ascii_iequals(name, "Cross-Origin-Resource-Policy") ||
+                   ascii_iequals(name, "Access-Control-Allow-Methods") ||
+                   ascii_iequals(name, "Access-Control-Allow-Headers");
+        case 29:
+            return ascii_iequals(name, "Access-Control-Expose-Headers");
+        case 32:
+            return ascii_iequals(name, "Access-Control-Allow-Credentials");
+        case 35:
+            return ascii_iequals(name, "Content-Security-Policy-Report-Only");
+        default:
+            return false;
+    }
 }
 
 std::vector<std::string> collect_connection_nominated(const ParsedHead& head,

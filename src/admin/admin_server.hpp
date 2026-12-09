@@ -27,6 +27,7 @@ public:
     static constexpr size_t kMaxHeaderBytes = 8 * 1024;
     static constexpr size_t kMaxBodyBytes = 16 * 1024;
     static constexpr size_t kMaxConnections = 64;
+    static constexpr size_t kMaxPurgeTagsPerRequest = 128;
     static constexpr std::chrono::milliseconds kConnTimeout{5'000};
 
     AdminServer(config::AdminConfig cfg, proxy::AdminHooks hooks);
@@ -53,6 +54,7 @@ private:
     void on_conn_event(AdminConn& conn, uint32_t events);
     void on_conn_read(AdminConn& conn);
     void on_conn_write(AdminConn& conn);
+    void flush_interim_write(AdminConn& conn);
     void send_response(AdminConn& conn,
                        uint16_t status,
                        std::string_view content_type,

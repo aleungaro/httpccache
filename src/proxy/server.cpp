@@ -208,9 +208,9 @@ std::vector<std::string> resolve_server_alpn(const config::Config& cfg,
 
 struct Server::SignalLoopDnsBridge {
     std::mutex mu;
-    bool active{false};
-    bool dns_change_pending{false};
-    net::Reactor* reactor{nullptr};
+    std::mutex callback_mu;
+    Server* server{nullptr};
+    bool shutting_down{false};
 };
 
 Server::Server(std::shared_ptr<const config::Config> initial_cfg,
@@ -240,19 +240,25 @@ void Server::store_active_snapshot(std::shared_ptr<const RuntimeSnapshot> snap) 
     active_snapshot_ = std::move(snap);
 }
 
-void Server::apply_dns_refresh_sync() {
-    if (draining_.load(std::memory_order_acquire)) return;
+bool Server::apply_dns_refresh_sync(const upstream::DnsRefresher::ResolvedMap& resolved_map) {
+    if (draining_.load(std::memory_order_acquire)) return false;
     std::scoped_lock lk(reload_apply_mu_);
-    if (draining_.load(std::memory_order_acquire)) return;
+    if (draining_.load(std::memory_order_acquire)) return false;
     auto base_snap = load_active_snapshot();
-    if (!base_snap || !base_snap->cfg) return;
+    if (!base_snap || !base_snap->cfg) return false;
+
+    SnapshotBuildOptions opts;
+    opts.pre_resolved = &resolved_map;
+    opts.allow_prev_dns_fallback = true;
+    opts.reuse_prev_tls = true;
+    opts.cancel_flag = &draining_;
 
     auto new_snap = build_runtime_snapshot(
         base_snap->cfg, base_snap.get(),
-        resolve_server_alpn(*base_snap->cfg, tls_alpn_protocols_));
+        resolve_server_alpn(*base_snap->cfg, tls_alpn_protocols_), opts);
     if (!new_snap) {
         log_error("dns", "dns_refresh snapshot rebuild failed: {}", new_snap.error().format());
-        return;
+        return false;
     }
     std::vector<upstream::ProbeTarget> probe_targets;
     if (health_checker_) {
@@ -269,6 +275,7 @@ void Server::apply_dns_refresh_sync() {
         }
     }
     log_info("dns", "published refreshed DNS runtime snapshot gen={}", (*new_snap)->generation);
+    return true;
 }
 
 VoidResult Server::start() {
@@ -333,9 +340,16 @@ VoidResult Server::start() {
             armed = false;
             try {
                 srv.draining_.store(true, std::memory_order_release);
+                if (srv.dns_bridge_) {
+                    {
+                        std::scoped_lock lk(srv.dns_bridge_->mu);
+                        srv.dns_bridge_->shutting_down = true;
+                        srv.dns_bridge_->server = nullptr;
+                    }
+                    std::scoped_lock cb_lk(srv.dns_bridge_->callback_mu);
+                }
                 if (srv.dns_refresher_) {
-                    srv.dns_refresher_->stop();
-                    srv.dns_refresher_.reset();
+                    srv.dns_refresher_->request_stop();
                 }
                 if (srv.health_checker_) {
                     srv.health_checker_->stop();
@@ -360,6 +374,10 @@ VoidResult Server::start() {
                     srv.cache_mgr_->shutdown();
                 }
                 srv.workers_.clear();
+                if (srv.dns_refresher_) {
+                    (void)srv.dns_refresher_->stop(std::chrono::milliseconds(250));
+                    srv.dns_refresher_.reset();
+                }
             } catch (...) {
             }
         }
@@ -498,24 +516,67 @@ VoidResult Server::start() {
             }
             return out;
         };
+        hooks.has_healthy_backend = [this]() -> bool {
+            auto snap_now = load_active_snapshot();
+            if (!snap_now) return true;
+            bool any_backend = false;
+            for (const auto& cluster : snap_now->clusters) {
+                for (const auto& b : cluster.backends) {
+                    any_backend = true;
+                    if (!b.health || b.health->active_healthy.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                }
+            }
+            return !any_backend;
+        };
         hooks.is_draining = [this]() { return draining_.load(std::memory_order_acquire); };
-        hooks.purge_uri = [this](std::string_view host, std::string_view uri) -> uint64_t {
+        hooks.record_purge_request = [this]() {
+            WorkerStats::inc(admin_purge_stats_.purge_requests);
+        };
+        hooks.purge_uri = [this](std::string_view host, std::string_view uri,
+                                 std::string_view scheme) -> uint64_t {
             if (!cache_mgr_) return 0;
             auto snap_now = load_active_snapshot();
-            const std::string scheme =
-                (snap_now && snap_now->cfg)
-                    ? (snap_now->cfg->server.tls.enabled ? std::string("https")
-                                                         : snap_now->cfg->server.default_scheme)
-                    : std::string("http");
-            std::string norm_host;
-            if (!http::HttpParser::validate_and_normalize_host(host, scheme, norm_host)) {
-                return 0;
+            auto purge_one_scheme = [&](std::string_view s) -> uint64_t {
+                std::string norm_host;
+                if (!http::HttpParser::validate_and_normalize_host(host, s, norm_host)) {
+                    return 0;
+                }
+                return cache_mgr_->purge_uri(s, norm_host, uri, /*stats=*/nullptr);
+            };
+
+            uint64_t evicted = 0;
+            if (!scheme.empty()) {
+                evicted = purge_one_scheme(scheme);
+            } else {
+                const bool has_trusted =
+                    (snap_now && snap_now->cfg && !snap_now->cfg->server.trusted_proxies.empty());
+                if (has_trusted) {
+                    evicted += purge_one_scheme("http");
+                    evicted += purge_one_scheme("https");
+                } else {
+                    const std::string_view default_s =
+                        (snap_now && snap_now->cfg)
+                            ? (snap_now->cfg->server.tls.enabled
+                                   ? std::string_view("https")
+                                   : std::string_view(snap_now->cfg->server.default_scheme))
+                            : std::string_view("http");
+                    evicted = purge_one_scheme(default_s);
+                }
             }
-            return cache_mgr_->purge_uri(scheme, norm_host, uri, &admin_purge_stats_);
+            if (evicted > 0) {
+                WorkerStats::inc(admin_purge_stats_.purge_evictions, evicted);
+            }
+            return evicted;
         };
         hooks.purge_tag = [this](std::string_view tag) -> uint64_t {
             if (!cache_mgr_) return 0;
-            return cache_mgr_->purge_tag(tag, &admin_purge_stats_);
+            const uint64_t evicted = cache_mgr_->purge_tag(tag, /*stats=*/nullptr);
+            if (evicted > 0) {
+                WorkerStats::inc(admin_purge_stats_.purge_evictions, evicted);
+            }
+            return evicted;
         };
 
         admin_server_ = std::make_unique<admin::AdminServer>(initial_cfg->admin, std::move(hooks));
@@ -525,19 +586,25 @@ VoidResult Server::start() {
         }
     }
 
-    dns_refresher_ = std::make_unique<upstream::DnsRefresher>([this]() {
-        if (draining_.load(std::memory_order_acquire)) return;
-        {
-            std::scoped_lock lk(dns_bridge_->mu);
-            if (dns_bridge_->active && dns_bridge_->reactor != nullptr) {
-                dns_bridge_->dns_change_pending = true;
-                dns_bridge_->reactor->notify_wakeup();
-                return;
+    {
+        std::scoped_lock lk(dns_bridge_->mu);
+        dns_bridge_->server = this;
+        dns_bridge_->shutting_down = false;
+    }
+    dns_refresher_ = std::make_unique<upstream::DnsRefresher>(
+        [bridge = dns_bridge_](const upstream::DnsRefresher::ResolvedMap& resolved_map) -> bool {
+            std::scoped_lock cb_lk(bridge->callback_mu);
+            Server* srv = nullptr;
+            {
+                std::scoped_lock lk(bridge->mu);
+                if (bridge->shutting_down || bridge->server == nullptr) {
+                    return false;
+                }
+                srv = bridge->server;
             }
-        }
-        apply_dns_refresh_sync();
-    });
-    if (auto r = dns_refresher_->start(initial_cfg); !r) {
+            return srv->apply_dns_refresh_sync(resolved_map);
+        });
+    if (auto r = dns_refresher_->start(initial_cfg, extract_dns_baselines(*cur_snap)); !r) {
         startup_guard.run();
         return r;
     }
@@ -588,6 +655,7 @@ VoidResult Server::run_signal_loop() {
         std::condition_variable cv;
         std::optional<PendingReloadResult> result;
         net::Reactor* reactor{nullptr};
+        std::atomic<bool> shutting_down{false};
         bool reactor_alive{true};
         bool done{false};
     };
@@ -596,22 +664,6 @@ VoidResult Server::run_signal_loop() {
     bool reload_in_flight = false;
     bool reload_queued_again = false;
     std::thread reload_thread;
-
-    {
-        std::scoped_lock lk(dns_bridge_->mu);
-        dns_bridge_->active = true;
-        dns_bridge_->dns_change_pending = false;
-        dns_bridge_->reactor = &main_reactor;
-    }
-    struct BridgeGuard {
-        std::shared_ptr<SignalLoopDnsBridge> bridge;
-        ~BridgeGuard() noexcept {
-            if (!bridge) return;
-            std::scoped_lock lk(bridge->mu);
-            bridge->active = false;
-            bridge->reactor = nullptr;
-        }
-    } bridge_guard{dns_bridge_};
 
     auto launch_reload = [&](bool from_file) {
         if (from_file && config_path_.empty()) {
@@ -665,13 +717,17 @@ VoidResult Server::run_signal_loop() {
                             if (!plan) {
                                 out.error = plan.error();
                             } else {
+                                SnapshotBuildOptions build_opts;
+                                build_opts.cancel_flag = &reload_shared->shutting_down;
                                 auto built = build_runtime_snapshot(
                                     plan->effective, base_snap.get(),
-                                    resolve_server_alpn(*plan->effective, alpn_copy));
+                                    resolve_server_alpn(*plan->effective, alpn_copy), build_opts);
                                 if (!built) {
                                     out.error = built.error();
                                 } else {
-                                    if (build_probes) {
+                                    if (build_probes &&
+                                        !reload_shared->shutting_down.load(
+                                            std::memory_order_acquire)) {
                                         out.probe_targets = build_probe_targets(**built);
                                     }
                                     out.new_snap = std::move(*built);
@@ -681,13 +737,16 @@ VoidResult Server::run_signal_loop() {
                             }
                         }
                     } else {
+                        SnapshotBuildOptions build_opts;
+                        build_opts.cancel_flag = &reload_shared->shutting_down;
                         auto built = build_runtime_snapshot(
                             base_snap->cfg, base_snap.get(),
-                            resolve_server_alpn(*base_snap->cfg, alpn_copy));
+                            resolve_server_alpn(*base_snap->cfg, alpn_copy), build_opts);
                         if (!built) {
                             out.error = built.error();
                         } else {
-                            if (build_probes) {
+                            if (build_probes &&
+                                !reload_shared->shutting_down.load(std::memory_order_acquire)) {
                                 out.probe_targets = build_probe_targets(**built);
                             }
                             out.new_snap = std::move(*built);
@@ -768,7 +827,8 @@ VoidResult Server::run_signal_loop() {
                             admin_server_->update_auth_token(res->new_snap->cfg->admin.auth_token);
                         }
                         if (dns_refresher_) {
-                            dns_refresher_->update_config(res->new_snap->cfg);
+                            dns_refresher_->update_config(
+                                res->new_snap->cfg, extract_dns_baselines(*res->new_snap));
                         }
                     }
                     if (health_checker_) {
@@ -820,23 +880,9 @@ VoidResult Server::run_signal_loop() {
             }
         }
 
-        if (!reload_in_flight) {
-            if (reload_queued_again) {
-                reload_queued_again = false;
-                launch_reload(/*from_file=*/true);
-            } else {
-                bool dns_pending = false;
-                {
-                    std::scoped_lock lk(dns_bridge_->mu);
-                    if (dns_bridge_->dns_change_pending) {
-                        dns_bridge_->dns_change_pending = false;
-                        dns_pending = true;
-                    }
-                }
-                if (dns_pending) {
-                    launch_reload(/*from_file=*/false);
-                }
-            }
+        if (!reload_in_flight && reload_queued_again) {
+            reload_queued_again = false;
+            launch_reload(/*from_file=*/true);
         }
     });
 
@@ -879,17 +925,14 @@ VoidResult Server::run_signal_loop() {
         } catch (...) {
         }
     }
-    // SEC3-LOW-05 + v1.7.0: Mark reactor stopped under lock, then drain workers immediately without
-    // blocking SIGTERM behind a potentially stalled DNS lookup in reload_thread!
+    // #61 HIGH-01 + MED-04: Mark draining and shutting_down FIRST before detaching reactors,
+    // then drain workers immediately without blocking behind DNS in reload_thread or DnsRefresher!
+    draining_.store(true, std::memory_order_release);
+    reload_shared->shutting_down.store(true, std::memory_order_release);
     {
         std::scoped_lock lk(reload_shared->mu);
         reload_shared->reactor_alive = false;
         reload_shared->reactor = nullptr;
-    }
-    {
-        std::scoped_lock lk(dns_bridge_->mu);
-        dns_bridge_->active = false;
-        dns_bridge_->reactor = nullptr;
     }
     shutdown_gracefully();
     if (reload_thread.joinable()) {
@@ -965,7 +1008,7 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
         admin_server_->update_auth_token(plan->effective->admin.auth_token);
     }
     if (dns_refresher_) {
-        dns_refresher_->update_config(plan->effective);
+        dns_refresher_->update_config(plan->effective, extract_dns_baselines(**new_snap));
     }
     if (health_checker_) {
         health_checker_->update_targets(std::move(probe_targets));
@@ -994,18 +1037,27 @@ void Server::shutdown_gracefully() {
     if (!started_ || stopped_) return;
     stopped_ = true;
 
-    // 1. Mark draining immediately so AdminServer /readyz serves 503 during worker drain!
+    // 1. Mark draining FIRST so AdminServer /readyz serves 503 and callbacks reject new refreshes!
     draining_.store(true, std::memory_order_release);
 
-    // 2. Stop DnsRefresher & HealthChecker so no new snapshot/purge events arrive during drain.
+    // 2. Fence out future DnsRefresher callbacks without blocking behind ::getaddrinfo(),
+    //    signal DnsRefresher stop non-blockingly, and stop HealthChecker.
+    if (dns_bridge_) {
+        {
+            std::scoped_lock lk(dns_bridge_->mu);
+            dns_bridge_->shutting_down = true;
+            dns_bridge_->server = nullptr;
+        }
+        std::scoped_lock cb_lk(dns_bridge_->callback_mu);
+    }
     if (dns_refresher_) {
-        dns_refresher_->stop();
+        dns_refresher_->request_stop();
     }
     if (health_checker_) {
         health_checker_->stop();
     }
 
-    // 3. Broadcast graceful drain with configured deadline to all workers (0-alloc noexcept).
+    // 3. Broadcast graceful drain with configured deadline to all workers immediately (0-alloc).
     auto snap_now = load_active_snapshot();
     const MonotonicNs deadline =
         SystemClock::instance().now_mono().time_since_epoch().count() +
@@ -1033,6 +1085,16 @@ void Server::shutdown_gracefully() {
     // 7. Destroy Worker instances now that all background threads have joined.
     workers_.clear();
 
+    // 8. #61 HIGH-01: Bounded 250ms join/detach of DnsRefresher AFTER workers have drained cleanly.
+    if (dns_refresher_) {
+        if (!dns_refresher_->stop(std::chrono::milliseconds(250))) {
+            try {
+                log_warn("server", "dns refresher still blocked in DNS on shutdown; detached");
+            } catch (...) {
+            }
+        }
+    }
+
     try {
         log_stats_summary();
     } catch (...) {
@@ -1050,23 +1112,6 @@ StatsSnapshot Server::stats_snapshot() const noexcept {
 void Server::log_stats_summary() const {
     const StatsSnapshot snap = stats_snapshot();
     log_info("stats", "{}", snap.format_logfmt());
-}
-
-std::vector<std::string> resolve_server_alpn(const config::Config& cfg,
-                                             const std::vector<std::string>& configured) {
-    // Preserve explicit caller overrides via Server::set_tls_alpn_protocols().
-    const bool is_default = (configured.size() == 1 && configured[0] == "http/1.1");
-    if (!is_default) {
-        return configured;
-    }
-#ifdef HTTPCCACHE_ENABLE_H2
-    if (cfg.server.tls.enabled && cfg.server.tls.http2) {
-        return {"h2", "http/1.1"};
-    }
-#else
-    (void)cfg;
-#endif
-    return {"http/1.1"};
 }
 
 } // namespace httpccache::proxy

@@ -200,6 +200,13 @@ TEST(Logger, LogfmtQuotingAndLevelFilter) {
     EXPECT_EQ(format_logfmt_value("hello world"), "\"hello world\"");
     EXPECT_EQ(format_logfmt_value("a=\"b\"\n"), "\"a=\\\"b\\\"\\n\"");
     EXPECT_EQ(format_logfmt_value(""), "\"\"");
+    {
+        std::string appended;
+        append_logfmt_value(appended, "plain");
+        appended.push_back('|');
+        append_logfmt_value(appended, "a=b c");
+        EXPECT_EQ(appended, "plain|\"a=b c\"");
+    }
 
     EXPECT_EQ(parse_log_level("DEBUG"), LogLevel::Debug);
     EXPECT_EQ(parse_log_level("warn"), LogLevel::Warn);

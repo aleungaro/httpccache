@@ -1,10 +1,126 @@
 #include "cache/manager.hpp"
 
+#include "util/string_util.hpp"
+
 #include <unordered_set>
 
 namespace httpccache::cache {
 
 namespace {
+
+bool is_rfc3986_unreserved(unsigned char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+           ch == '-' || ch == '.' || ch == '_' || ch == '~';
+}
+
+void canonicalize_path_into(std::string& out, std::string_view path) {
+    out.clear();
+    if (path.empty()) {
+        out.push_back('/');
+        return;
+    }
+    if (path.find("//") == std::string_view::npos && path.find('%') == std::string_view::npos) {
+        out.assign(path);
+        return;
+    }
+    out.reserve(path.size());
+    static constexpr char kUpperHex[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < path.size(); ++i) {
+        char c = path[i];
+        if (c == '%' && i + 2 < path.size()) {
+            const auto hi = hex_value(path[i + 1]);
+            const auto lo = hex_value(path[i + 2]);
+            if (hi && lo) {
+                const auto decoded = static_cast<unsigned char>((*hi << 4) | *lo);
+                if (is_rfc3986_unreserved(decoded)) {
+                    c = static_cast<char>(decoded);
+                    i += 2;
+                } else {
+                    out.push_back('%');
+                    out.push_back(kUpperHex[*hi]);
+                    out.push_back(kUpperHex[*lo]);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if (c == '/' && !out.empty() && out.back() == '/') {
+            continue;
+        }
+        out.push_back(c);
+    }
+    if (out.empty()) {
+        out.push_back('/');
+    }
+}
+
+std::string remove_dot_segments(std::string_view input) {
+    std::vector<std::string_view> stack;
+    const bool leading_slash = !input.empty() && input.front() == '/';
+    bool trailing_slash = input.size() > 1 && input.back() == '/';
+
+    size_t pos = 0;
+    while (pos < input.size()) {
+        if (input[pos] == '/') {
+            ++pos;
+            continue;
+        }
+        const size_t next = input.find('/', pos);
+        const bool is_last = (next == std::string_view::npos);
+        const std::string_view seg = is_last ? input.substr(pos) : input.substr(pos, next - pos);
+        if (seg == ".") {
+            if (is_last) trailing_slash = true;
+        } else if (seg == "..") {
+            if (!stack.empty()) {
+                stack.pop_back();
+            }
+            if (is_last) trailing_slash = true;
+        } else {
+            stack.push_back(seg);
+        }
+        if (is_last) break;
+        pos = next + 1;
+    }
+
+    std::string out;
+    if (leading_slash) out.push_back('/');
+    for (size_t i = 0; i < stack.size(); ++i) {
+        if (i > 0) out.push_back('/');
+        out.append(stack[i]);
+    }
+    if (trailing_slash && (out.empty() || out.back() != '/')) {
+        out.push_back('/');
+    }
+    if (out.empty()) {
+        out = "/";
+    }
+    return out;
+}
+
+std::string canonicalize_purge_target_uri(std::string_view target_uri, bool collapse_dot_segments) {
+    if (target_uri == "*") {
+        return "*";
+    }
+    const size_t q = target_uri.find('?');
+    const std::string_view raw_path =
+        (q == std::string_view::npos) ? target_uri : target_uri.substr(0, q);
+    const std::string_view raw_query =
+        (q == std::string_view::npos) ? std::string_view{} : target_uri.substr(q);
+
+    std::string out;
+    if (collapse_dot_segments) {
+        std::string canon;
+        canonicalize_path_into(canon, raw_path);
+        const std::string collapsed = remove_dot_segments(canon);
+        canonicalize_path_into(out, collapsed);
+    } else {
+        canonicalize_path_into(out, raw_path);
+    }
+    if (!raw_query.empty()) {
+        out.append(raw_query);
+    }
+    return out;
+}
 
 L1Options make_l1_options(const config::CacheConfig& cfg) noexcept {
     return L1Options{
@@ -159,14 +275,23 @@ uint64_t CacheManager::purge_tag(std::string_view tag, WorkerStats* stats) {
     if (tag.empty()) {
         return 0;
     }
-    const std::vector<PrimaryKey> affected = l1_.purge_tag(tag);
-    const uint64_t evicted = static_cast<uint64_t>(affected.size());
-    if (l2_ && !affected.empty()) {
-        std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen;
-        seen.reserve(affected.size());
-        for (const auto& k : affected) {
-            if (seen.emplace(PrehashedKeyView{k.raw, k.hash}).second) {
+    const std::vector<PrimaryKey> l1_affected = l1_.purge_tag(tag);
+    uint64_t evicted = static_cast<uint64_t>(l1_affected.size());
+    if (l2_) {
+        std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen_l1;
+        seen_l1.reserve(l1_affected.size());
+        for (const auto& k : l1_affected) {
+            if (seen_l1.emplace(PrehashedKeyView{k.raw, k.hash}).second) {
                 l2_->invalidate(k);
+            }
+        }
+        // HIGH-02: Purge L2-resident tagged entries (evicted from L1 or recovered on restart),
+        // write on-disk tombstones, and invalidate L1/bump inval_epochs_ so worker L0s drop them!
+        const std::vector<PrimaryKey> l2_affected = l2_->purge_tag(tag);
+        for (const auto& k : l2_affected) {
+            if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
+                l1_.invalidate(k);
+                ++evicted;
             }
         }
     }
@@ -183,10 +308,13 @@ uint64_t CacheManager::purge_uri(std::string_view scheme,
     if (stats) {
         WorkerStats::inc(stats->purge_requests);
     }
+    // MED-12: Canonicalize target_uri identically to live request target normalization.
+    const std::string canon_uri =
+        canonicalize_purge_target_uri(target_uri, !cfg_.reject_dot_segments);
     const PrimaryKey get_key =
-        build_primary_key(http::Method::Get, scheme, normalized_authority, target_uri);
+        build_primary_key(http::Method::Get, scheme, normalized_authority, canon_uri);
     const PrimaryKey head_key =
-        build_primary_key(http::Method::Head, scheme, normalized_authority, target_uri);
+        build_primary_key(http::Method::Head, scheme, normalized_authority, canon_uri);
 
     uint64_t evicted = 0;
     const int64_t now_wall = l2_ ? clock_.now_wall_epoch_s() : 0;
