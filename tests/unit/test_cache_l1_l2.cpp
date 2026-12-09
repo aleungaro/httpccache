@@ -1068,6 +1068,76 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
             }
             std::filesystem::remove_all(dir_exp);
         }
+
+        // V169-HIGH-01: L2 wrap-rescue must NOT double-count (T1 - T0) into Age or prematurely
+        // expire entries promoted past 50% of their TTL and rescued to a newer segment.
+        {
+            const std::string dir_rescue = dir + "_wrap_rescue_age";
+            std::filesystem::remove_all(dir_rescue);
+            std::filesystem::create_directories(dir_rescue);
+            config::CacheL2Config rescue_cfg = l2cfg;
+            rescue_cfg.dir = dir_rescue;
+            rescue_cfg.segment_size = 64 * 1024;
+            rescue_cfg.max_bytes = 128 * 1024; // 2 segments -> 1 advance triggers rescue
+
+            L2DiskCache l2_res(rescue_cfg, clk);
+            ASSERT_OK(l2_res.open());
+
+            const PrimaryKey k_res = build_primary_key(Method::Get, "http", "a.com", "/rescue-age");
+            auto orig = make_stored("rescue-payload", 3600, clk);
+            ASSERT_EQ(l2_res.try_enqueue_write_status(k_res, orig, std::nullopt,
+                                                      clk.now_wall_epoch_s(), /*put_seq=*/1),
+                      L2DiskCache::WriteStatus::Enqueued);
+            l2_res.flush_writes_for_test();
+
+            // Advance 1900s (>50% of 3600s TTL) and promote from L2.
+            clk.advance(std::chrono::seconds(1900));
+            std::shared_ptr<const StoredResponse> promoted;
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(l2_res.try_enqueue_read(
+                    k_res, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                auto r1 = fut.get();
+                ASSERT_TRUE(r1.hit && r1.response != nullptr);
+                EXPECT_EQ(r1.response->corrected_initial_age_s, 1900);
+                EXPECT_EQ(r1.response->stored_at_wall_s, clk.now_wall_epoch_s());
+                promoted = std::move(r1.response);
+            }
+
+            // Fill segment 0 to advance to segment 1 (cur_gen=2, max_safe_age=0 -> rescue path).
+            const std::string filler(20 * 1024, 'F');
+            for (int i = 0; i < 4; ++i) {
+                const PrimaryKey kf =
+                    build_primary_key(Method::Get, "http", "a.com", "/fill-" + std::to_string(i));
+                ASSERT_EQ(l2_res.try_enqueue_write_status(kf, make_stored(filler, 3600, clk),
+                                                          std::nullopt, clk.now_wall_epoch_s(),
+                                                          static_cast<uint64_t>(i + 2)),
+                          L2DiskCache::WriteStatus::Enqueued);
+            }
+            l2_res.flush_writes_for_test();
+
+            // Rescue promoted entry to new segment at T0 + 1910s, then read back at T0 + 1920s.
+            clk.advance(std::chrono::seconds(10));
+            ASSERT_EQ(l2_res.try_enqueue_write_status(k_res, promoted, std::nullopt,
+                                                      clk.now_wall_epoch_s(), /*put_seq=*/10),
+                      L2DiskCache::WriteStatus::Enqueued);
+            l2_res.flush_writes_for_test();
+
+            clk.advance(std::chrono::seconds(10));
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(l2_res.try_enqueue_read(
+                    k_res, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                auto r2 = fut.get();
+                ASSERT_TRUE(r2.hit && r2.response != nullptr);
+                EXPECT_EQ(r2.response->corrected_initial_age_s, 1920);
+            }
+
+            l2_res.shutdown();
+            std::filesystem::remove_all(dir_rescue);
+        }
         std::filesystem::remove_all(dir_seq);
     }
 

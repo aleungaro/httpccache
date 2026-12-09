@@ -1792,13 +1792,15 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
         resp->status_code = rec.status_code;
         resp->forbid_stale = (rec.flags & 1u) != 0u;
         resp->requires_revalidation = (rec.flags & 2u) != 0u;
-        resp->stored_at_wall_s = rec.stored_at_wall_s;
+        // V169-HIGH-01: Advance stored_at_wall_s consistently with elapsed_s so rescuing this
+        // promoted entry back to L2 near segment wrap never double-counts (T1 - T0) into Age.
+        const int64_t elapsed_s =
+            now_wall_s > rec.stored_at_wall_s ? (now_wall_s - rec.stored_at_wall_s) : 0;
+        resp->stored_at_wall_s = std::max(rec.stored_at_wall_s, now_wall_s);
         resp->expires_at_wall_s = rec.expires_at_wall_s;
         resp->freshness_lifetime_s = rec.freshness_lifetime_s;
         resp->l2_generation = slot.generation;
         resp->l2_seg_id = slot.seg_id;
-        const int64_t elapsed_s =
-            now_wall_s > rec.stored_at_wall_s ? (now_wall_s - rec.stored_at_wall_s) : 0;
         resp->corrected_initial_age_s = std::clamp<int64_t>(
             rec.corrected_initial_age_s + elapsed_s, 0, http::kMaxDeltaSeconds);
         resp->response_mono_ns = now_mono_ns;
