@@ -41,6 +41,7 @@ data:
     http2 = {{ .Values.tls.ingress.http2 }}
     max_concurrent_streams = {{ .Values.tls.ingress.maxConcurrentStreams }}
     session_tickets = {{ .Values.tls.ingress.sessionTickets }}
+    auto_reload_interval_ms = {{ default 0 .Values.tls.ingress.autoReloadIntervalMs }}
 {{- end }}
 
     [admin]

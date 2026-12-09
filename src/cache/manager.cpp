@@ -97,10 +97,24 @@ std::string remove_dot_segments(std::string_view input) {
     return out;
 }
 
-std::string canonicalize_purge_target_uri(std::string_view target_uri, bool collapse_dot_segments) {
+L1Options make_l1_options(const config::CacheConfig& cfg) noexcept {
+    return L1Options{
+        .max_bytes = cfg.l1.max_bytes,
+        .shards = cfg.l1.shards,
+        .max_variants_per_key = cfg.max_variants_per_key,
+        .max_object_bytes = cfg.max_object_bytes,
+        .l0_max_object_bytes = cfg.l0.max_object_bytes,
+        .min_l2_ttl_s = cfg.l2.min_ttl.count() / 1000,
+    };
+}
+
+} // namespace
+
+std::string canonicalize_purge_target_uri(std::string_view target_uri, bool reject_dot_segments) {
     if (target_uri == "*") {
         return "*";
     }
+    const bool collapse_dot_segments = !reject_dot_segments;
     const size_t q = target_uri.find('?');
     const std::string_view raw_path =
         (q == std::string_view::npos) ? target_uri : target_uri.substr(0, q);
@@ -122,19 +136,6 @@ std::string canonicalize_purge_target_uri(std::string_view target_uri, bool coll
     return out;
 }
 
-L1Options make_l1_options(const config::CacheConfig& cfg) noexcept {
-    return L1Options{
-        .max_bytes = cfg.l1.max_bytes,
-        .shards = cfg.l1.shards,
-        .max_variants_per_key = cfg.max_variants_per_key,
-        .max_object_bytes = cfg.max_object_bytes,
-        .l0_max_object_bytes = cfg.l0.max_object_bytes,
-        .min_l2_ttl_s = cfg.l2.min_ttl.count() / 1000,
-    };
-}
-
-} // namespace
-
 CacheManager::CacheManager(const config::CacheConfig& cfg, IClock& clock)
     : cfg_(cfg),
       clock_(clock),
@@ -143,7 +144,7 @@ CacheManager::CacheManager(const config::CacheConfig& cfg, IClock& clock)
       reject_dot_segments_(cfg.reject_dot_segments),
       max_inflight_fetch_bytes_(cfg.max_inflight_fetch_bytes) {
     if (cfg_.l2.enabled) {
-        l2_ = std::make_unique<L2DiskCache>(cfg_.l2, clock_, &inval_epochs_);
+        l2_ = std::make_unique<L2DiskCache>(cfg_.l2, clock_, &inval_epochs_, &l1_);
     }
 }
 
@@ -246,7 +247,7 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
         for (auto& cand : demotes) {
             const auto st = l2_->try_enqueue_write_status(
                 std::move(cand.key), std::move(cand.response), cand.observed_epoch, wall,
-                cand.put_seq);
+                cand.put_seq, cand.bulk_purge_gen);
             if (st == L2DiskCache::WriteStatus::Enqueued) {
                 if (stats) WorkerStats::inc(stats->l2_writes);
             } else if (st == L2DiskCache::WriteStatus::Dropped) {
@@ -280,18 +281,26 @@ uint64_t CacheManager::purge_tag(std::string_view tag, PurgeMode mode, WorkerSta
     if (mode == PurgeMode::Soft) {
         const int64_t now_wall = clock_.now_wall_epoch_s();
         const MonotonicNs now_mono = clock_.now_mono_ns();
+        const uint64_t purge_gen = l1_.bump_bulk_purge_gen();
+        if (l2_) {
+            l2_->record_bulk_purge_tag_fence(tag, /*soft=*/true, now_wall, purge_gen);
+        }
         const std::vector<PrimaryKey> l1_affected =
             l1_.soft_invalidate_tag(tag, now_wall, now_mono);
         uint64_t affected = static_cast<uint64_t>(l1_affected.size());
         if (l2_) {
             std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen_l1;
             seen_l1.reserve(l1_affected.size());
+            std::vector<PrimaryKey> l1_unique;
+            l1_unique.reserve(l1_affected.size());
             for (const auto& k : l1_affected) {
                 if (seen_l1.emplace(PrehashedKeyView{k.raw, k.hash}).second) {
                     (void)l2_->soft_invalidate(k, now_wall);
+                    l1_unique.push_back(k);
                 }
             }
-            const std::vector<PrimaryKey> l2_affected = l2_->soft_invalidate_tag(tag, now_wall);
+            const std::vector<PrimaryKey> l2_affected =
+                l2_->soft_invalidate_tag(tag, now_wall, l1_unique);
             for (const auto& k : l2_affected) {
                 if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
                     (void)l1_.soft_invalidate(k, now_wall, now_mono);
@@ -305,19 +314,26 @@ uint64_t CacheManager::purge_tag(std::string_view tag, PurgeMode mode, WorkerSta
         return affected;
     }
 
+    const uint64_t purge_gen = l1_.bump_bulk_purge_gen();
+    if (l2_) {
+        l2_->record_bulk_purge_tag_fence(tag, /*soft=*/false, 0, purge_gen);
+    }
     const std::vector<PrimaryKey> l1_affected = l1_.purge_tag(tag);
     uint64_t evicted = static_cast<uint64_t>(l1_affected.size());
     if (l2_) {
         std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen_l1;
         seen_l1.reserve(l1_affected.size());
+        std::vector<PrimaryKey> l1_unique;
+        l1_unique.reserve(l1_affected.size());
         for (const auto& k : l1_affected) {
             if (seen_l1.emplace(PrehashedKeyView{k.raw, k.hash}).second) {
                 l2_->invalidate(k);
+                l1_unique.push_back(k);
             }
         }
         // HIGH-02: Purge L2-resident tagged entries (evicted from L1 or recovered on restart),
         // write on-disk tombstones, and invalidate L1/bump inval_epochs_ so worker L0s drop them!
-        const std::vector<PrimaryKey> l2_affected = l2_->purge_tag(tag);
+        const std::vector<PrimaryKey> l2_affected = l2_->purge_tag(tag, l1_unique);
         for (const auto& k : l2_affected) {
             if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
                 l1_.invalidate(k);
@@ -341,7 +357,7 @@ uint64_t CacheManager::purge_uri(std::string_view scheme,
     }
     // MED-12: Canonicalize target_uri identically to live request target normalization.
     const std::string canon_uri =
-        canonicalize_purge_target_uri(target_uri, !reject_dot_segments_.load(std::memory_order_relaxed));
+        canonicalize_purge_target_uri(target_uri, reject_dot_segments_.load(std::memory_order_relaxed));
     const PrimaryKey get_key =
         build_primary_key(http::Method::Get, scheme, normalized_authority, canon_uri);
     const PrimaryKey head_key =
@@ -402,15 +418,22 @@ uint64_t CacheManager::purge_prefix(std::string_view scheme,
     }
 
     const std::string canon_prefix = canonicalize_purge_target_uri(
-        uri_prefix, !reject_dot_segments_.load(std::memory_order_relaxed));
+        uri_prefix, reject_dot_segments_.load(std::memory_order_relaxed));
     const bool soft = (mode == PurgeMode::Soft);
     const int64_t now_wall = clock_.now_wall_epoch_s();
     const MonotonicNs now_mono = soft ? clock_.now_mono_ns() : 0;
 
+    const uint64_t purge_gen = l1_.bump_bulk_purge_gen();
+    if (l2_) {
+        l2_->record_bulk_purge_prefix_fence(scheme, normalized_authority, canon_prefix, soft,
+                                            now_wall, purge_gen);
+    }
+
     std::vector<PrimaryKey> l1_keys;
+    bool l1_truncated = false;
     const size_t l1_affected = l1_.invalidate_prefix(
         scheme, normalized_authority, canon_prefix, soft, now_wall, max_entries, now_mono,
-        l2_ ? &l1_keys : nullptr);
+        l2_ ? &l1_keys : nullptr, &l1_truncated);
     uint64_t affected = static_cast<uint64_t>(l1_affected);
 
     if (l2_) {
@@ -419,17 +442,29 @@ uint64_t CacheManager::purge_prefix(std::string_view scheme,
         for (const auto& k : l1_keys) {
             (void)seen_l1.emplace(PrehashedKeyView{k.raw, k.hash});
         }
-        std::vector<PrimaryKey> l2_keys;
-        (void)l2_->invalidate_prefix(scheme, normalized_authority, canon_prefix, soft, now_wall,
-                                     &l2_keys);
-        for (const auto& k : l2_keys) {
-            if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
+        if (l1_truncated) {
+            // Avoid L1/L2 split-brain: when L1 hit max_entries and still has matching keys,
+            // do NOT persist a global L2 prefix tombstone; only mirror the keys evicted from L1.
+            for (const auto& k : l1_keys) {
                 if (soft) {
-                    (void)l1_.soft_invalidate(k, now_wall, now_mono);
+                    (void)l2_->soft_invalidate(k, now_wall);
                 } else {
-                    l1_.invalidate(k);
+                    l2_->invalidate(k);
                 }
-                ++affected;
+            }
+        } else {
+            std::vector<PrimaryKey> l2_keys;
+            (void)l2_->invalidate_prefix(scheme, normalized_authority, canon_prefix, soft, now_wall,
+                                         &l2_keys, /*persist_prefix_tombstone=*/true);
+            for (const auto& k : l2_keys) {
+                if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
+                    if (soft) {
+                        (void)l1_.soft_invalidate(k, now_wall, now_mono);
+                    } else {
+                        l1_.invalidate(k);
+                    }
+                    ++affected;
+                }
             }
         }
     }
@@ -454,7 +489,8 @@ void CacheManager::apply_live_config(const config::CacheConfig& cfg) {
         const int64_t wall = !demotes.empty() ? clock_.now_wall_epoch_s() : 0;
         for (auto& cand : demotes) {
             (void)l2_->try_enqueue_write_status(std::move(cand.key), std::move(cand.response),
-                                                cand.observed_epoch, wall, cand.put_seq);
+                                                cand.observed_epoch, wall, cand.put_seq,
+                                                cand.bulk_purge_gen);
         }
     }
     coalesce_.set_max_waiters(cfg.max_waiters_per_flight);

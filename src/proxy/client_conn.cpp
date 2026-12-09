@@ -184,8 +184,11 @@ VoidResult ClientConn::start() {
     client_tok_ = *tok;
 
     if (need_handshake) {
-        advance_client_handshake();
-        if (state_ == State::Closed) {
+        const auto hs = advance_client_handshake();
+        if (hs == HandshakeOutcome::HandedOffAlpn) {
+            return {};
+        }
+        if (hs == HandshakeOutcome::Failed || state_ == State::Closed) {
             return std::unexpected(Error::make(ErrorCode::IoError, "client handshake failed"));
         }
     } else if (client_has_pending_read_bytes()) {
@@ -369,9 +372,9 @@ void ClientConn::on_timeout_impl() {
     }
 }
 
-void ClientConn::advance_client_handshake() {
+ClientConn::HandshakeOutcome ClientConn::advance_client_handshake() {
     if (state_ != State::TlsHandshake || is_plain_tcp_ || !custom_client_io_) {
-        return;
+        return HandshakeOutcome::Failed;
     }
 
     const auto io = custom_client_io_->handshake();
@@ -382,10 +385,11 @@ void ClientConn::advance_client_handshake() {
             worker_.reactor().remove_fd(client_tok_);
             auto handed = std::move(custom_client_io_);
             std::string peer = std::move(peer_ip_);
-            (void)worker_.handoff_alpn_transport(alpn, std::move(handed), std::move(peer), conn_id_);
+            const bool handed_off = worker_.handoff_alpn_transport(
+                alpn, std::move(handed), std::move(peer), conn_id_);
             // Old ClientConn no longer owns the transport; reap itself cleanly.
             destroy_self();
-            return;
+            return handed_off ? HandshakeOutcome::HandedOffAlpn : HandshakeOutcome::Failed;
         }
         state_ = State::ReadingReqHeaders;
         header_timer_armed_ = true;
@@ -396,23 +400,24 @@ void ClientConn::advance_client_handshake() {
             Worker* wptr = &worker_;
             worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
         }
-        return;
+        return HandshakeOutcome::CompletedHttp1;
     }
 
     if (io.status == net::IoStatus::WantWrite) {
         client_handshake_want_write_ = true;
         update_client_interest();
-        return;
+        return HandshakeOutcome::InProgress;
     }
     if (io.status == net::IoStatus::WantRead || io.status == net::IoStatus::WouldBlock) {
         client_handshake_want_write_ = false;
         update_client_interest();
-        return;
+        return HandshakeOutcome::InProgress;
     }
 
     WorkerStats::inc(worker_.stats().tls_handshake_errors);
     WorkerStats::inc(worker_.stats().client_errors);
     destroy_self();
+    return HandshakeOutcome::Failed;
 }
 
 void ClientConn::schedule_deferred_client_read() noexcept {
@@ -540,7 +545,7 @@ void ClientConn::on_client_event_impl(uint32_t events) {
             destroy_self();
             return;
         }
-        advance_client_handshake();
+        (void)advance_client_handshake();
         return;
     }
 
@@ -818,39 +823,41 @@ void ClientConn::extract_or_generate_trace_ids(const http::ParsedHead& req,
                c == '-';
     };
 
-    for (const auto& h : req.headers) {
-        if (!client_sent_req_id_ && h.name.len == 12 &&
-            ascii_iequals(h.name.view(req_base), "X-Request-Id")) {
-            const std::string_view val = trim_ows(h.value.view(req_base));
-            if (!val.empty()) {
-                const size_t lim = std::min<size_t>(val.size(), req_id_buf_.size());
-                bool ok = true;
-                for (size_t i = 0; i < lim; ++i) {
-                    if (!is_safe_req_id_char(static_cast<unsigned char>(val[i]))) {
-                        ok = false;
-                        break;
+    if (req.has_flag(http::kHdrRequestId | http::kHdrTraceparent)) {
+        for (const auto& h : req.headers) {
+            if (!client_sent_req_id_ && h.name.len == 12 &&
+                ascii_iequals(h.name.view(req_base), "X-Request-Id")) {
+                const std::string_view val = trim_ows(h.value.view(req_base));
+                if (!val.empty()) {
+                    const size_t lim = std::min<size_t>(val.size(), req_id_buf_.size());
+                    bool ok = true;
+                    for (size_t i = 0; i < lim; ++i) {
+                        if (!is_safe_req_id_char(static_cast<unsigned char>(val[i]))) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        std::memcpy(req_id_buf_.data(), val.data(), lim);
+                        req_id_len_ = static_cast<uint8_t>(lim);
+                        client_sent_req_id_ = true;
                     }
                 }
-                if (ok) {
-                    std::memcpy(req_id_buf_.data(), val.data(), lim);
-                    req_id_len_ = static_cast<uint8_t>(lim);
-                    client_sent_req_id_ = true;
-                }
-            }
-        } else if (traceparent_len_ == 0 && h.name.len == 11 &&
-                   ascii_iequals(h.name.view(req_base), "traceparent")) {
-            const std::string_view val = trim_ows(h.value.view(req_base));
-            if (!val.empty() && val.size() <= traceparent_buf_.size()) {
-                bool ok = true;
-                for (char c : val) {
-                    if (!is_safe_traceparent_char(static_cast<unsigned char>(c))) {
-                        ok = false;
-                        break;
+            } else if (traceparent_len_ == 0 && h.name.len == 11 &&
+                       ascii_iequals(h.name.view(req_base), "traceparent")) {
+                const std::string_view val = trim_ows(h.value.view(req_base));
+                if (!val.empty() && val.size() <= traceparent_buf_.size()) {
+                    bool ok = true;
+                    for (char c : val) {
+                        if (!is_safe_traceparent_char(static_cast<unsigned char>(c))) {
+                            ok = false;
+                            break;
+                        }
                     }
-                }
-                if (ok) {
-                    std::memcpy(traceparent_buf_.data(), val.data(), val.size());
-                    traceparent_len_ = static_cast<uint8_t>(val.size());
+                    if (ok) {
+                        std::memcpy(traceparent_buf_.data(), val.data(), val.size());
+                        traceparent_len_ = static_cast<uint8_t>(val.size());
+                    }
                 }
             }
         }
@@ -877,7 +884,10 @@ void ClientConn::handle_parsed_request() {
 
     const auto& req = req_parser_.head();
     const std::string_view req_base = req_parser_.head_buf();
-    extract_or_generate_trace_ids(req, req_base, cfg.server.access_log);
+    if (req.has_flag(http::kHdrRequestId | http::kHdrTraceparent) || cfg.server.access_log)
+        [[unlikely]] {
+        extract_or_generate_trace_ids(req, req_base, cfg.server.access_log);
+    }
 
     // GAP-MED-05: Preserve buffered pipelined requests even when client half-closed (SHUT_WR),
     // only counting trailing bytes as pipelined when the current request has no body.
@@ -944,19 +954,9 @@ void ClientConn::handle_parsed_request() {
     route_ttl_.default_ttl_s = ms_to_seconds_opt(route->default_ttl);
     route_ttl_.min_ttl_s = ms_to_seconds_opt(route->min_ttl);
     route_ttl_.max_ttl_s = ms_to_seconds_opt(route->max_ttl);
-    if (cfg.routes.size() == 1) [[likely]] {
-        route_idx_ = 0;
-        route_ttl_.allow_ttl_synthesis_with_cookie = cfg.routes[0].allow_ttl_synthesis_with_cookie;
-        route_query_policy_ = cache::query_key_policy_from_route(cfg.routes[0]);
-    } else if (const auto meta = snap.match_route_meta(target_.normalized_authority, norm_path)) {
-        route_idx_ = meta->route_idx;
-        route_ttl_.allow_ttl_synthesis_with_cookie = meta->allow_ttl_synthesis_with_cookie;
-        route_query_policy_ = meta->query_key_policy;
-    } else {
-        route_idx_ = 0;
-        route_ttl_.allow_ttl_synthesis_with_cookie = false;
-        route_query_policy_ = {};
-    }
+    route_idx_ = route->route_idx;
+    route_ttl_.allow_ttl_synthesis_with_cookie = route->allow_ttl_synthesis_with_cookie;
+    route_query_policy_ = route->query_key_policy;
 
     req_cache_mode_ = route_cache_enabled_
                           ? cache::classify_request_cache_mode(req, req_base)
@@ -990,13 +990,24 @@ void ClientConn::handle_parsed_request() {
         return;
     }
 
-    cache::build_primary_key_into(
-        primary_key_, req.method, target_.scheme, target_.normalized_authority, target_.target_uri,
-        route_query_policy_);
-    if (req.method == http::Method::Head) {
+    if (req.method == http::Method::Head && !route_query_policy_.is_identity()) {
+        cache::normalize_target_uri_query_into(
+            norm_uri_scratch_, target_.target_uri, route_query_policy_);
+        cache::build_primary_key_into(
+            primary_key_, http::Method::Head, target_.scheme, target_.normalized_authority,
+            norm_uri_scratch_);
         cache::build_primary_key_into(
             get_key_, http::Method::Get, target_.scheme, target_.normalized_authority,
+            norm_uri_scratch_);
+    } else {
+        cache::build_primary_key_into(
+            primary_key_, req.method, target_.scheme, target_.normalized_authority,
             target_.target_uri, route_query_policy_);
+        if (req.method == http::Method::Head) {
+            cache::build_primary_key_into(
+                get_key_, http::Method::Get, target_.scheme, target_.normalized_authority,
+                target_.target_uri);
+        }
     }
 
     try_serve_from_l0_or_l1();
@@ -1047,13 +1058,13 @@ void ClientConn::record_txn_latency() noexcept {
     }
     if (req_start_mono_ns_ > 0 || resp_status_ != 0) {
         txn_metrics_recorded_ = true;
-        const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
-        const uint64_t dur_ns =
-            (req_start_mono_ns_ > 0 && now_ns > req_start_mono_ns_)
-                ? static_cast<uint64_t>(now_ns - req_start_mono_ns_)
-                : 0ULL;
+        uint64_t dur_us = 0;
         if (req_start_mono_ns_ > 0) {
-            worker_.stats().record_latency_ns(dur_ns, resp_is_cache_hit_);
+            const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+            if (now_ns > req_start_mono_ns_) {
+                dur_us = static_cast<uint64_t>(now_ns - req_start_mono_ns_) / 1000ULL;
+            }
+            worker_.stats().record_latency_us(dur_us, resp_is_cache_hit_);
         }
         if (resp_status_ != 0) {
             worker_.stats().record_status(resp_status_);
@@ -1062,7 +1073,9 @@ void ClientConn::record_txn_latency() noexcept {
                 worker_.stats().record_upstream_request(cluster_idx_, resp_is_cache_hit_,
                                                         resp_status_);
             }
-            emit_access_log(dur_ns / 1000ULL);
+            if (active_snap().cfg->server.access_log) [[unlikely]] {
+                emit_access_log(dur_us);
+            }
         }
         req_start_mono_ns_ = 0;
     }

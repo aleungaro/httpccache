@@ -184,6 +184,8 @@ struct Http2ClientSession::StreamState {
     bool request_was_head{false};
     bool headers_dispatched{false};
     bool reset_counted{false};
+    bool h2_slot_acquired{false};
+    MonotonicNs deferred_deadline_ns{0};
     size_t header_count{0};
     size_t header_bytes{0};
 
@@ -721,7 +723,9 @@ void Http2ClientSession::mark_force_close() noexcept {
             flush_outbound_buffer(written);
             while (!closed_ && out_off_ == out_buf_.size() && session_) {
                 const uint8_t* ptr = nullptr;
+                in_nghttp2_cb_ = true;
                 const ssize_t n = nghttp2_session_mem_send(session_.get(), &ptr);
+                in_nghttp2_cb_ = false;
                 if (n <= 0) {
                     break;
                 }
@@ -738,7 +742,11 @@ void Http2ClientSession::mark_force_close() noexcept {
         }
         refresh_deadline();
         update_interest();
+        if (!pending_writable_streams_.empty() || !pending_closed_streams_.empty()) {
+            schedule_flush();
+        }
     } catch (...) {
+        in_nghttp2_cb_ = false;
         in_pump_writes_ = false;
     }
 }
@@ -758,6 +766,9 @@ void Http2ClientSession::force_abort_now() noexcept {
     for (auto& [sid, st] : streams_) {
         (void)sid;
         if (st) {
+            if (std::exchange(st->h2_slot_acquired, false)) {
+                worker_.release_h2_stream();
+            }
             st->session = nullptr;
             if (st->virtual_conn) {
                 to_abort.push_back(st->virtual_conn);
@@ -861,6 +872,34 @@ void Http2ClientSession::on_timeout() noexcept {
         }
         destroy_self();
         return;
+    }
+    // v2.2.1 (#128 High #1): Enforce client_header_timeout on deferred bodyless GET/HEAD
+    // streams (and incomplete HEADERS/CONTINUATION streams) that never entered virtual_conns_.
+    if (session_ && !streams_.empty()) {
+        std::vector<int32_t> expired_deferred;
+        for (const auto& [sid, st] : streams_) {
+            if (st && !st->headers_dispatched && !st->rejected_local &&
+                st->deferred_deadline_ns > 0 && now_ns >= st->deferred_deadline_ns) {
+                expired_deferred.push_back(sid);
+            }
+        }
+        if (!expired_deferred.empty()) {
+            for (int32_t sid : expired_deferred) {
+                if (auto it = streams_.find(sid); it != streams_.end() && it->second) {
+                    it->second->rejected_local = true;
+                    it->second->deferred_deadline_ns = 0;
+                }
+                WorkerStats::inc(worker_.stats().client_errors);
+                (void)nghttp2_submit_rst_stream(
+                    session_.get(), NGHTTP2_FLAG_NONE, sid, NGHTTP2_CANCEL);
+            }
+            try {
+                pump_writes();
+            } catch (...) {
+                destroy_self();
+            }
+            return;
+        }
     }
     if (!goaway_sent_ && session_ && streams_.empty()) {
         goaway_sent_ = true;
@@ -1074,12 +1113,16 @@ void Http2ClientSession::dispatch_pending_streams() {
             st->virtual_conn_id = vcid;
             st->virtual_conn = vraw;
 
-            // V200-HIGH-02 + v2.1.0: Track virtual H2 stream ClientConns outside physical conns_
-            // and enforce per-worker max_total_h2_streams cap with REFUSED_STREAM.
-            const bool allow_drain = (drain_phase_ == DrainPhase::ShutdownNotice);
-            if (!worker_.adopt_virtual_session(vcid, std::move(vconn), allow_drain)) {
+            // V200-HIGH-02 + v2.2.1 (#128 High #1 & #2): Admission gating and worker-wide
+            // max_total_h2_streams slot reservation already ran in on_begin_headers_cb().
+            // Streams already admitted into streams_ (promised by GOAWAY last_proc_stream_id)
+            // MUST be adopted even if PING(ACK) entered Phase 2 FinalGoaway in the same tick.
+            if (!worker_.adopt_virtual_session(vcid, std::move(vconn),
+                                               /*allow_during_drain=*/true,
+                                               /*slot_preacquired=*/true)) {
                 st->virtual_conn = nullptr;
                 st->rejected_local = true;
+                st->deferred_deadline_ns = 0;
                 st->reset_counted = true;
                 if (session_) {
                     (void)nghttp2_submit_rst_stream(
@@ -1395,6 +1438,13 @@ void Http2ClientSession::refresh_deadline() noexcept {
         // connection-level safety deadline so idle-stalled multiplexed sessions still reap.
         const auto dur = std::max(limits.client_idle_timeout, limits.client_write_timeout);
         deadline_ns_ = now_ns + dur.count() * 1'000'000LL;
+        for (const auto& [sid, st] : streams_) {
+            (void)sid;
+            if (st && !st->headers_dispatched && !st->rejected_local &&
+                st->deferred_deadline_ns > 0) {
+                deadline_ns_ = std::min(deadline_ns_, st->deferred_deadline_ns);
+            }
+        }
     }
     if (!settings_acked_ && settings_ack_deadline_ns_ > 0) {
         deadline_ns_ = (deadline_ns_ > 0) ? std::min(deadline_ns_, settings_ack_deadline_ns_)
@@ -1506,6 +1556,7 @@ void Http2ClientSession::submit_parsed_response_headers(StreamState& st) {
         rv = nghttp2_submit_response(session_.get(), st.stream_id, nva.data(), nva.size(), &prd);
     }
     if (rv != 0) {
+        st.reset_counted = true;
         WorkerStats::inc(worker_.stats().h2_rst_streams);
         (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
                                         NGHTTP2_INTERNAL_ERROR);
@@ -1601,10 +1652,10 @@ int Http2ClientSession::on_begin_headers_cb(nghttp2_session* session,
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
 
-    // v2.1.0: Enforce per-worker total virtual H2 stream cap across all H2 connections.
+    // v2.2.1 (#128 High #1): Acquire worker-wide H2 stream slot immediately at HEADERS admission
+    // so deferred bodyless GET/HEAD streams cannot bypass max_total_h2_streams or hide from gauges.
     const bool allow_drain = (self->drain_phase_ == DrainPhase::ShutdownNotice);
-    if (!self->worker_.can_adopt_virtual_session(allow_drain)) {
-        WorkerStats::inc(self->worker_.stats().h2_stream_cap_rejects);
+    if (!self->worker_.try_acquire_h2_stream(allow_drain)) {
         (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
                                         NGHTTP2_REFUSED_STREAM);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -1614,8 +1665,13 @@ int Http2ClientSession::on_begin_headers_cb(nghttp2_session* session,
         auto st = std::make_shared<StreamState>();
         st->stream_id = frame->hd.stream_id;
         st->session = self;
+        st->h2_slot_acquired = true;
+        const MonotonicNs now_ns = self->worker_.reactor().cached_mono_ns();
+        const auto hdr_to = self->worker_.snapshot()->cfg->limits.client_header_timeout;
+        st->deferred_deadline_ns = now_ns + hdr_to.count() * 1'000'000LL;
         self->streams_.emplace(frame->hd.stream_id, std::move(st));
     } catch (...) {
+        self->worker_.release_h2_stream();
         (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
                                         NGHTTP2_INTERNAL_ERROR);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -1837,6 +1893,7 @@ int Http2ClientSession::on_data_chunk_recv_cb(nghttp2_session* session,
     if (st.req_body_bytes > max_body) {
         (void)nghttp2_session_consume_connection(session, len);
         st.rejected_local = true;
+        st.deferred_deadline_ns = 0;
         WorkerStats::inc(self->worker_.stats().client_errors);
         self->submit_local_error_response(stream_id, 413, "Content Too Large\n");
         if (st.virtual_conn) {
@@ -1851,11 +1908,13 @@ int Http2ClientSession::on_data_chunk_recv_cb(nghttp2_session* session,
             st.req_chunked = true;
             if (!self->synthesize_request_head(st, /*end_stream=*/false)) {
                 (void)nghttp2_session_consume_connection(session, len);
+                st.reset_counted = true;
                 (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
                                                 NGHTTP2_INTERNAL_ERROR);
                 return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
             }
             st.headers_dispatched = true;
+            st.deferred_deadline_ns = 0;
             self->pending_ready_streams_.push_back(stream_id);
         }
 
@@ -1906,10 +1965,16 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
 
     if (frame->hd.type == NGHTTP2_PING) {
         if ((frame->hd.flags & NGHTTP2_FLAG_ACK) != 0u) {
+            // v2.2.1 (#128 Med #2): Only exempt expected Phase-1 drain PING(ACK); charge all
+            // unsolicited PING(ACK) frames to the control-frame flood limiter.
             if (self->drain_phase_ == DrainPhase::ShutdownNotice &&
                 std::memcmp(frame->ping.opaque_data, kDrainPingOpaque.data(),
                             kDrainPingOpaque.size()) == 0) {
                 self->enter_drain_phase2();
+                return 0;
+            }
+            if (self->record_control_frame(session, "unsolicited ping ack flood")) {
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
             }
             return 0;
         }
@@ -1958,6 +2023,7 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         }
         if (st.header_too_large) {
             st.rejected_local = true;
+            st.deferred_deadline_ns = 0;
             WorkerStats::inc(self->worker_.stats().client_errors);
             self->submit_local_error_response(frame->hd.stream_id, 431,
                                               "Request Header Fields Too Large\n");
@@ -1967,6 +2033,7 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         // Reject CONNECT and TRACE with 405 Method Not Allowed.
         if (st.method == "CONNECT" || st.method == "TRACE") {
             st.rejected_local = true;
+            st.deferred_deadline_ns = 0;
             WorkerStats::inc(self->worker_.stats().client_errors);
             self->submit_local_error_response(frame->hd.stream_id, 405, "Method Not Allowed\n");
             return 0;
@@ -1975,6 +2042,7 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         auto reject_proto = [&]() -> int {
             st.protocol_error = true;
             st.rejected_local = true;
+            st.deferred_deadline_ns = 0;
             WorkerStats::inc(self->worker_.stats().client_errors);
             (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
                                             NGHTTP2_PROTOCOL_ERROR);
@@ -2006,13 +2074,17 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         const bool end_stream = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0u;
         st.request_was_head = (st.method == "HEAD");
 
-        // #63 LOW-03: Avoid adding Transfer-Encoding: chunked on bodyless GET/HEAD sent without
-        // END_STREAM on HEADERS (followed by 0-byte DATA(END_STREAM) or trailers).
+        // #63 LOW-03 + v2.2.1 (#128 High #1): Avoid adding Transfer-Encoding: chunked on bodyless
+        // GET/HEAD sent without END_STREAM on HEADERS, while enforcing client_header_timeout on
+        // completion so stalled deferred streams cannot live indefinitely.
         if (!end_stream && !st.has_content_length &&
             (st.method == "GET" || st.method == "HEAD")) {
             st.req_chunked = false;
             st.req_eof = false;
             st.headers_dispatched = false;
+            const MonotonicNs now_ns = self->worker_.reactor().cached_mono_ns();
+            const auto hdr_to = self->worker_.snapshot()->cfg->limits.client_header_timeout;
+            st.deferred_deadline_ns = now_ns + hdr_to.count() * 1'000'000LL;
             return 0;
         }
 
@@ -2020,11 +2092,13 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         st.req_eof = end_stream;
         if (!self->synthesize_request_head(st, end_stream)) {
             st.rejected_local = true;
+            st.deferred_deadline_ns = 0;
             self->submit_local_error_response(frame->hd.stream_id, 431,
                                               "Request Header Fields Too Large\n");
             return 0;
         }
         st.headers_dispatched = true;
+        st.deferred_deadline_ns = 0;
         self->pending_ready_streams_.push_back(frame->hd.stream_id);
         return 0;
     }
@@ -2046,11 +2120,13 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
                 st.req_eof = true;
                 if (!self->synthesize_request_head(st, /*end_stream=*/true)) {
                     st.rejected_local = true;
+                    st.deferred_deadline_ns = 0;
                     self->submit_local_error_response(frame->hd.stream_id, 431,
                                                       "Request Header Fields Too Large\n");
                     return 0;
                 }
                 st.headers_dispatched = true;
+                st.deferred_deadline_ns = 0;
                 self->pending_ready_streams_.push_back(frame->hd.stream_id);
                 return 0;
             }
@@ -2101,6 +2177,9 @@ int Http2ClientSession::on_stream_close_cb(nghttp2_session* session,
         auto st = std::move(it->second);
         self->streams_.erase(it);
         if (st) {
+            if (std::exchange(st->h2_slot_acquired, false)) {
+                self->worker_.release_h2_stream();
+            }
             counted = st->reset_counted;
             if (st->req_unconsumed_h2_data > 0) {
                 (void)nghttp2_session_consume_connection(session, st->req_unconsumed_h2_data);
@@ -2116,9 +2195,10 @@ int Http2ClientSession::on_stream_close_cb(nghttp2_session* session,
         self->streams_.empty()) {
         self->closing_after_flush_ = true;
     }
-    // V200-HIGH-04: MadeYouReset defense — count ALL abnormal stream closes (including
-    // server-initiated resets from client-triggered stream errors like WINDOW_UPDATE(0)).
-    if (error_code != NGHTTP2_NO_ERROR && !counted) {
+    // V200-HIGH-04 + v2.2.1 (#128 Med #1): Count abnormal stream closes (MadeYouReset defense),
+    // but skip NGHTTP2_REFUSED_STREAM so server-side stream-cap rejections do not kill healthy
+    // connections or double-count max_concurrent_streams rejections.
+    if (error_code != NGHTTP2_NO_ERROR && error_code != NGHTTP2_REFUSED_STREAM && !counted) {
         if (self->record_abnormal_reset(session)) {
             return NGHTTP2_ERR_CALLBACK_FAILURE;
         }

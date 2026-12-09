@@ -38,37 +38,11 @@ struct RuntimeSnapshot {
     std::vector<std::string> route_names;
     std::vector<std::string> upstream_names;
 
-    struct RouteMeta {
-        size_t route_idx{0};
-        bool allow_ttl_synthesis_with_cookie{false};
-        cache::QueryKeyPolicy query_key_policy{};
-    };
-    struct RouteMetaRule {
-        std::string path_prefix{};
-        size_t route_idx{0};
-        bool allow_ttl_synthesis_with_cookie{false};
-        cache::QueryKeyPolicy query_key_policy{};
-    };
-    struct RouteMetaHost {
-        std::vector<RouteMetaRule> rules;
-    };
-    struct RouteMetaWildcard {
-        std::string suffix;
-        RouteMetaHost entry;
-    };
-    std::unordered_map<std::string, RouteMetaHost, TransparentStringHash, TransparentStringEqual>
-        route_meta_hosts;
-    std::vector<RouteMetaWildcard> route_meta_wildcards;
-    std::optional<RouteMetaHost> route_meta_default;
-    bool route_meta_has_port_hosts{false};
-
-    [[nodiscard]] std::optional<RouteMeta> match_route_meta(
-        std::string_view normalized_authority, std::string_view path) const noexcept;
-
     // Pre-built copy of cfg->server with default_scheme = "https" for TLS ingress (0 per-req alloc).
     config::ServerConfig tls_server_cfg;
 #ifdef HTTPCCACHE_ENABLE_TLS
     std::shared_ptr<const net::TlsServerContext> server_tls_ctx;
+    std::shared_ptr<const net::TlsServerContext> admin_tls_ctx;
 #endif
 };
 

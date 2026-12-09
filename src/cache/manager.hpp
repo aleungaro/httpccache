@@ -21,6 +21,13 @@ enum class PurgeMode : uint8_t {
     Soft = 1,
 };
 
+// Canonicalize a purge target URI or prefix identically to live request target normalization
+// (unreserved %xx decoding, // collapsing, and dot-segment collapsing when reject_dot_segments
+// is false). Callers (e.g. admin /purge) MUST run this BEFORE route matching and query
+// normalization so routes match the canonical path.
+[[nodiscard]] std::string canonicalize_purge_target_uri(std::string_view target_uri,
+                                                        bool reject_dot_segments);
+
 // Unified caching facade coordinating L0 hot caches, 64-shard S3-FIFO L1,
 // 256-bucket invalidation epochs, Singleflight coalescing, optional L2 disk tier,
 // and bounded global in-flight fetch assembly memory.

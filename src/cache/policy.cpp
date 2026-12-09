@@ -344,7 +344,7 @@ StoreDecision evaluate_storability(const http::ParsedHead& req,
     } else if (cfg.heuristic_freshness_enabled ||
                (!route_ttl.allow_ttl_synthesis_with_cookie &&
                 (route_ttl.default_ttl_s.has_value() || route_ttl.min_ttl_s.has_value()))) {
-        req_has_cookie = req.has_header(req_base, "Cookie");
+        req_has_cookie = req.has_flag(http::kHdrCookie) && req.has_header(req_base, "Cookie");
     }
 
     SmallSvVec resp_cc_vals;
@@ -1042,15 +1042,23 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         else if (ascii_iequals(h.name, "Set-Cookie")) has_set_cookie = true;
     }
 
-    // HIGH-04: Preserve stored CDN-Cache-Control and Surrogate-Control across 304 merges
-    // unless resp304 supplies replacement headers.
-    const bool resp304_has_cdn_cc = !cdn_cc_vals.empty();
-    const bool resp304_has_surr_cc = !surr_cc_vals.empty();
-    if (!resp304_has_cdn_cc && !existing.cdn_cache_control.empty()) {
-        cdn_cc_vals.push_back(existing.cdn_cache_control);
+    // HIGH-04 + RFC 9213 §2.2: Preserve stored CDN-Cache-Control and Surrogate-Control across
+    // 304 merges unless resp304 supplies valid replacement headers (ignore empty/malformed CDN-CC).
+    const bool resp304_has_cdn_cc =
+        has_non_empty_header_val(cdn_cc_vals.span()) &&
+        http::parse_cdn_cache_control(cdn_cc_vals.span()).has_value();
+    const bool resp304_has_surr_cc = has_non_empty_header_val(surr_cc_vals.span());
+    if (!resp304_has_cdn_cc) {
+        cdn_cc_vals = SmallSvVec{};
+        if (!existing.cdn_cache_control.empty()) {
+            cdn_cc_vals.push_back(existing.cdn_cache_control);
+        }
     }
-    if (!resp304_has_surr_cc && !existing.surrogate_control.empty()) {
-        surr_cc_vals.push_back(existing.surrogate_control);
+    if (!resp304_has_surr_cc) {
+        surr_cc_vals = SmallSvVec{};
+        if (!existing.surrogate_control.empty()) {
+            surr_cc_vals.push_back(existing.surrogate_control);
+        }
     }
 
     SmallSvVec resp304_surr_key_vals;
@@ -1113,7 +1121,8 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     const int64_t date_ref = date_s.value_or(resp_wall_s);
     const bool has_explicit_freshness =
         active_cc.s_maxage.has_value() || active_cc.max_age.has_value() || !expires_vals.empty();
-    const bool req_has_cookie = req.has_header(req_base, "Cookie");
+    const bool req_has_cookie =
+        req.has_flag(http::kHdrCookie) && req.has_header(req_base, "Cookie");
     const bool allow_route_ttl_synthesis =
         (!req_has_auth || active_cc.is_public || active_cc.s_maxage.has_value()) &&
         (!req_has_cookie || route_ttl.allow_ttl_synthesis_with_cookie);
@@ -1153,14 +1162,31 @@ Merge304Result merge_304_response(const StoredResponse& existing,
         }
     }
 
-    if (!active_cc.no_cache &&
-        (has_explicit_freshness || active_cc.is_public || used_route_default || used_heuristic)) {
+    const bool has_validators = !etag_val.empty() || !existing.etag.empty() ||
+                                lm_val.has_value() || !existing.last_modified.empty();
+    bool storable_after_304 = true;
+    if (active_cc.no_cache) {
+        if (!has_validators ||
+            !(has_explicit_freshness || active_cc.is_public ||
+              is_heuristically_cacheable_status(existing.status_code))) {
+            storable_after_304 = false;
+        }
+    } else if (has_explicit_freshness || active_cc.is_public || used_route_default ||
+               used_heuristic) {
         if (allow_route_ttl_synthesis && route_ttl.min_ttl_s.has_value()) {
             freshness_s = std::max(freshness_s, std::max<int64_t>(0, *route_ttl.min_ttl_s));
         }
         if (route_ttl.max_ttl_s.has_value()) {
             freshness_s = std::min(freshness_s, std::max<int64_t>(0, *route_ttl.max_ttl_s));
         }
+        if (freshness_s <= 0 && !has_validators) {
+            storable_after_304 = false;
+        }
+    } else {
+        storable_after_304 = false;
+    }
+    if (!storable_after_304) {
+        res.should_evict = true;
     }
 
     auto updated = std::make_shared<StoredResponse>();
@@ -1192,8 +1218,8 @@ Merge304Result merge_304_response(const StoredResponse& existing,
     updated->requires_revalidation = active_cc.no_cache;
     updated->forbid_stale = active_cc.must_revalidate || active_cc.proxy_revalidate ||
                             active_cc.s_maxage.has_value() || active_cc.no_cache;
-    updated->stale_while_revalidate_s = eff.stale_while_revalidate_s;
-    updated->stale_if_error_s = eff.stale_if_error_s;
+    updated->stale_while_revalidate_s = res.should_evict ? 0 : eff.stale_while_revalidate_s;
+    updated->stale_if_error_s = res.should_evict ? 0 : eff.stale_if_error_s;
     if (resp304_has_cdn_cc) {
         for (const auto v : cdn_cc_vals.span()) {
             if (!v.empty()) {

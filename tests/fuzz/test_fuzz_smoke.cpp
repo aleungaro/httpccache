@@ -200,6 +200,13 @@ TEST(FuzzSmoke, L2SegmentRecoveryCorruptedRecords) {
         }
         ASSERT_TRUE(httpccache::fuzz::fuzz_l2_recovery_one(buf));
     }
+
+    // Exercise oversized (>60 KiB) Mode 1 & Mode 2 inputs with all 3 flag bits set.
+    for (uint8_t mode : {uint8_t{1}, uint8_t{2}}) {
+        std::vector<uint8_t> big(64 * 1024, 0x41);
+        big[0] = static_cast<uint8_t>((static_cast<unsigned>(mode) << 4u) | 0x07u);
+        ASSERT_TRUE(httpccache::fuzz::fuzz_l2_recovery_one(big));
+    }
 }
 
 TEST(FuzzSmoke, AdminRequestAndPurgeTargetParsing) {
@@ -211,6 +218,10 @@ TEST(FuzzSmoke, AdminRequestAndPurgeTargetParsing) {
         "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer tok\r\n"
         "X-Purge-Host: [::1]:8080\r\nX-Purge-URI: /a/b\r\nSurrogate-Key: k1 k2  k3\tk1\r\n\r\n",
         "POST /purge?host=a.com&uri=%2Fbad%00%0d%0a&scheme=ftp HTTP/1.1\r\nHost: admin\r\n\r\n",
+        "POST /purge HTTP/1.1\r\nHost: admin\r\nContent-Type: application/json\r\n"
+        "Content-Length: 92\r\n\r\n"
+        R"({"mode":"soft","scheme":"https","host":"example.com","urls":["/a"],"prefixes":["/p/"],"tags":["t"]})",
+        R"({"mode":"hard","host":"example.com","prefixes":["\/a\/","\/b\/"],"tags":["\u0041","\uD83D\uDE00"]})",
     };
 
     uint64_t rng = 0xAD1117F00D210001ULL;

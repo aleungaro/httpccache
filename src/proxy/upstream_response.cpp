@@ -95,7 +95,7 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
     std::string raw304 = cache::format_cached_304_response(
         hdrs_304, /*age_s=*/0, via_scratch_, cs_scratch_, keep_alive_client_, req.minor_version);
     insert_observability_headers_before_body(
-        raw304, cfg.cache.cache_status_header || cfg.server.access_log, "MISS",
+        raw304, cfg.cache.cache_status_header, "MISS",
         client_sent_req_id_ || cfg.server.access_log);
     teardown_upstream(recycle);
     if (!client_write_buf_.append(raw304)) {
@@ -151,12 +151,14 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
     hdrs.append(reason);
     hdrs.append("\r\n");
 
+    const bool emit_req_id = client_sent_req_id_ || cfg.server.access_log;
     std::string up_via;
     for (const auto& h : resp.headers) {
         const std::string_view name = h.name.view(resp_base);
         const std::string_view val = h.value.view(resp_base);
         if (http::is_fixed_hop_by_hop(name) || (!nominated.empty() && is_nom(name)) ||
-            is_proxy_internal_response_header(name) || ascii_iequals(name, "Content-Length")) {
+            is_proxy_internal_response_header(name) || ascii_iequals(name, "Content-Length") ||
+            (emit_req_id && ascii_iequals(name, "X-Request-Id"))) {
             continue;
         }
         if (ascii_iequals(name, "Via")) {
@@ -198,8 +200,7 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
     const std::string_view st_desc =
         (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "PASS" : "MISS";
     append_observability_headers(
-        hdrs, cfg.cache.cache_status_header || cfg.server.access_log, st_desc,
-        client_sent_req_id_ || cfg.server.access_log);
+        hdrs, cfg.cache.cache_status_header, st_desc, emit_req_id);
     hdrs.append(keep_alive_client_ ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
 
     if (!client_write_buf_.append(hdrs)) {
@@ -252,19 +253,32 @@ void ClientConn::handle_upstream_headers() {
         const bool include_head = worker_.cache_mgr().l1().has_seen_head_entries();
         size_t invalidated_count = 0;
         if (!resp.has_flag(http::kHdrLocation | http::kHdrContentLocation)) [[likely]] {
-            cache::build_primary_key_into(primary_key_, http::Method::Get, target_.scheme,
-                                          target_.normalized_authority, target_.target_uri,
-                                          route_query_policy_);
-            worker_.cache_mgr().invalidate_keys(
-                std::span<const cache::PrimaryKey>{&primary_key_, 1}, &worker_.stats());
-            invalidated_count = 1;
-            if (include_head) {
+            if (include_head && !route_query_policy_.is_identity()) {
+                cache::normalize_target_uri_query_into(
+                    norm_uri_scratch_, target_.target_uri, route_query_policy_);
+                cache::build_primary_key_into(primary_key_, http::Method::Get, target_.scheme,
+                                              target_.normalized_authority, norm_uri_scratch_);
+                worker_.cache_mgr().invalidate_keys(
+                    std::span<const cache::PrimaryKey>{&primary_key_, 1}, &worker_.stats());
                 cache::build_primary_key_into(get_key_, http::Method::Head, target_.scheme,
-                                              target_.normalized_authority, target_.target_uri,
-                                              route_query_policy_);
+                                              target_.normalized_authority, norm_uri_scratch_);
                 worker_.cache_mgr().invalidate_keys(
                     std::span<const cache::PrimaryKey>{&get_key_, 1}, &worker_.stats());
                 invalidated_count = 2;
+            } else {
+                cache::build_primary_key_into(primary_key_, http::Method::Get, target_.scheme,
+                                              target_.normalized_authority, target_.target_uri,
+                                              route_query_policy_);
+                worker_.cache_mgr().invalidate_keys(
+                    std::span<const cache::PrimaryKey>{&primary_key_, 1}, &worker_.stats());
+                invalidated_count = 1;
+                if (include_head) {
+                    cache::build_primary_key_into(get_key_, http::Method::Head, target_.scheme,
+                                                  target_.normalized_authority, target_.target_uri);
+                    worker_.cache_mgr().invalidate_keys(
+                        std::span<const cache::PrimaryKey>{&get_key_, 1}, &worker_.stats());
+                    invalidated_count = 2;
+                }
             }
         } else {
             const std::string_view stripped_pfx =
@@ -287,7 +301,7 @@ void ClientConn::handle_upstream_headers() {
                     k_path = k_path.substr(0, qpos);
                 }
                 const std::string_view k_host = raw.substr(n2 + 1, n3 - n2 - 1);
-                const auto meta = snap.match_route_meta(k_host, k_path);
+                const auto meta = snap.routes.match(k_host, k_path);
                 if (meta && !meta->query_key_policy.is_identity()) {
                     const std::string_view k_method_sv = raw.substr(0, n1);
                     const http::Method k_method =

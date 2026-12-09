@@ -925,6 +925,16 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
                 }
             }
             break;
+        case 11:
+            if (ascii_iequals(name_sv, "Traceparent")) {
+                head_.header_flags |= kHdrTraceparent;
+            }
+            break;
+        case 12:
+            if (ascii_iequals(name_sv, "X-Request-Id")) {
+                head_.header_flags |= kHdrRequestId;
+            }
+            break;
         case 13:
             if (ascii_iequals(name_sv, "Cache-Control")) {
                 head_.header_flags |= kHdrCacheControl;

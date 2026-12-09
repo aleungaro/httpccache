@@ -2343,3 +2343,221 @@ TEST(CacheL1L2, V220PrefixPurgeHardSoftHostSchemeIsolationAndL2RestartRecovery) 
 
     std::filesystem::remove_all(dir);
 }
+
+TEST(CacheL1L2, V221ZeroCopySoftPurgeClockSkewDemoteFenceWriteSeqAndPrefixTruncation) {
+    const std::string dir = temp_l2_dir("v221_audit");
+    std::filesystem::remove_all(dir);
+    FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+
+    auto read_l2_sync = [](L2DiskCache& l2, const PrimaryKey& key) {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (!l2.try_enqueue_read(key, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            return L2ReadResult{.hit = false, .response = nullptr};
+        }
+        return fut.get();
+    };
+
+    config::CacheConfig cfg;
+    cfg.l1.max_bytes = 2 * 1024 * 1024;
+    cfg.l1.shards = 4;
+    cfg.l2.enabled = true;
+    cfg.l2.dir = dir;
+    cfg.l2.max_bytes = 16ULL * 1024 * 1024;
+    cfg.l2.segment_size = 2ULL * 1024 * 1024;
+    cfg.l2.reader_threads = 2;
+    cfg.l2.min_ttl = std::chrono::seconds(1);
+
+    auto make_resp = [&](std::string_view body,
+                         int64_t ttl_s,
+                         int64_t swr_s,
+                         int64_t sie_s,
+                         std::vector<std::string> tags = {}) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->freshness_lifetime_s = ttl_s;
+        r->corrected_initial_age_s = 0;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + ttl_s;
+        r->stale_while_revalidate_s = swr_s;
+        r->stale_if_error_s = sie_s;
+        r->surrogate_keys = std::move(tags);
+        r->wire_content_length = body.size();
+        r->update_fresh_until();
+        const std::string hdrs =
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    auto req = make_get("/item");
+
+    // 1. Exported canonicalize_purge_target_uri() behavior (for admin /purge before route matching).
+    EXPECT_EQ(canonicalize_purge_target_uri("/%61pi//items?b=2&a=1", /*reject_dot_segments=*/true),
+              "/api/items?b=2&a=1");
+    EXPECT_EQ(
+        canonicalize_purge_target_uri("/x/../%61pi/items?b=2&a=1", /*reject_dot_segments=*/false),
+        "/api/items?b=2&a=1");
+    EXPECT_EQ(canonicalize_purge_target_uri("/x/../api/items", /*reject_dot_segments=*/true),
+              "/x/../api/items");
+
+    {
+        CacheManager mgr(cfg, clk);
+        ASSERT_OK(mgr.start());
+
+        // 2. Zero-copy soft-purge + backward wall-clock skew immunity in L1.
+        const PrimaryKey k_zc = build_primary_key(Method::Get, "http", "a.com", "/zc");
+        const std::string big_body(64 * 1024, 'Z');
+        auto orig = make_resp(big_body, 300, 60, 120, {"zc-tag"});
+        const std::byte* orig_storage_ptr = orig->storage.get();
+        ASSERT_TRUE(mgr.store(k_zc, orig, std::nullopt));
+
+        clk.advance(std::chrono::seconds(20));
+        // Simulate backward wall-clock step (-100s) right before soft-purge!
+        const int64_t skewed_back_wall = clk.now_wall_epoch_s() - 100;
+        EXPECT_EQ(mgr.l1().soft_invalidate(k_zc, skewed_back_wall, clk.now_mono_ns()), 1u);
+        const auto after_back = mgr.l1().lookup(k_zc, req.head(), req.head_buf(), clk.now_mono_ns());
+        ASSERT_EQ(after_back.status, L1LookupResult::Status::Hit);
+        ASSERT_TRUE(after_back.response != nullptr);
+        // Zero-copy shared storage pointer!
+        EXPECT_EQ(after_back.response->storage.get(), orig_storage_ptr);
+        // Immediately stale (freshness == monotonic age 20s) -> stale_by == 0, full SWR=60s preserved!
+        EXPECT_FALSE(after_back.response->is_fresh(clk.now_mono_ns()));
+        EXPECT_EQ(after_back.response->freshness_lifetime_s, 20);
+        EXPECT_EQ(after_back.response->current_age_s(clk.now_mono_ns()), 20);
+        EXPECT_EQ(after_back.response->stale_while_revalidate_s, 60);
+
+        // 3. L1->L2 stack-local demotes resurrection race blocked by bulk_purge_gen_ fence (tag & prefix).
+        const PrimaryKey k_race_tag = build_primary_key(Method::Get, "http", "a.com", "/race/tag");
+        const PrimaryKey k_race_pref = build_primary_key(Method::Get, "http", "a.com", "/race/pref/1");
+        const PrimaryKey k_post_purge = build_primary_key(Method::Get, "http", "a.com", "/race/pref/2");
+        const uint64_t pre_purge_gen = mgr.l1().current_bulk_purge_gen();
+
+        (void)mgr.purge_tag("race-tag", PurgeMode::Hard);
+        (void)mgr.purge_prefix("http", "a.com", "/race/pref/", PurgeMode::Hard);
+        const uint64_t post_purge_gen = mgr.l1().current_bulk_purge_gen();
+        EXPECT_GT(post_purge_gen, pre_purge_gen);
+
+        EXPECT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_race_tag, make_resp("stale-tag", 300, 0, 0, {"race-tag"}),
+                      std::nullopt, clk.now_wall_epoch_s(), 10, pre_purge_gen),
+                  L2DiskCache::WriteStatus::SkippedResident);
+        EXPECT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_race_pref, make_resp("stale-pref", 300, 0, 0),
+                      std::nullopt, clk.now_wall_epoch_s(), 11, pre_purge_gen),
+                  L2DiskCache::WriteStatus::SkippedResident);
+        EXPECT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_post_purge, make_resp("fresh-after", 300, 0, 0),
+                      std::nullopt, clk.now_wall_epoch_s(), 12, post_purge_gen),
+                  L2DiskCache::WriteStatus::Enqueued);
+        mgr.l2()->flush_writes_for_test();
+        EXPECT_FALSE(mgr.l2()->may_contain(k_race_tag.hash, clk.now_wall_epoch_s()));
+        EXPECT_FALSE(mgr.l2()->may_contain(k_race_pref.hash, clk.now_wall_epoch_s()));
+        EXPECT_TRUE(mgr.l2()->may_contain(k_post_purge.hash, clk.now_wall_epoch_s()));
+
+        // 4. L2-only tag & prefix purge bumps L1 inval_epochs_ inside L2 shard lock!
+        const PrimaryKey k_l2_only_tag = build_primary_key(Method::Get, "http", "a.com", "/l2-only-tag");
+        const PrimaryKey k_l2_only_pref = build_primary_key(Method::Get, "http", "a.com", "/l2pref/item");
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_only_tag, make_resp("t", 300, 60, 60, {"l2-only-t"}),
+                      std::nullopt, clk.now_wall_epoch_s(), 13),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_only_pref, make_resp("p", 300, 60, 60),
+                      std::nullopt, clk.now_wall_epoch_s(), 14),
+                  L2DiskCache::WriteStatus::Enqueued);
+        mgr.l2()->flush_writes_for_test();
+
+        const uint64_t ep_tag_before = mgr.l1().current_epoch(k_l2_only_tag.hash);
+        const uint64_t ep_pref_before = mgr.l1().current_epoch(k_l2_only_pref.hash);
+        EXPECT_EQ(mgr.l2()->soft_invalidate_tag("l2-only-t", clk.now_wall_epoch_s()).size(), 1u);
+        EXPECT_GT(mgr.l1().current_epoch(k_l2_only_tag.hash), ep_tag_before);
+        EXPECT_EQ(mgr.l2()->invalidate_prefix("http", "a.com", "/l2pref/", false,
+                                              clk.now_wall_epoch_s()),
+                  1u);
+        EXPECT_GT(mgr.l1().current_epoch(k_l2_only_pref.hash), ep_pref_before);
+
+        // 5. Prefix purge max_entries truncation does NOT persist a global L2 prefix tombstone.
+        const PrimaryKey k_tr1 = build_primary_key(Method::Get, "http", "a.com", "/trunc/1");
+        const PrimaryKey k_tr2 = build_primary_key(Method::Get, "http", "a.com", "/trunc/2");
+        const PrimaryKey k_tr3 = build_primary_key(Method::Get, "http", "a.com", "/trunc/3");
+        ASSERT_TRUE(mgr.store(k_tr1, make_resp("1", 300, 0, 0), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_tr2, make_resp("2", 300, 0, 0), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_tr3, make_resp("3", 300, 0, 0), std::nullopt));
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(k_tr1, make_resp("1", 300, 0, 0), std::nullopt,
+                                                     clk.now_wall_epoch_s(), 20),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(k_tr2, make_resp("2", 300, 0, 0), std::nullopt,
+                                                     clk.now_wall_epoch_s(), 21),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(k_tr3, make_resp("3", 300, 0, 0), std::nullopt,
+                                                     clk.now_wall_epoch_s(), 22),
+                  L2DiskCache::WriteStatus::Enqueued);
+        mgr.l2()->flush_writes_for_test();
+
+        EXPECT_EQ(mgr.purge_prefix("http", "a.com", "/trunc/", PurgeMode::Hard, nullptr, 1), 1u);
+        mgr.l2()->flush_writes_for_test();
+        int l2_remaining = 0;
+        if (mgr.l2()->may_contain(k_tr1.hash, clk.now_wall_epoch_s())) ++l2_remaining;
+        if (mgr.l2()->may_contain(k_tr2.hash, clk.now_wall_epoch_s())) ++l2_remaining;
+        if (mgr.l2()->may_contain(k_tr3.hash, clk.now_wall_epoch_s())) ++l2_remaining;
+        EXPECT_EQ(l2_remaining, 2);
+
+        mgr.shutdown();
+    }
+
+    // Reopen L2 and verify the 2 un-purged /trunc/* keys survived restart (no global prefix tombstone)!
+    {
+        CacheManager mgr2(cfg, clk);
+        ASSERT_OK(mgr2.start());
+        const PrimaryKey k_tr1 = build_primary_key(Method::Get, "http", "a.com", "/trunc/1");
+        const PrimaryKey k_tr2 = build_primary_key(Method::Get, "http", "a.com", "/trunc/2");
+        const PrimaryKey k_tr3 = build_primary_key(Method::Get, "http", "a.com", "/trunc/3");
+        int l2_recovered = 0;
+        if (mgr2.l2()->may_contain(k_tr1.hash, clk.now_wall_epoch_s())) ++l2_recovered;
+        if (mgr2.l2()->may_contain(k_tr2.hash, clk.now_wall_epoch_s())) ++l2_recovered;
+        if (mgr2.l2()->may_contain(k_tr3.hash, clk.now_wall_epoch_s())) ++l2_recovered;
+        EXPECT_EQ(l2_recovered, 2);
+        mgr2.shutdown();
+    }
+
+    // 6. L2 explicit is_soft_purged flag works even when wall_s == 0 (soft_purged_at_wall_s == 0)!
+    {
+        const std::string dir0 = temp_l2_dir("v221_zero_wall");
+        std::filesystem::remove_all(dir0);
+        FakeClock clk0(0LL, 1'000'000'000LL);
+        config::CacheL2Config l2cfg = cfg.l2;
+        l2cfg.dir = dir0;
+        L2DiskCache l2(l2cfg, clk0);
+        ASSERT_OK(l2.open());
+        const PrimaryKey kz = build_primary_key(Method::Get, "http", "a.com", "/epoch0");
+        auto rz = std::make_shared<StoredResponse>();
+        rz->status_code = 200;
+        rz->reason_phrase = "OK";
+        rz->freshness_lifetime_s = 300;
+        rz->response_mono_ns = clk0.now_mono_ns();
+        rz->stored_at_wall_s = 0;
+        rz->expires_at_wall_s = 300;
+        rz->stale_while_revalidate_s = 60;
+        rz->wire_content_length = 2;
+        rz->update_fresh_until();
+        rz->pack_storage("Content-Length: 2\r\n\r\n", as_bytes_sv("ok"));
+        ASSERT_EQ(l2.try_enqueue_write_status(kz, rz, std::nullopt, 0, 1),
+                  L2DiskCache::WriteStatus::Enqueued);
+        l2.flush_writes_for_test();
+
+        EXPECT_EQ(l2.soft_invalidate(kz, 0), 1u);
+        l2.flush_writes_for_test();
+        const auto rd = read_l2_sync(l2, kz);
+        ASSERT_TRUE(rd.hit);
+        ASSERT_TRUE(rd.response != nullptr);
+        EXPECT_FALSE(rd.response->is_fresh(clk0.now_mono_ns()));
+        EXPECT_EQ(rd.response->stale_while_revalidate_s, 60);
+        l2.shutdown();
+        std::filesystem::remove_all(dir0);
+    }
+
+    std::filesystem::remove_all(dir);
+}

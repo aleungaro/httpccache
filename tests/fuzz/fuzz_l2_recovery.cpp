@@ -108,7 +108,10 @@ bool fuzz_l2_recovery_one(std::span<const uint8_t> data) {
         if (mode == 1u && data.size() >= 8) {
             // Synthesize a valid v4 RecordHeader with unexpired timestamp so scan_segment()
             // calls deserialize_meta() on fuzzed v4 metadata bytes!
-            const auto payload = data.subspan(1);
+            const auto raw_payload = data.subspan(1);
+            const size_t total_payload =
+                std::min<size_t>(raw_payload.size(), avail - sizeof(RawRecHdr));
+            const auto payload = raw_payload.first(total_payload);
             const uint32_t key_len = 1u + (static_cast<uint32_t>(data[0] & 0x07u) % 8u);
             const size_t bounded_key = std::min<size_t>(key_len, payload.size());
             const size_t rem = payload.size() - bounded_key;
@@ -118,7 +121,7 @@ bool fuzz_l2_recovery_one(std::span<const uint8_t> data) {
             RawRecHdr rh{};
             rh.magic = cache::L2DiskCache::kRecordMagic;
             rh.status_code = 200;
-            rh.flags = static_cast<uint16_t>(data[0] & 3u);
+            rh.flags = static_cast<uint16_t>(data[0] & 7u);
             rh.generation = 1;
             rh.stored_at_wall_s = 1'000;
             rh.expires_at_wall_s = 1'000'000'000; // Future relative to FakeClock epoch
@@ -129,7 +132,6 @@ bool fuzz_l2_recovery_one(std::span<const uint8_t> data) {
             rh.static_hdr_len = static_cast<uint32_t>(tail_len / 2u);
             rh.body_len = static_cast<uint32_t>(tail_len - rh.static_hdr_len);
 
-            const size_t total_payload = std::min<size_t>(payload.size(), avail - sizeof(RawRecHdr));
             if (total_payload > 0) {
                 std::memcpy(rec_base + sizeof(RawRecHdr), payload.data(), total_payload);
             }
@@ -139,7 +141,7 @@ bool fuzz_l2_recovery_one(std::span<const uint8_t> data) {
                 reinterpret_cast<const std::byte*>(&rh), sizeof(RawRecHdr) - sizeof(uint32_t)});
             std::memcpy(rec_base, &rh, sizeof(rh));
         } else if (mode == 2u && data.size() >= 4) {
-            // Synthesize a valid v4 Tombstone (whole-key or variant-scoped) with valid CRCs
+            // Synthesize a valid v4 Tombstone (whole-key, variant, soft, or prefix) with valid CRCs
             // so scan_segment() exercises deserialize_vary() & tombstone index erasure.
             const auto payload = data.subspan(1);
             const size_t total_payload = std::min<size_t>(payload.size(), avail - sizeof(RawRecHdr));
@@ -149,8 +151,9 @@ bool fuzz_l2_recovery_one(std::span<const uint8_t> data) {
             RawRecHdr rh{};
             rh.magic = cache::L2DiskCache::kTombstoneMagic;
             rh.status_code = 0;
-            rh.flags = (data[0] & 1u) ? cache::L2DiskCache::kTombstoneVariantFlag : 0u;
+            rh.flags = static_cast<uint16_t>(data[0] & 7u);
             rh.generation = 1;
+            rh.stored_at_wall_s = 1'000;
             rh.key_len = static_cast<uint32_t>(key_len);
             rh.meta_len = static_cast<uint32_t>(meta_len);
 
@@ -159,7 +162,7 @@ bool fuzz_l2_recovery_one(std::span<const uint8_t> data) {
             }
             rh.payload_crc32c = crc32c(std::span<const std::byte>{
                 reinterpret_cast<const std::byte*>(rec_base + sizeof(RawRecHdr)), total_payload});
-            if ((data[0] & 2u) != 0u) {
+            if ((data[0] & 8u) != 0u) {
                 rh.payload_crc32c ^= 0x1u; // Also exercise CRC mismatch error path
             }
             rh.header_crc32c = crc32c(std::span<const std::byte>{

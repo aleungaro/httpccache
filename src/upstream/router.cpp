@@ -20,18 +20,36 @@ RouteTable RouteTable::build(const config::Config& cfg) {
         name_to_idx.emplace(cfg.upstreams[i].name, i);
     }
 
-    for (const auto& r : cfg.routes) {
+    for (size_t route_idx = 0; route_idx < cfg.routes.size(); ++route_idx) {
+        const auto& r = cfg.routes[route_idx];
         const auto it = name_to_idx.find(r.upstream);
         if (it == name_to_idx.end()) continue;
 
+        std::vector<std::string> sorted_params;
+        if (r.query_key_mode == config::QueryKeyMode::StripList) {
+            sorted_params = r.query_strip_params;
+        } else if (r.query_key_mode == config::QueryKeyMode::AllowList) {
+            sorted_params = r.query_allow_params;
+        }
+        if (sorted_params.size() > 1) {
+            std::sort(sorted_params.begin(), sorted_params.end());
+            sorted_params.erase(std::unique(sorted_params.begin(), sorted_params.end()),
+                                sorted_params.end());
+        }
+
         RouteRule rule{
             .path_prefix = r.prefix,
+            .route_idx = route_idx,
             .cluster_idx = it->second,
             .strip_prefix = r.strip_prefix,
             .cache_enabled = r.cache_enabled,
             .default_ttl = r.default_ttl,
             .min_ttl = r.min_ttl,
             .max_ttl = r.max_ttl,
+            .allow_ttl_synthesis_with_cookie = r.allow_ttl_synthesis_with_cookie,
+            .query_key_mode = r.query_key_mode,
+            .query_params = std::move(sorted_params),
+            .query_sort_params = r.query_sort_params,
         };
         if (r.host == "*") {
             if (!rt.default_host_) rt.default_host_.emplace();
@@ -125,6 +143,14 @@ std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
                 .default_ttl = r.default_ttl,
                 .min_ttl = r.min_ttl,
                 .max_ttl = r.max_ttl,
+                .route_idx = r.route_idx,
+                .allow_ttl_synthesis_with_cookie = r.allow_ttl_synthesis_with_cookie,
+                .query_key_policy = cache::QueryKeyPolicy{
+                    .mode = r.query_key_mode,
+                    .params = r.query_params,
+                    .sort_params = r.query_sort_params,
+                    .params_sorted = true,
+                },
             };
         }
     }

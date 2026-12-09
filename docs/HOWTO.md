@@ -42,10 +42,10 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 2.2.0 (C++23, zero-dep Linux epoll)
+httpccache 2.2.1 (C++23, zero-dep Linux epoll)
 # Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
-# httpccache 2.2.0+tls (C++23, Linux epoll, OpenSSL TLS)
-# httpccache 2.2.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 2.2.1+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 2.2.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit
@@ -473,7 +473,7 @@ Opt-in TLS 1.3 (`-DHTTPCCACHE_ENABLE_TLS=ON`) and HTTP/2 (`-DHTTPCCACHE_ENABLE_H
 cmake --preset release-h2
 cmake --build --preset release-h2 -j
 ./build/release-h2/httpccache --version
-# httpccache 2.2.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 2.2.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 ```
 
 ### Step 6.2 — Generate a Local Self-Signed Certificate (Strict `0600` Key Permissions)
@@ -652,20 +652,20 @@ Build the image once and mount your own TOML config:
 
 ```bash
 # Default zero-dependency image
-docker build -t httpccache:2.2.0 .
+docker build -t httpccache:2.2.1 .
 
 # Or build with native OpenSSL TLS 1.3 + nghttp2 HTTP/2 support
-docker build --build-arg ENABLE_TLS=ON --build-arg ENABLE_H2=ON -t httpccache:2.2.0-h2 .
+docker build --build-arg ENABLE_TLS=ON --build-arg ENABLE_H2=ON -t httpccache:2.2.1-h2 .
 
 # Validate your config inside the container
 docker run --rm \
   -v "$PWD/config/httpccache.example.toml:/etc/httpccache/httpccache.toml:ro" \
-  httpccache:2.2.0 --check-config /etc/httpccache/httpccache.toml
+  httpccache:2.2.1 --check-config /etc/httpccache/httpccache.toml
 
 # Run with host networking (useful for proxying localhost origins on Linux)
 docker run --rm --network host \
   -v "$PWD/config/httpccache.local-multi.toml:/etc/httpccache/httpccache.toml:ro" \
-  httpccache:2.2.0 --config /etc/httpccache/httpccache.toml --log-level debug
+  httpccache:2.2.1 --config /etc/httpccache/httpccache.toml --log-level debug
 ```
 
 ### Option C — Kubernetes (Helm Chart) & Prometheus Alerts
@@ -674,12 +674,12 @@ docker run --rm --network host \
 # Dry-run render the Helm chart (stateless Deployment by default; set l2.enabled=true for StatefulSet PVC)
 helm template httpccache deploy/helm/httpccache \
   --set image.repository=ghcr.io/your-org/httpccache \
-  --set image.tag=2.2.0
+  --set image.tag=2.2.1
 
 # Install / upgrade in Kubernetes
 helm upgrade --install httpccache deploy/helm/httpccache \
   --namespace edge-cache --create-namespace \
-  --set image.tag=2.2.0
+  --set image.tag=2.2.1
 
 # Apply the 14 Prometheus alert rules (linked to docs/RUNBOOK.md)
 kubectl apply -f deploy/monitoring/prometheus-rules.yaml

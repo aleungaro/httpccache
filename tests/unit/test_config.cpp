@@ -13,6 +13,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unistd.h>
 
 using namespace httpccache;
 using namespace httpccache::config;
@@ -1089,19 +1090,47 @@ TEST(Config, AdminAuthTokenFileSecurityChecksAndHotReload) {
     ASSERT_OK(cfg_440);
     EXPECT_EQ(cfg_440->admin.auth_token, "k8s-secret-tok");
 
-    // 3. Reject world-readable (0644), world-exec (0601), group-writable (0660).
+    // 3. Reject world-readable (0644), world-exec (0601), group-writable (0660), owner-exec (0700).
     const std::string bad_644 = write_tok_file("tok_644", "secret\n", 0644);
     EXPECT_ERR(load_admin_auth_token_file(bad_644));
     const std::string bad_601 = write_tok_file("tok_601", "secret\n", 0601);
     EXPECT_ERR(load_admin_auth_token_file(bad_601));
     const std::string bad_660 = write_tok_file("tok_660", "secret\n", 0660);
     EXPECT_ERR(load_admin_auth_token_file(bad_660));
+    const std::string bad_700 = write_tok_file("tok_700", "secret\n", 0700);
+    EXPECT_ERR(load_admin_auth_token_file(bad_700));
 
-    // 4. Reject symlink (O_NOFOLLOW) and directory (not regular file).
+    // 4. Allow Kubernetes Secret-style symlink (..data/ -> regular 0440/0600 file),
+    //    while rejecting directories and FIFOs without hanging (O_NONBLOCK + S_ISREG).
+    const std::filesystem::path data_dir = tmp_dir / "..data";
+    ASSERT_TRUE(std::filesystem::create_directories(data_dir));
+    const std::filesystem::path k8s_target = data_dir / "auth_token";
+    {
+        std::ofstream ofs(k8s_target, std::ios::binary | std::ios::trunc);
+        ofs << "k8s-mounted-secret\n";
+    }
+    EXPECT_EQ(::chmod(k8s_target.c_str(), 0440), 0);
     const std::filesystem::path sym_path = tmp_dir / "tok_symlink";
-    std::filesystem::create_symlink(ok_600, sym_path);
-    EXPECT_ERR(load_admin_auth_token_file(sym_path.string()));
+    std::filesystem::create_symlink(k8s_target, sym_path);
+    auto sym_tok = load_admin_auth_token_file(sym_path.string());
+    ASSERT_OK(sym_tok);
+    EXPECT_EQ(*sym_tok, "k8s-mounted-secret");
     EXPECT_ERR(load_admin_auth_token_file(tmp_dir.string()));
+
+    const std::filesystem::path fifo_path = tmp_dir / "tok_fifo";
+    ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+    EXPECT_ERR(load_admin_auth_token_file(fifo_path.string()));
+
+    // Verify AdminConfig Rule-of-5 copy/move preserves token and zeroes moved-from token.
+    {
+        AdminConfig adm1;
+        adm1.auth_token = "ephemeral-secret-token-value-123456";
+        AdminConfig adm2(adm1);
+        EXPECT_EQ(adm2.auth_token, "ephemeral-secret-token-value-123456");
+        AdminConfig adm3(std::move(adm1));
+        EXPECT_EQ(adm3.auth_token, "ephemeral-secret-token-value-123456");
+        EXPECT_TRUE(adm1.auth_token.empty());
+    }
 
     // 5. Reject empty / CRLF-only file and embedded control characters.
     const std::string bad_empty = write_tok_file("tok_empty", "\r\n", 0600);

@@ -1,4 +1,4 @@
-# Hardened systemd unit for httpccache (v2.1.0)
+# Hardened systemd unit for httpccache (v2.2.1)
 #
 # Install steps:
 #   sudo groupadd --system httpccache
@@ -66,6 +66,8 @@ MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+SystemCallFilter=sched_setaffinity
+SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 # AmbientCapabilities=CAP_NET_BIND_SERVICE

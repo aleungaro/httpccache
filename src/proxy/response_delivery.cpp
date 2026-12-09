@@ -298,7 +298,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                   up_name, ep, age_s, ttl_s, dur_us);
     }
 
-    const bool emit_st = cfg.cache.cache_status_header || cfg.server.access_log;
+    const bool emit_st = cfg.cache.cache_status_header;
     const bool emit_rid = client_sent_req_id_ || cfg.server.access_log;
     const std::string_view st_desc =
         (pure_hit || detail_override == "stale-if-error") ? "HIT" : "MISS";
@@ -628,7 +628,7 @@ void ClientConn::send_local_error(uint16_t status,
     std::string raw =
         http::format_local_response(status, body, keep_alive, cache_status, head_only);
     insert_observability_headers_before_body(
-        raw, cfg.cache.cache_status_header || cfg.server.access_log, "MISS",
+        raw, cfg.cache.cache_status_header, "MISS",
         client_sent_req_id_ || cfg.server.access_log);
     // SEC3-HIGH-02: Never discard buffered partial 100 Continue bytes; append cleanly or close.
     if (!client_write_buf_.append(raw)) {

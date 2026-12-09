@@ -4,6 +4,7 @@
 #include "config/units.hpp"
 #include "util/error.hpp"
 #include "util/logger.hpp"
+#include "util/secure_zero.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -82,6 +83,61 @@ struct AdminConfig {
     std::string tls_cert_file{};
     std::string tls_key_file{};
     std::string tls_client_ca_file{};
+
+    AdminConfig() = default;
+    AdminConfig(const AdminConfig&) = default;
+    AdminConfig& operator=(const AdminConfig& other) {
+        if (this != &other) {
+            util::secure_zero_string(auth_token);
+            enabled = other.enabled;
+            listen = other.listen;
+            auth_token = other.auth_token;
+            auth_token_file = other.auth_token_file;
+            auth_token_loaded_from_file = other.auth_token_loaded_from_file;
+            require_metrics_auth = other.require_metrics_auth;
+            purge_rate_limit_per_sec = other.purge_rate_limit_per_sec;
+            tls_enabled = other.tls_enabled;
+            tls_cert_file = other.tls_cert_file;
+            tls_key_file = other.tls_key_file;
+            tls_client_ca_file = other.tls_client_ca_file;
+        }
+        return *this;
+    }
+    AdminConfig(AdminConfig&& other) noexcept
+        : enabled(other.enabled),
+          listen(std::move(other.listen)),
+          auth_token(std::move(other.auth_token)),
+          auth_token_file(std::move(other.auth_token_file)),
+          auth_token_loaded_from_file(other.auth_token_loaded_from_file),
+          require_metrics_auth(other.require_metrics_auth),
+          purge_rate_limit_per_sec(other.purge_rate_limit_per_sec),
+          tls_enabled(other.tls_enabled),
+          tls_cert_file(std::move(other.tls_cert_file)),
+          tls_key_file(std::move(other.tls_key_file)),
+          tls_client_ca_file(std::move(other.tls_client_ca_file)) {
+        util::secure_zero_string(other.auth_token);
+    }
+    AdminConfig& operator=(AdminConfig&& other) noexcept {
+        if (this != &other) {
+            util::secure_zero_string(auth_token);
+            enabled = other.enabled;
+            listen = std::move(other.listen);
+            auth_token = std::move(other.auth_token);
+            auth_token_file = std::move(other.auth_token_file);
+            auth_token_loaded_from_file = other.auth_token_loaded_from_file;
+            require_metrics_auth = other.require_metrics_auth;
+            purge_rate_limit_per_sec = other.purge_rate_limit_per_sec;
+            tls_enabled = other.tls_enabled;
+            tls_cert_file = std::move(other.tls_cert_file);
+            tls_key_file = std::move(other.tls_key_file);
+            tls_client_ca_file = std::move(other.tls_client_ca_file);
+            util::secure_zero_string(other.auth_token);
+        }
+        return *this;
+    }
+    ~AdminConfig() noexcept {
+        util::secure_zero_string(auth_token);
+    }
 
     [[nodiscard]] bool operator==(const AdminConfig&) const noexcept = default;
 };
@@ -223,8 +279,9 @@ struct Config {
 [[nodiscard]] Result<Config> build_config(const TomlTable& root);
 [[nodiscard]] VoidResult validate_config(const Config& cfg);
 
-// Load an admin bearer token from a file with O_NOFOLLOW, regular-file, and permission
-// checks (rejecting world bits 0007 and group-write 0020), trimming trailing CR/LF.
+// Load an admin bearer token from a file with O_NONBLOCK (allowing K8s Secret symlinks
+// while preventing FIFO hangs), regular-file, ownership (uid == euid || 0), and permission
+// checks (07127 mask), trimming trailing CR/LF.
 [[nodiscard]] Result<std::string> load_admin_auth_token_file(std::string_view path);
 
 } // namespace httpccache::config

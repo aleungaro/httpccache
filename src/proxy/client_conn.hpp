@@ -407,7 +407,13 @@ private:
     void pump_request_body_to_upstream();
 
     // Client socket & TLS handshake handlers (src/proxy/client_conn.cpp)
-    void advance_client_handshake();
+    enum class HandshakeOutcome : uint8_t {
+        InProgress = 0,
+        CompletedHttp1,
+        HandedOffAlpn,
+        Failed,
+    };
+    [[nodiscard]] HandshakeOutcome advance_client_handshake();
     void on_client_event(uint32_t events) noexcept;
     void on_client_event_impl(uint32_t events);
     void on_pipelined_resume_impl();
@@ -577,6 +583,7 @@ private:
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
     cache::PrimaryKey primary_key_;
     cache::PrimaryKey get_key_;
+    std::string norm_uri_scratch_;
     uint64_t start_inval_epoch_{0};
     uint64_t l2_read_seq_{0}; // GAP-CRIT-01: strictly monotonic per-connection L2 correlation ID
 

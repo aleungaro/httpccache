@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.1] - 2026-12-09
+
+### Security & Hardening Fixes
+- **HTTP/2 Stream Cap, Flood & Drain Hardening (`h2_session`, `worker`)**:
+  - Tracked worker-wide `active_h2_streams_` on `HEADERS` admission (`try_acquire_h2_stream()` / `release_h2_stream()`) and enforced `client_header_timeout` on deferred bodyless `GET`/`HEAD` streams so non-`END_STREAM` requests can neither bypass `max_total_h2_streams` nor hide from `httpccache_active_h2_streams`.
+  - Fixed RFC 9113 §6.8 two-phase `GOAWAY` race where streams admitted ahead of `PING(ACK)` in the same read tick were aborted with `REFUSED_STREAM`.
+  - Charged unsolicited `PING(ACK)` frames to the 200/s control-frame flood limiter (exempting only the expected Phase-1 drain `PING(ACK)`).
+  - Skipped charging server-initiated `NGHTTP2_REFUSED_STREAM` to the rapid-reset window and eliminated `h2_rst_streams` double-counting.
+  - Scheduled deferred flush in `Http2ClientSession::mark_force_close()` when `mem_send()` produces pending writable/closed streams.
+  - Replaced unkeyed `Worker::IpKeyHash` with keyed SipHash-1-3 (`hash64()`) over canonical 17-byte `(family, bytes)` to prevent IPv6 `/64` hash-flooding DoS.
+- **Cross-Client Header Isolation & Observability Hygiene (`serializer`, `upstream_response`, `response_delivery`)**:
+  - Stripped origin-echoed `X-Request-Id` from cached L0/L1/L2 static headers and from passthrough responses when `httpccache` emits `X-Request-Id`, preventing cross-client ID leaks and duplicate headers.
+  - Gated `Server-Timing` strictly on `cache.cache_status_header` (independent of `server.access_log`).
+- **Admin Plane, Secret Hygiene & TLS Auto-Reload (`admin_server`, `server`, `config`, `secure_zero`)**:
+  - Added `src/util/secure_zero.hpp` (`explicit_bzero` / volatile barrier) and zeroized `admin.auth_token` on `RuntimeSnapshot::cfg`, `AdminConfig` destructors, `load_admin_auth_token_file()` stack/error buffers, and `AdminConn` request head buffers.
+  - Allowed symlinks (`..data/` Kubernetes Secret mounts) and used `O_NONBLOCK` + strict `uid`/`mode` (`07127`) checks in `load_admin_auth_token_file()`.
+  - Eliminated TLS watcher TOCTOU baseline poisoning and `SIGHUP` races by computing fingerprints before `build_runtime_snapshot()` and recomputing under `reload_apply_mu_`; included `admin.tls_*` certs in watcher fingerprinting, added `AdminServer::update_tls_context()` hot-reload, reported `min(server, admin)` cert expiry, and set `last_reload_success_ = false` on auto-reload failure.
+  - Separated unauthenticated auth-failure rate limiting from authenticated `POST /purge` buckets, capped JSON batch unique prefixes to 16, fixed `AdminServer` `EPOLLHUP` spin and OOM `conns_` reap fallback.
+- **Cache Correctness, L2 Durability & Query Normalization (`key`, `l1_s3fifo`, `l2_disk`, `manager`, `policy`, `server`)**:
+  - Canonicalized `/purge` target URIs (`canonicalize_purge_target_uri()`) before route matching and query-key normalization so percent-encoded and dot-segment paths match the intended route `QueryKeyPolicy`.
+  - Preserved duplicate query-parameter order via `std::stable_sort`, percent-decoded parameter keys for `StripList`/`AllowList`, and fixed `Raw + sort_params` empty-query/fragment consistency.
+  - Added bulk-purge generation fencing (`BulkPurgeFence`) between L1 demotions and L2 tag/prefix purges, synchronized `write_seq` reservations in L2 tag purges, bumped L1 epochs under L2 shard lock before mutation, skipped global L2 prefix tombstones when L1 hit `max_entries`, made L1 soft-purge zero-copy (`shared_ptr<const std::byte[]>`) with monotonic age clamping, and fixed `304` eviction & `CDN-Cache-Control` flag handling.
+- **Deployment & Build Packaging (`systemd`, `helm`, `CMakeLists`, `ci.yml`, `fuzz`)**:
+  - Permitted `sched_setaffinity` (with `SystemCallErrorNumber=EPERM`) in `deploy/systemd/httpccache.service` to prevent `SIGSYS` on multi-core hosts.
+  - Updated Helm chart to `2.2.1`, exposed `tls.ingress.autoReloadIntervalMs`, and switched Kubernetes probes to `exec: httpccache --healthcheck` when admin mTLS (`admin.tls.clientCaSecretName`) is enabled.
+  - Adopted `GNUInstallDirs` in `CMakeLists.txt`, enabled TLS+H2 in static-analysis/coverage CI jobs, and wired production `AdminServer` batch-purge parser & all L2 v4 flags into fuzz targets.
+
+### Performance Improvements
+- Eliminated duplicate route hash-table lookup on multi-route configs by folding `route_idx`, `allow_ttl_synthesis_with_cookie`, and pre-sorted `QueryKeyPolicy` directly into `upstream::RouteMatch`.
+- Gated `extract_or_generate_trace_ids()` with `kHdrRequestId | kHdrTraceparent` parser bitflags, deduplicated `HEAD`+`GET` query normalization, guarded `emit_access_log()` with a single `dur_us` calculation, and aligned hot L0-hit `WorkerStats` counters into CL0–CL2.
+- Deduplicated TLS watcher paths per tick with `(dev, ino, size, mtime, ctime, mode)` stat-cache fast path; expanded Prometheus latency histograms to 15 buckets (`0.5ms`–`10s` + `+Inf`) aligning with alert rules; eliminated extra `SSL_read` on partial TLS records in `AdminServer`.
+
+---
+
 ## [2.2.0] - 2026-12-09
 
 ### Added

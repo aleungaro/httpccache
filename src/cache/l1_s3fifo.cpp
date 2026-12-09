@@ -23,17 +23,9 @@ namespace {
     copy->upstream_via = orig.upstream_via;
     copy->vary = orig.vary;
 
-    // Clamp freshness_lifetime_s to <= current age so the entry is immediately stale
-    // (stale_by == 0 right at soft-purge) while preserving stale_while_revalidate_s
-    // and stale_if_error_s windows untouched.
-    const int64_t wall_elapsed_s =
-        (now_s > orig.stored_at_wall_s) ? (now_s - orig.stored_at_wall_s) : 0;
-    const int64_t wall_age_s = std::clamp<int64_t>(
-        orig.corrected_initial_age_s + wall_elapsed_s, 0, http::kMaxDeltaSeconds);
-    int64_t effective_age_s = wall_age_s;
-    if (now_mono_ns > 0) {
-        effective_age_s = std::min(wall_age_s, orig.current_age_s(now_mono_ns));
-    }
+    // Clamp freshness_lifetime_s directly to monotonic current_age_s(now_mono_ns) so backward or
+    // forward wall-clock jumps neither wipe SWR/SIE windows nor leave soft-purged entries fresh.
+    const int64_t effective_age_s = orig.current_age_s(now_mono_ns);
 
     copy->freshness_lifetime_s = std::min(orig.freshness_lifetime_s, effective_age_s);
     copy->corrected_initial_age_s = orig.corrected_initial_age_s;
@@ -54,13 +46,11 @@ namespace {
     copy->l2_generation = 0;
     copy->l2_seg_id = 0;
 
-    const size_t total_payload = orig.static_hdr_len + orig.body_len;
+    // Zero-copy share of immutable static_headers + body storage (eliminates up to 2 MiB memcpy
+    // under exclusive shard.mu_ and avoids 2x RSS spike during large soft purges).
     copy->static_hdr_len = orig.static_hdr_len;
     copy->body_len = orig.body_len;
-    if (total_payload > 0 && orig.storage) {
-        copy->storage = std::make_unique_for_overwrite<std::byte[]>(total_payload);
-        std::memcpy(copy->storage.get(), orig.storage.get(), total_payload);
-    }
+    copy->storage = orig.storage;
     return copy;
 }
 
@@ -530,6 +520,7 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
 
         assigned_seq = shard.next_put_seq++;
         node->put_seq = assigned_seq;
+        node->put_bulk_gen = bulk_purge_gen_.load(std::memory_order_acquire);
 
         if (it == shard.primary_index.end()) {
             it = shard.primary_index
@@ -633,7 +624,7 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
 void L1S3FifoCache::bump_epoch(uint64_t primary_hash) {
     auto& shard = *shards_[shard_index(primary_hash)];
     std::scoped_lock lk(shard.mu_);
-    inval_epochs_[primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(1, std::memory_order_release);
+    inval_epochs_[primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(1, std::memory_order_seq_cst);
 }
 
 void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,
@@ -745,6 +736,7 @@ size_t L1S3FifoCache::soft_invalidate(const PrimaryKey& key,
         if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
             it != shard.primary_index.end()) {
             auto& bucket = it->second;
+            deferred_resps.reserve(bucket.size());
             for (uint8_t i = 0; i < bucket.size(); ++i) {
                 CacheEntry* e = bucket.at(i);
                 if (e->kind != EntryKind::Response || !e->response) {
@@ -759,8 +751,12 @@ size_t L1S3FifoCache::soft_invalidate(const PrimaryKey& key,
                     shard.main_bytes = shard.main_bytes - e->charge_bytes + new_charge;
                 }
                 e->charge_bytes = new_charge;
-                deferred_resps.push_back(std::move(e->response));
-                e->response = std::move(updated);
+                // Swap BEFORE push_back so OOM in deferred_resps can never leave e->response null.
+                e->response.swap(updated);
+                try {
+                    deferred_resps.push_back(std::move(updated));
+                } catch (...) {
+                }
                 ++affected;
             }
             if (affected > 0) {
@@ -792,6 +788,7 @@ std::vector<PrimaryKey> L1S3FifoCache::soft_invalidate_tag(std::string_view tag,
                 continue;
             }
             const auto& refs = tit->second;
+            deferred_resps.reserve(refs.size());
             affected.reserve(affected.size() + refs.size());
             bool mutated = false;
 
@@ -810,8 +807,11 @@ std::vector<PrimaryKey> L1S3FifoCache::soft_invalidate_tag(std::string_view tag,
                     shard->main_bytes = shard->main_bytes - e->charge_bytes + new_charge;
                 }
                 e->charge_bytes = new_charge;
-                deferred_resps.push_back(std::move(e->response));
-                e->response = std::move(updated);
+                e->response.swap(updated);
+                try {
+                    deferred_resps.push_back(std::move(updated));
+                } catch (...) {
+                }
                 inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(
                     1, std::memory_order_seq_cst);
                 affected.push_back(PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash});
@@ -832,30 +832,54 @@ size_t L1S3FifoCache::invalidate_prefix(std::string_view scheme,
                                         int64_t now_s,
                                         size_t max_entries,
                                         MonotonicNs now_mono_ns,
-                                        std::vector<PrimaryKey>* affected_keys_out) {
+                                        std::vector<PrimaryKey>* affected_keys_out,
+                                        bool* truncated_out) {
+    if (truncated_out) {
+        *truncated_out = false;
+    }
     if (scheme.empty() || host.empty() || uri_prefix.empty() || max_entries == 0) {
         return 0;
     }
     const std::string norm_scheme = ascii_to_lower(scheme);
     const std::string norm_host = normalize_host_for_prefix(host, norm_scheme);
     size_t affected = 0;
+    bool truncated = false;
 
     for (auto& shard : shards_) {
-        if (affected >= max_entries) {
+        if (truncated) {
             break;
         }
         SmallDropBuf deferred_drops;
         std::vector<std::shared_ptr<const StoredResponse>> deferred_resps;
         {
             std::scoped_lock lk(shard->mu_);
+            if (soft && !shard->primary_index.empty()) {
+                deferred_resps.reserve(std::min<size_t>(shard->primary_index.size(), max_entries));
+            }
             bool mutated = false;
-            for (auto it = shard->primary_index.begin();
-                 it != shard->primary_index.end() && affected < max_entries;) {
+            for (auto it = shard->primary_index.begin(); it != shard->primary_index.end();) {
                 if (!primary_key_matches_prefix(it->first.raw, norm_scheme, norm_host, uri_prefix)) {
                     ++it;
                     continue;
                 }
                 auto& bucket = it->second;
+                if (affected >= max_entries) {
+                    // Check if this bucket actually contains a live Response entry before marking truncated.
+                    bool has_live_resp = false;
+                    for (uint8_t i = 0; i < bucket.size(); ++i) {
+                        CacheEntry* e = bucket.at(i);
+                        if (e->kind == EntryKind::Response && e->response) {
+                            has_live_resp = true;
+                            break;
+                        }
+                    }
+                    if (has_live_resp) {
+                        truncated = true;
+                        break;
+                    }
+                    ++it;
+                    continue;
+                }
                 const uint64_t key_hash = it->first.hash;
                 if (!soft) {
                     bool any_resp = false;
@@ -900,8 +924,11 @@ size_t L1S3FifoCache::invalidate_prefix(std::string_view scheme,
                             shard->main_bytes = shard->main_bytes - e->charge_bytes + new_charge;
                         }
                         e->charge_bytes = new_charge;
-                        deferred_resps.push_back(std::move(e->response));
-                        e->response = std::move(updated);
+                        e->response.swap(updated);
+                        try {
+                            deferred_resps.push_back(std::move(updated));
+                        } catch (...) {
+                        }
                         ++affected;
                         any_resp = true;
                     }
@@ -921,6 +948,9 @@ size_t L1S3FifoCache::invalidate_prefix(std::string_view scheme,
                 shard->sync_atomics();
             }
         }
+    }
+    if (truncated_out) {
+        *truncated_out = truncated;
     }
     return affected;
 }
@@ -1165,6 +1195,7 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
                 .response = e->response,
                 .observed_epoch = observed_ep,
                 .put_seq = e->put_seq,
+                .bulk_purge_gen = e->put_bulk_gen,
             });
             inflight_demotes_.fetch_add(1, std::memory_order_release);
         }

@@ -5,6 +5,7 @@
 #include "util/error.hpp"
 #include "util/hash.hpp"
 #include "util/logger.hpp"
+#include "util/secure_zero.hpp"
 #include "util/stats.hpp"
 #include "util/string_util.hpp"
 #include "util/unique_fd.hpp"
@@ -394,7 +395,7 @@ TEST(Stats, V210ExpandedSlisSplitHistogramsAndEntityCounters) {
     // Worker 0: split hit/miss latencies, status classes, H2/TLS/abuse counters, routes & upstreams.
     workers[0].record_latency_ns(250'000ULL, /*is_cache_hit=*/true);    // 250us -> bucket 0 (<=500us)
     workers[0].record_latency_ns(7'500'000ULL, /*is_cache_hit=*/false); // 7500us -> bucket 4 (<=10000us)
-    workers[0].record_latency_us(2'000'000ULL);                         // legacy-only +Inf bucket 11
+    workers[0].record_latency_us(15'000'000ULL);                        // +Inf bucket 14 (>10s)
 
     workers[0].record_status(200);
     workers[0].record_status(204);
@@ -432,22 +433,28 @@ TEST(Stats, V210ExpandedSlisSplitHistogramsAndEntityCounters) {
 
     const StatsSnapshot snap = StatsSnapshot::aggregate(workers);
 
-    // Split latency histograms + legacy histogram parity.
+    // Split latency histograms + derived total histogram parity (latency = hit + miss).
     EXPECT_EQ(snap.hit_latency_count, 2ULL);
     EXPECT_EQ(snap.hit_latency_buckets[0], 2ULL);
     EXPECT_EQ(snap.hit_latency_sum_us, 650ULL);
 
-    EXPECT_EQ(snap.miss_latency_count, 2ULL);
+    EXPECT_EQ(snap.miss_latency_count, 3ULL);
     EXPECT_EQ(snap.miss_latency_buckets[4], 1ULL);
     EXPECT_EQ(snap.miss_latency_buckets[5], 1ULL);
-    EXPECT_EQ(snap.miss_latency_sum_us, 22'500ULL);
+    EXPECT_EQ(snap.miss_latency_buckets[kLatencyBucketCount - 1], 1ULL);
+    EXPECT_EQ(snap.miss_latency_sum_us, 15'022'500ULL);
 
     EXPECT_EQ(snap.latency_count, 5ULL);
     EXPECT_EQ(snap.latency_buckets[0], 2ULL);
     EXPECT_EQ(snap.latency_buckets[4], 1ULL);
     EXPECT_EQ(snap.latency_buckets[5], 1ULL);
     EXPECT_EQ(snap.latency_buckets[kLatencyBucketCount - 1], 1ULL);
-    EXPECT_EQ(snap.latency_sum_us, 2'023'150ULL);
+    EXPECT_EQ(snap.latency_sum_us, 15'023'150ULL);
+    for (size_t i = 0; i < kLatencyBucketCount; ++i) {
+        EXPECT_EQ(snap.latency_buckets[i],
+                  snap.hit_latency_buckets[i] + snap.miss_latency_buckets[i]);
+    }
+    EXPECT_EQ(snap.latency_sum_us, snap.hit_latency_sum_us + snap.miss_latency_sum_us);
 
     // Status-class counters.
     EXPECT_EQ(snap.status_2xx, 3ULL);
@@ -480,4 +487,49 @@ TEST(Stats, V210ExpandedSlisSplitHistogramsAndEntityCounters) {
     EXPECT_TRUE(logfmt.find("status_502=2 status_504=1") != std::string::npos);
     EXPECT_TRUE(logfmt.find("h2_cap_rejects=4 per_ip_rejects=4") != std::string::npos);
     EXPECT_TRUE(logfmt.find("tls_hs_err=7") != std::string::npos);
+}
+
+TEST(Stats, V221FifteenLatencyBucketsLabelsAndSecureZero) {
+    EXPECT_EQ(kLatencyBucketCount, 15u);
+    EXPECT_EQ(stats::kLatencyBucketLabels.size(), 15u);
+    EXPECT_EQ(kLatencyBucketLabels[10], "1");
+    EXPECT_EQ(kLatencyBucketLabels[11], "2.5");
+    EXPECT_EQ(kLatencyBucketLabels[12], "5");
+    EXPECT_EQ(kLatencyBucketLabels[13], "10");
+    EXPECT_EQ(kLatencyBucketLabels[14], "+Inf");
+
+    EXPECT_EQ(WorkerStats::latency_bucket_index(1'000'000ULL), 10u);
+    EXPECT_EQ(WorkerStats::latency_bucket_index(2'500'000ULL), 11u);
+    EXPECT_EQ(WorkerStats::latency_bucket_index(5'000'000ULL), 12u);
+    EXPECT_EQ(WorkerStats::latency_bucket_index(10'000'000ULL), 13u);
+    EXPECT_EQ(WorkerStats::latency_bucket_index(10'000'001ULL), 14u);
+
+    std::vector<WorkerStats> workers(1);
+    workers[0].record_latency_us(2'500'000ULL, false);
+    workers[0].record_latency_us(5'000'000ULL, false);
+    workers[0].record_latency_us(10'000'000ULL, false);
+    workers[0].record_latency_us(12'000'000ULL, false);
+    workers[0].record_latency_us(200ULL, true);
+    const StatsSnapshot snap = StatsSnapshot::aggregate(workers);
+    EXPECT_EQ(snap.latency_buckets[0], 1u);
+    EXPECT_EQ(snap.latency_buckets[11], 1u);
+    EXPECT_EQ(snap.latency_buckets[12], 1u);
+    EXPECT_EQ(snap.latency_buckets[13], 1u);
+    EXPECT_EQ(snap.latency_buckets[14], 1u);
+    EXPECT_EQ(snap.latency_count, 5u);
+    EXPECT_EQ(snap.latency_sum_us, 29'500'200ULL);
+
+    // Verify util::secure_zero and util::secure_zero_string wipe memory cleanly.
+    char buf[32];
+    std::memset(buf, 0x5A, sizeof(buf));
+    util::secure_zero(buf, sizeof(buf));
+    for (char c : buf) {
+        EXPECT_EQ(c, '\0');
+    }
+    std::string secret(64, 'S');
+    const char* raw_ptr = secret.data();
+    util::secure_zero_string(secret);
+    EXPECT_TRUE(secret.empty());
+    // Capacity still holds wiped bytes until string destruction.
+    EXPECT_EQ(raw_ptr[0], '\0');
 }

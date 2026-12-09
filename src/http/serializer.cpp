@@ -437,7 +437,7 @@ std::string serialize_static_response_headers(const ParsedHead& resp,
         if (is_fixed_hop_by_hop(name) || is_in_list_lower(nominated, name) ||
             is_proxy_internal_response_header(name) ||
             ascii_iequals(name, "Content-Length") || ascii_iequals(name, "Age") ||
-            ascii_iequals(name, "Via")) {
+            ascii_iequals(name, "Via") || ascii_iequals(name, "X-Request-Id")) {
             continue;
         }
         if (strip_set_cookie && ascii_iequals(name, "Set-Cookie")) {
@@ -469,7 +469,8 @@ std::string serialize_static_response_headers(std::span<const OwnedHeader> heade
     for (const auto& h : headers) {
         if (is_fixed_hop_by_hop(h.name) || is_proxy_internal_response_header(h.name) ||
             ascii_iequals(h.name, "Content-Length") ||
-            ascii_iequals(h.name, "Age") || ascii_iequals(h.name, "Via")) {
+            ascii_iequals(h.name, "Age") || ascii_iequals(h.name, "Via") ||
+            ascii_iequals(h.name, "X-Request-Id")) {
             continue;
         }
         if (strip_set_cookie && ascii_iequals(h.name, "Set-Cookie")) {

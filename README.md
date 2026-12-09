@@ -1,6 +1,6 @@
 # httpccache
 
-A high-performance **C++23 HTTP/1.1 & opt-in HTTP/2 / TLS 1.3 caching reverse proxy** for Linux (`v2.2.0`).
+A high-performance **C++23 HTTP/1.1 & opt-in HTTP/2 / TLS 1.3 caching reverse proxy** for Linux (`v2.2.1`).
 
 The default build is **100% zero-dependency** — built strictly on the C++23 standard library and Linux/POSIX syscalls (`epoll`, `SO_REUSEPORT`, `timerfd`, `eventfd`, `signalfd`, `pread`/`pwrite`, `writev`, `getrandom`). Optional compile-time flags add native OpenSSL **TLS 1.3 ingress + upstream HTTPS/mTLS** (`-DHTTPCCACHE_ENABLE_TLS=ON`) and **HTTP/2 ingress multiplexing** via `libnghttp2` (`-DHTTPCCACHE_ENABLE_H2=ON`).
 
@@ -20,7 +20,7 @@ The default build is **100% zero-dependency** — built strictly on the C++23 st
   - Built with `HTTPCCACHE_HARDENING=ON`: Full RELRO (`-Wl,-z,relro,-z,now`), explicit PIE (`-pie`), NX stack, `-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, and `-D_GLIBCXX_ASSERTIONS`.
   - Non-blocking bounded async structured logger (`server.access_log = true` for `info`-level `comp=access` logs with `req_id`, `X-Request-Id` / W3C `traceparent` correlation, `Server-Timing`, and automatic query-string redaction `?<redacted>`) plus RFC 9211 `Cache-Status` header (`httpccache; hit`, `httpccache; hit; detail="l2-hit"`, `httpccache; fwd=miss; collapsed; stored`, `httpccache; fwd=bypass`, etc.).
 - **Multi-Upstream Routing & Resilience**: Exact `Host`, `*.domain` subdomain wildcard, and longest segment-boundary prefix router (`strip_prefix` double-slash collapse, per-route TTL overrides), per-worker keep-alive `UpstreamPool` (pooling both plaintext and warm TLS 1.3 upstream transports) with freelist-allocated cold `UpstreamTxn` state, periodic multi-IP DNS refresh (`dns_refresh_interval`), dedicated active `HealthChecker` (HTTP and HTTPS/mTLS probes) with idle-pool purging on failure, and dense vector-indexed per-worker passive circuit breaker with P2C EWMA or Round-Robin load balancing.
-- **Opt-In Native TLS 1.3, mTLS & HTTP/2 Ingress (`v2.2.0`)**:
+- **Opt-In Native TLS 1.3, mTLS & HTTP/2 Ingress (`v2.2.1`)**:
   - `-DHTTPCCACHE_ENABLE_TLS=ON` (OpenSSL 3.x / 4.x): TLS 1.3 ingress (`[server.tls]`) with `session_tickets = false` forward secrecy default, zero-TOCTOU private-key permission validation (`<= 0640`, K8s Secret symlink safe) with `OPENSSL_cleanse` memory hygiene, optional client-CA mTLS, zero-downtime `SIGHUP` certificate hot-reload + automatic TLS cert/key/CA file watcher (`auto_reload_interval_ms`, live-reloadable) with atomic rollback, TLS certificate expiry Prometheus gauge (`httpccache_tls_cert_not_after_seconds`), and upstream HTTPS/mTLS (`tls`, `tls_sni`, `tls_ca_file`, strict SAN `tls_verify`, `tls_client_cert`/`tls_client_key`).
   - `-DHTTPCCACHE_ENABLE_H2=ON` (requires TLS, links `libnghttp2`): ALPN `h2` / `http/1.1` negotiation, multiplexed HTTP/2 streams sharing the full L0/L1/L2/Singleflight/invalidation pipeline, per-worker `max_total_h2_streams` virtual stream cap (`REFUSED_STREAM`), RFC 9113 §6.8 two-phase `GOAWAY` graceful drain, RFC 9113 header/hop-by-hop enforcement, and CVE-2023-44487 rapid `RST_STREAM` rate limiting (`GOAWAY ENHANCE_YOUR_CALM`).
 - **Hardened Admin Plane, Flexible Purge & Production Packaging**: Optional `[admin]` HTTP or HTTPS/mTLS server (`/healthz` worker-heartbeat liveness, drain- and cluster-aware `/readyz`, expanded Prometheus 0.0.4 `/metrics` with split hit/miss histograms, status classes, per-route/upstream SLIs, L2 error & logger drop counters, and reload/cert gauges, optional `require_metrics_auth`, file-backed `auth_token_file` with strict permission checks, token-bucket rate-limited & audited `POST /purge` supporting **hard & soft purge** (`X-Purge-Mode: soft` / `?mode=soft` marking entries stale for SWR/SIE), **prefix purge** (`X-Purge-Prefix` / `?prefix=`), **Surrogate-Key tag purge**, and **JSON batch purge** up to 256 ops / 64 KiB), strict hand-parsed TOML config with `--check-config`, built-in `--healthcheck <host:port>` TCP probe, non-blocking async `SIGHUP` live hot-reload, `SIGUSR1` logfmt stats dump, `SIGTERM`/`SIGINT` graceful drain, plus Helm chart, hardened `systemd` unit, Prometheus alert rules (`deploy/`), and SRE runbook ([`docs/RUNBOOK.md`](docs/RUNBOOK.md)).
@@ -214,7 +214,7 @@ Exercises real sockets against a programmable mock origin across freshness (`s-m
 ```text
 ├── .github/workflows/
 │   └── ci.yml            # GCC 6-preset + gcov summary, Clang+clang-tidy, TLS+H2 (incl. tsan-h2), 85-case conformance
-├── CHANGELOG.md          # Release history through v2.2.0
+├── CHANGELOG.md          # Release history through v2.2.1
 ├── CMakeLists.txt        # CMake 3.30+ build, install & CPack (TGZ/DEB/RPM)
 ├── CMakePresets.json     # 14 presets (core, TLS, H2, ASan/UBSan, TSan, analyzer, coverage)
 ├── Dockerfile            # Multi-stage Debian Trixie C++23 hardened image (opt-in ENABLE_TLS/ENABLE_H2)

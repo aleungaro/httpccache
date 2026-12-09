@@ -1787,3 +1787,147 @@ TEST(ProxyLoopback, V220QueryKeyNormSoftPurgePrefixAndJsonBatch) {
     server.shutdown_gracefully();
     origin.stop();
 }
+
+TEST(ProxyLoopback, V221RequestIdNonLeakServerTimingGateAndPurgeCanonicalization) {
+    // v2.2.1 (#128 High #4, High #5, Low #1):
+    // 1. Origin-echoed X-Request-Id is stripped from cached responses (no cross-client leak) and
+    //    omitted on passthroughs when httpccache emits X-Request-Id (no duplicate headers).
+    // 2. Server-Timing is strictly gated on cache.cache_status_header (not server.access_log).
+    // 3. Admin /purge canonicalizes percent-encoded paths BEFORE route query-policy matching.
+    std::atomic<int> api_hits{0};
+    std::atomic<int> pass_hits{0};
+
+    MockOrigin origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view uri = req.path.view(base);
+        if (uri == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        const std::string_view echoed_rid =
+            req.find_header(base, "X-Request-Id").value_or("origin-default-rid");
+        if (uri.starts_with("/api/")) {
+            const int n = api_hits.fetch_add(1) + 1;
+            const std::string body = std::format("api-v{}", n);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=120\r\n"
+                "X-Request-Id: {}\r\nContent-Length: {}\r\n\r\n{}",
+                echoed_rid, body.size(), body);
+        }
+        const int n = pass_hits.fetch_add(1) + 1;
+        const std::string body = std::format("pass-v{}", n);
+        return std::format(
+            "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\n"
+            "X-Request-Id: {}\r\nContent-Length: {}\r\n\r\n{}",
+            echoed_rid, body.size(), body);
+    });
+    const uint16_t origin_port = origin.start();
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.log_level = LogLevel::Error;
+    cfg->server.access_log = true; // Enable access_log while cache_status_header is FALSE!
+    cfg->cache.enabled = true;
+    cfg->cache.cache_status_header = false;
+    cfg->cache.l0.enabled = true;
+    cfg->cache.l1.shards = 4;
+    cfg->cache.l1.max_bytes = 4 * 1024 * 1024;
+    cfg->admin.enabled = true;
+    cfg->admin.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->admin.auth_token = "v221-purge-tok";
+    cfg->admin.purge_rate_limit_per_sec = 0;
+
+    config::UpstreamConfig up;
+    up.name = "origin";
+    up.servers.push_back(config::EndpointAddr{"127.0.0.1", origin_port});
+    up.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(up);
+
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/api/",
+        .upstream = "origin",
+        .cache_enabled = true,
+        .query_key_mode = config::QueryKeyMode::StripList,
+        .query_strip_params = {"utm"},
+        .query_sort_params = true,
+    });
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/",
+        .upstream = "origin",
+        .cache_enabled = true,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    const uint16_t admin_port = server.admin_bound_port();
+
+    auto count_header_occurrences = [](const std::string& raw_head, std::string_view needle) {
+        size_t count = 0;
+        size_t pos = 0;
+        while ((pos = raw_head.find(needle, pos)) != std::string::npos) {
+            ++count;
+            pos += needle.size();
+        }
+        return count;
+    };
+
+    TestClient c;
+    ASSERT_TRUE(c.connect_to(proxy_port));
+
+    // 1. Client A primes /api/items?b=2&utm=ad1&a=1 with X-Request-Id: client-A-secret.
+    const auto r_a = c.request(
+        "GET /api/items?b=2&utm=ad1&a=1 HTTP/1.1\r\nHost: app.local\r\n"
+        "X-Request-Id: client-A-secret\r\n\r\n");
+    ASSERT_EQ(r_a.status, 200u);
+    EXPECT_EQ(r_a.body, "api-v1");
+    EXPECT_EQ(r_a.header("X-Request-Id"), "client-A-secret");
+    EXPECT_EQ(count_header_occurrences(r_a.raw_head, "X-Request-Id:"), 1u);
+    EXPECT_TRUE(r_a.header("Server-Timing").empty());
+
+    // 2. Client B hits the SAME normalized cached entry with its own X-Request-Id:
+    //    MUST NOT leak client-A-secret or duplicate X-Request-Id!
+    const auto r_b = c.request(
+        "GET /api/items?a=1&b=2 HTTP/1.1\r\nHost: app.local\r\n"
+        "X-Request-Id: client-B-id\r\n\r\n");
+    ASSERT_EQ(r_b.status, 200u);
+    EXPECT_EQ(r_b.body, "api-v1");
+    EXPECT_EQ(api_hits.load(), 1);
+    EXPECT_EQ(r_b.header("X-Request-Id"), "client-B-id");
+    EXPECT_EQ(count_header_occurrences(r_b.raw_head, "X-Request-Id:"), 1u);
+    EXPECT_EQ(r_b.raw_head.find("client-A-secret"), std::string::npos);
+    EXPECT_TRUE(r_b.header("Server-Timing").empty());
+
+    // 3. Passthrough (no-store) where origin echoes X-Request-Id: MUST emit exactly 1 X-Request-Id
+    //    and NO Server-Timing header!
+    const auto r_pass = c.request(
+        "GET /pass/items HTTP/1.1\r\nHost: app.local\r\n"
+        "X-Request-Id: client-C-pass\r\n\r\n");
+    ASSERT_EQ(r_pass.status, 200u);
+    EXPECT_EQ(r_pass.body, "pass-v1");
+    EXPECT_EQ(r_pass.header("X-Request-Id"), "client-C-pass");
+    EXPECT_EQ(count_header_occurrences(r_pass.raw_head, "X-Request-Id:"), 1u);
+    EXPECT_TRUE(r_pass.header("Server-Timing").empty());
+
+    // 4. Admin /purge with percent-encoded unreserved char (/%61pi/items) + unnormalized query:
+    //    canonicalization runs BEFORE route matching -> matches /api/ StripList+sort -> evicts!
+    TestClient ac;
+    ASSERT_TRUE(ac.connect_to(admin_port));
+    const auto pr = ac.request(
+        "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v221-purge-tok\r\n"
+        "X-Purge-Host: app.local\r\nX-Purge-URI: /%61pi/items?b=2&utm=email&a=1\r\n"
+        "Content-Length: 0\r\n\r\n");
+    ASSERT_EQ(pr.status, 200u);
+    EXPECT_TRUE(pr.body.find("\"purged\":1") != std::string::npos);
+
+    const auto r_after = c.request(
+        "GET /api/items?a=1&b=2 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+    ASSERT_EQ(r_after.status, 200u);
+    EXPECT_EQ(r_after.body, "api-v2");
+    EXPECT_EQ(api_hits.load(), 2);
+
+    server.shutdown_gracefully();
+    origin.stop();
+}

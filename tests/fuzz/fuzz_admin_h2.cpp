@@ -1,5 +1,6 @@
 #include "fuzz_targets.hpp"
 
+#include "admin/admin_server.hpp"
 #include "cache/key.hpp"
 #include "http/cache_control.hpp"
 #include "http/parser.hpp"
@@ -23,8 +24,8 @@ namespace httpccache::fuzz {
 
 namespace {
 
-constexpr size_t kAdminMaxHeaderBytes = 8 * 1024;
-constexpr size_t kAdminMaxPurgeTags = 128;
+constexpr size_t kAdminMaxHeaderBytes = admin::AdminServer::kMaxHeaderBytes;
+constexpr size_t kAdminMaxPurgeTags = admin::AdminServer::kMaxPurgeTagsPerRequest;
 
 [[nodiscard]] bool has_ctl_or_nul(std::string_view sv) noexcept {
     for (char c : sv) {
@@ -36,32 +37,23 @@ constexpr size_t kAdminMaxPurgeTags = 128;
     return false;
 }
 
-[[nodiscard]] bool percent_decode_admin_param(std::string_view raw, std::string& out) {
-    out.clear();
-    out.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        char c = raw[i];
-        if (c == '%') {
-            if (i + 2 >= raw.size()) return false;
-            const auto hi = hex_value(raw[i + 1]);
-            const auto lo = hex_value(raw[i + 2]);
-            if (!hi || !lo) return false;
-            c = static_cast<char>((static_cast<unsigned int>(*hi) << 4u) |
-                                  static_cast<unsigned int>(*lo));
-            i += 2;
-        }
-        const auto uc = static_cast<unsigned char>(c);
-        if (uc < 0x20u || uc == 0x7Fu) return false;
-        out.push_back(c);
+[[nodiscard]] bool validate_batch_invariants(const admin::BatchPurgeRequest& batch) noexcept {
+    if (batch.raw_ops > admin::AdminServer::kMaxPurgeBatchOps) return false;
+    if (batch.prefixes.size() > admin::AdminServer::kMaxPurgeBatchPrefixes) return false;
+    if (batch.scheme.has_value() && *batch.scheme != "http" && *batch.scheme != "https") {
+        return false;
     }
-    return true;
-}
-
-[[nodiscard]] bool is_valid_admin_uri(std::string_view uri) noexcept {
-    if (uri.empty() || uri.front() != '/') return false;
-    for (char c : uri) {
-        const auto uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20u || uc == 0x7Fu) return false;
+    if (batch.host.has_value() && (batch.host->empty() || has_ctl_or_nul(*batch.host))) {
+        return false;
+    }
+    for (const auto& u : batch.urls) {
+        if (!admin::is_valid_admin_origin_uri(u)) return false;
+    }
+    for (const auto& p : batch.prefixes) {
+        if (!admin::is_valid_admin_origin_uri(p)) return false;
+    }
+    for (const auto& t : batch.tags) {
+        if (!admin::is_valid_admin_purge_tag(t)) return false;
     }
     return true;
 }
@@ -76,7 +68,7 @@ constexpr size_t kAdminMaxPurgeTags = 128;
         while (i < raw.size() && !is_ows(raw[i])) ++i;
         if (i > start) {
             const std::string_view tok = raw.substr(start, i - start);
-            if (has_ctl_or_nul(tok)) return false;
+            if (!admin::is_valid_admin_purge_tag(tok)) return false;
             std::string owned(tok);
             if (!seen.contains(owned)) {
                 if (out.size() >= kAdminMaxPurgeTags) return false;
@@ -92,6 +84,16 @@ constexpr size_t kAdminMaxPurgeTags = 128;
 
 bool fuzz_admin_request_one(std::span<const uint8_t> data) {
     if (data.empty()) return true;
+
+    // 1. Directly fuzz the production AdminServer RFC 8259 JSON batch purge parser.
+    {
+        const std::string_view raw_sv(reinterpret_cast<const char*>(data.data()), data.size());
+        admin::BatchPurgeRequest batch;
+        const auto json_res = admin::parse_batch_purge_json(raw_sv, batch);
+        if (json_res.ok && !validate_batch_invariants(batch)) {
+            return false;
+        }
+    }
 
     http::ParserLimits limits{};
     limits.max_request_line_bytes = 4 * 1024;
@@ -114,7 +116,29 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data) {
         return true;
     }
 
+    // 2. If the HTTP request carries a body (fixed or chunked), parse it and feed the
+    //    production JSON batch purge parser.
     const auto& head = p1.head();
+    if (head.framing == http::BodyFraming::ContentLength ||
+        head.framing == http::BodyFraming::Chunked) {
+        std::string body_buf;
+        auto body_span = bytes.subspan(r1.consumed);
+        (void)p1.consume_body(body_span, [&](std::span<const std::byte> chunk) -> bool {
+            if (body_buf.size() + chunk.size() > admin::AdminServer::kMaxBodyBytes) {
+                return false;
+            }
+            body_buf.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+            return true;
+        });
+        if (!body_buf.empty()) {
+            admin::BatchPurgeRequest batch;
+            const auto json_res = admin::parse_batch_purge_json(body_buf, batch);
+            if (json_res.ok && !validate_batch_invariants(batch)) {
+                return false;
+            }
+        }
+    }
+
     const std::string_view base = p1.head_buf();
     const std::string_view target = head.raw_target.view(base);
 
@@ -127,9 +151,10 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data) {
 
     std::string purge_host;
     std::string purge_uri;
+    std::string purge_prefix;
     std::string purge_scheme = "http";
 
-    // Parse query parameters: host=, uri=, scheme=, tag=
+    // Parse query parameters using production AdminServer validators
     size_t pos = 0;
     while (pos < query.size()) {
         const size_t amp = query.find('&', pos);
@@ -139,31 +164,43 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data) {
         if (eq != std::string_view::npos) {
             const std::string_view k = kv.substr(0, eq);
             const std::string_view v = kv.substr(eq + 1);
-            std::string dec;
-            if (percent_decode_admin_param(v, dec)) {
-                if (has_ctl_or_nul(dec)) return false; // Oracle: decoder must reject CTL/NUL
-                if (k == "host") purge_host = dec;
-                else if (k == "uri") purge_uri = dec;
-                else if (k == "scheme") purge_scheme = dec;
+            if (auto dec = admin::percent_decode_admin_param(v)) {
+                if (has_ctl_or_nul(*dec)) return false; // Oracle: decoder must reject CTL/NUL
+                if (k == "host") purge_host = *dec;
+                else if (k == "uri" || k == "url") purge_uri = *dec;
+                else if (k == "prefix") purge_prefix = *dec;
+                else if (k == "scheme") {
+                    if (auto norm = admin::normalize_admin_purge_scheme(*dec)) {
+                        purge_scheme = *norm;
+                    }
+                } else if (k == "mode") {
+                    (void)admin::parse_admin_purge_mode(*dec);
+                }
             }
         }
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
     }
 
-    // Parse Admin purge headers & Bearer auth header
+    // Parse Admin purge headers & Bearer auth header using production validators
     std::vector<std::string> tags;
     std::unordered_set<std::string> seen_tags;
     for (const auto& h : head.headers) {
         const std::string_view name = h.name.view(base);
         const std::string_view val = h.value.view(base);
         if (ascii_iequals(name, "X-Purge-Host")) {
-            purge_host.assign(val);
-        } else if (ascii_iequals(name, "X-Purge-URI")) {
-            purge_uri.assign(val);
+            purge_host.assign(trim_ows(val));
+        } else if (ascii_iequals(name, "X-Purge-URI") || ascii_iequals(name, "X-Purge-URL")) {
+            purge_uri.assign(trim_ows(val));
+        } else if (ascii_iequals(name, "X-Purge-Prefix")) {
+            purge_prefix.assign(trim_ows(val));
         } else if (ascii_iequals(name, "X-Purge-Scheme")) {
-            purge_scheme.assign(val);
-        } else if (ascii_iequals(name, "Surrogate-Key")) {
+            if (auto norm = admin::normalize_admin_purge_scheme(trim_ows(val))) {
+                purge_scheme = *norm;
+            }
+        } else if (ascii_iequals(name, "X-Purge-Mode")) {
+            (void)admin::parse_admin_purge_mode(trim_ows(val));
+        } else if (ascii_iequals(name, "Surrogate-Key") || ascii_iequals(name, "X-Purge-Tag")) {
             (void)split_purge_tags(val, tags, seen_tags);
             if (tags.size() > kAdminMaxPurgeTags) return false;
         } else if (ascii_iequals(name, "Authorization")) {
@@ -180,7 +217,7 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data) {
     std::string norm_host;
     if (!purge_host.empty() && !has_ctl_or_nul(purge_host) &&
         http::HttpParser::validate_and_normalize_host(purge_host, norm_scheme, norm_host) &&
-        is_valid_admin_uri(purge_uri)) {
+        admin::is_valid_admin_origin_uri(purge_uri)) {
         cache::PrimaryKey pk_get;
         cache::PrimaryKey pk_head;
         cache::build_primary_key_into(pk_get, http::Method::Get, norm_scheme, norm_host, purge_uri);
@@ -188,6 +225,9 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data) {
         if (pk_get.raw.empty() || pk_head.raw.empty() || pk_get.raw == pk_head.raw) {
             return false;
         }
+    }
+    if (!purge_prefix.empty()) {
+        (void)admin::is_valid_admin_origin_uri(purge_prefix);
     }
 
     return true;
@@ -220,7 +260,7 @@ struct H2FuzzState {
 
 bool is_forbidden_h2_header(std::string_view name, std::string_view value) noexcept {
     if (name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
-        name == "transfer-encoding" || name == "upgrade") {
+        name == "transfer-encoding" || name == "upgrade" || name == "http2-settings") {
         return true;
     }
     if (name == "te" && !ascii_iequals(trim_ows(value), "trailers")) {
@@ -402,9 +442,15 @@ bool fuzz_h2_frames_one(std::span<const uint8_t> data) {
 
 #ifdef HTTPCCACHE_LIBFUZZER
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
-    if (!httpccache::fuzz::fuzz_admin_request_one({data, size})) {
+    const std::span<const uint8_t> input{data, size};
+    if (!httpccache::fuzz::fuzz_admin_request_one(input)) {
         __builtin_trap();
     }
+#ifdef HTTPCCACHE_ENABLE_H2
+    if (!httpccache::fuzz::fuzz_h2_frames_one(input)) {
+        __builtin_trap();
+    }
+#endif
     return 0;
 }
 #endif

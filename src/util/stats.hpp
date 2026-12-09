@@ -7,26 +7,51 @@
 #include <format>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace httpccache {
 
-// Request latency histogram upper bounds in microseconds (11 finite buckets + 1 +Inf bucket = 12).
-// WorkerStats::latency_buckets stores NON-CUMULATIVE per-bucket counts (single O(1) write per
-// request on hot path; Prometheus exporters accumulate running sums so buckets are always
-// monotonic even under lock-free relaxed reads).
-inline constexpr std::array<uint64_t, 11> kLatencyBucketBoundsUs = {
-    500, 1'000, 2'000, 5'000, 10'000, 25'000, 50'000, 100'000, 250'000, 500'000, 1'000'000,
+// Request latency histogram upper bounds in microseconds (14 finite buckets + 1 +Inf bucket = 15).
+// WorkerStats stores NON-CUMULATIVE per-bucket hit/miss counts (single O(1) write per request on
+// hot path); StatsSnapshot::aggregate() derives combined latency_buckets = hit + miss, and
+// Prometheus exporters accumulate running sums so buckets are always monotonic.
+inline constexpr std::array<uint64_t, 14> kLatencyBucketBoundsUs = {
+    500,     1'000,   2'000,   5'000,     10'000,    25'000,    50'000,
+    100'000, 250'000, 500'000, 1'000'000, 2'500'000, 5'000'000, 10'000'000,
 };
 inline constexpr size_t kLatencyBucketCount = kLatencyBucketBoundsUs.size() + 1;
+
+inline constexpr std::array<std::string_view, kLatencyBucketCount> kLatencyBucketLabels = {
+    "0.0005", "0.001", "0.002", "0.005", "0.01", "0.025", "0.05",
+    "0.1",    "0.25",  "0.5",   "1",     "2.5",  "5",     "10",
+    "+Inf",
+};
+
+static_assert(kLatencyBucketCount == 15);
+static_assert(kLatencyBucketLabels.size() == kLatencyBucketCount);
+
+namespace stats {
+inline constexpr auto& kLatencyBucketBoundsUs = httpccache::kLatencyBucketBoundsUs;
+inline constexpr size_t kLatencyBucketCount = httpccache::kLatencyBucketCount;
+inline constexpr auto& kLatencyBucketLabels = httpccache::kLatencyBucketLabels;
+} // namespace stats
 
 // Bounded per-route / per-upstream lock-free metric cardinality caps (zero-alloc hot path).
 inline constexpr size_t kMaxMetricRoutes = 64;
 inline constexpr size_t kMaxMetricUpstreams = 64;
+inline constexpr size_t kMaxMetricEntities =
+    (kMaxMetricRoutes > kMaxMetricUpstreams) ? kMaxMetricRoutes : kMaxMetricUpstreams;
 
 struct EntityCounters {
     std::atomic<uint64_t> requests{0};
     std::atomic<uint64_t> hits{0};
     std::atomic<uint64_t> errors_5xx{0};
+};
+
+// Paired per-index route + upstream counters so hot index 0 shares a single 64-byte cache line.
+struct EntityPairCounters {
+    EntityCounters route{};
+    EntityCounters upstream{};
 };
 
 struct EntityStatsSnapshot {
@@ -35,14 +60,36 @@ struct EntityStatsSnapshot {
     uint64_t errors_5xx{0};
 };
 
-// Cache-line-aligned per-worker counters, live gauges, and latency histogram (relaxed single-writer
+// Minimal 2-counter struct for non-worker purge stat accounting (e.g. AdminServer).
+struct PurgeStats {
+    std::atomic<uint64_t> purge_requests{0};
+    std::atomic<uint64_t> purge_evictions{0};
+};
+
+// Cache-line-aligned per-worker counters, live gauges, and latency histograms (relaxed single-writer
 // updates on worker thread; aggregated cleanly on SIGUSR1 / SIGTERM / /metrics without contention).
+// Layout groups L0/L1 hit hot-path counters tightly in CL0-CL2 to minimize dirty cache lines.
 struct alignas(64) WorkerStats {
+    // --- Hot L0/L1 hit path (CL0: offsets 0..63) ---
     std::atomic<uint64_t> requests_total{0};
     std::atomic<uint64_t> l0_hits{0};
     std::atomic<uint64_t> l1_hits{0};
+    std::atomic<uint64_t> status_2xx{0};
+    std::atomic<uint64_t> hit_latency_sum_us{0};
+    // hit_latency_buckets[0..2] (<=500us, <=1ms, <=2ms) land in CL0; [3..14] span CL1-CL2.
+    std::array<std::atomic<uint64_t>, kLatencyBucketCount> hit_latency_buckets{};
+
+    // --- Warm miss / connection path (CL2-CL4) ---
     std::atomic<uint64_t> l2_hits{0};
     std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> miss_latency_sum_us{0};
+    std::atomic<int64_t> active_connections{0};
+    std::array<std::atomic<uint64_t>, kLatencyBucketCount> miss_latency_buckets{};
+
+    // --- Compactly paired per-route & per-upstream counters ---
+    std::array<EntityPairCounters, kMaxMetricEntities> entity_stats{};
+
+    // --- Cold / infrequent counters & gauges ---
     std::atomic<uint64_t> revalidations_304{0};
     std::atomic<uint64_t> coalesced_waiters{0};
     std::atomic<uint64_t> bypasses{0};
@@ -55,19 +102,15 @@ struct alignas(64) WorkerStats {
     std::atomic<uint64_t> l2_write_drops{0};
     std::atomic<uint64_t> l2_read_sheds{0};
 
-    // v1.7.0 counters
+    // v1.7.0 counters & gauges
     std::atomic<uint64_t> stale_while_revalidate_hits{0};
     std::atomic<uint64_t> stale_if_error_hits{0};
     std::atomic<uint64_t> upstream_timeouts{0};
     std::atomic<uint64_t> purge_requests{0};
     std::atomic<uint64_t> purge_evictions{0};
-
-    // v1.7.0 live gauges
-    std::atomic<int64_t> active_connections{0};
     std::atomic<int64_t> idle_pool_connections{0};
 
-    // v2.1.0 response status-class counters
-    std::atomic<uint64_t> status_2xx{0};
+    // v2.1.0 non-2xx response status-class counters
     std::atomic<uint64_t> status_3xx{0};
     std::atomic<uint64_t> status_4xx{0};
     std::atomic<uint64_t> status_5xx{0};
@@ -82,20 +125,6 @@ struct alignas(64) WorkerStats {
     std::atomic<uint64_t> h2_goaway_sent{0};
     std::atomic<uint64_t> h2_rst_streams{0};
     std::atomic<uint64_t> tls_handshake_errors{0};
-
-    // v1.7.0 12-bucket request latency histogram (non-cumulative per-bucket counts)
-    std::array<std::atomic<uint64_t>, kLatencyBucketCount> latency_buckets{};
-    std::atomic<uint64_t> latency_sum_us{0};
-
-    // v2.1.0 split hit/miss request latency histograms (non-cumulative per-bucket counts)
-    std::array<std::atomic<uint64_t>, kLatencyBucketCount> hit_latency_buckets{};
-    std::atomic<uint64_t> hit_latency_sum_us{0};
-    std::array<std::atomic<uint64_t>, kLatencyBucketCount> miss_latency_buckets{};
-    std::atomic<uint64_t> miss_latency_sum_us{0};
-
-    // v2.1.0 bounded per-route & per-upstream lock-free counters
-    std::array<EntityCounters, kMaxMetricRoutes> route_stats{};
-    std::array<EntityCounters, kMaxMetricUpstreams> upstream_stats{};
 
     static void inc(std::atomic<uint64_t>& counter, uint64_t delta = 1) noexcept {
         // Single-writer per-worker counter: plain load+store avoids x86 `lock addq`.
@@ -116,19 +145,11 @@ struct alignas(64) WorkerStats {
                 return i;
             }
         }
-        return kLatencyBucketBoundsUs.size(); // +Inf bucket (index 11)
-    }
-
-    void record_latency_us(uint64_t us) noexcept {
-        const size_t bucket = latency_bucket_index(us);
-        inc(latency_buckets[bucket]);
-        inc(latency_sum_us, us);
+        return kLatencyBucketBoundsUs.size(); // +Inf bucket (index 14)
     }
 
     void record_latency_us(uint64_t us, bool is_cache_hit) noexcept {
         const size_t bucket = latency_bucket_index(us);
-        inc(latency_buckets[bucket]);
-        inc(latency_sum_us, us);
         if (is_cache_hit) {
             inc(hit_latency_buckets[bucket]);
             inc(hit_latency_sum_us, us);
@@ -136,6 +157,10 @@ struct alignas(64) WorkerStats {
             inc(miss_latency_buckets[bucket]);
             inc(miss_latency_sum_us, us);
         }
+    }
+
+    void record_latency_us(uint64_t us) noexcept {
+        record_latency_us(us, /*is_cache_hit=*/false);
     }
 
     void record_latency_ns(uint64_t ns, bool is_cache_hit) noexcept {
@@ -164,7 +189,7 @@ struct alignas(64) WorkerStats {
 
     void record_route_request(size_t route_idx, bool is_cache_hit, uint16_t status) noexcept {
         if (route_idx >= kMaxMetricRoutes) return;
-        auto& slot = route_stats[route_idx];
+        auto& slot = entity_stats[route_idx].route;
         inc(slot.requests);
         if (is_cache_hit) {
             inc(slot.hits);
@@ -176,7 +201,7 @@ struct alignas(64) WorkerStats {
 
     void record_upstream_request(size_t upstream_idx, bool is_cache_hit, uint16_t status) noexcept {
         if (upstream_idx >= kMaxMetricUpstreams) return;
-        auto& slot = upstream_stats[upstream_idx];
+        auto& slot = entity_stats[upstream_idx].upstream;
         inc(slot.requests);
         if (is_cache_hit) {
             inc(slot.hits);
@@ -233,7 +258,7 @@ struct StatsSnapshot {
     uint64_t h2_rst_streams{0};
     uint64_t tls_handshake_errors{0};
 
-    // v1.7.0 12-bucket request latency histogram (non-cumulative per-bucket counts)
+    // Combined 15-bucket request latency histogram (derived in aggregate() as hit + miss)
     std::array<uint64_t, kLatencyBucketCount> latency_buckets{};
     uint64_t latency_sum_us{0};
     uint64_t latency_count{0};
@@ -296,28 +321,30 @@ struct StatsSnapshot {
             out.h2_rst_streams              += load_u64(w.h2_rst_streams);
             out.tls_handshake_errors        += load_u64(w.tls_handshake_errors);
             for (size_t i = 0; i < kLatencyBucketCount; ++i) {
-                const uint64_t b = load_u64(w.latency_buckets[i]);
-                out.latency_buckets[i] += b;
-                out.latency_count += b;
                 const uint64_t hb = load_u64(w.hit_latency_buckets[i]);
                 out.hit_latency_buckets[i] += hb;
                 out.hit_latency_count += hb;
                 const uint64_t mb = load_u64(w.miss_latency_buckets[i]);
                 out.miss_latency_buckets[i] += mb;
                 out.miss_latency_count += mb;
+                const uint64_t tb = hb + mb;
+                out.latency_buckets[i] += tb;
+                out.latency_count += tb;
             }
-            out.latency_sum_us              += load_u64(w.latency_sum_us);
-            out.hit_latency_sum_us          += load_u64(w.hit_latency_sum_us);
-            out.miss_latency_sum_us         += load_u64(w.miss_latency_sum_us);
+            const uint64_t hsum = load_u64(w.hit_latency_sum_us);
+            const uint64_t msum = load_u64(w.miss_latency_sum_us);
+            out.hit_latency_sum_us  += hsum;
+            out.miss_latency_sum_us += msum;
+            out.latency_sum_us      += (hsum + msum);
             for (size_t i = 0; i < kMaxMetricRoutes; ++i) {
-                out.route_stats[i].requests   += load_u64(w.route_stats[i].requests);
-                out.route_stats[i].hits       += load_u64(w.route_stats[i].hits);
-                out.route_stats[i].errors_5xx += load_u64(w.route_stats[i].errors_5xx);
+                out.route_stats[i].requests   += load_u64(w.entity_stats[i].route.requests);
+                out.route_stats[i].hits       += load_u64(w.entity_stats[i].route.hits);
+                out.route_stats[i].errors_5xx += load_u64(w.entity_stats[i].route.errors_5xx);
             }
             for (size_t i = 0; i < kMaxMetricUpstreams; ++i) {
-                out.upstream_stats[i].requests   += load_u64(w.upstream_stats[i].requests);
-                out.upstream_stats[i].hits       += load_u64(w.upstream_stats[i].hits);
-                out.upstream_stats[i].errors_5xx += load_u64(w.upstream_stats[i].errors_5xx);
+                out.upstream_stats[i].requests   += load_u64(w.entity_stats[i].upstream.requests);
+                out.upstream_stats[i].hits       += load_u64(w.entity_stats[i].upstream.hits);
+                out.upstream_stats[i].errors_5xx += load_u64(w.entity_stats[i].upstream.errors_5xx);
             }
         }
         return out;

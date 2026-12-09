@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cache/key.hpp"
 #include "config/config.hpp"
 #include "util/hash.hpp"
 
@@ -15,12 +16,17 @@ namespace httpccache::upstream {
 
 struct RouteRule {
     std::string path_prefix{};
+    size_t route_idx{0};
     size_t cluster_idx{0};
     bool strip_prefix{false};
     bool cache_enabled{true};
     std::optional<std::chrono::milliseconds> default_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
+    bool allow_ttl_synthesis_with_cookie{false};
+    config::QueryKeyMode query_key_mode{config::QueryKeyMode::Raw};
+    std::vector<std::string> query_params{}; // Owned, pre-sorted & deduplicated
+    bool query_sort_params{false};
 };
 
 struct RouteMatch {
@@ -31,6 +37,9 @@ struct RouteMatch {
     std::optional<std::chrono::milliseconds> default_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
+    size_t route_idx{0};
+    bool allow_ttl_synthesis_with_cookie{false};
+    cache::QueryKeyPolicy query_key_policy{};
 };
 
 // Immutable Host + longest-prefix (segment-boundary) route table. Zero locks on hot path.

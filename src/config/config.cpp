@@ -358,6 +358,7 @@ VoidResult parse_admin_section(const TomlTable& tbl, AdminConfig& out) {
             return std::unexpected(tok.error());
         }
         out.auth_token = std::move(*tok);
+        util::secure_zero_string(*tok);
         out.auth_token_loaded_from_file = true;
     }
     return {};
@@ -722,7 +723,9 @@ Result<std::string> load_admin_auth_token_file(std::string_view path) {
             "admin.auth_token_file cannot be empty or contain control characters"));
     }
     const std::string path_str(path);
-    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    // Allow symlinks (e.g. Kubernetes Secret ..data/ mounts) while using O_NONBLOCK so a FIFO
+    // or special device cannot hang startup/SIGHUP before fstat() rejects non-regular files.
+    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
     if (!fd.valid()) {
         return std::unexpected(Error::from_errno(
             errno, std::format("open admin.auth_token_file '{}'", path_str)));
@@ -737,13 +740,20 @@ Result<std::string> load_admin_auth_token_file(std::string_view path) {
             ErrorCode::ConfigError,
             std::format("admin.auth_token_file '{}' must be a regular file", path_str)));
     }
-    if ((st.st_mode & 0007u) != 0u || (st.st_mode & 0020u) != 0u) {
+    const uid_t euid = ::geteuid();
+    if (st.st_uid != euid && st.st_uid != 0) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("admin.auth_token_file '{}' must be owned by current user (uid {}) or root (uid 0), got uid {}",
+                        path_str, static_cast<unsigned>(euid), static_cast<unsigned>(st.st_uid))));
+    }
+    if ((st.st_mode & 07127u) != 0u) {
         return std::unexpected(Error::make(
             ErrorCode::ConfigError,
             std::format(
-                "admin.auth_token_file '{}' has insecure permissions (0{:03o}); "
-                "world access (0007) and group write (0020) are forbidden",
-                path_str, static_cast<unsigned>(st.st_mode & 0777u))));
+                "admin.auth_token_file '{}' has insecure permissions (0{:04o}); "
+                "world access (0007), group write (0020), owner execute (0100), and special bits (07000) are forbidden",
+                path_str, static_cast<unsigned>(st.st_mode & 07777u))));
     }
     constexpr size_t kMaxTokenFileBytes = 4096;
     if (st.st_size > static_cast<off_t>(kMaxTokenFileBytes)) {
@@ -754,8 +764,20 @@ Result<std::string> load_admin_auth_token_file(std::string_view path) {
     }
 
     std::string raw;
+    bool commit_raw = false;
+    struct ErrorRawZeroGuard {
+        std::string& s;
+        bool& committed;
+        ~ErrorRawZeroGuard() noexcept {
+            if (!committed) {
+                util::secure_zero_string(s);
+            }
+        }
+    } raw_guard{raw, commit_raw};
+
     raw.reserve(st.st_size > 0 ? static_cast<size_t>(st.st_size) : 64u);
     char buf[512];
+    util::SecureZeroBufferGuard buf_guard{buf, sizeof(buf)};
     while (true) {
         const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
         if (n > 0) {
@@ -777,6 +799,7 @@ Result<std::string> load_admin_auth_token_file(std::string_view path) {
     }
 
     while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r')) {
+        raw.back() = '\0';
         raw.pop_back();
     }
     if (raw.empty()) {
@@ -789,6 +812,7 @@ Result<std::string> load_admin_auth_token_file(std::string_view path) {
             ErrorCode::ConfigError,
             std::format("admin.auth_token_file '{}' contains control characters", path_str)));
     }
+    commit_raw = true;
     return raw;
 }
 
@@ -894,6 +918,7 @@ VoidResult validate_config(const Config& cfg) {
             if (!tok) {
                 return std::unexpected(tok.error());
             }
+            util::secure_zero_string(*tok);
         } else if (cfg.admin.auth_token.empty()) {
             return err("admin.auth_token_file loaded empty token");
         }

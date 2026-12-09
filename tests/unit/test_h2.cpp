@@ -519,7 +519,8 @@ public:
     bool connect(uint16_t port,
                  const std::string& ca_file,
                  const std::vector<std::string>& alpn_list,
-                 bool disable_client_http_messaging = false) {
+                 bool disable_client_http_messaging = false,
+                 bool disable_auto_ping_ack = false) {
         ::signal(SIGPIPE, SIG_IGN);
         ctx_.reset(SSL_CTX_new(TLS_client_method()));
         if (!ctx_) return false;
@@ -582,6 +583,9 @@ public:
         UniqueNgOpt opt(raw_opt);
         if (disable_client_http_messaging) {
             nghttp2_option_set_no_http_messaging(opt.get(), 1);
+        }
+        if (disable_auto_ping_ack) {
+            nghttp2_option_set_no_auto_ping_ack(opt.get(), 1);
         }
 
         nghttp2_session* raw_sess = nullptr;
@@ -661,6 +665,58 @@ public:
             responses_[sid] = H2Response{};
         }
         return sid;
+    }
+
+    int32_t submit_deferred_get_without_end_stream(std::string_view path) {
+        std::vector<nghttp2_nv> nva;
+        nva.push_back(make_nv(":method", "GET"));
+        nva.push_back(make_nv(":scheme", "https"));
+        nva.push_back(make_nv(":path", path));
+        nva.push_back(make_nv(":authority", "localhost"));
+
+        auto payload = std::make_unique<UploadState>("");
+        payload->hold_open = true;
+        nghttp2_data_provider prd{};
+        prd.source.ptr = payload.get();
+        prd.read_callback = deferred_hold_read_cb;
+        const int32_t sid =
+            nghttp2_submit_request(sess_.get(), nullptr, nva.data(), nva.size(), &prd, nullptr);
+        if (sid > 0) {
+            uploads_[sid] = std::move(payload);
+            responses_[sid] = H2Response{};
+        }
+        return sid;
+    }
+
+    bool submit_ping_ack(const std::array<uint8_t, 8>& opaque) {
+        return nghttp2_submit_ping(sess_.get(), NGHTTP2_FLAG_ACK, opaque.data()) == 0;
+    }
+
+    bool collect_send_bytes(std::vector<uint8_t>& wire) {
+        while (sess_) {
+            const uint8_t* ptr = nullptr;
+            const ssize_t n = nghttp2_session_mem_send(sess_.get(), &ptr);
+            if (n < 0) return false;
+            if (n == 0) break;
+            wire.insert(wire.end(), ptr, ptr + static_cast<size_t>(n));
+        }
+        return true;
+    }
+
+    bool write_raw_wire(const std::vector<uint8_t>& wire) {
+        size_t off = 0;
+        while (off < wire.size()) {
+            const int w = SSL_write(ssl_.get(), wire.data() + off,
+                                    static_cast<int>(wire.size() - off));
+            if (w <= 0) return false;
+            off += static_cast<size_t>(w);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool got_server_ping() const noexcept { return got_server_ping_; }
+    [[nodiscard]] const std::array<uint8_t, 8>& last_server_ping_opaque() const noexcept {
+        return last_server_ping_opaque_;
     }
 
     bool submit_rst_stream(int32_t stream_id, uint32_t error_code = NGHTTP2_CANCEL) {
@@ -751,9 +807,25 @@ private:
     struct UploadState {
         std::string data;
         size_t off{0};
+        bool hold_open{false};
         std::vector<std::pair<std::string, std::string>> trailers;
         explicit UploadState(std::string d) : data(std::move(d)) {}
     };
+
+    static ssize_t deferred_hold_read_cb(nghttp2_session* /*session*/,
+                                         int32_t /*stream_id*/,
+                                         uint8_t* /*buf*/,
+                                         size_t /*length*/,
+                                         uint32_t* data_flags,
+                                         nghttp2_data_source* source,
+                                         void* /*user_data*/) {
+        auto* up = static_cast<UploadState*>(source->ptr);
+        if (up->hold_open) {
+            return NGHTTP2_ERR_DEFERRED;
+        }
+        *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+        return 0;
+    }
 
     static ssize_t upload_with_trailers_read_cb(nghttp2_session* session,
                                                 int32_t stream_id,
@@ -848,6 +920,9 @@ private:
             auto& resp = self->responses_[frame->hd.stream_id];
             resp.got_rst = true;
             resp.rst_error_code = frame->rst_stream.error_code;
+        } else if (frame->hd.type == NGHTTP2_PING && (frame->hd.flags & NGHTTP2_FLAG_ACK) == 0u) {
+            self->got_server_ping_ = true;
+            std::memcpy(self->last_server_ping_opaque_.data(), frame->ping.opaque_data, 8);
         }
         return 0;
     }
@@ -877,6 +952,8 @@ private:
     bool got_goaway_{false};
     uint32_t goaway_error_code_{0};
     std::vector<int32_t> goaway_last_stream_ids_;
+    bool got_server_ping_{false};
+    std::array<uint8_t, 8> last_server_ping_opaque_{};
     bool peer_closed_{false};
 };
 
@@ -1447,4 +1524,167 @@ TEST(Http2, TwoPhaseGoawayGracefulDrainCompletesInflightAndSendsBothGoaways) {
     EXPECT_GE(server.stats_snapshot().h2_goaway_sent, 2ULL);
 
     client.close();
+}
+
+TEST(Http2, V221DeferredBodylessStreamsEnforceCapAndHeaderTimeout) {
+    // v2.2.1 (#128 High #1 & Med #1): Bodyless GET without END_STREAM must count immediately
+    // against max_total_h2_streams + active_h2_streams, enforce client_header_timeout on
+    // completion, and REFUSED_STREAM rejections must not kill healthy peer connections.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_tls_h2_config(origin.port(), pki, /*enable_h2=*/true, /*max_streams=*/16);
+    cfg.server.max_total_h2_streams = 2;
+    cfg.limits.client_header_timeout = std::chrono::milliseconds(400);
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    H2TestClient c1;
+    H2TestClient c2;
+    ASSERT_TRUE(c1.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_TRUE(c2.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+
+    // Open 2 deferred bodyless GET streams (no END_STREAM) on c1 -> saturates cap of 2!
+    const int32_t d1 = c1.submit_deferred_get_without_end_stream("/defer-1");
+    const int32_t d2 = c1.submit_deferred_get_without_end_stream("/defer-2");
+    ASSERT_TRUE(d1 > 0 && d2 > 0);
+    ASSERT_TRUE(c1.flush_send());
+
+    for (int i = 0; i < 60 && server.stats_snapshot().active_h2_streams < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(server.stats_snapshot().active_h2_streams, 2LL);
+
+    // c2 opens a stream while cap is full -> REFUSED_STREAM, c2 stays healthy (no GOAWAY)!
+    const int32_t s_ref = c2.submit_request("GET", "/refused-while-deferred");
+    ASSERT_TRUE(s_ref > 0);
+    ASSERT_TRUE(c2.pump_until([&]() { return c2.response(s_ref).closed; }, 3000));
+    EXPECT_TRUE(c2.response(s_ref).got_rst);
+    EXPECT_EQ(c2.response(s_ref).rst_error_code, static_cast<uint32_t>(NGHTTP2_REFUSED_STREAM));
+    EXPECT_FALSE(c2.got_goaway());
+    EXPECT_GE(server.stats_snapshot().h2_stream_cap_rejects, 1ULL);
+
+    // Wait for deferred bodyless streams on c1 to hit client_header_timeout (400ms) & reap.
+    ASSERT_TRUE(c1.pump_until(
+        [&]() { return c1.response(d1).closed && c1.response(d2).closed; }, 4000));
+    EXPECT_TRUE(c1.response(d1).got_rst);
+    EXPECT_TRUE(c1.response(d2).got_rst);
+
+    for (int i = 0; i < 60 && server.stats_snapshot().active_h2_streams > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(server.stats_snapshot().active_h2_streams, 0LL);
+
+    // Now c2's subsequent normal GET succeeds cleanly!
+    const int32_t s_ok = c2.submit_request("GET", "/after-deferred-reap");
+    ASSERT_TRUE(s_ok > 0);
+    ASSERT_TRUE(c2.pump_until([&]() { return c2.response(s_ok).closed; }, 4000));
+    EXPECT_EQ(c2.response(s_ok).status, 200);
+    EXPECT_FALSE(c2.response(s_ok).got_rst);
+
+    c1.close();
+    c2.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, V221TwoPhaseGoawaySameTickHeadersAndPingAckSurvives) {
+    // v2.2.1 (#128 High #2): An in-flight HEADERS frame arriving in the same read tick ahead of
+    // Phase-1's PING(ACK, kDrainPingOpaque) is admitted into streams_ and promised by Phase-2's
+    // GOAWAY(last_proc_stream_id) -> must complete with 200 OK instead of REFUSED_STREAM.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+    origin.set_delay_ms(120);
+
+    auto cfg = make_tls_h2_config(origin.port(), pki);
+    cfg.server.shutdown_grace = std::chrono::milliseconds(3000);
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    // Disable automatic PING ACK so we can coalesce HEADERS(stream 3) + PING(ACK) into one write!
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"},
+                               /*disable_client_http_messaging=*/false,
+                               /*disable_auto_ping_ack=*/true));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    const int32_t s1 = client.submit_request("GET", "/phase1-first");
+    ASSERT_TRUE(s1 > 0);
+    ASSERT_TRUE(client.flush_send());
+
+    // Pre-serialize an in-flight HEADERS(s3) frame BEFORE the client observes GOAWAY (simulating
+    // a real 1-RTT network race where s3 was already on the wire when Phase-1 GOAWAY fired).
+    std::vector<uint8_t> wire;
+    const int32_t s3 = client.submit_request("GET", "/phase1-same-tick");
+    ASSERT_TRUE(s3 > s1);
+    ASSERT_TRUE(client.collect_send_bytes(wire));
+    ASSERT_FALSE(wire.empty());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    std::thread drain_thr([&]() { server.shutdown_gracefully(); });
+
+    // Wait for Phase-1 GOAWAY(0x7fffffff) and drain PING from server.
+    ASSERT_TRUE(client.pump_until(
+        [&]() { return client.got_goaway() && client.got_server_ping(); }, 4000));
+    ASSERT_FALSE(client.goaway_last_stream_ids().empty());
+    EXPECT_EQ(client.goaway_last_stream_ids().front(), static_cast<int32_t>(0x7fffffff));
+
+    // Append PING(ACK, drain opaque) right behind the in-flight HEADERS(s3) and deliver BOTH in
+    // ONE SSL_write so server processes HEADERS(s3) followed by PING(ACK) in one mem_recv() tick!
+    ASSERT_TRUE(client.submit_ping_ack(client.last_server_ping_opaque()));
+    ASSERT_TRUE(client.collect_send_bytes(wire));
+    ASSERT_TRUE(client.write_raw_wire(wire));
+
+    ASSERT_TRUE(client.pump_until(
+        [&]() { return client.response(s1).closed && client.response(s3).closed; }, 5000));
+    drain_thr.join();
+
+    EXPECT_EQ(client.response(s1).status, 200);
+    EXPECT_FALSE(client.response(s1).got_rst);
+    EXPECT_EQ(client.response(s3).status, 200);
+    EXPECT_FALSE(client.response(s3).got_rst);
+    EXPECT_TRUE(client.response(s3).body.find("/phase1-same-tick") != std::string::npos);
+
+    client.close();
+}
+
+TEST(Http2, V221UnsolicitedPingAckFloodTriggersGoawayEnhanceYourCalm) {
+    // v2.2.1 (#128 Med #2): Unsolicited PING(ACK) frames must be charged to the control-frame
+    // rate limiter (>200/s triggers GOAWAY(NGHTTP2_ENHANCE_YOUR_CALM)).
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = std::make_shared<const config::Config>(make_tls_h2_config(origin.port(), pki));
+    proxy::Server server(cfg);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    const std::array<uint8_t, 8> bogus{'f', 'l', 'o', 'o', 'd', 'p', 'n', 'g'};
+    for (int i = 0; i < 220; ++i) {
+        ASSERT_TRUE(client.submit_ping_ack(bogus));
+    }
+    (void)client.flush_send();
+
+    ASSERT_TRUE(
+        client.pump_until([&]() { return client.got_goaway() || client.peer_closed(); }, 5000));
+    EXPECT_TRUE(client.got_goaway());
+    EXPECT_EQ(client.goaway_error_code(), static_cast<uint32_t>(NGHTTP2_ENHANCE_YOUR_CALM));
+
+    client.close();
+    server.shutdown_gracefully();
 }

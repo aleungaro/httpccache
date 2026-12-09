@@ -253,13 +253,16 @@ TEST(AdminServer, MetricsPrometheusExpositionAndEscaping) {
     snap.purge_evictions = 21;
     snap.active_connections = 42;
     snap.idle_pool_connections = 15;
-    // Non-cumulative per-bucket counts:
+    // Non-cumulative per-bucket counts (14 finite buckets + +Inf at index 14):
     snap.latency_buckets[0] = 2;  // <= 0.0005s
     snap.latency_buckets[1] = 3;  // <= 0.001s
     snap.latency_buckets[4] = 5;  // <= 0.01s
     snap.latency_buckets[10] = 1; // <= 1s
-    snap.latency_buckets[11] = 2; // +Inf
-    snap.latency_count = 13;
+    snap.latency_buckets[11] = 1; // <= 2.5s
+    snap.latency_buckets[12] = 2; // <= 5s
+    snap.latency_buckets[13] = 1; // <= 10s
+    snap.latency_buckets[14] = 2; // +Inf
+    snap.latency_count = 17;
     snap.latency_sum_us = 3'501'101; // 3.501101 seconds
 
     proxy::CacheMetrics cache;
@@ -326,9 +329,12 @@ TEST(AdminServer, MetricsPrometheusExpositionAndEscaping) {
     EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"0.25\"} 10"));
     EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"0.5\"} 10"));
     EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"1\"} 11"));
-    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"+Inf\"} 13"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"2.5\"} 12"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"5\"} 14"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"10\"} 15"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_bucket{le=\"+Inf\"} 17"));
     EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_sum 3.501101"));
-    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_count 13"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_request_duration_seconds_count 17"));
 
     // Live gauges & L2 metrics
     EXPECT_TRUE(has_line(r.body, "httpccache_active_connections 42"));
@@ -851,11 +857,14 @@ TEST(AdminServer, RoutingErrorsLimitsAndCleanRestart) {
 
 TEST(Stats, LatencyHistogramAndV170CountersAggregate) {
     std::vector<WorkerStats> workers(2);
-    workers[0].record_latency_us(100);       // bucket 0 (<=500us)
-    workers[0].record_latency_us(500);       // bucket 0 (<=500us)
-    workers[0].record_latency_us(501);       // bucket 1 (<=1000us)
-    workers[1].record_latency_us(1'000'000); // bucket 10 (<=1000000us)
-    workers[1].record_latency_us(2'500'000); // bucket 11 (+Inf)
+    workers[0].record_latency_us(100);        // bucket 0 (<=500us)
+    workers[0].record_latency_us(500);        // bucket 0 (<=500us)
+    workers[0].record_latency_us(501);        // bucket 1 (<=1000us)
+    workers[1].record_latency_us(1'000'000);  // bucket 10 (<=1s)
+    workers[1].record_latency_us(2'500'000);  // bucket 11 (<=2.5s)
+    workers[1].record_latency_us(5'000'000);  // bucket 12 (<=5s)
+    workers[1].record_latency_us(10'000'000); // bucket 13 (<=10s)
+    workers[1].record_latency_us(15'000'000); // bucket 14 (+Inf)
 
     WorkerStats::inc(workers[0].stale_while_revalidate_hits, 3);
     WorkerStats::inc(workers[1].stale_if_error_hits, 2);
@@ -872,8 +881,13 @@ TEST(Stats, LatencyHistogramAndV170CountersAggregate) {
     EXPECT_EQ(snap.latency_buckets[1], 1u);
     EXPECT_EQ(snap.latency_buckets[10], 1u);
     EXPECT_EQ(snap.latency_buckets[11], 1u);
-    EXPECT_EQ(snap.latency_count, 5u);
-    EXPECT_EQ(snap.latency_sum_us, 100u + 500u + 501u + 1'000'000u + 2'500'000u);
+    EXPECT_EQ(snap.latency_buckets[12], 1u);
+    EXPECT_EQ(snap.latency_buckets[13], 1u);
+    EXPECT_EQ(snap.latency_buckets[14], 1u);
+    EXPECT_EQ(snap.latency_count, 8u);
+    EXPECT_EQ(snap.latency_sum_us,
+              100u + 500u + 501u + 1'000'000u + 2'500'000u + 5'000'000u + 10'000'000u +
+                  15'000'000u);
     EXPECT_EQ(snap.stale_while_revalidate_hits, 3u);
     EXPECT_EQ(snap.stale_if_error_hits, 2u);
     EXPECT_EQ(snap.upstream_timeouts, 4u);
@@ -900,12 +914,15 @@ TEST(AdminServer, V210ExpandedPrometheusMetrics) {
 
     snap.hit_latency_buckets[0] = 10; // <= 0.0005s
     snap.hit_latency_buckets[2] = 5;  // <= 0.002s
-    snap.hit_latency_buckets[11] = 1; // +Inf
+    snap.hit_latency_buckets[14] = 1; // +Inf
     snap.hit_latency_sum_us = 1'234'567;
 
     snap.miss_latency_buckets[4] = 3;  // <= 0.01s
     snap.miss_latency_buckets[10] = 2; // <= 1s
-    snap.miss_latency_buckets[11] = 4; // +Inf
+    snap.miss_latency_buckets[11] = 1; // <= 2.5s
+    snap.miss_latency_buckets[12] = 1; // <= 5s
+    snap.miss_latency_buckets[13] = 1; // <= 10s
+    snap.miss_latency_buckets[14] = 1; // +Inf
     snap.miss_latency_sum_us = 9'000'042;
 
     snap.active_h2_streams = 33;
@@ -996,6 +1013,15 @@ TEST(AdminServer, V210ExpandedPrometheusMetrics) {
     EXPECT_TRUE(has_line(
         r.body,
         "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"1\"} 5"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"2.5\"} 6"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"5\"} 7"));
+    EXPECT_TRUE(has_line(
+        r.body,
+        "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"10\"} 8"));
     EXPECT_TRUE(has_line(
         r.body,
         "httpccache_request_duration_by_outcome_seconds_bucket{outcome=\"miss\",le=\"+Inf\"} 9"));
@@ -1132,16 +1158,26 @@ TEST(AdminServer, V210MetricsAuthRateLimitAndAuditLogs) {
         EXPECT_TRUE(rh.body.empty());
     }
 
-    // 2. GET /metrics without token -> 401 Unauthorized (consumes 1 rate-limit token: 2 left)
-    {
+    // 2. Unauthenticated GET /metrics requests consume dedicated auth-fail bucket (burst=3)
+    //    without starving authenticated POST /purge operators.
+    for (int i = 0; i < 3; ++i) {
         const auto r = send_raw_request(
             port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         EXPECT_EQ(r.status, 401);
         EXPECT_NE(r.headers.find("WWW-Authenticate: Bearer"), std::string::npos);
     }
 
-    // 3. Two valid POST /purge requests consume remaining 2 tokens -> 200 OK
-    for (int i = 0; i < 2; ++i) {
+    // 3. 4th unauthenticated /metrics exceeds auth-fail burst=3 -> 429 + Retry-After: 1
+    {
+        const auto r = send_raw_request(
+            port,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n");
+        EXPECT_EQ(r.status, 429);
+        EXPECT_NE(r.headers.find("Retry-After: 1"), std::string::npos);
+    }
+
+    // 4. Authenticated POST /purge still has its FULL independent burst=3 -> 3x 200 OK
+    for (int i = 0; i < 3; ++i) {
         const auto r = send_raw_request(
             port,
             std::format("POST /purge?tag=t{} HTTP/1.1\r\nHost: localhost\r\n"
@@ -1151,7 +1187,7 @@ TEST(AdminServer, V210MetricsAuthRateLimitAndAuditLogs) {
         EXPECT_EQ(r.body, "{\"purged\":2}\n");
     }
 
-    // 4. Next POST /purge exceeds burst=3 -> 429 Too Many Requests + Retry-After: 1
+    // 5. 4th authenticated POST /purge exceeds purge burst=3 -> 429 Too Many Requests + Retry-After: 1
     {
         const auto r = send_raw_request(
             port,
@@ -1160,15 +1196,6 @@ TEST(AdminServer, V210MetricsAuthRateLimitAndAuditLogs) {
                         kSecret));
         EXPECT_EQ(r.status, 429);
         EXPECT_NE(r.headers.find("Too Many Requests"), std::string::npos);
-        EXPECT_NE(r.headers.find("Retry-After: 1"), std::string::npos);
-    }
-
-    // 5. Failed auth on /metrics while bucket is empty -> 429 Too Many Requests + Retry-After: 1
-    {
-        const auto r = send_raw_request(
-            port,
-            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n");
-        EXPECT_EQ(r.status, 429);
         EXPECT_NE(r.headers.find("Retry-After: 1"), std::string::npos);
     }
 
@@ -1298,7 +1325,8 @@ bool make_admin_test_cert(const std::string& dir,
                           const char* san,
                           const char* eku,
                           const AdminTlsCertBundle* issuer,
-                          AdminTlsCertBundle& out) {
+                          AdminTlsCertBundle& out,
+                          long valid_seconds = 86400L) {
     out.key.reset(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256"));
     out.cert.reset(X509_new());
     if (!out.key || !out.cert) return false;
@@ -1306,7 +1334,7 @@ bool make_admin_test_cert(const std::string& dir,
     if (X509_set_version(out.cert.get(), 2) != 1) return false;
     if (ASN1_INTEGER_set(X509_get_serialNumber(out.cert.get()), serial) != 1) return false;
     if (!X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), -60L)) return false;
-    if (!X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), 86400L)) return false;
+    if (!X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), valid_seconds)) return false;
     if (X509_set_pubkey(out.cert.get(), out.key.get()) != 1) return false;
 
     std::unique_ptr<X509_NAME, decltype([](X509_NAME* n) { X509_NAME_free(n); })> subj(
@@ -1605,6 +1633,96 @@ TEST(AdminServer, V210AdminTlsAndMtlsHandshakeWithAuthenticatedPurge) {
 
         srv.stop();
     }
+}
+
+TEST(AdminServer, V221AdminTlsHotReloadAndCertExpiry) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / std::format("httpccache_admin_tls_reload_{}", ::getpid());
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    ASSERT_TRUE(fs::create_directories(tmp_dir, ec));
+
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(p, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    AdminTlsCertBundle ca1;
+    AdminTlsCertBundle ca2;
+    AdminTlsCertBundle server1;
+    AdminTlsCertBundle server2;
+
+    const std::string dir_str = tmp_dir.string();
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "ca1", "AdminReloadCA1", 1, true, nullptr, nullptr,
+                                     nullptr, ca1, 86400L * 365));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "ca2", "AdminReloadCA2", 2, true, nullptr, nullptr,
+                                     nullptr, ca2, 86400L * 365));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "server1", "localhost", 10, false,
+                                     "DNS:localhost,IP:127.0.0.1", "serverAuth", &ca1, server1,
+                                     86400L));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "server2", "localhost", 11, false,
+                                     "DNS:localhost,IP:127.0.0.1", "serverAuth", &ca2, server2,
+                                     86400L * 30));
+
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.tls_enabled = true;
+    cfg.tls_cert_file = server1.cert_path;
+    cfg.tls_key_file = server1.key_path;
+
+    admin::AdminServer srv(cfg, proxy::AdminHooks{});
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    const int64_t expiry1 = srv.tls_cert_not_after_epoch();
+    ASSERT_GT(expiry1, 0);
+
+    bool hs_ok = false;
+    EXPECT_EQ(send_tls_request(port, ca1.cert_path, "", "",
+                               "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", hs_ok)
+                  .status,
+              200);
+    ASSERT_TRUE(hs_ok);
+    EXPECT_EQ(send_tls_request(port, ca2.cert_path, "", "",
+                               "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", hs_ok)
+                  .status,
+              0);
+    EXPECT_FALSE(hs_ok);
+
+    // Hot-reload AdminServer TLS context to server2 (signed by ca2 with longer expiry)
+    config::ServerTlsConfig new_tls_cfg;
+    new_tls_cfg.enabled = true;
+    new_tls_cfg.cert_file = server2.cert_path;
+    new_tls_cfg.key_file = server2.key_path;
+    new_tls_cfg.min_version = "1.3";
+    new_tls_cfg.http2 = false;
+    new_tls_cfg.session_tickets = false;
+
+    auto new_ctx = net::TlsServerContext::create(new_tls_cfg, {"http/1.1"});
+    ASSERT_OK(new_ctx);
+    srv.update_tls_context(*new_ctx);
+
+    const int64_t expiry2 = srv.tls_cert_not_after_epoch();
+    EXPECT_GT(expiry2, expiry1);
+
+    EXPECT_EQ(send_tls_request(port, ca2.cert_path, "", "",
+                               "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", hs_ok)
+                  .status,
+              200);
+    ASSERT_TRUE(hs_ok);
+    EXPECT_EQ(send_tls_request(port, ca1.cert_path, "", "",
+                               "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", hs_ok)
+                  .status,
+              0);
+    EXPECT_FALSE(hs_ok);
+
+    srv.stop();
+    EXPECT_EQ(srv.tls_cert_not_after_epoch(), 0);
 }
 
 #else
@@ -2139,15 +2257,15 @@ TEST(AdminServer, V220JsonBatchPurgeLimitsValidationAndAudit) {
         EXPECT_EQ(send_raw_request(port, chunked_over).status, 413);
     }
 
-    // 5. Boundary: 256 total ops succeeds; 257 total ops -> 400
+    // 5. Boundary: 256 total ops (with <= 16 prefixes) succeeds; 257 total ops -> 400; > 16 prefixes -> 400
     {
         std::string ok256 = R"({"host":"example.com","urls":[)";
-        for (int i = 0; i < 100; ++i) {
+        for (int i = 0; i < 184; ++i) {
             if (i > 0) ok256.push_back(',');
             ok256.append(std::format("\"/u{}\"", i));
         }
         ok256.append(R"(],"prefixes":[)");
-        for (int i = 0; i < 100; ++i) {
+        for (size_t i = 0; i < admin::AdminServer::kMaxPurgeBatchPrefixes; ++i) {
             if (i > 0) ok256.push_back(',');
             ok256.append(std::format("\"/p{}/\"", i));
         }
@@ -2159,7 +2277,16 @@ TEST(AdminServer, V220JsonBatchPurgeLimitsValidationAndAudit) {
         ok256.append("]}");
         const auto r_ok = post_json(ok256);
         EXPECT_EQ(r_ok.status, 200);
-        EXPECT_EQ(r_ok.body, "{\"purged\":512,\"mode\":\"hard\",\"ops\":256}\n");
+        // 184*1 + 16*3 + 56*2 = 184 + 48 + 112 = 344 purged, 256 ops
+        EXPECT_EQ(r_ok.body, "{\"purged\":344,\"mode\":\"hard\",\"ops\":256}\n");
+
+        std::string bad17_prefixes = R"({"host":"example.com","prefixes":[)";
+        for (size_t i = 0; i < admin::AdminServer::kMaxPurgeBatchPrefixes + 1; ++i) {
+            if (i > 0) bad17_prefixes.push_back(',');
+            bad17_prefixes.append(std::format("\"/p{}/\"", i));
+        }
+        bad17_prefixes.append("]}");
+        EXPECT_EQ(post_json(bad17_prefixes).status, 400);
 
         std::string bad257 = R"({"tags":[)";
         for (int i = 0; i < 257; ++i) {
@@ -2259,4 +2386,57 @@ TEST(AdminServer, V220JsonBatchPurgeLimitsValidationAndAudit) {
     EXPECT_NE(logs.find("ops=5"), std::string::npos);
     EXPECT_NE(logs.find("affected=9"), std::string::npos);
     EXPECT_EQ(logs.find(kSecret), std::string::npos);
+}
+
+TEST(AdminServer, V221UnauthFloodDoesNotStarveAuthenticatedPurges) {
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = "operator-secret-v221";
+    cfg.purge_rate_limit_per_sec = 2;
+
+    proxy::AdminHooks hooks;
+    hooks.purge_tag = [](std::string_view) -> uint64_t { return 1; };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    // Flood POST /purge with invalid/missing credentials until auth-fail bucket returns 429.
+    EXPECT_EQ(send_raw_request(
+                  port,
+                  "POST /purge?tag=t1 HTTP/1.1\r\nHost: localhost\r\n"
+                  "Authorization: Bearer wrong-1\r\n\r\n")
+                  .status,
+              401);
+    EXPECT_EQ(send_raw_request(
+                  port,
+                  "POST /purge?tag=t1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                  .status,
+              401);
+    EXPECT_EQ(send_raw_request(
+                  port,
+                  "POST /purge?tag=t1 HTTP/1.1\r\nHost: localhost\r\n"
+                  "Authorization: Bearer wrong-3\r\n\r\n")
+                  .status,
+              429);
+
+    // Authenticated operator still gets full purge burst (2x 200 OK) despite auth-fail saturation!
+    for (int i = 0; i < 2; ++i) {
+        const auto r = send_raw_request(
+            port,
+            std::format("POST /purge?tag=valid{} HTTP/1.1\r\nHost: localhost\r\n"
+                        "Authorization: Bearer operator-secret-v221\r\n\r\n",
+                        i));
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":1}\n");
+    }
+    EXPECT_EQ(send_raw_request(
+                  port,
+                  "POST /purge?tag=valid_over HTTP/1.1\r\nHost: localhost\r\n"
+                  "Authorization: Bearer operator-secret-v221\r\n\r\n")
+                  .status,
+              429);
+
+    srv.stop();
 }

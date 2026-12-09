@@ -3,6 +3,7 @@
 #include "net/socket.hpp"
 #include "proxy/client_conn.hpp"
 #include "util/clock.hpp"
+#include "util/hash.hpp"
 #include "util/logger.hpp"
 
 #include <arpa/inet.h>
@@ -15,15 +16,12 @@
 namespace httpccache::proxy {
 
 size_t Worker::IpKeyHash::operator()(const IpKey& k) const noexcept {
-    uint64_t a = 0;
-    uint64_t b = 0;
-    std::memcpy(&a, k.bytes.data(), sizeof(a));
-    std::memcpy(&b, k.bytes.data() + sizeof(a), sizeof(b));
-    uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL) ^ static_cast<uint64_t>(k.family);
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return static_cast<size_t>(h);
+    // v2.2.1 (#128 High #3): Keyed SipHash-1-3 over canonical 17-byte (family, bytes) prevents
+    // IPv6 /64 or /48 hash-flooding collisions into a single unordered_map bucket.
+    std::array<std::byte, 17> canonical{};
+    canonical[0] = static_cast<std::byte>(k.family);
+    std::memcpy(canonical.data() + 1, k.bytes.data(), k.bytes.size());
+    return static_cast<size_t>(hash64(std::span<const std::byte>{canonical}));
 }
 
 bool Worker::parse_ip_key(std::string_view ip, IpKey& out) noexcept {
@@ -264,19 +262,47 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
     if (pending_close_ids_.capacity() < needed_cap) {
         pending_close_ids_.reserve(std::max<size_t>(64, needed_cap * 2));
     }
+    // v2.2.1 (#128 Low #2): Reserve/insert conn_ip_keys_ BEFORE committing ALPN handoff adoption so
+    // an OOM allocation error cleanly rolls back instead of leaving an untracked H2 session.
+    const std::optional<uint64_t> handoff_from_cid = active_alpn_handoff_from_cid_;
+    const std::optional<IpKey> handoff_ip = active_alpn_handoff_ip_;
+    bool inserted_handoff_ip = false;
+    if (handoff_from_cid.has_value() && handoff_ip.has_value()) {
+        conn_ip_keys_.emplace(conn_id, *handoff_ip);
+        inserted_handoff_ip = true;
+    }
+    struct HandoffIpRollback {
+        Worker& w;
+        uint64_t cid;
+        bool armed{false};
+        ~HandoffIpRollback() noexcept {
+            if (armed) {
+                w.conn_ip_keys_.erase(cid);
+            }
+        }
+    } handoff_ip_guard{*this, conn_id, inserted_handoff_ip};
+
+    if (!handoff_from_cid.has_value()) {
+        last_alpn_handoff_from_cid_ = 0;
+    }
     if (auto started = session->start(); !started) {
         return false;
     }
+    // Synchronous ALPN handoff inside ClientConn::start(): the replacement session (e.g. H2)
+    // was already adopted into conns_ and owns the IP slot; do not insert the closed ClientConn.
+    if (!handoff_from_cid.has_value() && last_alpn_handoff_from_cid_ == conn_id) {
+        last_alpn_handoff_from_cid_ = 0;
+        return true;
+    }
     conns_.emplace(conn_id, std::move(session));
-    if (active_alpn_handoff_.has_value()) {
-        const auto [from_cid, key] = *active_alpn_handoff_;
-        active_alpn_handoff_.reset();
-        try {
-            conn_ip_keys_.emplace(conn_id, key);
-            conn_ip_keys_.erase(from_cid);
-        } catch (...) {
-            // Keep IP ownership on from_cid if map insertion threw; it will decrement on reap.
+    if (handoff_from_cid.has_value()) {
+        handoff_ip_guard.armed = false;
+        if (inserted_handoff_ip) {
+            conn_ip_keys_.erase(*handoff_from_cid);
         }
+        active_alpn_handoff_from_cid_.reset();
+        active_alpn_handoff_ip_.reset();
+        last_alpn_handoff_from_cid_ = *handoff_from_cid;
     }
     sync_connection_gauges();
     if (!sweep_timer_.valid()) {
@@ -284,13 +310,49 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
             schedule_timeout_sweep();
         } catch (...) {
             // V166-LOW-01: Roll back adopted session if sweep timer failed to arm.
-            release_conn_ip(conn_id);
+            if (handoff_from_cid.has_value() && inserted_handoff_ip) {
+                conn_ip_keys_.erase(conn_id);
+                // Re-attach IP key to from_cid best-effort (actually release if unable).
+                try {
+                    conn_ip_keys_.emplace(*handoff_from_cid, *handoff_ip);
+                } catch (...) {
+                    if (auto cit = ip_conn_counts_.find(*handoff_ip);
+                        cit != ip_conn_counts_.end()) {
+                        if (--cit->second == 0) ip_conn_counts_.erase(cit);
+                    }
+                }
+            } else {
+                release_conn_ip(conn_id);
+            }
             conns_.erase(conn_id);
             sync_connection_gauges();
             throw;
         }
     }
     return true;
+}
+
+bool Worker::try_acquire_h2_stream(bool allow_during_drain) noexcept {
+    if (draining_ && !allow_during_drain) {
+        return false;
+    }
+    if (!snapshot_ || !snapshot_->cfg) {
+        return false;
+    }
+    if (active_h2_streams_ >= snapshot_->cfg->server.max_total_h2_streams) {
+        WorkerStats::inc(stats_.h2_stream_cap_rejects);
+        return false;
+    }
+    ++active_h2_streams_;
+    WorkerStats::set_gauge(stats_.active_h2_streams, static_cast<int64_t>(active_h2_streams_));
+    return true;
+}
+
+void Worker::release_h2_stream() noexcept {
+    if (active_h2_streams_ > 0) {
+        --active_h2_streams_;
+    }
+    WorkerStats::set_gauge(stats_.active_h2_streams, static_cast<int64_t>(active_h2_streams_));
 }
 
 bool Worker::can_adopt_virtual_session(bool allow_during_drain) const noexcept {
@@ -300,19 +362,22 @@ bool Worker::can_adopt_virtual_session(bool allow_during_drain) const noexcept {
     if (!snapshot_ || !snapshot_->cfg) {
         return false;
     }
-    return virtual_conns_.size() < snapshot_->cfg->server.max_total_h2_streams;
+    return active_h2_streams_ < snapshot_->cfg->server.max_total_h2_streams;
 }
 
 bool Worker::adopt_virtual_session(uint64_t conn_id,
                                    std::unique_ptr<ClientSession> session,
-                                   bool allow_during_drain) {
+                                   bool allow_during_drain,
+                                   bool slot_preacquired) {
     if (!session || (draining_ && !allow_during_drain)) {
         return false;
     }
-    const uint32_t max_h2_streams = snapshot_->cfg->server.max_total_h2_streams;
-    if (virtual_conns_.size() >= max_h2_streams) {
-        WorkerStats::inc(stats_.h2_stream_cap_rejects);
-        return false;
+    if (!slot_preacquired) {
+        const uint32_t max_h2_streams = snapshot_->cfg->server.max_total_h2_streams;
+        if (active_h2_streams_ >= max_h2_streams) {
+            WorkerStats::inc(stats_.h2_stream_cap_rejects);
+            return false;
+        }
     }
     const size_t needed_cap = conns_.size() + virtual_conns_.size() + 1;
     if (pending_close_ids_.capacity() < needed_cap) {
@@ -374,11 +439,15 @@ bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
     }
     struct HandoffGuard {
         Worker& w;
-        ~HandoffGuard() noexcept { w.active_alpn_handoff_.reset(); }
+        ~HandoffGuard() noexcept {
+            w.active_alpn_handoff_from_cid_.reset();
+            w.active_alpn_handoff_ip_.reset();
+        }
     } guard{*this};
     if (from_conn_id != 0) {
+        active_alpn_handoff_from_cid_ = from_conn_id;
         if (auto it = conn_ip_keys_.find(from_conn_id); it != conn_ip_keys_.end()) {
-            active_alpn_handoff_ = std::pair{from_conn_id, it->second};
+            active_alpn_handoff_ip_ = it->second;
         }
     }
     return alpn_handoff_(*this, alpn_protocol, std::move(transport), std::move(peer_ip));

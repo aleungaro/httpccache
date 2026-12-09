@@ -29,6 +29,7 @@ struct QueryKeyPolicy {
     config::QueryKeyMode mode{config::QueryKeyMode::Raw};
     std::span<const std::string> params{};
     bool sort_params{false};
+    bool params_sorted{false}; // True when `params` is pre-sorted for O(log P) binary search
 
     [[nodiscard]] bool is_identity() const noexcept {
         return mode == config::QueryKeyMode::Raw && !sort_params;
@@ -51,6 +52,11 @@ struct QueryKeyPolicy {
 }
 
 // Normalize a target URI's query string according to `policy` for cache-key construction.
+// Zero-allocation reuse variant populating `out` in place (retains string capacity).
+void normalize_target_uri_query_into(std::string& out,
+                                     std::string_view target_uri,
+                                     const QueryKeyPolicy& policy);
+
 [[nodiscard]] std::string normalize_target_uri_query(std::string_view target_uri,
                                                      const QueryKeyPolicy& policy);
 

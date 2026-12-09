@@ -5,6 +5,7 @@
 #include "util/string_util.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <vector>
 
 namespace httpccache::cache {
@@ -127,36 +128,122 @@ void canonicalize_and_collapse_into(std::string& out, std::string_view raw_path)
     canonicalize_path_into(out, collapsed);
 }
 
-} // namespace
+// Decode percent-escapes (%XX) in a query parameter key for StripList/AllowList matching so
+// `?%75tm_source=` or `?utm%5Fsource=` cannot bypass `utm_source` stripping.
+[[nodiscard]] std::string_view decode_query_key_pct(std::string_view raw_k,
+                                                    char* stack_buf,
+                                                    size_t stack_cap,
+                                                    std::string& heap_buf) {
+    if (raw_k.find('%') == std::string_view::npos) {
+        return raw_k;
+    }
+    char* dst = stack_buf;
+    if (raw_k.size() > stack_cap) {
+        heap_buf.resize(raw_k.size());
+        dst = heap_buf.data();
+    }
+    size_t out_len = 0;
+    for (size_t i = 0; i < raw_k.size(); ++i) {
+        char c = raw_k[i];
+        if (c == '%' && i + 2 < raw_k.size()) {
+            const auto hi = hex_value(raw_k[i + 1]);
+            const auto lo = hex_value(raw_k[i + 2]);
+            if (hi && lo) {
+                c = static_cast<char>((*hi << 4) | *lo);
+                i += 2;
+            }
+        }
+        dst[out_len++] = c;
+    }
+    return std::string_view(dst, out_len);
+}
 
-std::string normalize_target_uri_query(std::string_view target_uri, const QueryKeyPolicy& policy) {
-    if (policy.is_identity()) {
-        return std::string(target_uri);
+struct QuerySeg {
+    std::string_view key;
+    std::string_view full;
+};
+
+struct SmallSegBuf {
+    static constexpr size_t kInlineCap = 16;
+    QuerySeg inline_buf[kInlineCap];
+    size_t count{0};
+    std::vector<QuerySeg> heap_buf;
+
+    void push_back(QuerySeg s) {
+        if (heap_buf.empty() && count < kInlineCap) {
+            inline_buf[count++] = s;
+            return;
+        }
+        if (heap_buf.empty()) {
+            heap_buf.reserve(kInlineCap * 2);
+            heap_buf.insert(heap_buf.end(), inline_buf, inline_buf + count);
+        }
+        heap_buf.push_back(s);
+        ++count;
     }
 
-    // Strip #fragment if present.
+    [[nodiscard]] bool empty() const noexcept { return count == 0; }
+    [[nodiscard]] size_t size() const noexcept { return count; }
+    [[nodiscard]] QuerySeg* begin() noexcept {
+        return heap_buf.empty() ? inline_buf : heap_buf.data();
+    }
+    [[nodiscard]] QuerySeg* end() noexcept { return begin() + count; }
+    [[nodiscard]] const QuerySeg& operator[](size_t i) const noexcept {
+        return heap_buf.empty() ? inline_buf[i] : heap_buf[i];
+    }
+};
+
+void append_normalized_target_uri_query(std::string& out,
+                                        std::string_view target_uri,
+                                        const QueryKeyPolicy& policy) {
+    if (policy.is_identity()) {
+        out.append(target_uri);
+        return;
+    }
+
+    const bool is_raw = (policy.mode == config::QueryKeyMode::Raw);
+
+    std::string_view fragment{};
     if (const size_t hash_pos = target_uri.find('#'); hash_pos != std::string_view::npos) {
+        if (is_raw) {
+            fragment = target_uri.substr(hash_pos);
+        }
         target_uri = target_uri.substr(0, hash_pos);
     }
 
     const size_t q_pos = target_uri.find('?');
     if (q_pos == std::string_view::npos) {
-        return std::string(target_uri);
+        out.append(target_uri);
+        out.append(fragment);
+        return;
     }
 
     const std::string_view path = target_uri.substr(0, q_pos);
     const std::string_view query = target_uri.substr(q_pos + 1);
 
-    if (policy.mode == config::QueryKeyMode::StripAll || query.empty()) {
-        return std::string(path);
+    if (policy.mode == config::QueryKeyMode::StripAll) {
+        out.append(path);
+        return;
+    }
+    if (query.empty()) {
+        out.append(path);
+        if (is_raw) {
+            out.push_back('?');
+            out.append(fragment);
+        }
+        return;
     }
 
-    struct QuerySeg {
-        std::string_view key;
-        std::string_view full;
-    };
-
-    auto param_in_list = [&](std::string_view k) noexcept -> bool {
+    char dec_stack[128];
+    std::string dec_heap;
+    auto param_in_list = [&](std::string_view raw_k) -> bool {
+        if (policy.params.empty()) {
+            return false;
+        }
+        const std::string_view k = decode_query_key_pct(raw_k, dec_stack, sizeof(dec_stack), dec_heap);
+        if (policy.params_sorted) {
+            return std::binary_search(policy.params.begin(), policy.params.end(), k, std::less<>{});
+        }
         for (const auto& entry : policy.params) {
             if (entry == k) {
                 return true;
@@ -165,7 +252,7 @@ std::string normalize_target_uri_query(std::string_view target_uri, const QueryK
         return false;
     };
 
-    std::vector<QuerySeg> kept;
+    SmallSegBuf kept;
     size_t pos = 0;
     while (pos < query.size()) {
         const size_t amp = query.find('&', pos);
@@ -189,28 +276,49 @@ std::string normalize_target_uri_query(std::string_view target_uri, const QueryK
     }
 
     if (kept.empty()) {
-        return std::string(path);
+        out.append(path);
+        if (is_raw) {
+            out.push_back('?');
+            out.append(fragment);
+        }
+        return;
     }
 
     if (policy.sort_params && kept.size() > 1) {
+        // Strict weak ordering on key ONLY so duplicate parameter values preserve relative order!
         std::stable_sort(kept.begin(), kept.end(), [](const QuerySeg& a, const QuerySeg& b) noexcept {
-            if (a.key != b.key) return a.key < b.key;
-            return a.full < b.full;
+            return a.key < b.key;
         });
     }
 
-    size_t out_len = path.size() + 1 + (kept.size() - 1);
-    for (const auto& s : kept) {
-        out_len += s.full.size();
+    size_t add_len = path.size() + 1 + (kept.size() - 1) + fragment.size();
+    for (size_t i = 0; i < kept.size(); ++i) {
+        add_len += kept[i].full.size();
     }
-    std::string out;
-    out.reserve(out_len);
+    if (out.capacity() < out.size() + add_len) {
+        out.reserve(out.size() + add_len);
+    }
     out.append(path);
     out.push_back('?');
     for (size_t i = 0; i < kept.size(); ++i) {
         if (i > 0) out.push_back('&');
         out.append(kept[i].full);
     }
+    out.append(fragment);
+}
+
+} // namespace
+
+void normalize_target_uri_query_into(std::string& out,
+                                     std::string_view target_uri,
+                                     const QueryKeyPolicy& policy) {
+    out.clear();
+    append_normalized_target_uri_query(out, target_uri, policy);
+}
+
+std::string normalize_target_uri_query(std::string_view target_uri, const QueryKeyPolicy& policy) {
+    std::string out;
+    append_normalized_target_uri_query(out, target_uri, policy);
     return out;
 }
 
@@ -281,8 +389,21 @@ void build_primary_key_into(PrimaryKey& dst,
         build_primary_key_into(dst, method, scheme, normalized_authority, target_uri);
         return;
     }
-    const std::string norm_uri = normalize_target_uri_query(target_uri, query_policy);
-    build_primary_key_into(dst, method, scheme, normalized_authority, norm_uri);
+    const std::string_view m_sv = http::to_string(method);
+    const size_t prefix_len =
+        m_sv.size() + scheme.size() + normalized_authority.size() + 3;
+    dst.raw.clear();
+    if (dst.raw.capacity() < prefix_len + target_uri.size()) {
+        dst.raw.reserve(prefix_len + target_uri.size());
+    }
+    dst.raw.append(m_sv);
+    dst.raw.push_back('\0');
+    dst.raw.append(scheme);
+    dst.raw.push_back('\0');
+    dst.raw.append(normalized_authority);
+    dst.raw.push_back('\0');
+    append_normalized_target_uri_query(dst.raw, target_uri, query_policy);
+    dst.hash = hash64(dst.raw);
 }
 
 PrimaryKey build_primary_key(http::Method method,

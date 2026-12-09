@@ -80,7 +80,7 @@ private:
     void configure_tls_watcher(uint32_t interval_ms, std::optional<TlsFilesDigest> baseline);
     void stop_tls_watcher() noexcept;
     void tls_watch_loop();
-    void reload_tls_files_sync(const TlsFilesDigest& observed_fp);
+    void reload_tls_files_sync();
 #endif
 
     std::string config_path_;
@@ -96,7 +96,7 @@ private:
     std::unique_ptr<admin::AdminServer> admin_server_;
     std::shared_ptr<SignalLoopDnsBridge> dns_bridge_;
     std::vector<WorkerStats> worker_stats_;
-    WorkerStats admin_purge_stats_{};
+    PurgeStats admin_purge_stats_{};
     std::vector<std::unique_ptr<Worker>> workers_;
 
     std::vector<std::string> tls_alpn_protocols_{"http/1.1"};

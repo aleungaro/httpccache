@@ -6,10 +6,11 @@
 #include "net/transport.hpp"
 #ifdef HTTPCCACHE_ENABLE_TLS
 #include "net/tls_transport.hpp"
-#include <openssl/crypto.h>
 #endif
 #include "util/hash.hpp"
 #include "util/logger.hpp"
+#include "util/secure_zero.hpp"
+#include "util/stats.hpp"
 #include "util/string_util.hpp"
 
 #include <algorithm>
@@ -28,21 +29,8 @@ namespace httpccache::admin {
 
 namespace {
 
-constexpr std::array<std::string_view, kLatencyBucketBoundsUs.size()> kLatencyBucketLabels = {
-    "0.0005",
-    "0.001",
-    "0.002",
-    "0.005",
-    "0.01",
-    "0.025",
-    "0.05",
-    "0.1",
-    "0.25",
-    "0.5",
-    "1",
-};
-
-static_assert(kLatencyBucketLabels.size() + 1 == kLatencyBucketCount);
+constexpr size_t kAdminMaxRequestLineBytes = 4 * 1024;
+constexpr size_t kAdminMaxTotalHeadBytes = kAdminMaxRequestLineBytes + AdminServer::kMaxHeaderBytes;
 
 [[nodiscard]] std::string_view admin_reason_phrase(uint16_t status) noexcept {
     if (status == 401) {
@@ -54,24 +42,33 @@ static_assert(kLatencyBucketLabels.size() + 1 == kLatencyBucketCount);
     return http::default_reason_phrase(status);
 }
 
-void secure_zero_string(std::string& s) noexcept {
-    if (!s.empty()) {
-#ifdef HTTPCCACHE_ENABLE_TLS
-        OPENSSL_cleanse(s.data(), s.size());
-#else
-        volatile char* p = s.data();
-        for (size_t i = 0; i < s.size(); ++i) {
-            p[i] = '\0';
-        }
-#endif
+[[nodiscard]] bool try_consume_token_bucket(
+    uint32_t rate_per_sec,
+    bool& initialized,
+    double& tokens,
+    std::chrono::steady_clock::time_point& last_refill) noexcept {
+    if (rate_per_sec == 0) {
+        return true;
     }
-    s.clear();
+    const auto now = std::chrono::steady_clock::now();
+    const double cap = static_cast<double>(rate_per_sec);
+    if (!initialized) {
+        tokens = cap;
+        last_refill = now;
+        initialized = true;
+    } else {
+        const double elapsed_s = std::chrono::duration<double>(now - last_refill).count();
+        if (elapsed_s > 0.0) {
+            tokens = std::min(cap, tokens + elapsed_s * cap);
+            last_refill = now;
+        }
+    }
+    if (tokens < 1.0) {
+        return false;
+    }
+    tokens -= 1.0;
+    return true;
 }
-
-struct ZeroizeStringGuard {
-    std::string& str;
-    ~ZeroizeStringGuard() noexcept { secure_zero_string(str); }
-};
 
 // Constant-time byte comparison that prevents timing side channels on bearer token verification.
 [[nodiscard]] bool constant_time_equals(std::string_view provided,
@@ -230,16 +227,6 @@ enum class JsonContentType : uint8_t {
     return JsonContentType::ValidJson;
 }
 
-struct BatchPurgeRequest {
-    std::optional<bool> soft{};
-    std::optional<std::string> scheme{};
-    std::optional<std::string> host{};
-    std::vector<std::string> urls{};
-    std::vector<std::string> prefixes{};
-    std::vector<std::string> tags{};
-    size_t raw_ops{0};
-};
-
 // Strict, zero-dependency RFC 8259 JSON object parser tailored to the POST /purge batch schema:
 // {"mode":"hard"|"soft","scheme":"http"|"https","host":"...","urls":[...],"prefixes":[...],"tags":[...]}
 class BatchPurgeJsonParser {
@@ -346,7 +333,10 @@ public:
                     if (!parse_string_array(out.prefixes, seen_prefix_set, out.raw_ops,
                                             is_valid_origin_form_prefix, "invalid_prefix",
                                             "invalid prefix in JSON batch: must be origin-form "
-                                            "starting with '/' without whitespace (max 4096 bytes)\n")) {
+                                            "starting with '/' without whitespace (max 4096 bytes)\n",
+                                            AdminServer::kMaxPurgeBatchPrefixes,
+                                            "too_many_batch_prefixes",
+                                            "batch purge exceeds maximum 16 prefixes\n")) {
                         return false;
                     }
                 } else if (key == "tags") {
@@ -576,7 +566,10 @@ private:
         size_t& raw_ops,
         Validator&& validator,
         std::string_view invalid_reason,
-        std::string_view invalid_msg) {
+        std::string_view invalid_msg,
+        size_t max_unique_elems = AdminServer::kMaxPurgeBatchOps,
+        std::string_view too_many_unique_reason = {},
+        std::string_view too_many_unique_msg = {}) {
         if (pos_ >= src_.size() || src_[pos_] != '[') {
             return fail("invalid_json", "invalid JSON: expected array\n");
         }
@@ -604,6 +597,9 @@ private:
                 return fail(invalid_reason, invalid_msg);
             }
             if (!seen.contains(elem)) {
+                if (out.size() >= max_unique_elems) {
+                    return fail(too_many_unique_reason, too_many_unique_msg);
+                }
                 seen.insert(elem);
                 out.push_back(std::move(elem));
             }
@@ -668,7 +664,7 @@ struct PairViewHash {
 
 [[nodiscard]] http::ParserLimits make_admin_parser_limits() noexcept {
     http::ParserLimits limits{};
-    limits.max_request_line_bytes = 4 * 1024;
+    limits.max_request_line_bytes = kAdminMaxRequestLineBytes;
     limits.max_header_bytes = AdminServer::kMaxHeaderBytes;
     limits.max_single_header_bytes = AdminServer::kMaxHeaderBytes;
     limits.max_headers_count = 64;
@@ -679,6 +675,39 @@ struct PairViewHash {
 }
 
 } // namespace
+
+BatchPurgeParseResult parse_batch_purge_json(std::string_view src, BatchPurgeRequest& out) {
+    out = BatchPurgeRequest{};
+    BatchPurgeJsonParser parser(src);
+    if (!parser.parse(out)) {
+        return BatchPurgeParseResult{
+            .ok = false,
+            .error_reason = std::string(parser.error_reason()),
+            .error_message = std::string(parser.error_message()),
+        };
+    }
+    return BatchPurgeParseResult{.ok = true};
+}
+
+std::optional<std::string> percent_decode_admin_param(std::string_view raw) {
+    return percent_decode_param(raw);
+}
+
+bool is_valid_admin_origin_uri(std::string_view uri) noexcept {
+    return is_valid_origin_form_uri(uri);
+}
+
+bool is_valid_admin_purge_tag(std::string_view tag) noexcept {
+    return is_valid_purge_tag(tag);
+}
+
+std::optional<std::string> normalize_admin_purge_scheme(std::string_view raw) {
+    return normalize_purge_scheme(raw);
+}
+
+std::optional<bool> parse_admin_purge_mode(std::string_view raw) noexcept {
+    return parse_purge_mode(raw);
+}
 
 struct AdminServer::AdminConn {
     enum class State : uint8_t {
@@ -694,6 +723,8 @@ struct AdminServer::AdminConn {
     net::FdToken fd_tok{};
     net::TimerHandle timeout_timer{};
     http::HttpParser parser;
+    std::string raw_head_buf;
+    bool saw_auth_header{false};
     State state{State::ReadingHead};
     size_t body_bytes_read{0};
     bool buffer_body{false};
@@ -712,6 +743,19 @@ struct AdminServer::AdminConn {
           parser(http::HttpParser::Mode::Request, make_admin_parser_limits()),
           state(transport && !transport->handshake_done() ? State::TlsHandshake
                                                           : State::ReadingHead) {}
+
+    void zeroize_sensitive_buffers() noexcept {
+        // Clear parser view before wiping raw_head_buf so no view dangles.
+        parser.reset(http::HttpParser::Mode::Request);
+        if (!raw_head_buf.empty()) {
+            util::secure_zero_string(raw_head_buf);
+        }
+        saw_auth_header = false;
+    }
+
+    ~AdminConn() noexcept {
+        zeroize_sensitive_buffers();
+    }
 };
 
 AdminServer::AdminServer(config::AdminConfig cfg, proxy::AdminHooks hooks)
@@ -744,7 +788,11 @@ VoidResult AdminServer::start() {
             self.shutdown_connections();
             self.reactor_.reset();
 #ifdef HTTPCCACHE_ENABLE_TLS
-            self.tls_ctx_.reset();
+            {
+                std::scoped_lock lk(self.tls_mu_);
+                self.tls_ctx_.reset();
+                self.tls_cert_not_after_epoch_.store(0, std::memory_order_release);
+            }
 #endif
             self.bound_port_.store(0, std::memory_order_release);
             self.stop_requested_.store(false, std::memory_order_release);
@@ -755,10 +803,13 @@ VoidResult AdminServer::start() {
     stop_requested_.store(false, std::memory_order_release);
     closed_ids_.clear();
     closed_ids_.reserve(kMaxConnections * 2);
+    needs_full_reap_ = false;
     conns_.clear();
     active_conn_count_ = 0;
     rate_limiter_initialized_ = false;
     rate_limiter_tokens_ = 0.0;
+    auth_fail_limiter_initialized_ = false;
+    auth_fail_tokens_ = 0.0;
 
     if (cfg_.tls_enabled) {
 #ifdef HTTPCCACHE_ENABLE_TLS
@@ -776,7 +827,7 @@ VoidResult AdminServer::start() {
         if (!ctx) {
             return std::unexpected(std::move(ctx.error()));
         }
-        tls_ctx_ = std::move(*ctx);
+        update_tls_context(std::move(*ctx));
 #else
         return std::unexpected(Error::make(
             ErrorCode::ConfigError,
@@ -839,7 +890,7 @@ void AdminServer::stop() noexcept {
     shutdown_connections();
     reactor_.reset();
 #ifdef HTTPCCACHE_ENABLE_TLS
-    tls_ctx_.reset();
+    update_tls_context(nullptr);
 #endif
     bound_port_.store(0, std::memory_order_release);
     started_ = false;
@@ -847,9 +898,22 @@ void AdminServer::stop() noexcept {
 
 void AdminServer::update_auth_token(std::string_view token) {
     std::scoped_lock lk(auth_mu_);
-    secure_zero_string(auth_token_);
+    util::secure_zero_string(auth_token_);
     auth_token_.assign(token);
 }
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+void AdminServer::update_tls_context(std::shared_ptr<const net::TlsServerContext> ctx) {
+    std::scoped_lock lk(tls_mu_);
+    const int64_t expiry = ctx ? ctx->cert_not_after_epoch() : int64_t{0};
+    tls_ctx_ = std::move(ctx);
+    tls_cert_not_after_epoch_.store(expiry, std::memory_order_release);
+}
+
+int64_t AdminServer::tls_cert_not_after_epoch() const noexcept {
+    return tls_cert_not_after_epoch_.load(std::memory_order_acquire);
+}
+#endif
 
 std::string AdminServer::copy_auth_token() const {
     std::scoped_lock lk(auth_mu_);
@@ -895,17 +959,23 @@ void AdminServer::shutdown_connections() noexcept {
     }
     conns_.clear();
     closed_ids_.clear();
+    needs_full_reap_ = false;
     active_conn_count_ = 0;
 }
 
 void AdminServer::reap_closed_conns() noexcept {
-    if (closed_ids_.empty()) {
-        return;
+    if (!closed_ids_.empty()) {
+        for (uint64_t id : closed_ids_) {
+            conns_.erase(id);
+        }
+        closed_ids_.clear();
     }
-    for (uint64_t id : closed_ids_) {
-        conns_.erase(id);
+    if (needs_full_reap_) {
+        std::erase_if(conns_, [](const auto& kv) noexcept {
+            return !kv.second || kv.second->closed;
+        });
+        needs_full_reap_ = false;
     }
-    closed_ids_.clear();
 }
 
 void AdminServer::close_conn(AdminConn& conn) noexcept {
@@ -913,6 +983,7 @@ void AdminServer::close_conn(AdminConn& conn) noexcept {
         return;
     }
     conn.closed = true;
+    conn.zeroize_sensitive_buffers();
     if (active_conn_count_ > 0) {
         --active_conn_count_;
     }
@@ -926,11 +997,10 @@ void AdminServer::close_conn(AdminConn& conn) noexcept {
     if (closed_ids_.size() < closed_ids_.capacity()) {
         closed_ids_.push_back(conn.id);
     } else {
-        // Fallback: if closed_ids_ ever filled up in a single tick, erase already-closed entries
-        // lazily on the next reap pass or during shutdown.
         try {
             closed_ids_.push_back(conn.id);
         } catch (...) {
+            needs_full_reap_ = true;
         }
     }
 }
@@ -974,8 +1044,13 @@ void AdminServer::on_accept() {
 
         std::unique_ptr<net::Transport> transport;
 #ifdef HTTPCCACHE_ENABLE_TLS
-        if (tls_ctx_) {
-            auto tls = net::TlsTransport::create_server(std::move(*acc), tls_ctx_);
+        std::shared_ptr<const net::TlsServerContext> active_tls_ctx;
+        {
+            std::scoped_lock lk(tls_mu_);
+            active_tls_ctx = tls_ctx_;
+        }
+        if (active_tls_ctx) {
+            auto tls = net::TlsTransport::create_server(std::move(*acc), std::move(active_tls_ctx));
             if (!tls) {
                 log_warn("admin", "admin_tls_create_failed peer={} error={}",
                          peer_ip, tls.error().message);
@@ -1068,30 +1143,39 @@ void AdminServer::on_conn_event(AdminConn& conn, uint32_t events) {
             return;
         }
         if ((events & EPOLLOUT) != 0u ||
-            (conn.write_wants_read && (events & EPOLLIN) != 0u)) {
+            (conn.write_wants_read && (events & (EPOLLIN | EPOLLHUP)) != 0u)) {
             conn.write_wants_read = false;
             on_conn_write(conn);
+        }
+        if (!conn.closed && (events & (EPOLLERR | EPOLLHUP)) != 0u) {
+            close_conn(conn);
         }
         return;
     }
 
     if (!conn.write_buf.empty() &&
         ((events & EPOLLOUT) != 0u ||
-         (conn.write_wants_read && (events & EPOLLIN) != 0u))) {
+         (conn.write_wants_read && (events & (EPOLLIN | EPOLLHUP)) != 0u))) {
         conn.write_wants_read = false;
         flush_interim_write(conn);
-        if (conn.closed) {
+        if (conn.closed || conn.write_wants_read) {
+            if (!conn.closed && (events & (EPOLLERR | EPOLLHUP)) != 0u) {
+                close_conn(conn);
+            }
             return;
         }
     }
 
+    bool ran_read = false;
     if ((events & (EPOLLIN | EPOLLHUP | EPOLLERR)) != 0u ||
         (conn.read_wants_write && (events & EPOLLOUT) != 0u)) {
         conn.read_wants_write = false;
+        ran_read = true;
         on_conn_read(conn);
     }
 
-    if (!conn.closed && conn.state != AdminConn::State::Writing && !conn.read_wants_write &&
+    if (!ran_read && !conn.closed && conn.state != AdminConn::State::Writing &&
+        !conn.read_wants_write && !conn.write_wants_read &&
         conn.transport->has_pending_read_bytes()) {
         on_conn_read(conn);
     }
@@ -1104,6 +1188,7 @@ void AdminServer::on_conn_event(AdminConn& conn, uint32_t events) {
 
 void AdminServer::on_conn_read(AdminConn& conn) {
     std::array<std::byte, 4096> buf{};
+    util::SecureZeroBufferGuard stack_buf_guard{buf.data(), 0};
 
     while (!conn.closed && conn.state != AdminConn::State::Writing) {
         const net::IoResult rd = conn.transport->read(buf);
@@ -1133,7 +1218,38 @@ void AdminServer::on_conn_read(AdminConn& conn) {
         std::span<const std::byte> data(buf.data(), rd.bytes);
 
         if (conn.state == AdminConn::State::ReadingHead) {
-            const auto res = conn.parser.consume_head(data);
+            stack_buf_guard.len = std::max(stack_buf_guard.len, rd.bytes);
+            const size_t prev_len = conn.raw_head_buf.size();
+            conn.raw_head_buf.append(reinterpret_cast<const char*>(data.data()), data.size());
+            const std::string_view raw_sv(conn.raw_head_buf);
+
+            const bool has_end_of_head =
+                raw_sv.find("\r\n\r\n") != std::string_view::npos ||
+                raw_sv.find("\n\n") != std::string_view::npos;
+
+            bool has_bare_lf = false;
+            for (size_t i = prev_len; i < raw_sv.size(); ++i) {
+                if (raw_sv[i] == '\n' && (i == 0 || raw_sv[i - 1] != '\r')) {
+                    has_bare_lf = true;
+                    break;
+                }
+            }
+
+            const size_t first_lf = raw_sv.find('\n');
+            if (first_lf == std::string_view::npos &&
+                raw_sv.size() > kAdminMaxRequestLineBytes + 1u) {
+                send_response(conn, 414, "text/plain; charset=utf-8",
+                              std::format("{}\n", admin_reason_phrase(414)));
+                return;
+            }
+            const bool total_oversized = raw_sv.size() > kAdminMaxTotalHeadBytes;
+            if (!has_end_of_head && !has_bare_lf && !total_oversized) {
+                continue;
+            }
+
+            const auto head_span = std::as_bytes(
+                std::span<const char>{conn.raw_head_buf.data(), conn.raw_head_buf.size()});
+            const auto res = conn.parser.consume_head_zero_copy(head_span);
             switch (res.status) {
                 case http::HttpParser::StepStatus::NeedMore:
                     continue;
@@ -1151,12 +1267,13 @@ void AdminServer::on_conn_read(AdminConn& conn) {
                 }
                 case http::HttpParser::StepStatus::HeadComplete:
                 case http::HttpParser::StepStatus::BodyComplete:
-                    data = data.subspan(res.consumed);
+                    data = head_span.subspan(res.consumed);
                     break;
             }
 
             const auto& head = conn.parser.head();
             const std::string_view head_base = conn.parser.head_buf();
+            conn.saw_auth_header = !head.all_headers(head_base, "Authorization").empty();
             const std::string_view req_path =
                 head.path.empty() ? std::string_view{"/"} : head.path.view(head_base);
             conn.buffer_body = (head.method == http::Method::Post && req_path == "/purge");
@@ -1213,7 +1330,7 @@ void AdminServer::on_conn_read(AdminConn& conn) {
                         conn.write_buf = "HTTP/1.1 100 Continue\r\n\r\n";
                         conn.write_offset = 0;
                         flush_interim_write(conn);
-                        if (conn.closed) {
+                        if (conn.closed || conn.write_wants_read) {
                             return;
                         }
                     }
@@ -1395,33 +1512,22 @@ void AdminServer::dispatch_request(AdminConn& conn) {
 }
 
 bool AdminServer::try_consume_rate_limit() noexcept {
-    if (cfg_.purge_rate_limit_per_sec == 0) {
-        return true;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    const double cap = static_cast<double>(cfg_.purge_rate_limit_per_sec);
-    if (!rate_limiter_initialized_) {
-        rate_limiter_tokens_ = cap;
-        rate_limiter_last_refill_ = now;
-        rate_limiter_initialized_ = true;
-    } else {
-        const double elapsed_s =
-            std::chrono::duration<double>(now - rate_limiter_last_refill_).count();
-        if (elapsed_s > 0.0) {
-            rate_limiter_tokens_ = std::min(cap, rate_limiter_tokens_ + elapsed_s * cap);
-            rate_limiter_last_refill_ = now;
-        }
-    }
-    if (rate_limiter_tokens_ < 1.0) {
-        return false;
-    }
-    rate_limiter_tokens_ -= 1.0;
-    return true;
+    return try_consume_token_bucket(cfg_.purge_rate_limit_per_sec,
+                                    rate_limiter_initialized_,
+                                    rate_limiter_tokens_,
+                                    rate_limiter_last_refill_);
+}
+
+bool AdminServer::try_consume_auth_fail_rate_limit() noexcept {
+    return try_consume_token_bucket(cfg_.purge_rate_limit_per_sec,
+                                    auth_fail_limiter_initialized_,
+                                    auth_fail_tokens_,
+                                    auth_fail_last_refill_);
 }
 
 AdminServer::AuthStatus AdminServer::verify_bearer_auth(const AdminConn& conn) const {
     std::string expected_token = copy_auth_token();
-    ZeroizeStringGuard expected_guard{expected_token};
+    util::SecureZeroStringGuard expected_guard{expected_token};
     if (expected_token.empty()) {
         return AuthStatus::Disabled;
     }
@@ -1506,7 +1612,7 @@ void AdminServer::handle_metrics(AdminConn& conn, bool head_only) {
             conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip};
         const AuthStatus auth = verify_bearer_auth(conn);
         if (auth != AuthStatus::Ok) {
-            if (!try_consume_rate_limit()) {
+            if (!try_consume_auth_fail_rate_limit()) {
                 log_warn("admin_audit", "action=metrics result=rate_limited peer={}", peer);
                 send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
                               head_only, "Retry-After: 1\r\n");
@@ -1625,20 +1731,18 @@ std::string AdminServer::format_prometheus_metrics() const {
     emit("# HELP httpccache_request_duration_seconds Request handling latency in seconds.\n"
          "# TYPE httpccache_request_duration_seconds histogram\n");
     uint64_t cumulative = 0;
-    for (size_t i = 0; i < kLatencyBucketLabels.size(); ++i) {
+    for (size_t i = 0; i < stats::kLatencyBucketLabels.size(); ++i) {
         cumulative += stats.latency_buckets[i];
         std::format_to(std::back_inserter(out),
                        "httpccache_request_duration_seconds_bucket{{le=\"{}\"}} {}\n",
-                       kLatencyBucketLabels[i], cumulative);
+                       stats::kLatencyBucketLabels[i], cumulative);
     }
-    cumulative += stats.latency_buckets[kLatencyBucketLabels.size()];
     const uint64_t sum_secs = stats.latency_sum_us / 1'000'000ULL;
     const uint64_t sum_rem_us = stats.latency_sum_us % 1'000'000ULL;
     std::format_to(std::back_inserter(out),
-                   "httpccache_request_duration_seconds_bucket{{le=\"+Inf\"}} {}\n"
                    "httpccache_request_duration_seconds_sum {}.{:06d}\n"
                    "httpccache_request_duration_seconds_count {}\n",
-                   cumulative, sum_secs, sum_rem_us, cumulative);
+                   sum_secs, sum_rem_us, cumulative);
 
     // Live gauges & L2 metrics.
     emit("# HELP httpccache_active_connections Current active client connections.\n"
@@ -1736,22 +1840,20 @@ std::string AdminServer::format_prometheus_metrics() const {
                                       const std::array<uint64_t, kLatencyBucketCount>& buckets,
                                       uint64_t sum_us) {
         uint64_t cum = 0;
-        for (size_t i = 0; i < kLatencyBucketLabels.size(); ++i) {
+        for (size_t i = 0; i < stats::kLatencyBucketLabels.size(); ++i) {
             cum += buckets[i];
             std::format_to(
                 std::back_inserter(out),
                 "httpccache_request_duration_by_outcome_seconds_bucket{{outcome=\"{}\",le=\"{}\"}} {}\n",
-                outcome, kLatencyBucketLabels[i], cum);
+                outcome, stats::kLatencyBucketLabels[i], cum);
         }
-        cum += buckets[kLatencyBucketLabels.size()];
         const uint64_t secs = sum_us / 1'000'000ULL;
         const uint64_t rem_us = sum_us % 1'000'000ULL;
         std::format_to(
             std::back_inserter(out),
-            "httpccache_request_duration_by_outcome_seconds_bucket{{outcome=\"{}\",le=\"+Inf\"}} {}\n"
             "httpccache_request_duration_by_outcome_seconds_sum{{outcome=\"{}\"}} {}.{:06d}\n"
             "httpccache_request_duration_by_outcome_seconds_count{{outcome=\"{}\"}} {}\n",
-            outcome, cum, outcome, secs, rem_us, outcome, cum);
+            outcome, secs, rem_us, outcome, cum);
     };
     emit_outcome_histogram("hit", stats.hit_latency_buckets, stats.hit_latency_sum_us);
     emit_outcome_histogram("miss", stats.miss_latency_buckets, stats.miss_latency_sum_us);
@@ -1948,26 +2050,34 @@ void AdminServer::handle_purge(AdminConn& conn) {
     const std::string_view peer =
         conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip};
 
-    // 1. Token-bucket rate limiter on POST /purge (caps both valid purges and auth brute-force).
+    // 1. Fail-closed bearer token authentication (constant-time comparison; never logs token).
+    const AuthStatus auth = verify_bearer_auth(conn);
+    if (auth != AuthStatus::Ok) {
+        // Consume from dedicated unauthenticated auth-failure bucket so unauth floods
+        // cannot starve authenticated POST /purge operators.
+        if (!try_consume_auth_fail_rate_limit()) {
+            log_warn("admin_audit", "action=purge result=rate_limited peer={}", peer);
+            send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
+                          false, "Retry-After: 1\r\n");
+            return;
+        }
+        if (auth == AuthStatus::Disabled) {
+            log_warn("admin_audit", "action=purge result=auth_disabled peer={}", peer);
+            send_response(conn, 403, "text/plain; charset=utf-8",
+                          "purge disabled: auth_token not configured\n");
+            return;
+        }
+        log_warn("admin_audit", "action=purge result=auth_failed peer={}", peer);
+        send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n",
+                      false, "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
+        return;
+    }
+
+    // 2. Token-bucket rate limiter for authenticated POST /purge requests.
     if (!try_consume_rate_limit()) {
         log_warn("admin_audit", "action=purge result=rate_limited peer={}", peer);
         send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
                       false, "Retry-After: 1\r\n");
-        return;
-    }
-
-    // 2. Fail-closed bearer token authentication (constant-time comparison; never logs token).
-    const AuthStatus auth = verify_bearer_auth(conn);
-    if (auth == AuthStatus::Disabled) {
-        log_warn("admin_audit", "action=purge result=auth_disabled peer={}", peer);
-        send_response(conn, 403, "text/plain; charset=utf-8",
-                      "purge disabled: auth_token not configured\n");
-        return;
-    }
-    if (auth == AuthStatus::Unauthorized) {
-        log_warn("admin_audit", "action=purge result=auth_failed peer={}", peer);
-        send_response(conn, 401, "text/plain; charset=utf-8", "unauthorized\n",
-                      false, "WWW-Authenticate: Bearer realm=\"httpccache-admin\"\r\n");
         return;
     }
 

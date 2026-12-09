@@ -91,7 +91,8 @@ public:
 
     explicit L2DiskCache(config::CacheL2Config cfg,
                          IClock& clock,
-                         const InvalEpochTable* inval_epochs = nullptr);
+                         const InvalEpochTable* inval_epochs = nullptr,
+                         L1S3FifoCache* l1_epoch_bumper = nullptr);
     ~L2DiskCache();
 
     L2DiskCache(const L2DiskCache&) = delete;
@@ -112,12 +113,27 @@ public:
                            std::shared_ptr<const StoredResponse> resp,
                            std::optional<uint64_t> expected_epoch = std::nullopt);
     // PERF4-H1 + PERF5-H3: Status-returning overload distinguishing dedup skips from backpressure
-    // drops; accepts optional pre-sampled now_wall_s to avoid redundant clock syscalls.
+    // drops; accepts optional pre-sampled now_wall_s to avoid redundant clock syscalls and
+    // demote_bulk_gen for bulk-purge fence enforcement against stack-local L1->L2 demotions.
     WriteStatus try_enqueue_write_status(PrimaryKey key,
                                          std::shared_ptr<const StoredResponse> resp,
                                          std::optional<uint64_t> expected_epoch = std::nullopt,
                                          int64_t now_wall_s = 0,
-                                         uint64_t put_seq = 0);
+                                         uint64_t put_seq = 0,
+                                         uint64_t demote_bulk_gen = UINT64_MAX);
+
+    // Record a monotonic bulk-purge fence BEFORE L1/L2 tag or prefix scan so concurrent
+    // stack-local L1->L2 demotes captured before the purge cannot resurrect purged entries in L2.
+    void record_bulk_purge_tag_fence(std::string_view tag,
+                                     bool soft,
+                                     int64_t soft_wall_s,
+                                     uint64_t bulk_purge_gen);
+    void record_bulk_purge_prefix_fence(std::string_view scheme,
+                                        std::string_view host,
+                                        std::string_view uri_prefix,
+                                        bool soft,
+                                        int64_t soft_wall_s,
+                                        uint64_t bulk_purge_gen);
 
     // Non-blocking read enqueue (legacy API used by unit tests).
     bool try_enqueue_read(PrimaryKey key,
@@ -144,18 +160,25 @@ public:
     // HIGH-02: Purge all L2 entries carrying a Surrogate-Key tag (cancelling queued writes,
     // erasing indexed slots across shards, and writing on-disk tombstones). Returns all
     // affected PrimaryKeys so CacheManager can also bump inval_epochs_ / evict L0/L1.
-    [[nodiscard]] std::vector<PrimaryKey> purge_tag(std::string_view tag);
+    [[nodiscard]] std::vector<PrimaryKey> purge_tag(
+        std::string_view tag,
+        std::span<const PrimaryKey> skip_tombstones = {});
     // Soft-purge all L2 entries carrying a Surrogate-Key tag at now_s, persisting soft
-    // tombstones and returning affected PrimaryKeys.
-    [[nodiscard]] std::vector<PrimaryKey> soft_invalidate_tag(std::string_view tag, int64_t now_s);
+    // tombstones (skipping keys already soft-tombstoned via skip_tombstones) and returning
+    // affected PrimaryKeys.
+    [[nodiscard]] std::vector<PrimaryKey> soft_invalidate_tag(
+        std::string_view tag,
+        int64_t now_s,
+        std::span<const PrimaryKey> skip_tombstones = {});
     // Hard- or soft-invalidate all L2 entries matching exact normalized (scheme, host) and
-    // target_uri starting with uri_prefix, persisting a durable prefix tombstone.
+    // target_uri starting with uri_prefix, optionally persisting a durable prefix tombstone.
     size_t invalidate_prefix(std::string_view scheme,
                              std::string_view host,
                              std::string_view uri_prefix,
                              bool soft,
                              int64_t now_s,
-                             std::vector<PrimaryKey>* affected_keys_out = nullptr);
+                             std::vector<PrimaryKey>* affected_keys_out = nullptr,
+                             bool persist_prefix_tombstone = true);
     // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06: Variant-scoped, reverse-pipeline
     // sequence-ordered invalidation on fresh L1 overwrites — preserves sibling Vary variants,
     // cancels queued older demotions, records a bounded overwrite fence when stack-local demotes
@@ -275,7 +298,8 @@ private:
         int64_t expires_at_wall_s{0};
         int64_t stale_window_s{0};        // max(swr_s, sie_s) if stale serving allowed, else 0
         int64_t stale_until_wall_s{0};    // Wall epoch s until which slot is usable (fresh or SWR/SIE)
-        int64_t soft_purged_at_wall_s{0}; // 0 if fresh/normal; >0 wall epoch s when soft-purged
+        int64_t soft_purged_at_wall_s{0}; // Wall epoch s when soft-purged (valid iff is_soft_purged)
+        bool is_soft_purged{false};       // Explicit flag (never infer from soft_purged_at_wall_s > 0)
     };
 
     // PERF5-H4: Compact L2Bucket (~64 B for 1-slot keys instead of 384 B inline array).
@@ -373,6 +397,7 @@ private:
         bool is_variant_tombstone{false};
         bool is_soft_tombstone{false};
         bool is_prefix_tombstone{false};
+        bool prefix_needs_index_rescan{false};
         int64_t soft_purge_wall_s{0};
         PrimaryKey key;
         std::shared_ptr<const StoredResponse> resp;
@@ -381,6 +406,17 @@ private:
         std::optional<uint64_t> expected_epoch;
         uint64_t put_seq{0};
         uint64_t write_seq{0};
+    };
+
+    struct BulkPurgeFence {
+        uint64_t gen{0};
+        bool is_prefix{false};
+        bool is_soft{false};
+        int64_t soft_wall_s{0};
+        std::string tag{};
+        std::string scheme{};
+        std::string host{};
+        std::string uri_prefix{};
     };
 
     // PERF5-M2: Inline 128-byte key buffer eliminates heap alloc per L2 read for typical URLs.
@@ -463,11 +499,17 @@ private:
                          int err_no) noexcept;
     void record_crc_error(std::string_view reason, uint32_t seg_id, uint64_t off) noexcept;
     void record_tombstone_drop(std::string_view reason, size_t queue_size) noexcept;
-    void enqueue_whole_key_tombstone(const PrimaryKey& key);
-    uint64_t enqueue_soft_tombstone(const PrimaryKey& key, int64_t soft_wall_s);
+    void enqueue_whole_key_tombstone(const PrimaryKey& key,
+                                     std::optional<uint64_t> fixed_write_seq = std::nullopt);
+    uint64_t enqueue_soft_tombstone(const PrimaryKey& key,
+                                    int64_t soft_wall_s,
+                                    std::optional<uint64_t> fixed_write_seq = std::nullopt);
     uint64_t enqueue_prefix_tombstone(const PrimaryKey& encoded_prefix_key,
                                       bool soft,
                                       int64_t soft_wall_s);
+    [[nodiscard]] bool is_blocked_by_bulk_fence_locked(const PrimaryKey& key,
+                                                       const StoredResponse& resp,
+                                                       uint64_t demote_bulk_gen) const noexcept;
     bool advance_writer_segment();
     bool upsert_index(uint64_t primary_hash,
                       const L2Slot& slot,
@@ -490,7 +532,8 @@ private:
                                  int64_t prune_now_s,
                                  std::optional<uint64_t> max_gen = std::nullopt,
                                  std::optional<uint64_t> max_write_seq_exclusive = std::nullopt,
-                                 std::vector<PrimaryKey>* affected_keys_out = nullptr);
+                                 std::vector<PrimaryKey>* affected_keys_out = nullptr,
+                                 bool bump_l1_epoch = false);
     bool erase_variant_from_index(uint64_t primary_hash,
                                   uint64_t vary_sig_hash,
                                   uint64_t vary_names_hash,
@@ -511,6 +554,7 @@ private:
     config::CacheL2Config cfg_;
     IClock& clock_;
     const InvalEpochTable* inval_epochs_{nullptr};
+    L1S3FifoCache* l1_epoch_bumper_{nullptr};
 
     // V165-LOW-04: Read-mostly fields shared across workers/readers after open(), isolated from
     // writer-mutated and write-queue cache lines.
@@ -549,6 +593,14 @@ private:
     size_t pending_write_bytes_{0};
     uint64_t next_write_seq_{1};
     bool write_stopping_{false};
+
+    // Bounded ring of recent bulk tag/prefix purge fences (protected by write_mu_).
+    static constexpr size_t kMaxBulkPurgeFences = 64;
+    std::array<BulkPurgeFence, kMaxBulkPurgeFences> bulk_purge_fences_{};
+    size_t bulk_purge_fence_head_{0};
+    size_t bulk_purge_fence_count_{0};
+    uint64_t evicted_bulk_purge_gen_{0};
+    std::atomic<bool> has_bulk_purge_fences_{false};
 
     static constexpr size_t kMaxWriteJobs = 512;
     static constexpr size_t kMaxReadJobsTotal = 1024;

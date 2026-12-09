@@ -1180,15 +1180,25 @@ TEST(CachePolicy, QueryStringKeyNormalizationAndPrimaryKeyEquivalence) {
         EXPECT_EQ(normalize_target_uri_query("/no-query", raw), "/no-query");
     }
 
-    // 2. Raw mode + sort_params: sorts by (key, full_segment), drops empty & segments and #fragment.
+    // 2. Raw mode + sort_params: sorts strictly by key (preserving duplicate param order!)
+    //    and handles empty '?' and '#fragment' consistently with Raw + !sort_params.
     {
         QueryKeyPolicy raw_sort{.mode = QueryKeyMode::Raw, .params = {}, .sort_params = true};
         EXPECT_FALSE(raw_sort.is_identity());
         EXPECT_EQ(normalize_target_uri_query("/items?b=2&a=2&a=1&&flag&#frag", raw_sort),
-                  "/items?a=1&a=2&b=2&flag");
-        EXPECT_EQ(normalize_target_uri_query("/items?#frag", raw_sort), "/items");
-        EXPECT_EQ(normalize_target_uri_query("/items?&&", raw_sort), "/items");
-        EXPECT_EQ(normalize_target_uri_query("/items#frag", raw_sort), "/items");
+                  "/items?a=2&a=1&b=2&flag#frag");
+        EXPECT_EQ(normalize_target_uri_query("/items?#frag", raw_sort), "/items?#frag");
+        EXPECT_EQ(normalize_target_uri_query("/items?", raw_sort), "/items?");
+        EXPECT_EQ(normalize_target_uri_query("/items?&&", raw_sort), "/items?");
+        EXPECT_EQ(normalize_target_uri_query("/items#frag", raw_sort), "/items#frag");
+
+        // Duplicate parameter values MUST NOT be reordered (prevents cache poisoning!).
+        EXPECT_EQ(normalize_target_uri_query("/auth?role=user&role=admin", raw_sort),
+                  "/auth?role=user&role=admin");
+        EXPECT_EQ(normalize_target_uri_query("/auth?role=admin&role=user", raw_sort),
+                  "/auth?role=admin&role=user");
+        EXPECT_NE(normalize_target_uri_query("/auth?role=user&role=admin", raw_sort),
+                  normalize_target_uri_query("/auth?role=admin&role=user", raw_sort));
     }
 
     // 3. StripAll mode: drops entire query string and fragment.
@@ -1259,5 +1269,107 @@ TEST(CachePolicy, QueryStringKeyNormalizationAndPrimaryKeyEquivalence) {
         const PrimaryKey k_diff = build_primary_key(
             Method::Get, "https", "shop.example.com", "/item?a=1&b=3", pol);
         EXPECT_NE(k1, k_diff);
+    }
+
+    // 7. Percent-encoded param names cannot bypass StripList/AllowList + sorted binary search + >16 params.
+    {
+        const std::vector<std::string> sorted_strip{"fbclid", "utm_medium", "utm_source"};
+        QueryKeyPolicy strip_bin{
+            .mode = QueryKeyMode::StripList,
+            .params = sorted_strip,
+            .sort_params = true,
+            .params_sorted = true,
+        };
+        EXPECT_EQ(normalize_target_uri_query(
+                      "/p?%75tm_source=evil&utm%5Fmedium=ad&b=2&a=1&%66bclid=123", strip_bin),
+                  "/p?a=1&b=2");
+
+        const std::vector<std::string> sorted_allow{"id", "lang"};
+        QueryKeyPolicy allow_bin{
+            .mode = QueryKeyMode::AllowList,
+            .params = sorted_allow,
+            .sort_params = true,
+            .params_sorted = true,
+        };
+        EXPECT_EQ(normalize_target_uri_query("/p?%69d=42&utm_source=x&%6cang=en", allow_bin),
+                  "/p?%69d=42&%6cang=en");
+
+        // normalize_target_uri_query_into reuses buffer cleanly and handles >16 params (SmallSegBuf spill).
+        std::string uri_many = "/many?";
+        for (int i = 20; i >= 1; --i) {
+            if (i < 20) uri_many.push_back('&');
+            uri_many += "p" + std::string(i < 10 ? "0" : "") + std::to_string(i) + "=v";
+        }
+        uri_many += "&%75tm_source=drop";
+        std::string reused;
+        normalize_target_uri_query_into(reused, uri_many, strip_bin);
+        EXPECT_TRUE(reused.starts_with("/many?p01=v&p02=v&"));
+        EXPECT_TRUE(reused.ends_with("&p19=v&p20=v"));
+        EXPECT_EQ(reused.find("tm_source"), std::string::npos);
+    }
+}
+
+TEST(CachePolicy, V221Merge304EdgeCasesCdnCcCookieAndStaleWindow) {
+    config::CacheConfig cfg;
+
+    // 1. Existing response stored via route default_ttl with SWR=60; on 304, Cookie blocks
+    //    default_ttl synthesis -> loses all freshness sources -> MUST evict & clear SWR/SIE!
+    {
+        auto req_no_cookie = parse_req("GET /item HTTP/1.1\r\nHost: ex.com\r\n\r\n");
+        auto resp200 = parse_resp(
+            "HTTP/1.1 200 OK\r\n"
+            "ETag: \"v1\"\r\n"
+            "Cache-Control: stale-while-revalidate=60, stale-if-error=120\r\n"
+            "Content-Length: 4\r\n\r\n");
+        RouteTtlOverrides with_default{.default_ttl_s = 30};
+        const auto dec = evaluate_storability(
+            req_no_cookie.head(), req_no_cookie.head_buf(), resp200.head(), resp200.head_buf(),
+            4u, true, 1000, 1000, 1'700'000'000, cfg, false, with_default);
+        ASSERT_TRUE(dec.should_store);
+        auto stored = build_stored_response(resp200.head(), resp200.head_buf(),
+                                            as_bytes_sv("body"), dec, 1000, 1'700'000'000);
+
+        auto req_with_cookie = parse_req(
+            "GET /item HTTP/1.1\r\nHost: ex.com\r\nCookie: sid=abc\r\n\r\n");
+        auto resp304 = parse_resp("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n");
+        const auto m = merge_304_response(
+            *stored, req_with_cookie.head(), req_with_cookie.head_buf(),
+            resp304.head(), resp304.head_buf(), 2000, 2000, 1'700'000'060,
+            cfg, false, with_default);
+        EXPECT_TRUE(m.should_evict);
+        ASSERT_TRUE(m.updated != nullptr);
+        EXPECT_EQ(m.updated->stale_while_revalidate_s, 0);
+        EXPECT_EQ(m.updated->stale_if_error_s, 0);
+    }
+
+    // 2. Malformed/empty CDN-Cache-Control on 304 MUST preserve existing.cdn_cache_control (RFC 9213 §2.2).
+    {
+        auto req = parse_req("GET /cdn HTTP/1.1\r\nHost: ex.com\r\n\r\n");
+        auto resp200 = parse_resp(
+            "HTTP/1.1 200 OK\r\n"
+            "ETag: \"v1\"\r\n"
+            "Cache-Control: max-age=10\r\n"
+            "CDN-Cache-Control: max-age=120\r\n"
+            "Content-Length: 2\r\n\r\n");
+        const auto dec = evaluate_storability(
+            req.head(), req.head_buf(), resp200.head(), resp200.head_buf(),
+            2u, true, 1000, 1000, 1'700'000'000, cfg);
+        ASSERT_TRUE(dec.should_store);
+        EXPECT_EQ(dec.freshness_lifetime_s, 120);
+        auto stored = build_stored_response(resp200.head(), resp200.head_buf(),
+                                            as_bytes_sv("ok"), dec, 1000, 1'700'000'000);
+
+        auto resp304_bad_cdn = parse_resp(
+            "HTTP/1.1 304 Not Modified\r\n"
+            "ETag: \"v1\"\r\n"
+            "CDN-Cache-Control: ???invalid!!!\r\n\r\n");
+        const auto m = merge_304_response(
+            *stored, req.head(), req.head_buf(),
+            resp304_bad_cdn.head(), resp304_bad_cdn.head_buf(),
+            2000, 2000, 1'700'000'200, cfg);
+        EXPECT_FALSE(m.should_evict);
+        ASSERT_TRUE(m.updated != nullptr);
+        EXPECT_EQ(m.updated->cdn_cache_control, "max-age=120");
+        EXPECT_EQ(m.updated->freshness_lifetime_s, 120);
     }
 }

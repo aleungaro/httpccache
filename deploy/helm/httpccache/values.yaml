@@ -1,4 +1,4 @@
-# Default values for httpccache (v2.1.0).
+# Default values for httpccache (v2.2.1).
 # Declare variables to be passed into your templates.
 
 # Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).
@@ -112,6 +112,8 @@ tls:
     http2: true
     maxConcurrentStreams: 128
     sessionTickets: false
+    # Automatic TLS certificate/key/CA reload poll interval in ms (0 = manual SIGHUP only; else [1000, 86400000]).
+    autoReloadIntervalMs: 0
   upstream:
     # Optional Secret containing ca.crt mounted at /etc/httpccache/upstream-ca.
     caSecretName: ""

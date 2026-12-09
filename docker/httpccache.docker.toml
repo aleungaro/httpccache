@@ -1,4 +1,4 @@
-# httpccache multi-endpoint Docker Compose configuration (v2.1.0)
+# httpccache multi-endpoint Docker Compose configuration (v2.2.1)
 # Validate locally: ./build/release/httpccache --check-config docker/httpccache.docker.toml
 
 [server]

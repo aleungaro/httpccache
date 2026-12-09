@@ -66,7 +66,7 @@ spec:
               protocol: TCP
             {{- end }}
           livenessProbe:
-            {{- if .Values.admin.enabled }}
+            {{- if and .Values.admin.enabled (not (and .Values.admin.tls.enabled .Values.admin.tls.clientCaSecretName)) }}
             httpGet:
               path: {{ .Values.probes.liveness.path }}
               port: admin
@@ -83,7 +83,7 @@ spec:
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
-            {{- if .Values.admin.enabled }}
+            {{- if and .Values.admin.enabled (not (and .Values.admin.tls.enabled .Values.admin.tls.clientCaSecretName)) }}
             httpGet:
               path: {{ .Values.probes.readiness.path }}
               port: admin

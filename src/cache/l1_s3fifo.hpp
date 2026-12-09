@@ -82,7 +82,8 @@ struct L1DemoteCandidate {
     PrimaryKey key;
     std::shared_ptr<const StoredResponse> response;
     uint64_t observed_epoch{0};
-    uint64_t put_seq{0}; // Per-shard monotonic sequence for L2 overwrite ordering (CONF-MED-06)
+    uint64_t put_seq{0};         // Per-shard monotonic sequence for L2 overwrite ordering (CONF-MED-06)
+    uint64_t bulk_purge_gen{0};  // Monotonic bulk-purge generation when entry was stored in L1
 };
 
 enum class StoreStatus : uint8_t {
@@ -181,7 +182,7 @@ public:
     // Mark all variants of primary_key immediately stale (preserving SWR/SIE windows)
     // and bump inval_epochs_ so worker L0 hot caches stop serving them as fresh.
     // Returns the number of Response entries marked stale.
-    size_t soft_invalidate(const PrimaryKey& key, int64_t now_s, MonotonicNs now_mono_ns = 0);
+    size_t soft_invalidate(const PrimaryKey& key, int64_t now_s, MonotonicNs now_mono_ns);
 
     // Purge all entries tagged with a Surrogate-Key across shards in O(shards + K),
     // bumping inval_epochs_ for each affected key (auto-invalidating L0), and returning
@@ -192,11 +193,12 @@ public:
     // to stale while preserving SWR/SIE windows and tag index links, bumping inval_epochs_.
     [[nodiscard]] std::vector<PrimaryKey> soft_invalidate_tag(std::string_view tag,
                                                               int64_t now_s,
-                                                              MonotonicNs now_mono_ns = 0);
+                                                              MonotonicNs now_mono_ns);
 
     // Hard- or soft-invalidate all entries matching exact normalized (scheme, host) and
     // target_uri starting with uri_prefix across all shards (capped at max_entries),
-    // bumping inval_epochs_ for every affected bucket.
+    // bumping inval_epochs_ for every affected bucket. If `truncated_out` is non-null, sets
+    // it to true iff at least one additional matching entry remained past `max_entries`.
     size_t invalidate_prefix(std::string_view scheme,
                              std::string_view host,
                              std::string_view uri_prefix,
@@ -204,7 +206,8 @@ public:
                              int64_t now_s,
                              size_t max_entries = 10000,
                              MonotonicNs now_mono_ns = 0,
-                             std::vector<PrimaryKey>* affected_keys_out = nullptr);
+                             std::vector<PrimaryKey>* affected_keys_out = nullptr,
+                             bool* truncated_out = nullptr);
 
     // Evict a single matching variant (e.g., 304 added no-store) and bump invalidation epoch.
     // When expected_epoch is set, verifies the epoch atomically under shard.mu_ and returns false
@@ -245,6 +248,14 @@ public:
             inflight_demotes_.fetch_sub(count, std::memory_order_release);
         }
     }
+    // Monotonic bulk-purge generation (bumped before L1/L2 prefix & tag purges so in-flight
+    // stack-local L1->L2 demotes captured before the purge cannot resurrect purged entries in L2).
+    [[nodiscard]] uint64_t current_bulk_purge_gen() const noexcept {
+        return bulk_purge_gen_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t bump_bulk_purge_gen() noexcept {
+        return bulk_purge_gen_.fetch_add(1, std::memory_order_seq_cst) + 1;
+    }
 
 private:
     enum class QueueTag : uint8_t { None = 0, Small, Main };
@@ -267,6 +278,7 @@ private:
         MonotonicNs hfm_expires_mono_ns{0};
         size_t charge_bytes{0};
         uint64_t put_seq{0};
+        uint64_t put_bulk_gen{0};
         std::shared_ptr<const StoredResponse> response;
         static constexpr size_t kNoTagPos = std::numeric_limits<size_t>::max();
         // PERF-01: Back-indices parallel to response->surrogate_keys for O(1) swap-pop unlink.
@@ -468,6 +480,7 @@ private:
     // V164-LOW-03: Isolate inflight_demotes_ onto its own cache line so L2 demotion traffic never
     // false-shares with read-mostly lookup fields (inval_epochs_, shard_mask_, shards_).
     alignas(64) std::atomic<uint64_t> inflight_demotes_{0};
+    alignas(64) std::atomic<uint64_t> bulk_purge_gen_{0};
 };
 
 } // namespace httpccache::cache

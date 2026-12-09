@@ -257,10 +257,10 @@ struct alignas(64) StoredResponse {
     uint64_t l2_generation{0};
     uint32_t l2_seg_id{0};
 
-    // Single exact-sized allocation for 2-iovec writev delivery:
+    // Single exact-sized shared allocation for 2-iovec writev delivery & zero-copy soft-purge:
     //   [0 .. static_hdr_len)                : pre-formatted static HTTP headers + "\r\n"
     //   [static_hdr_len .. static_hdr_len+body_len) : raw HTTP body bytes
-    std::unique_ptr<std::byte[]> storage;
+    std::shared_ptr<const std::byte[]> storage;
     size_t static_hdr_len{0};
     size_t body_len{0};
 
@@ -329,13 +329,14 @@ struct alignas(64) StoredResponse {
     void pack_storage(std::string_view static_headers, std::span<const std::byte> body) {
         static_hdr_len = static_headers.size();
         body_len = body.size();
-        storage = std::make_unique_for_overwrite<std::byte[]>(static_hdr_len + body_len);
+        auto buf = std::make_shared_for_overwrite<std::byte[]>(static_hdr_len + body_len);
         if (static_hdr_len > 0) {
-            std::memcpy(storage.get(), static_headers.data(), static_hdr_len);
+            std::memcpy(buf.get(), static_headers.data(), static_hdr_len);
         }
         if (body_len > 0) {
-            std::memcpy(storage.get() + static_hdr_len, body.data(), body_len);
+            std::memcpy(buf.get() + static_hdr_len, body.data(), body_len);
         }
+        storage = std::move(buf);
     }
 };
 

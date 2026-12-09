@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -22,6 +23,31 @@
 #include <vector>
 
 namespace httpccache::admin {
+
+struct BatchPurgeRequest {
+    std::optional<bool> soft{};
+    std::optional<std::string> scheme{};
+    std::optional<std::string> host{};
+    std::vector<std::string> urls{};
+    std::vector<std::string> prefixes{};
+    std::vector<std::string> tags{};
+    size_t raw_ops{0};
+};
+
+struct BatchPurgeParseResult {
+    bool ok{false};
+    std::string error_reason{};
+    std::string error_message{};
+};
+
+// Production RFC 8259 JSON batch purge parser & validators (also exercised directly by fuzzers).
+[[nodiscard]] BatchPurgeParseResult parse_batch_purge_json(std::string_view src,
+                                                           BatchPurgeRequest& out);
+[[nodiscard]] std::optional<std::string> percent_decode_admin_param(std::string_view raw);
+[[nodiscard]] bool is_valid_admin_origin_uri(std::string_view uri) noexcept;
+[[nodiscard]] bool is_valid_admin_purge_tag(std::string_view tag) noexcept;
+[[nodiscard]] std::optional<std::string> normalize_admin_purge_scheme(std::string_view raw);
+[[nodiscard]] std::optional<bool> parse_admin_purge_mode(std::string_view raw) noexcept;
 
 // Dedicated lightweight single-thread HTTP/1.1 admin server
 // (/healthz, /readyz, /metrics, POST /purge).
@@ -32,6 +58,7 @@ public:
     static constexpr size_t kMaxConnections = 64;
     static constexpr size_t kMaxPurgeTagsPerRequest = 128;
     static constexpr size_t kMaxPurgeBatchOps = 256;
+    static constexpr size_t kMaxPurgeBatchPrefixes = 16;
     static constexpr size_t kMaxPurgeUriBytes = 4096;
     static constexpr std::chrono::milliseconds kConnTimeout{5'000};
 
@@ -44,6 +71,10 @@ public:
     [[nodiscard]] VoidResult start();
     void stop() noexcept;
     void update_auth_token(std::string_view token);
+#ifdef HTTPCCACHE_ENABLE_TLS
+    void update_tls_context(std::shared_ptr<const net::TlsServerContext> ctx);
+    [[nodiscard]] int64_t tls_cert_not_after_epoch() const noexcept;
+#endif
     [[nodiscard]] uint16_t bound_port() const noexcept {
         return bound_port_.load(std::memory_order_acquire);
     }
@@ -79,6 +110,7 @@ private:
     void handle_purge(AdminConn& conn);
 
     [[nodiscard]] bool try_consume_rate_limit() noexcept;
+    [[nodiscard]] bool try_consume_auth_fail_rate_limit() noexcept;
     [[nodiscard]] AuthStatus verify_bearer_auth(const AdminConn& conn) const;
     [[nodiscard]] std::string copy_auth_token() const;
     [[nodiscard]] std::string format_prometheus_metrics() const;
@@ -90,13 +122,19 @@ private:
     std::string auth_token_;
 
 #ifdef HTTPCCACHE_ENABLE_TLS
+    mutable std::mutex tls_mu_;
     std::shared_ptr<const net::TlsServerContext> tls_ctx_;
+    std::atomic<int64_t> tls_cert_not_after_epoch_{0};
 #endif
 
-    // Single-threaded token-bucket rate limiter for POST /purge and failed auth attempts.
+    // Single-threaded token-bucket rate limiters:
+    // separated so unauthenticated auth-failure floods cannot starve authenticated POST /purge.
     bool rate_limiter_initialized_{false};
     double rate_limiter_tokens_{0.0};
     std::chrono::steady_clock::time_point rate_limiter_last_refill_{};
+    bool auth_fail_limiter_initialized_{false};
+    double auth_fail_tokens_{0.0};
+    std::chrono::steady_clock::time_point auth_fail_last_refill_{};
 
     std::unique_ptr<net::Reactor> reactor_;
     UniqueFd listen_fd_;
@@ -104,6 +142,7 @@ private:
     net::TimerHandle accept_resume_timer_{};
     std::unordered_map<uint64_t, std::unique_ptr<AdminConn>> conns_;
     std::vector<uint64_t> closed_ids_;
+    bool needs_full_reap_{false};
     size_t active_conn_count_{0};
     uint64_t next_conn_id_{1};
 

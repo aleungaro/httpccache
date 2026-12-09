@@ -138,13 +138,16 @@ public:
     [[nodiscard]] uint64_t next_conn_id() noexcept { return next_conn_id_++; }
     [[nodiscard]] bool adopt_client_session(uint64_t conn_id,
                                             std::unique_ptr<ClientSession> session);
-    // V200-HIGH-02: Virtual multiplexed stream sessions (e.g. HTTP/2 streams) are tracked
-    // separately from physical connections so they never exhaust max_connections_per_worker
-    // or distort active_connections gauges.
+    // V200-HIGH-02 + v2.2.1: Worker-wide H2 stream accounting (incremented on HEADERS admission,
+    // decremented on every StreamState erase/abort) so deferred bodyless streams cannot bypass
+    // max_total_h2_streams or hide from active_h2_streams gauges.
+    [[nodiscard]] bool try_acquire_h2_stream(bool allow_during_drain = false) noexcept;
+    void release_h2_stream() noexcept;
     [[nodiscard]] bool can_adopt_virtual_session(bool allow_during_drain = false) const noexcept;
     [[nodiscard]] bool adopt_virtual_session(uint64_t conn_id,
                                              std::unique_ptr<ClientSession> session,
-                                             bool allow_during_drain = false);
+                                             bool allow_during_drain = false,
+                                             bool slot_preacquired = false);
     [[nodiscard]] bool accept_client_transport(std::unique_ptr<net::Transport> transport,
                                                std::string peer_ip);
     [[nodiscard]] bool handoff_alpn_transport(std::string_view alpn_protocol,
@@ -211,7 +214,7 @@ public:
     void sync_connection_gauges() noexcept {
         WorkerStats::set_gauge(stats_.active_connections, static_cast<int64_t>(conns_.size()));
         WorkerStats::set_gauge(stats_.active_h2_streams,
-                               static_cast<int64_t>(virtual_conns_.size()));
+                               static_cast<int64_t>(active_h2_streams_));
         WorkerStats::set_gauge(stats_.idle_pool_connections,
                                static_cast<int64_t>(pool_.total_idle()));
     }
@@ -301,9 +304,12 @@ private:
     uint64_t req_id_rng_state_{0};
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> conns_;
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> virtual_conns_;
+    size_t active_h2_streams_{0};
     std::unordered_map<IpKey, uint32_t, IpKeyHash> ip_conn_counts_;
     std::unordered_map<uint64_t, IpKey> conn_ip_keys_;
-    std::optional<std::pair<uint64_t, IpKey>> active_alpn_handoff_;
+    std::optional<uint64_t> active_alpn_handoff_from_cid_;
+    std::optional<IpKey> active_alpn_handoff_ip_;
+    uint64_t last_alpn_handoff_from_cid_{0};
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 
     uint64_t next_bg_reval_id_{1};

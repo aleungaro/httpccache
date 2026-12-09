@@ -20,6 +20,7 @@
 #endif
 #include "util/clock.hpp"
 #include "util/logger.hpp"
+#include "util/secure_zero.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -213,6 +214,13 @@ std::vector<std::string> resolve_server_alpn(const config::Config& cfg,
     return {"http/1.1"};
 }
 
+std::shared_ptr<const config::Config> make_redacted_runtime_cfg(const config::Config& src) {
+    auto copy = std::make_shared<config::Config>(src);
+    util::secure_zero_string(copy->admin.auth_token);
+    copy->admin.auth_token_loaded_from_file = false;
+    return copy;
+}
+
 #ifdef HTTPCCACHE_ENABLE_TLS
 struct EvpMdCtxGuard {
     EVP_MD_CTX* ptr{nullptr};
@@ -233,42 +241,126 @@ struct BufferCleanseGuard {
     }
 };
 
-// Hash a configured TLS file using bounded non-blocking reads and OPENSSL_cleanse()
-// so private-key bytes never linger on the stack. Returns false if the file is transiently
-// missing, empty, non-regular, unreadable, or (for private keys) has insecure mode bits.
-bool hash_tls_file_into(EVP_MD_CTX* md,
-                        std::string_view tag,
-                        const std::string& path,
-                        bool is_private_key) noexcept {
-    const uint64_t tlen = static_cast<uint64_t>(tag.size());
-    (void)EVP_DigestUpdate(md, &tlen, sizeof(tlen));
-    if (!tag.empty()) {
-        (void)EVP_DigestUpdate(md, tag.data(), tag.size());
-    }
-    const uint64_t plen = static_cast<uint64_t>(path.size());
-    (void)EVP_DigestUpdate(md, &plen, sizeof(plen));
-    if (path.empty()) {
-        return true;
-    }
-    (void)EVP_DigestUpdate(md, path.data(), path.size());
+struct WatchedTlsFile {
+    std::string path;
+    bool is_private_key{false};
+};
 
-    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
-    if (!fd.valid()) {
-        return false;
+struct TlsFileStatKey {
+    dev_t dev{0};
+    ino_t ino{0};
+    off_t size{0};
+    int64_t mtime_sec{0};
+    int64_t mtime_nsec{0};
+    int64_t ctime_sec{0};
+    int64_t ctime_nsec{0};
+    mode_t mode{0};
+
+    [[nodiscard]] bool operator==(const TlsFileStatKey&) const noexcept = default;
+};
+
+struct TlsWatchStatCache {
+    struct Entry {
+        std::string path;
+        bool is_private_key{false};
+        TlsFileStatKey meta{};
+        std::array<unsigned char, 32> file_sha256{};
+    };
+    uint64_t snapshot_gen{0};
+    std::vector<Entry> entries;
+    std::optional<std::array<unsigned char, 32>> combined_digest;
+
+    void clear() noexcept {
+        snapshot_gen = 0;
+        entries.clear();
+        combined_digest.reset();
     }
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+};
+
+TlsFileStatKey make_stat_key(const struct stat& st) noexcept {
+    return TlsFileStatKey{
+        .dev = st.st_dev,
+        .ino = st.st_ino,
+        .size = st.st_size,
+        .mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec),
+        .mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec),
+        .ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec),
+        .ctime_nsec = static_cast<int64_t>(st.st_ctim.tv_nsec),
+        .mode = st.st_mode,
+    };
+}
+
+bool validate_tls_stat(const struct stat& st, bool is_private_key) noexcept {
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
         return false;
     }
     constexpr mode_t kForbiddenPrivateKeyModeBits = S_IRWXO | S_IWGRP;
     if (is_private_key && ((st.st_mode & kForbiddenPrivateKeyModeBits) != 0)) {
         return false;
     }
-    if (st.st_size <= 0) {
+    return true;
+}
+
+std::vector<WatchedTlsFile> collect_unique_tls_files(const config::Config& cfg) {
+    std::vector<WatchedTlsFile> files;
+    auto add = [&](const std::string& p, bool is_key) {
+        if (p.empty()) return;
+        files.push_back(WatchedTlsFile{.path = p, .is_private_key = is_key});
+    };
+
+    if (cfg.server.tls.enabled) {
+        add(cfg.server.tls.cert_file, false);
+        add(cfg.server.tls.key_file, true);
+        add(cfg.server.tls.client_ca_file, false);
+    }
+    if (cfg.admin.enabled && cfg.admin.tls_enabled) {
+        add(cfg.admin.tls_cert_file, false);
+        add(cfg.admin.tls_key_file, true);
+        add(cfg.admin.tls_client_ca_file, false);
+    }
+    for (const auto& u : cfg.upstreams) {
+        if (!u.tls) continue;
+        if (u.tls_verify && !u.tls_ca_file.empty()) {
+            add(u.tls_ca_file, false);
+        }
+        add(u.tls_client_cert, false);
+        add(u.tls_client_key, true);
+    }
+
+    std::sort(files.begin(), files.end(),
+              [](const WatchedTlsFile& a, const WatchedTlsFile& b) { return a.path < b.path; });
+    std::vector<WatchedTlsFile> unique;
+    unique.reserve(files.size());
+    for (auto& f : files) {
+        if (!unique.empty() && unique.back().path == f.path) {
+            unique.back().is_private_key = unique.back().is_private_key || f.is_private_key;
+        } else {
+            unique.push_back(std::move(f));
+        }
+    }
+    return unique;
+}
+
+// Hash a single TLS file using bounded non-blocking reads and OPENSSL_cleanse()
+// so private-key bytes never linger on the stack.
+bool hash_single_tls_file(const std::string& path,
+                          bool is_private_key,
+                          TlsFileStatKey& out_meta,
+                          std::array<unsigned char, 32>& out_sha256) noexcept {
+    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
         return false;
     }
-    const uint64_t size_u64 = static_cast<uint64_t>(st.st_size);
-    (void)EVP_DigestUpdate(md, &size_u64, sizeof(size_u64));
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !validate_tls_stat(st, is_private_key)) {
+        return false;
+    }
+    out_meta = make_stat_key(st);
+
+    EvpMdCtxGuard fmd{EVP_MD_CTX_new()};
+    if (!fmd.ptr || EVP_DigestInit_ex(fmd.ptr, EVP_sha256(), nullptr) != 1) {
+        return false;
+    }
 
     constexpr size_t kMaxHashedFileBytes = 4 * 1024 * 1024;
     std::array<unsigned char, 4096> buf{};
@@ -278,7 +370,7 @@ bool hash_tls_file_into(EVP_MD_CTX* md,
         const size_t want = std::min(buf.size(), kMaxHashedFileBytes - total);
         const ssize_t n = ::read(fd.get(), buf.data(), want);
         if (n > 0) {
-            (void)EVP_DigestUpdate(md, buf.data(), static_cast<size_t>(n));
+            (void)EVP_DigestUpdate(fmd.ptr, buf.data(), static_cast<size_t>(n));
             total += static_cast<size_t>(n);
             continue;
         }
@@ -290,62 +382,134 @@ bool hash_tls_file_into(EVP_MD_CTX* md,
         }
         break;
     }
-    return total > 0;
+    if (total == 0) {
+        return false;
+    }
+    unsigned int dlen = 0;
+    return EVP_DigestFinal_ex(fmd.ptr, out_sha256.data(), &dlen) == 1 && dlen == out_sha256.size();
 }
 
+// v2.2.1 (#126 #10 & #13): Deduplicate configured TLS files (server + admin + upstreams) and
+// optionally fast-path skip re-hashing unchanged (dev, ino, size, mtime, ctime, mode) metadata.
+// Cached and uncached computations produce the exact same SHA-256 digest.
 [[nodiscard]] std::optional<std::array<unsigned char, 32>> compute_tls_files_fingerprint(
-    const config::Config& cfg) noexcept {
-    bool any_file = false;
-    EvpMdCtxGuard md{EVP_MD_CTX_new()};
-    if (!md.ptr || EVP_DigestInit_ex(md.ptr, EVP_sha256(), nullptr) != 1) {
-        return std::nullopt;
-    }
+    const config::Config& cfg,
+    uint64_t snap_gen = 0,
+    TlsWatchStatCache* stat_cache = nullptr) noexcept {
+    try {
+        const auto files = collect_unique_tls_files(cfg);
+        if (files.empty()) {
+            std::array<unsigned char, 32> zero{};
+            if (stat_cache != nullptr) {
+                stat_cache->snapshot_gen = snap_gen;
+                stat_cache->entries.clear();
+                stat_cache->combined_digest = zero;
+            }
+            return zero;
+        }
 
-    if (cfg.server.tls.enabled) {
-        any_file = true;
-        if (!hash_tls_file_into(md.ptr, "srv_cert", cfg.server.tls.cert_file, false) ||
-            !hash_tls_file_into(md.ptr, "srv_key", cfg.server.tls.key_file, true)) {
+        // Fast path: if snapshot & deduplicated path list match and every file's stat metadata
+        // is identical, skip all open()/read()/SHA-256 work.
+        if (stat_cache != nullptr && stat_cache->combined_digest.has_value() &&
+            stat_cache->snapshot_gen == snap_gen && stat_cache->entries.size() == files.size()) {
+            bool paths_match = true;
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (stat_cache->entries[i].path != files[i].path ||
+                    stat_cache->entries[i].is_private_key != files[i].is_private_key) {
+                    paths_match = false;
+                    break;
+                }
+            }
+            if (paths_match) {
+                bool all_unchanged = true;
+                for (size_t i = 0; i < files.size(); ++i) {
+                    struct stat st{};
+                    if (::stat(files[i].path.c_str(), &st) != 0 ||
+                        !validate_tls_stat(st, files[i].is_private_key)) {
+                        stat_cache->clear();
+                        return std::nullopt;
+                    }
+                    if (make_stat_key(st) != stat_cache->entries[i].meta) {
+                        all_unchanged = false;
+                        break;
+                    }
+                }
+                if (all_unchanged) {
+                    return stat_cache->combined_digest;
+                }
+            }
+        }
+
+        EvpMdCtxGuard md{EVP_MD_CTX_new()};
+        if (!md.ptr || EVP_DigestInit_ex(md.ptr, EVP_sha256(), nullptr) != 1) {
+            if (stat_cache != nullptr) stat_cache->clear();
             return std::nullopt;
         }
-        if (!cfg.server.tls.client_ca_file.empty()) {
-            if (!hash_tls_file_into(md.ptr, "srv_ca", cfg.server.tls.client_ca_file, false)) {
-                return std::nullopt;
-            }
-        }
-    }
 
-    for (const auto& u : cfg.upstreams) {
-        if (!u.tls) continue;
-        if (u.tls_verify && !u.tls_ca_file.empty()) {
-            any_file = true;
-            if (!hash_tls_file_into(md.ptr, "up_ca", u.tls_ca_file, false)) {
-                return std::nullopt;
-            }
+        std::vector<TlsWatchStatCache::Entry> next_entries;
+        if (stat_cache != nullptr) {
+            next_entries.reserve(files.size());
         }
-        if (!u.tls_client_cert.empty()) {
-            any_file = true;
-            if (!hash_tls_file_into(md.ptr, "up_cert", u.tls_client_cert, false)) {
-                return std::nullopt;
-            }
-        }
-        if (!u.tls_client_key.empty()) {
-            any_file = true;
-            if (!hash_tls_file_into(md.ptr, "up_key", u.tls_client_key, true)) {
-                return std::nullopt;
-            }
-        }
-    }
 
-    std::array<unsigned char, 32> digest{};
-    if (!any_file) {
+        for (size_t i = 0; i < files.size(); ++i) {
+            const auto& f = files[i];
+            TlsFileStatKey meta{};
+            std::array<unsigned char, 32> fsha{};
+            bool reused = false;
+
+            if (stat_cache != nullptr && stat_cache->snapshot_gen == snap_gen &&
+                i < stat_cache->entries.size() && stat_cache->entries[i].path == f.path &&
+                stat_cache->entries[i].is_private_key == f.is_private_key) {
+                struct stat st{};
+                if (::stat(f.path.c_str(), &st) == 0 && validate_tls_stat(st, f.is_private_key) &&
+                    make_stat_key(st) == stat_cache->entries[i].meta) {
+                    meta = stat_cache->entries[i].meta;
+                    fsha = stat_cache->entries[i].file_sha256;
+                    reused = true;
+                }
+            }
+
+            if (!reused) {
+                if (!hash_single_tls_file(f.path, f.is_private_key, meta, fsha)) {
+                    if (stat_cache != nullptr) stat_cache->clear();
+                    return std::nullopt;
+                }
+            }
+
+            const uint64_t plen = static_cast<uint64_t>(f.path.size());
+            const uint64_t fsize = static_cast<uint64_t>(meta.size);
+            (void)EVP_DigestUpdate(md.ptr, &plen, sizeof(plen));
+            (void)EVP_DigestUpdate(md.ptr, f.path.data(), f.path.size());
+            (void)EVP_DigestUpdate(md.ptr, &fsize, sizeof(fsize));
+            (void)EVP_DigestUpdate(md.ptr, fsha.data(), fsha.size());
+
+            if (stat_cache != nullptr) {
+                next_entries.push_back(TlsWatchStatCache::Entry{
+                    .path = f.path,
+                    .is_private_key = f.is_private_key,
+                    .meta = meta,
+                    .file_sha256 = fsha,
+                });
+            }
+        }
+
+        std::array<unsigned char, 32> digest{};
+        unsigned int digest_len = 0;
+        if (EVP_DigestFinal_ex(md.ptr, digest.data(), &digest_len) != 1 ||
+            digest_len != digest.size()) {
+            if (stat_cache != nullptr) stat_cache->clear();
+            return std::nullopt;
+        }
+        if (stat_cache != nullptr) {
+            stat_cache->snapshot_gen = snap_gen;
+            stat_cache->entries = std::move(next_entries);
+            stat_cache->combined_digest = digest;
+        }
         return digest;
-    }
-    unsigned int digest_len = 0;
-    if (EVP_DigestFinal_ex(md.ptr, digest.data(), &digest_len) != 1 ||
-        digest_len != digest.size()) {
+    } catch (...) {
+        if (stat_cache != nullptr) stat_cache->clear();
         return std::nullopt;
     }
-    return digest;
 }
 #endif
 
@@ -430,8 +594,19 @@ VoidResult Server::start() {
     auto initial_cfg = load_active_snapshot()->cfg;
     Logger::instance().set_level(initial_cfg->server.log_level);
 
+    // v2.2.1 (#126 #9): Copy admin config locally for AdminServer (AdminConfig's dtor wipes its
+    // auth_token) and store a redacted copy on RuntimeSnapshot::cfg so workers never hold secrets.
+    config::AdminConfig admin_cfg = initial_cfg->admin;
+    auto runtime_cfg = make_redacted_runtime_cfg(*initial_cfg);
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+    // v2.2.1 (#126 #4): Compute TLS files fingerprint BEFORE loading certs in build_runtime_snapshot()
+    // so a rotation during startup can never poison tls_watch_baseline_.
+    const auto pre_tls_fp = compute_tls_files_fingerprint(*runtime_cfg);
+#endif
+
     auto snap = build_runtime_snapshot(
-        initial_cfg, nullptr, resolve_server_alpn(*initial_cfg, tls_alpn_protocols_));
+        runtime_cfg, nullptr, resolve_server_alpn(*runtime_cfg, tls_alpn_protocols_));
     if (!snap) return std::unexpected(snap.error());
     store_active_snapshot(std::move(*snap));
     auto cur_snap = load_active_snapshot();
@@ -688,20 +863,14 @@ VoidResult Server::start() {
             auto snap_now = load_active_snapshot();
             const cache::PurgeMode mode = soft ? cache::PurgeMode::Soft : cache::PurgeMode::Hard;
 
-            std::string_view raw_path = uri;
-            if (const size_t qpos = raw_path.find('?'); qpos != std::string_view::npos) {
-                raw_path = raw_path.substr(0, qpos);
-            }
-            std::string collapsed_path;
-            if (raw_path.find("//") != std::string_view::npos) {
-                collapsed_path.reserve(raw_path.size());
-                for (char ch : raw_path) {
-                    if (ch == '/' && !collapsed_path.empty() && collapsed_path.back() == '/') {
-                        continue;
-                    }
-                    collapsed_path.push_back(ch);
-                }
-                raw_path = collapsed_path;
+            // v2.2.1 (#128 High #5): Canonicalize path (unreserved %xx decode, // collapse, and
+            // dot-segment collapse when reject_dot_segments=false) BEFORE route matching and
+            // query-string normalization so percent-encoded/dot paths hit the exact route policy.
+            const bool reject_dot = cache_mgr_->reject_dot_segments();
+            const std::string canon_uri = cache::canonicalize_purge_target_uri(uri, reject_dot);
+            std::string_view canon_path = canon_uri;
+            if (const size_t qpos = canon_path.find('?'); qpos != std::string_view::npos) {
+                canon_path = canon_path.substr(0, qpos);
             }
 
             auto purge_one_scheme = [&](std::string_view s) -> uint64_t {
@@ -710,12 +879,12 @@ VoidResult Server::start() {
                     return 0;
                 }
                 std::string normalized_uri;
-                std::string_view effective_uri = uri;
+                std::string_view effective_uri = canon_uri;
                 if (snap_now) {
-                    if (const auto meta = snap_now->match_route_meta(norm_host, raw_path);
-                        meta && !meta->query_key_policy.is_identity()) {
+                    if (const auto route = snap_now->routes.match(norm_host, canon_path);
+                        route && !route->query_key_policy.is_identity()) {
                         normalized_uri =
-                            cache::normalize_target_uri_query(uri, meta->query_key_policy);
+                            cache::normalize_target_uri_query(canon_uri, route->query_key_policy);
                         effective_uri = normalized_uri;
                     }
                 }
@@ -814,12 +983,20 @@ VoidResult Server::start() {
         };
         hooks.tls_cert_not_after_epoch = [this]() -> int64_t {
 #ifdef HTTPCCACHE_ENABLE_TLS
+            int64_t srv_exp = 0;
             auto snap_now = load_active_snapshot();
             if (snap_now && snap_now->server_tls_ctx) {
-                return snap_now->server_tls_ctx->cert_not_after_epoch();
+                srv_exp = snap_now->server_tls_ctx->cert_not_after_epoch();
             }
-#endif
+            const int64_t adm_exp =
+                admin_server_ ? admin_server_->tls_cert_not_after_epoch() : 0;
+            if (srv_exp > 0 && adm_exp > 0) {
+                return std::min(srv_exp, adm_exp);
+            }
+            return (srv_exp > 0) ? srv_exp : adm_exp;
+#else
             return 0;
+#endif
         };
         hooks.config_reload_success = [this]() -> bool {
             return last_reload_success_.load(std::memory_order_acquire);
@@ -865,11 +1042,16 @@ VoidResult Server::start() {
             return snap_now ? snap_now->upstream_names : std::vector<std::string>{};
         };
 
-        admin_server_ = std::make_unique<admin::AdminServer>(initial_cfg->admin, std::move(hooks));
+        admin_server_ = std::make_unique<admin::AdminServer>(std::move(admin_cfg), std::move(hooks));
         if (auto r = admin_server_->start(); !r) {
             startup_guard.run();
             return r;
         }
+#ifdef HTTPCCACHE_ENABLE_TLS
+        if (cur_snap->admin_tls_ctx) {
+            admin_server_->update_tls_context(cur_snap->admin_tls_ctx);
+        }
+#endif
     }
 
     {
@@ -890,7 +1072,7 @@ VoidResult Server::start() {
             }
             return srv->apply_dns_refresh_sync(resolved_map);
         });
-    if (auto r = dns_refresher_->start(initial_cfg, extract_dns_baselines(*cur_snap)); !r) {
+    if (auto r = dns_refresher_->start(cur_snap->cfg, extract_dns_baselines(*cur_snap)); !r) {
         startup_guard.run();
         return r;
     }
@@ -900,8 +1082,7 @@ VoidResult Server::start() {
         std::scoped_lock lk(tls_watch_mu_);
         tls_watch_stop_ = false;
     }
-    configure_tls_watcher(cur_snap->cfg->server.tls.auto_reload_interval_ms,
-                          compute_tls_files_fingerprint(*cur_snap->cfg));
+    configure_tls_watcher(cur_snap->cfg->server.tls.auto_reload_interval_ms, pre_tls_fp);
 #endif
 
     started_ = true;
@@ -943,7 +1124,17 @@ VoidResult Server::run_signal_loop() {
         size_t live_changes{0};
         std::optional<LogLevel> new_file_log_level;
         bool clear_cli_override{false};
+        std::optional<std::string> new_admin_auth_token;
+#ifdef HTTPCCACHE_ENABLE_TLS
+        std::optional<TlsFilesDigest> pre_tls_fp;
+#endif
         std::optional<Error> error;
+
+        ~PendingReloadResult() noexcept {
+            if (new_admin_auth_token) {
+                util::secure_zero_string(*new_admin_auth_token);
+            }
+        }
     };
     struct ReloadSharedState {
         std::mutex mu;
@@ -1012,11 +1203,24 @@ VoidResult Server::run_signal_loop() {
                             if (!plan) {
                                 out.error = plan.error();
                             } else {
+                                const bool auth_file_changed =
+                                    std::find(plan->diff.restart_required.begin(),
+                                              plan->diff.restart_required.end(),
+                                              "admin.auth_token_file") !=
+                                    plan->diff.restart_required.end();
+                                if (!auth_file_changed) {
+                                    out.new_admin_auth_token = plan->effective->admin.auth_token;
+                                }
+                                auto redacted_cfg = make_redacted_runtime_cfg(*plan->effective);
+#ifdef HTTPCCACHE_ENABLE_TLS
+                                // v2.2.1 (#126 #4): Compute fingerprint BEFORE build_runtime_snapshot().
+                                out.pre_tls_fp = compute_tls_files_fingerprint(*redacted_cfg);
+#endif
                                 SnapshotBuildOptions build_opts;
                                 build_opts.cancel_flag = &reload_shared->shutting_down;
                                 auto built = build_runtime_snapshot(
-                                    plan->effective, base_snap.get(),
-                                    resolve_server_alpn(*plan->effective, alpn_copy), build_opts);
+                                    redacted_cfg, base_snap.get(),
+                                    resolve_server_alpn(*redacted_cfg, alpn_copy), build_opts);
                                 if (!built) {
                                     out.error = built.error();
                                 } else {
@@ -1123,7 +1327,16 @@ VoidResult Server::run_signal_loop() {
                         Logger::instance().set_level(res->new_snap->cfg->server.log_level);
                         cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
                         if (admin_server_) {
-                            admin_server_->update_auth_token(res->new_snap->cfg->admin.auth_token);
+                            if (res->new_admin_auth_token) {
+                                admin_server_->update_auth_token(*res->new_admin_auth_token);
+                                util::secure_zero_string(*res->new_admin_auth_token);
+                                res->new_admin_auth_token.reset();
+                            }
+#ifdef HTTPCCACHE_ENABLE_TLS
+                            if (res->new_snap->admin_tls_ctx) {
+                                admin_server_->update_tls_context(res->new_snap->admin_tls_ctx);
+                            }
+#endif
                         }
                         if (dns_refresher_) {
                             dns_refresher_->update_config(
@@ -1140,7 +1353,7 @@ VoidResult Server::run_signal_loop() {
 #ifdef HTTPCCACHE_ENABLE_TLS
                     if (res->from_file) {
                         configure_tls_watcher(published->cfg->server.tls.auto_reload_interval_ms,
-                                              compute_tls_files_fingerprint(*published->cfg));
+                                              res->pre_tls_fp);
                     }
 #endif
                     for (auto& w : workers_) {
@@ -1301,9 +1514,24 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
         log_warn("reload", "field={} requires restart; keeping active value", field);
     }
 
+    const bool auth_file_changed =
+        std::find(plan->diff.restart_required.begin(), plan->diff.restart_required.end(),
+                  "admin.auth_token_file") != plan->diff.restart_required.end();
+    std::string next_admin_token;
+    util::SecureZeroStringGuard next_token_guard{next_admin_token};
+    if (!auth_file_changed) {
+        next_admin_token = plan->effective->admin.auth_token;
+    }
+    auto redacted_cfg = make_redacted_runtime_cfg(*plan->effective);
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+    // v2.2.1 (#126 #4): Compute TLS files fingerprint BEFORE build_runtime_snapshot().
+    const auto pre_tls_fp = compute_tls_files_fingerprint(*redacted_cfg);
+#endif
+
     auto new_snap = build_runtime_snapshot(
-        plan->effective, base_snap.get(),
-        resolve_server_alpn(*plan->effective, tls_alpn_protocols_));
+        redacted_cfg, base_snap.get(),
+        resolve_server_alpn(*redacted_cfg, tls_alpn_protocols_));
     if (!new_snap) {
         last_reload_success_.store(false, std::memory_order_release);
         return std::unexpected(new_snap.error());
@@ -1320,13 +1548,20 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
     }
     last_file_log_level_ = next_file_log_level;
 
-    Logger::instance().set_level(plan->effective->server.log_level);
-    cache_mgr_->apply_live_config(plan->effective->cache);
+    Logger::instance().set_level(redacted_cfg->server.log_level);
+    cache_mgr_->apply_live_config(redacted_cfg->cache);
     if (admin_server_) {
-        admin_server_->update_auth_token(plan->effective->admin.auth_token);
+        if (!auth_file_changed) {
+            admin_server_->update_auth_token(next_admin_token);
+        }
+#ifdef HTTPCCACHE_ENABLE_TLS
+        if ((*new_snap)->admin_tls_ctx) {
+            admin_server_->update_tls_context((*new_snap)->admin_tls_ctx);
+        }
+#endif
     }
     if (dns_refresher_) {
-        dns_refresher_->update_config(plan->effective, extract_dns_baselines(**new_snap));
+        dns_refresher_->update_config(redacted_cfg, extract_dns_baselines(**new_snap));
     }
     if (health_checker_) {
         health_checker_->update_targets(std::move(probe_targets));
@@ -1336,8 +1571,7 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
     store_active_snapshot(published);
     last_reload_success_.store(true, std::memory_order_release);
 #ifdef HTTPCCACHE_ENABLE_TLS
-    configure_tls_watcher(published->cfg->server.tls.auto_reload_interval_ms,
-                          compute_tls_files_fingerprint(*published->cfg));
+    configure_tls_watcher(published->cfg->server.tls.auto_reload_interval_ms, pre_tls_fp);
 #endif
     for (auto& w : workers_) {
         w->post(EvReloadSnapshot{.snapshot = published});
@@ -1479,6 +1713,7 @@ void Server::stop_tls_watcher() noexcept {
 }
 
 void Server::tls_watch_loop() {
+    TlsWatchStatCache stat_cache;
     for (;;) {
         uint32_t interval_ms = 0;
         std::optional<TlsFilesDigest> baseline;
@@ -1488,6 +1723,7 @@ void Server::tls_watch_loop() {
                 break;
             }
             if (tls_watch_interval_ms_ == 0) {
+                stat_cache.clear();
                 tls_watch_cv_.wait(lk, [&]() {
                     return tls_watch_stop_ || tls_watch_interval_ms_ > 0;
                 });
@@ -1516,7 +1752,8 @@ void Server::tls_watch_loop() {
             continue;
         }
 
-        const auto current_fp = compute_tls_files_fingerprint(*snap_now->cfg);
+        const auto current_fp =
+            compute_tls_files_fingerprint(*snap_now->cfg, snap_now->generation, &stat_cache);
         if (!current_fp) {
             try {
                 log_warn("tls_watch",
@@ -1529,18 +1766,21 @@ void Server::tls_watch_loop() {
             continue;
         }
         try {
-            reload_tls_files_sync(*current_fp);
+            reload_tls_files_sync();
+            stat_cache.clear();
         } catch (const std::exception& ex) {
+            stat_cache.clear();
             try {
                 log_warn("tls_watch", "automatic TLS reload exception: {}", ex.what());
             } catch (...) {
             }
         } catch (...) {
+            stat_cache.clear();
         }
     }
 }
 
-void Server::reload_tls_files_sync(const TlsFilesDigest& observed_fp) {
+void Server::reload_tls_files_sync() {
     if (draining_.load(std::memory_order_acquire)) {
         return;
     }
@@ -1552,12 +1792,23 @@ void Server::reload_tls_files_sync(const TlsFilesDigest& observed_fp) {
     if (!base_snap || !base_snap->cfg) {
         return;
     }
+    // v2.2.1 (#126 #4): Recompute fingerprint AFTER acquiring reload_apply_mu_ and loading
+    // base_snap (and BEFORE build_runtime_snapshot()) so SIGHUP races cannot poison baseline_.
+    const auto fresh_fp = compute_tls_files_fingerprint(*base_snap->cfg);
+    if (!fresh_fp) {
+        if (!draining_.load(std::memory_order_acquire)) {
+            last_reload_success_.store(false, std::memory_order_release);
+            log_warn("tls_watch",
+                     "configured TLS file unreadable during reload; keeping active snapshot");
+        }
+        return;
+    }
     {
         std::scoped_lock wlk(tls_watch_mu_);
         if (tls_watch_stop_) {
             return;
         }
-        if (tls_watch_baseline_ && *tls_watch_baseline_ == observed_fp) {
+        if (tls_watch_baseline_ && *tls_watch_baseline_ == *fresh_fp) {
             return;
         }
     }
@@ -1574,6 +1825,7 @@ void Server::reload_tls_files_sync(const TlsFilesDigest& observed_fp) {
         resolve_server_alpn(*base_snap->cfg, tls_alpn_protocols_), opts);
     if (!new_snap) {
         if (!draining_.load(std::memory_order_acquire)) {
+            last_reload_success_.store(false, std::memory_order_release);
             log_warn("tls_watch",
                      "automatic TLS reload failed (keeping active snapshot, will retry): {}",
                      new_snap.error().format());
@@ -1590,12 +1842,15 @@ void Server::reload_tls_files_sync(const TlsFilesDigest& observed_fp) {
     }
 
     auto published = std::move(*new_snap);
+    if (admin_server_ && published->admin_tls_ctx) {
+        admin_server_->update_tls_context(published->admin_tls_ctx);
+    }
     store_active_snapshot(published);
     reload_total_.fetch_add(1, std::memory_order_relaxed);
     last_reload_success_.store(true, std::memory_order_release);
     {
         std::scoped_lock wlk(tls_watch_mu_);
-        tls_watch_baseline_ = observed_fp;
+        tls_watch_baseline_ = *fresh_fp;
     }
     for (auto& w : workers_) {
         try {

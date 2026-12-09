@@ -1481,3 +1481,74 @@ TEST(TlsReload, AutoWatcherRotatesServerCertWithoutSighup) {
             .count();
     EXPECT_LT(shutdown_ms, 800);
 }
+
+TEST(TlsReload, V221AutoWatcherRotatesAdminTlsCertAndReportsExpiry) {
+    // v2.2.1 (#126 #4, #10, #13): Admin TLS certs are watched by auto_reload_interval_ms,
+    // hot-reloaded via AdminServer::update_tls_context(), and reported in
+    // httpccache_tls_cert_not_after_seconds (even when server.tls.enabled == false).
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    const fs::path adm_cert = pki.dir / "watched_admin.crt";
+    const fs::path adm_key = pki.dir / "watched_admin.key";
+    fs::copy_file(pki.server1.cert_path, adm_cert, fs::copy_options::overwrite_existing);
+    fs::copy_file(pki.server1.key_path, adm_key, fs::copy_options::overwrite_existing);
+    ASSERT_EQ(::chmod(adm_key.c_str(), 0600), 0);
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = false;
+    cfg.server.tls.auto_reload_interval_ms = 1000;
+    cfg.admin.enabled = true;
+    cfg.admin.listen = config::EndpointAddr{.host = "127.0.0.1", .port = 0};
+    cfg.admin.tls_enabled = true;
+    cfg.admin.tls_cert_file = adm_cert.string();
+    cfg.admin.tls_key_file = adm_key.string();
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t admin_port = server.admin_bound_port();
+    ASSERT_GT(admin_port, 0u);
+
+    constexpr std::string_view metrics_req =
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // 1. Admin HTTPS serves server1 (serial 1001) and reports non-zero cert expiry.
+    const auto before = send_https_request(admin_port, metrics_req, pki.ca1.cert_path);
+    ASSERT_TRUE(before.handshake_ok);
+    EXPECT_EQ(before.peer_serial, 1001L);
+    EXPECT_TRUE(before.raw_response.find("httpccache_tls_cert_not_after_seconds ") !=
+                std::string::npos);
+    EXPECT_TRUE(before.raw_response.find("httpccache_tls_cert_not_after_seconds 0\n") ==
+                std::string::npos);
+
+    // 2. Atomically rotate admin cert+key to server2 (serial 2002) — NO SIGHUP!
+    {
+        const fs::path ctmp = pki.dir / "watched_admin.crt.tmp";
+        const fs::path ktmp = pki.dir / "watched_admin.key.tmp";
+        fs::copy_file(pki.server2.cert_path, ctmp, fs::copy_options::overwrite_existing);
+        fs::copy_file(pki.server2.key_path, ktmp, fs::copy_options::overwrite_existing);
+        ASSERT_EQ(::chmod(ktmp.c_str(), 0600), 0);
+        fs::rename(ctmp, adm_cert);
+        fs::rename(ktmp, adm_key);
+    }
+
+    // 3. Poll admin HTTPS until auto-watcher rotates AdminServer to serial 2002.
+    TlsClientReply after;
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        after = send_https_request(admin_port, metrics_req, pki.ca1.cert_path);
+        if (after.handshake_ok && after.peer_serial == 2002L) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(after.handshake_ok);
+    EXPECT_EQ(after.peer_serial, 2002L);
+    EXPECT_EQ(after.peer_cn, "reloaded.localhost");
+    EXPECT_TRUE(after.raw_response.find("httpccache_config_reload_success 1") != std::string::npos);
+
+    server.shutdown_gracefully();
+}

@@ -40,8 +40,19 @@ jobs:
           cmake --version | head -n 1
           python3 --version
 
+      - name: Install OpenSSL & nghttp2 dev packages (${{ matrix.preset }})
+        if: matrix.preset == 'gcc-analyzer' || matrix.preset == 'coverage'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libnghttp2-dev pkg-config openssl
+
       - name: Configure (${{ matrix.preset }})
-        run: cmake --preset "${{ matrix.preset }}"
+        run: |
+          if [ "${{ matrix.preset }}" = "gcc-analyzer" ] || [ "${{ matrix.preset }}" = "coverage" ]; then
+            cmake --preset "${{ matrix.preset }}" -DHTTPCCACHE_ENABLE_TLS=ON -DHTTPCCACHE_ENABLE_H2=ON
+          else
+            cmake --preset "${{ matrix.preset }}"
+          fi
 
       - name: Build (${{ matrix.preset }})
         run: cmake --build --preset "${{ matrix.preset }}" -j "$(nproc)"
@@ -154,15 +165,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Ensure Clang C++23 & clang-tidy toolchain
+      - name: Ensure Clang C++23, clang-tidy, OpenSSL & nghttp2 toolchain
         run: |
+          sudo apt-get update
+          pkgs="libssl-dev libnghttp2-dev pkg-config openssl"
           if ! command -v clang++ >/dev/null 2>&1 || ! command -v clang-tidy >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang clang-tidy
+            pkgs="clang clang-tidy ${pkgs}"
           fi
+          sudo apt-get install -y --no-install-recommends ${pkgs}
           clang++ --version | head -n 1
           clang-tidy --version | head -n 2
           cmake --version | head -n 1
+          pkg-config --modversion openssl libnghttp2
           python3 --version
 
       - name: Configure (Clang C++23)
@@ -172,6 +186,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DHTTPCCACHE_BUILD_TESTS=ON \
             -DHTTPCCACHE_BUILD_TOOLS=ON \
+            -DHTTPCCACHE_ENABLE_TLS=ON \
+            -DHTTPCCACHE_ENABLE_H2=ON \
             -DCMAKE_CXX_FLAGS="-O2 -DNDEBUG -Wno-unknown-warning-option"
 
       - name: Build (Clang C++23)
@@ -227,8 +243,19 @@ jobs:
           cmake --version | head -n 1
           pkg-config --modversion openssl libnghttp2
 
+      - name: Install OpenSSL & nghttp2 dev packages (${{ matrix.preset }})
+        if: matrix.preset == 'gcc-analyzer' || matrix.preset == 'coverage'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libnghttp2-dev pkg-config openssl
+
       - name: Configure (${{ matrix.preset }})
-        run: cmake --preset "${{ matrix.preset }}"
+        run: |
+          if [ "${{ matrix.preset }}" = "gcc-analyzer" ] || [ "${{ matrix.preset }}" = "coverage" ]; then
+            cmake --preset "${{ matrix.preset }}" -DHTTPCCACHE_ENABLE_TLS=ON -DHTTPCCACHE_ENABLE_H2=ON
+          else
+            cmake --preset "${{ matrix.preset }}"
+          fi
 
       - name: Build (${{ matrix.preset }})
         run: |
@@ -314,5 +341,8 @@ jobs:
                   print("TLS 1.3 + ALPN h2 + Admin /healthz smoke check PASSED")
               finally:
                   proc.send_signal(signal.SIGTERM)
-                  proc.communicate(timeout=10)
+                  out, err = proc.communicate(timeout=10)
+              assert proc.returncode == 0, (
+                  f"httpccache exited with rc={proc.returncode}\nstdout:\n{out}\nstderr:\n{err}"
+              )
           PY

@@ -114,7 +114,7 @@ enum class ParseError : uint16_t {
     VersionNotSupported = 505,
 };
 
-enum HeaderFlag : uint16_t {
+enum HeaderFlag : uint32_t {
     kHdrNone              = 0,
     kHdrVia               = 1u << 0,
     kHdrRange             = 1u << 1,
@@ -131,6 +131,8 @@ enum HeaderFlag : uint16_t {
     kHdrExpect            = 1u << 12,
     kHdrLocation          = 1u << 13,
     kHdrContentLocation   = 1u << 14,
+    kHdrRequestId         = 1u << 15,
+    kHdrTraceparent       = 1u << 16,
 };
 
 struct ParsedHead {
@@ -151,7 +153,7 @@ struct ParsedHead {
     // Shared metadata
     uint8_t minor_version{1}; // 0 or 1
     std::vector<HeaderField> headers;
-    uint16_t header_flags{0};
+    uint32_t header_flags{0};
     bool flags_populated{false};
 
     BodyFraming framing{BodyFraming::None};
@@ -202,7 +204,7 @@ struct ParsedHead {
         normalized_host_scheme = {};
     }
 
-    [[nodiscard]] bool has_flag(uint16_t mask) const noexcept {
+    [[nodiscard]] bool has_flag(uint32_t mask) const noexcept {
         return !flags_populated || (header_flags & mask) != 0;
     }
 

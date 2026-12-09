@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 2.2.0
+    VERSION 2.2.1
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
@@ -358,7 +358,7 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
             tests/fuzz/fuzz_cache_policy_key.cpp
             tests/fuzz/fuzz_l2_recovery.cpp
             tests/fuzz/fuzz_admin_h2.cpp
-        LIBS httpccache_cache httpccache_config httpccache_http
+        LIBS httpccache_cache httpccache_config httpccache_http httpccache_admin
         LABELS unit fuzz
         TIMEOUT 60
     )
@@ -465,11 +465,12 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
 endif()
 
 # Install & CPack packaging rules
+include(GNUInstallDirs)
 install(TARGETS httpccache
-    RUNTIME DESTINATION bin
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(FILES config/httpccache.example.toml
-    DESTINATION etc/httpccache
+    DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/httpccache
 )
 
 set(CPACK_PACKAGE_NAME "httpccache")

@@ -537,3 +537,65 @@ TEST(Serializer, ProtectedSecurityAndCorsHeadersResistConnectionStripping) {
     ASSERT_EQ(nom2.size(), 1u);
     EXPECT_EQ(nom2[0], "x-drop");
 }
+
+TEST(HttpParser, V221TraceHeaderFlagsAndStaticStripXRequestId) {
+    // 1. Header flags kHdrRequestId & kHdrTraceparent set during parsing without extra scan.
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view req_plain =
+            "GET /plain HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "User-Agent: test\r\n"
+            "\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(req_plain)).status,
+                  HttpParser::StepStatus::HeadComplete);
+        EXPECT_TRUE(p.head().flags_populated);
+        EXPECT_FALSE(p.head().has_flag(kHdrRequestId));
+        EXPECT_FALSE(p.head().has_flag(kHdrTraceparent));
+    }
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view req_traced =
+            "GET /traced HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "x-request-id: req-12345\r\n"
+            "Traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"
+            "\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(req_traced)).status,
+                  HttpParser::StepStatus::HeadComplete);
+        EXPECT_TRUE(p.head().has_flag(kHdrRequestId));
+        EXPECT_TRUE(p.head().has_flag(kHdrTraceparent));
+    }
+
+    // 2. Both serialize_static_response_headers() overloads strip origin-echoed X-Request-Id!
+    {
+        HttpParser p(HttpParser::Mode::Response);
+        constexpr std::string_view resp =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/plain\r\n"
+            "X-Request-Id: client-A-secret-id\r\n"
+            "x-request-id: client-A-dup\r\n"
+            "X-Custom: keep-me\r\n"
+            "Content-Length: 2\r\n"
+            "\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(resp)).status, HttpParser::StepStatus::HeadComplete);
+        const std::string s1 =
+            serialize_static_response_headers(p.head(), p.head_buf(), 2u, false, 200);
+        EXPECT_EQ(s1.find("X-Request-Id"), std::string::npos);
+        EXPECT_EQ(s1.find("x-request-id"), std::string::npos);
+        EXPECT_EQ(s1.find("client-A"), std::string::npos);
+        EXPECT_NE(s1.find("X-Custom: keep-me\r\n"), std::string::npos);
+
+        const std::vector<OwnedHeader> owned = {
+            {"Content-Type", "text/plain"},
+            {"X-Request-Id", "client-A-secret-id"},
+            {"x-request-id", "client-A-dup"},
+            {"X-Custom", "keep-me"},
+        };
+        const std::string s2 = serialize_static_response_headers(owned, 2u, false, 200);
+        EXPECT_EQ(s2.find("X-Request-Id"), std::string::npos);
+        EXPECT_EQ(s2.find("x-request-id"), std::string::npos);
+        EXPECT_EQ(s2.find("client-A"), std::string::npos);
+        EXPECT_NE(s2.find("X-Custom: keep-me\r\n"), std::string::npos);
+    }
+}
