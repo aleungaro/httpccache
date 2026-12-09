@@ -573,6 +573,7 @@ private:
     std::array<char, 64> traceparent_buf_{};
     std::string_view route_matched_prefix_; // GAP-LOW-09: zero-alloc view into pinned snap.routes
     cache::RouteTtlOverrides route_ttl_{};
+    cache::QueryKeyPolicy route_query_policy_{};
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
     cache::PrimaryKey primary_key_;
     cache::PrimaryKey get_key_;

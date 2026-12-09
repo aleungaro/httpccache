@@ -1,9 +1,79 @@
 #include "cache/l1_s3fifo.hpp"
 
+#include "http/parser.hpp"
+#include "util/string_util.hpp"
+
 #include <algorithm>
 #include <bit>
 
 namespace httpccache::cache {
+
+namespace {
+
+[[nodiscard]] std::shared_ptr<const StoredResponse> make_soft_purged_response(
+    const StoredResponse& orig,
+    int64_t now_s,
+    MonotonicNs now_mono_ns) {
+    auto copy = std::make_shared<StoredResponse>();
+    copy->status_code = orig.status_code;
+    copy->reason_phrase = orig.reason_phrase;
+    copy->etag = orig.etag;
+    copy->last_modified = orig.last_modified;
+    copy->last_modified_epoch_s = orig.last_modified_epoch_s;
+    copy->upstream_via = orig.upstream_via;
+    copy->vary = orig.vary;
+
+    // Clamp freshness_lifetime_s to <= current age so the entry is immediately stale
+    // (stale_by == 0 right at soft-purge) while preserving stale_while_revalidate_s
+    // and stale_if_error_s windows untouched.
+    const int64_t wall_elapsed_s =
+        (now_s > orig.stored_at_wall_s) ? (now_s - orig.stored_at_wall_s) : 0;
+    const int64_t wall_age_s = std::clamp<int64_t>(
+        orig.corrected_initial_age_s + wall_elapsed_s, 0, http::kMaxDeltaSeconds);
+    int64_t effective_age_s = wall_age_s;
+    if (now_mono_ns > 0) {
+        effective_age_s = std::min(wall_age_s, orig.current_age_s(now_mono_ns));
+    }
+
+    copy->freshness_lifetime_s = std::min(orig.freshness_lifetime_s, effective_age_s);
+    copy->corrected_initial_age_s = orig.corrected_initial_age_s;
+    copy->response_mono_ns = orig.response_mono_ns;
+    // Leave fresh_until_mono_ns == 0 so is_fresh() evaluates freshness_lifetime_s > current_age_s(),
+    // which is immediately false, and clamp expires_at_wall_s <= now_s - 1.
+    copy->fresh_until_mono_ns = 0;
+    copy->stored_at_wall_s = orig.stored_at_wall_s;
+    copy->expires_at_wall_s = std::min(orig.expires_at_wall_s, now_s - 1);
+    copy->requires_revalidation = orig.requires_revalidation;
+    copy->forbid_stale = orig.forbid_stale;
+    copy->stale_while_revalidate_s = orig.stale_while_revalidate_s;
+    copy->stale_if_error_s = orig.stale_if_error_s;
+    copy->cdn_cache_control = orig.cdn_cache_control;
+    copy->surrogate_control = orig.surrogate_control;
+    copy->surrogate_keys = orig.surrogate_keys;
+    copy->wire_content_length = orig.wire_content_length;
+    copy->l2_generation = 0;
+    copy->l2_seg_id = 0;
+
+    const size_t total_payload = orig.static_hdr_len + orig.body_len;
+    copy->static_hdr_len = orig.static_hdr_len;
+    copy->body_len = orig.body_len;
+    if (total_payload > 0 && orig.storage) {
+        copy->storage = std::make_unique_for_overwrite<std::byte[]>(total_payload);
+        std::memcpy(copy->storage.get(), orig.storage.get(), total_payload);
+    }
+    return copy;
+}
+
+[[nodiscard]] std::string normalize_host_for_prefix(std::string_view host,
+                                                    std::string_view norm_scheme) {
+    std::string norm_host;
+    if (http::HttpParser::validate_and_normalize_host(host, norm_scheme, norm_host)) {
+        return norm_host;
+    }
+    return ascii_to_lower(host);
+}
+
+} // namespace
 
 void L1S3FifoCache::IntrusiveList::push_front(CacheEntry* e) noexcept {
     e->prev = nullptr;
@@ -661,6 +731,198 @@ size_t L1S3FifoCache::invalidate_counted(const PrimaryKey& key) {
             1, std::memory_order_seq_cst);
     }
     return evicted_responses;
+}
+
+size_t L1S3FifoCache::soft_invalidate(const PrimaryKey& key,
+                                      int64_t now_s,
+                                      MonotonicNs now_mono_ns) {
+    auto& shard = *shards_[shard_index(key.hash)];
+    std::vector<std::shared_ptr<const StoredResponse>> deferred_resps;
+    size_t affected = 0;
+
+    {
+        std::scoped_lock lk(shard.mu_);
+        if (const auto it = shard.primary_index.find(PrehashedKeyView{key.raw, key.hash});
+            it != shard.primary_index.end()) {
+            auto& bucket = it->second;
+            for (uint8_t i = 0; i < bucket.size(); ++i) {
+                CacheEntry* e = bucket.at(i);
+                if (e->kind != EntryKind::Response || !e->response) {
+                    continue;
+                }
+                auto updated = make_soft_purged_response(*e->response, now_s, now_mono_ns);
+                const size_t new_charge =
+                    sizeof(CacheEntry) + e->primary_key.capacity() + updated->total_charge_bytes();
+                if (e->queue == QueueTag::Small) {
+                    shard.small_bytes = shard.small_bytes - e->charge_bytes + new_charge;
+                } else if (e->queue == QueueTag::Main) {
+                    shard.main_bytes = shard.main_bytes - e->charge_bytes + new_charge;
+                }
+                e->charge_bytes = new_charge;
+                deferred_resps.push_back(std::move(e->response));
+                e->response = std::move(updated);
+                ++affected;
+            }
+            if (affected > 0) {
+                shard.sync_atomics();
+            }
+        }
+        // Always bump invalidation epoch under shard.mu_ so worker L0 hot caches
+        // immediately drop fresh clones (and in-flight fetches re-check).
+        inval_epochs_[key.hash & (kNumEpochSlots - 1)].epoch.fetch_add(
+            1, std::memory_order_seq_cst);
+    }
+    return affected;
+}
+
+std::vector<PrimaryKey> L1S3FifoCache::soft_invalidate_tag(std::string_view tag,
+                                                           int64_t now_s,
+                                                           MonotonicNs now_mono_ns) {
+    std::vector<PrimaryKey> affected;
+    if (tag.empty()) {
+        return affected;
+    }
+
+    for (auto& shard : shards_) {
+        std::vector<std::shared_ptr<const StoredResponse>> deferred_resps;
+        {
+            std::scoped_lock lk(shard->mu_);
+            const auto tit = shard->tag_index.find(tag);
+            if (tit == shard->tag_index.end()) {
+                continue;
+            }
+            const auto& refs = tit->second;
+            affected.reserve(affected.size() + refs.size());
+            bool mutated = false;
+
+            for (const TagSlotRef& ref : refs) {
+                CacheEntry* e = ref.entry;
+                if (!e || e->kind != EntryKind::Response || !e->response ||
+                    e->queue == QueueTag::None) {
+                    continue;
+                }
+                auto updated = make_soft_purged_response(*e->response, now_s, now_mono_ns);
+                const size_t new_charge =
+                    sizeof(CacheEntry) + e->primary_key.capacity() + updated->total_charge_bytes();
+                if (e->queue == QueueTag::Small) {
+                    shard->small_bytes = shard->small_bytes - e->charge_bytes + new_charge;
+                } else if (e->queue == QueueTag::Main) {
+                    shard->main_bytes = shard->main_bytes - e->charge_bytes + new_charge;
+                }
+                e->charge_bytes = new_charge;
+                deferred_resps.push_back(std::move(e->response));
+                e->response = std::move(updated);
+                inval_epochs_[e->primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(
+                    1, std::memory_order_seq_cst);
+                affected.push_back(PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash});
+                mutated = true;
+            }
+            if (mutated) {
+                shard->sync_atomics();
+            }
+        }
+    }
+    return affected;
+}
+
+size_t L1S3FifoCache::invalidate_prefix(std::string_view scheme,
+                                        std::string_view host,
+                                        std::string_view uri_prefix,
+                                        bool soft,
+                                        int64_t now_s,
+                                        size_t max_entries,
+                                        MonotonicNs now_mono_ns,
+                                        std::vector<PrimaryKey>* affected_keys_out) {
+    if (scheme.empty() || host.empty() || uri_prefix.empty() || max_entries == 0) {
+        return 0;
+    }
+    const std::string norm_scheme = ascii_to_lower(scheme);
+    const std::string norm_host = normalize_host_for_prefix(host, norm_scheme);
+    size_t affected = 0;
+
+    for (auto& shard : shards_) {
+        if (affected >= max_entries) {
+            break;
+        }
+        SmallDropBuf deferred_drops;
+        std::vector<std::shared_ptr<const StoredResponse>> deferred_resps;
+        {
+            std::scoped_lock lk(shard->mu_);
+            bool mutated = false;
+            for (auto it = shard->primary_index.begin();
+                 it != shard->primary_index.end() && affected < max_entries;) {
+                if (!primary_key_matches_prefix(it->first.raw, norm_scheme, norm_host, uri_prefix)) {
+                    ++it;
+                    continue;
+                }
+                auto& bucket = it->second;
+                const uint64_t key_hash = it->first.hash;
+                if (!soft) {
+                    bool any_resp = false;
+                    for (uint8_t i = 0; i < bucket.size(); ++i) {
+                        CacheEntry* e = bucket.at(i);
+                        if (e->queue == QueueTag::Small) {
+                            shard->small.unlink(e);
+                            shard->small_bytes -= e->charge_bytes;
+                        } else if (e->queue == QueueTag::Main) {
+                            shard->main.unlink(e);
+                            shard->main_bytes -= e->charge_bytes;
+                        }
+                        e->queue = QueueTag::None;
+                        unlink_from_tag_index(*shard, e);
+                        if (e->kind == EntryKind::Response) {
+                            ++affected;
+                            any_resp = true;
+                        }
+                        deferred_drops.push(e);
+                    }
+                    if (any_resp && affected_keys_out) {
+                        affected_keys_out->push_back(
+                            PrimaryKey{.raw = it->first.raw, .hash = key_hash});
+                    }
+                    inval_epochs_[key_hash & (kNumEpochSlots - 1)].epoch.fetch_add(
+                        1, std::memory_order_seq_cst);
+                    it = shard->primary_index.erase(it);
+                    mutated = true;
+                } else {
+                    bool any_resp = false;
+                    for (uint8_t i = 0; i < bucket.size(); ++i) {
+                        CacheEntry* e = bucket.at(i);
+                        if (e->kind != EntryKind::Response || !e->response) {
+                            continue;
+                        }
+                        auto updated = make_soft_purged_response(*e->response, now_s, now_mono_ns);
+                        const size_t new_charge = sizeof(CacheEntry) + e->primary_key.capacity() +
+                                                  updated->total_charge_bytes();
+                        if (e->queue == QueueTag::Small) {
+                            shard->small_bytes = shard->small_bytes - e->charge_bytes + new_charge;
+                        } else if (e->queue == QueueTag::Main) {
+                            shard->main_bytes = shard->main_bytes - e->charge_bytes + new_charge;
+                        }
+                        e->charge_bytes = new_charge;
+                        deferred_resps.push_back(std::move(e->response));
+                        e->response = std::move(updated);
+                        ++affected;
+                        any_resp = true;
+                    }
+                    if (any_resp) {
+                        inval_epochs_[key_hash & (kNumEpochSlots - 1)].epoch.fetch_add(
+                            1, std::memory_order_seq_cst);
+                        if (affected_keys_out) {
+                            affected_keys_out->push_back(
+                                PrimaryKey{.raw = it->first.raw, .hash = key_hash});
+                        }
+                        mutated = true;
+                    }
+                    ++it;
+                }
+            }
+            if (mutated) {
+                shard->sync_atomics();
+            }
+        }
+    }
+    return affected;
 }
 
 std::vector<PrimaryKey> L1S3FifoCache::purge_tag(std::string_view tag) {

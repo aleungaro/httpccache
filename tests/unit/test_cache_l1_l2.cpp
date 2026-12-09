@@ -1954,3 +1954,392 @@ TEST(CacheL1L2, V210LiveRejectDotSegmentsAndL2ObservabilityAndTagCap) {
 
     std::filesystem::remove_all(dir);
 }
+
+TEST(CacheL1L2, V220SoftPurgeUriAndTagPreservesSwrSieAndInvalidatesL0) {
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    config::CacheConfig cfg;
+    cfg.l1.shards = 4;
+    cfg.l1.max_bytes = 256 * 1024;
+    cfg.max_object_bytes = 4096;
+    cfg.l0.enabled = true;
+    cfg.l0.max_bytes_per_worker = 64 * 1024;
+    cfg.l0.max_object_bytes = 4096;
+
+    CacheManager mgr(cfg, clk);
+    ASSERT_OK(mgr.start());
+    auto l0 = mgr.create_l0_cache();
+
+    auto make_swr_resp = [&](std::string_view body,
+                             int64_t ttl_s,
+                             int64_t swr_s,
+                             int64_t sie_s,
+                             std::vector<std::string> tags = {}) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->etag = "\"v1\"";
+        r->freshness_lifetime_s = ttl_s;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + ttl_s;
+        r->stale_while_revalidate_s = swr_s;
+        r->stale_if_error_s = sie_s;
+        r->surrogate_keys = std::move(tags);
+        r->update_fresh_until();
+        const std::string hdrs = std::format("Content-Length: {}\r\n\r\n", body.size());
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    auto req = make_get("/article");
+
+    // 1. Soft-purge URI: bumps L0 epoch, entry stays in L1 as immediately stale with SWR/SIE intact.
+    const PrimaryKey k_uri = build_primary_key(Method::Get, "http", "a.com", "/article");
+    ASSERT_TRUE(mgr.store(k_uri, make_swr_resp("article-v1", 300, 60, 120, {"news"}), std::nullopt));
+    const auto hit1 = mgr.l1().lookup(k_uri, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(hit1.status, L1LookupResult::Status::Hit);
+    ASSERT_TRUE(hit1.response->is_fresh(clk.now_mono_ns()));
+    l0->promote(k_uri, hit1.observed_epoch, *hit1.response);
+    EXPECT_TRUE(static_cast<bool>(l0->lookup(k_uri, req.head(), req.head_buf(), clk.now_mono_ns())));
+
+    // Advance 10s then soft-purge URI.
+    clk.advance(std::chrono::seconds(10));
+    const uint64_t ep_before = mgr.l1().current_epoch(k_uri.hash);
+    WorkerStats stats{};
+    EXPECT_EQ(mgr.purge_uri("http", "a.com", "/article", PurgeMode::Soft, &stats), 1u);
+    EXPECT_EQ(stats.purge_requests.load(), 1u);
+    EXPECT_EQ(stats.purge_evictions.load(), 1u);
+
+    // L0 epoch bumped -> L0 immediately stops serving fresh clone!
+    EXPECT_GT(mgr.l1().current_epoch(k_uri.hash), ep_before);
+    EXPECT_FALSE(static_cast<bool>(l0->lookup(k_uri, req.head(), req.head_buf(), clk.now_mono_ns())));
+
+    // L1 still holds the entry, immediately stale, ineligible for L0, and SWR/SIE active!
+    const auto hit2 = mgr.l1().lookup(k_uri, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(hit2.status, L1LookupResult::Status::Hit);
+    EXPECT_FALSE(hit2.eligible_for_l0);
+    EXPECT_FALSE(hit2.response->is_fresh(clk.now_mono_ns()));
+    EXPECT_LE(hit2.response->expires_at_wall_s, clk.now_wall_epoch_s() - 1);
+    EXPECT_EQ(hit2.response->stale_while_revalidate_s, 60);
+    EXPECT_EQ(hit2.response->stale_if_error_s, 120);
+    const int64_t age_now = hit2.response->current_age_s(clk.now_mono_ns());
+    EXPECT_EQ(evaluate_reuse(req.head(), req.head_buf(), hit2.response->freshness_lifetime_s,
+                             age_now, hit2.response->requires_revalidation,
+                             hit2.response->forbid_stale, cfg,
+                             hit2.response->stale_while_revalidate_s),
+              ReuseAction::ServeStaleWhileRevalidate);
+    EXPECT_TRUE(evaluate_stale_if_error(*hit2.response, req.head(), req.head_buf(), age_now, cfg));
+
+    // After 59s -> still in SWR window; after 60s -> Revalidate (but still in SIE=120 window).
+    clk.advance(std::chrono::seconds(59));
+    EXPECT_EQ(evaluate_reuse(req.head(), req.head_buf(), hit2.response->freshness_lifetime_s,
+                             hit2.response->current_age_s(clk.now_mono_ns()), false, false, cfg,
+                             hit2.response->stale_while_revalidate_s),
+              ReuseAction::ServeStaleWhileRevalidate);
+    clk.advance(std::chrono::seconds(1));
+    EXPECT_EQ(evaluate_reuse(req.head(), req.head_buf(), hit2.response->freshness_lifetime_s,
+                             hit2.response->current_age_s(clk.now_mono_ns()), false, false, cfg,
+                             hit2.response->stale_while_revalidate_s),
+              ReuseAction::Revalidate);
+    EXPECT_TRUE(evaluate_stale_if_error(*hit2.response, req.head(), req.head_buf(),
+                                        hit2.response->current_age_s(clk.now_mono_ns()), cfg));
+
+    // 2. Soft-purge tag: marks all tagged entries stale while retaining tags for later hard purge.
+    const PrimaryKey kt1 = build_primary_key(Method::Get, "http", "a.com", "/tag/a");
+    const PrimaryKey kt2 = build_primary_key(Method::Get, "http", "a.com", "/tag/b");
+    const PrimaryKey k_other = build_primary_key(Method::Get, "http", "a.com", "/other");
+    ASSERT_TRUE(mgr.store(kt1, make_swr_resp("t1", 300, 45, 90, {"cat-1"}), std::nullopt));
+    ASSERT_TRUE(mgr.store(kt2, make_swr_resp("t2", 300, 45, 90, {"cat-1", "cat-2"}), std::nullopt));
+    ASSERT_TRUE(mgr.store(k_other, make_swr_resp("ot", 300, 45, 90, {"cat-other"}), std::nullopt));
+
+    const auto ht1 = mgr.l1().lookup(kt1, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(ht1.status, L1LookupResult::Status::Hit);
+    l0->promote(kt1, ht1.observed_epoch, *ht1.response);
+    ASSERT_TRUE(static_cast<bool>(l0->lookup(kt1, req.head(), req.head_buf(), clk.now_mono_ns())));
+
+    EXPECT_EQ(mgr.purge_tag("cat-1", PurgeMode::Soft), 2u);
+    EXPECT_FALSE(static_cast<bool>(l0->lookup(kt1, req.head(), req.head_buf(), clk.now_mono_ns())));
+
+    const auto ht1_after = mgr.l1().lookup(kt1, req.head(), req.head_buf(), clk.now_mono_ns());
+    const auto ht2_after = mgr.l1().lookup(kt2, req.head(), req.head_buf(), clk.now_mono_ns());
+    const auto ho_after = mgr.l1().lookup(k_other, req.head(), req.head_buf(), clk.now_mono_ns());
+    ASSERT_EQ(ht1_after.status, L1LookupResult::Status::Hit);
+    ASSERT_EQ(ht2_after.status, L1LookupResult::Status::Hit);
+    ASSERT_EQ(ho_after.status, L1LookupResult::Status::Hit);
+    EXPECT_FALSE(ht1_after.response->is_fresh(clk.now_mono_ns()));
+    EXPECT_FALSE(ht2_after.response->is_fresh(clk.now_mono_ns()));
+    EXPECT_TRUE(ho_after.response->is_fresh(clk.now_mono_ns()));
+    EXPECT_EQ(ht1_after.response->stale_while_revalidate_s, 45);
+
+    // Subsequent hard purge_tag still finds and evicts both soft-purged entries!
+    EXPECT_EQ(mgr.purge_tag("cat-1", PurgeMode::Hard), 2u);
+    EXPECT_EQ(mgr.l1().lookup(kt1, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+    EXPECT_EQ(mgr.l1().lookup(kt2, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Miss);
+    EXPECT_EQ(mgr.l1().lookup(k_other, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+              L1LookupResult::Status::Hit);
+}
+
+TEST(CacheL1L2, V220PrefixPurgeHardSoftHostSchemeIsolationAndL2RestartRecovery) {
+    FakeClock clk(1'700'000'000, 10'000'000'000LL);
+    const std::string dir = temp_l2_dir("v220_soft_prefix");
+    std::filesystem::remove_all(dir);
+
+    auto make_resp = [&](std::string_view body,
+                         int64_t ttl_s,
+                         int64_t swr_s,
+                         int64_t sie_s,
+                         std::vector<std::string> tags = {}) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->etag = "\"e1\"";
+        r->freshness_lifetime_s = ttl_s;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + ttl_s;
+        r->stale_while_revalidate_s = swr_s;
+        r->stale_if_error_s = sie_s;
+        r->surrogate_keys = std::move(tags);
+        r->update_fresh_until();
+        const std::string hdrs = std::format("Content-Length: {}\r\n\r\n", body.size());
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    auto read_l2_sync = [](L2DiskCache& l2, const PrimaryKey& key) {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (!l2.try_enqueue_read(key, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            return L2ReadResult{.hit = false, .response = nullptr};
+        }
+        return fut.get();
+    };
+
+    config::CacheConfig cfg;
+    cfg.l1.shards = 4;
+    cfg.l1.max_bytes = 256 * 1024;
+    cfg.max_object_bytes = 4096;
+    cfg.l0.enabled = true;
+    cfg.l0.max_bytes_per_worker = 64 * 1024;
+    cfg.l0.max_object_bytes = 4096;
+    cfg.l2.enabled = true;
+    cfg.l2.dir = dir;
+    cfg.l2.max_bytes = 512 * 1024; // 4 segments so 3 opens do not wrap seg_0000
+    cfg.l2.segment_size = 128 * 1024;
+    cfg.l2.reader_threads = 1;
+
+    const PrimaryKey k_a_s1 = build_primary_key(Method::Get, "http", "a.com", "/static/app.js");
+    const PrimaryKey k_a_s2 = build_primary_key(Method::Head, "http", "a.com", "/static/app.js");
+    const PrimaryKey k_a_s3 = build_primary_key(Method::Get, "http", "a.com", "/static/img/logo.png");
+    const PrimaryKey k_a_other = build_primary_key(Method::Get, "http", "a.com", "/static2/other.js");
+    const PrimaryKey k_b_same = build_primary_key(Method::Get, "http", "b.com", "/static/app.js");
+    const PrimaryKey k_https_same = build_primary_key(Method::Get, "https", "a.com", "/static/app.js");
+
+    // Keys for L2 soft-purge & prefix-purge restart recovery verification.
+    const PrimaryKey k_l2_soft_swr = build_primary_key(Method::Get, "http", "a.com", "/l2/soft-swr");
+    const PrimaryKey k_l2_soft_noswr = build_primary_key(Method::Get, "http", "a.com", "/l2/soft-noswr");
+    const PrimaryKey k_l2_soft_tag = build_primary_key(Method::Get, "http", "a.com", "/l2/soft-tag");
+    const PrimaryKey k_l2_pref_hard = build_primary_key(Method::Get, "http", "a.com", "/blog/post-1");
+    const PrimaryKey k_l2_pref_soft = build_primary_key(Method::Get, "http", "a.com", "/news/item-1");
+    const PrimaryKey k_l2_pref_other_host =
+        build_primary_key(Method::Get, "http", "b.com", "/blog/post-1");
+
+    auto req = make_get("/static/app.js");
+
+    // Phase 1: Populate L1 + L0 + L2, run hard & soft prefix purges and L2 soft purges.
+    {
+        CacheManager mgr(cfg, clk);
+        ASSERT_OK(mgr.start());
+        auto l0 = mgr.create_l0_cache();
+
+        ASSERT_TRUE(mgr.store(k_a_s1, make_resp("js", 300, 60, 120), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_a_s2, make_resp("", 300, 60, 120), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_a_s3, make_resp("png", 300, 60, 120), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_a_other, make_resp("other", 300, 60, 120), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_b_same, make_resp("b-js", 300, 60, 120), std::nullopt));
+        ASSERT_TRUE(mgr.store(k_https_same, make_resp("https-js", 300, 60, 120), std::nullopt));
+
+        // Promote k_a_s1 into L0 to confirm prefix purge bumps epochs.
+        const auto h1 = mgr.l1().lookup(k_a_s1, req.head(), req.head_buf(), clk.now_mono_ns());
+        ASSERT_EQ(h1.status, L1LookupResult::Status::Hit);
+        l0->promote(k_a_s1, h1.observed_epoch, *h1.response);
+        ASSERT_TRUE(static_cast<bool>(l0->lookup(k_a_s1, req.head(), req.head_buf(), clk.now_mono_ns())));
+
+        // Soft prefix purge on (HTTP, A.COM:80, /static/) -> normalized match, no cross-host/scheme bleed!
+        EXPECT_EQ(mgr.purge_prefix("HTTP", "A.COM:80", "/static/", PurgeMode::Soft), 3u);
+        EXPECT_FALSE(static_cast<bool>(l0->lookup(k_a_s1, req.head(), req.head_buf(), clk.now_mono_ns())));
+        EXPECT_FALSE(
+            mgr.l1().lookup(k_a_s1, req.head(), req.head_buf(), clk.now_mono_ns()).response->is_fresh(
+                clk.now_mono_ns()));
+        EXPECT_FALSE(
+            mgr.l1().lookup(k_a_s2, req.head(), req.head_buf(), clk.now_mono_ns()).response->is_fresh(
+                clk.now_mono_ns()));
+        EXPECT_FALSE(
+            mgr.l1().lookup(k_a_s3, req.head(), req.head_buf(), clk.now_mono_ns()).response->is_fresh(
+                clk.now_mono_ns()));
+        // Unrelated prefix / different host / different scheme remain fresh!
+        EXPECT_TRUE(
+            mgr.l1().lookup(k_a_other, req.head(), req.head_buf(), clk.now_mono_ns()).response->is_fresh(
+                clk.now_mono_ns()));
+        EXPECT_TRUE(
+            mgr.l1().lookup(k_b_same, req.head(), req.head_buf(), clk.now_mono_ns()).response->is_fresh(
+                clk.now_mono_ns()));
+        EXPECT_TRUE(
+            mgr.l1().lookup(k_https_same, req.head(), req.head_buf(), clk.now_mono_ns()).response->is_fresh(
+                clk.now_mono_ns()));
+
+        // Hard prefix purge on (http, a.com, /static/) evicts those 3 and leaves others intact.
+        EXPECT_EQ(mgr.purge_prefix("http", "a.com", "/static/", PurgeMode::Hard), 3u);
+        EXPECT_EQ(mgr.l1().lookup(k_a_s1, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Miss);
+        EXPECT_EQ(mgr.l1().lookup(k_a_s2, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Miss);
+        EXPECT_EQ(mgr.l1().lookup(k_a_s3, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Miss);
+        EXPECT_EQ(mgr.l1().lookup(k_a_other, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+        EXPECT_EQ(mgr.l1().lookup(k_b_same, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+        EXPECT_EQ(mgr.l1().lookup(k_https_same, req.head(), req.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+
+        // Write L2 entries directly (simulating L2-resident demoted entries).
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_soft_swr, make_resp("l2-swr", 300, 60, 120), std::nullopt,
+                      clk.now_wall_epoch_s(), 1),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_soft_noswr, make_resp("l2-noswr", 300, 0, 0), std::nullopt,
+                      clk.now_wall_epoch_s(), 2),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_soft_tag, make_resp("l2-tag", 300, 90, 180, {"l2-t"}), std::nullopt,
+                      clk.now_wall_epoch_s(), 3),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_pref_hard, make_resp("blog-1", 300, 60, 60), std::nullopt,
+                      clk.now_wall_epoch_s(), 4),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_pref_soft, make_resp("news-1", 300, 80, 120), std::nullopt,
+                      clk.now_wall_epoch_s(), 5),
+                  L2DiskCache::WriteStatus::Enqueued);
+        ASSERT_EQ(mgr.l2()->try_enqueue_write_status(
+                      k_l2_pref_other_host, make_resp("b-blog-1", 300, 60, 60), std::nullopt,
+                      clk.now_wall_epoch_s(), 6),
+                  L2DiskCache::WriteStatus::Enqueued);
+        mgr.l2()->flush_writes_for_test();
+
+        clk.advance(std::chrono::seconds(10));
+
+        // Soft-purge L2 key with SWR -> still readable as stale with SWR preserved.
+        EXPECT_EQ(mgr.purge_uri("http", "a.com", "/l2/soft-swr", PurgeMode::Soft), 1u);
+        {
+            const auto r = read_l2_sync(*mgr.l2(), k_l2_soft_swr);
+            ASSERT_TRUE(r.hit);
+            ASSERT_TRUE(r.response != nullptr);
+            EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+            EXPECT_LE(r.response->expires_at_wall_s, clk.now_wall_epoch_s() - 1);
+            EXPECT_EQ(r.response->stale_while_revalidate_s, 60);
+            EXPECT_EQ(r.response->stale_if_error_s, 120);
+        }
+
+        // Soft-purge L2 key WITHOUT SWR/SIE -> cleanly evicted immediately!
+        EXPECT_EQ(mgr.purge_uri("http", "a.com", "/l2/soft-noswr", PurgeMode::Soft), 1u);
+        EXPECT_FALSE(mgr.l2()->may_contain(k_l2_soft_noswr.hash, clk.now_wall_epoch_s()));
+
+        // Soft-purge L2 tag -> still readable as stale with SWR preserved.
+        EXPECT_EQ(mgr.purge_tag("l2-t", PurgeMode::Soft), 1u);
+        {
+            const auto r = read_l2_sync(*mgr.l2(), k_l2_soft_tag);
+            ASSERT_TRUE(r.hit);
+            EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+            EXPECT_EQ(r.response->stale_while_revalidate_s, 90);
+        }
+
+        // Hard prefix purge on /blog/ for a.com (leaves b.com/blog/post-1 intact!).
+        EXPECT_EQ(mgr.purge_prefix("http", "a.com", "/blog/", PurgeMode::Hard), 1u);
+        EXPECT_FALSE(mgr.l2()->may_contain(k_l2_pref_hard.hash, clk.now_wall_epoch_s()));
+        EXPECT_TRUE(mgr.l2()->may_contain(k_l2_pref_other_host.hash, clk.now_wall_epoch_s()));
+
+        // Soft prefix purge on /news/ for a.com -> stale with SWR preserved.
+        EXPECT_EQ(mgr.purge_prefix("http", "a.com", "/news/", PurgeMode::Soft), 1u);
+        {
+            const auto r = read_l2_sync(*mgr.l2(), k_l2_pref_soft);
+            ASSERT_TRUE(r.hit);
+            EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+            EXPECT_EQ(r.response->stale_while_revalidate_s, 80);
+        }
+
+        mgr.l2()->flush_writes_for_test();
+        mgr.shutdown();
+    }
+
+    // Phase 2: Reopen L2 after 15s -> verify restart recovery preserves ALL hard & soft purges!
+    clk.advance(std::chrono::seconds(15));
+    {
+        CacheManager mgr2(cfg, clk);
+        ASSERT_OK(mgr2.start());
+
+        // 1. Soft-purged key with SWR=60 (15s elapsed < 60s): recovered as STALE (never fresh!), SWR usable.
+        {
+            const auto r = read_l2_sync(*mgr2.l2(), k_l2_soft_swr);
+            ASSERT_TRUE(r.hit);
+            ASSERT_TRUE(r.response != nullptr);
+            EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+            EXPECT_EQ(r.response->stale_while_revalidate_s, 60);
+            const int64_t age = r.response->current_age_s(clk.now_mono_ns());
+            EXPECT_EQ(evaluate_reuse(req.head(), req.head_buf(), r.response->freshness_lifetime_s,
+                                     age, false, false, cfg, r.response->stale_while_revalidate_s),
+                      ReuseAction::ServeStaleWhileRevalidate);
+        }
+
+        // 2. Soft-purged key WITHOUT SWR/SIE: MUST NOT resurrect!
+        EXPECT_FALSE(mgr2.l2()->may_contain(k_l2_soft_noswr.hash, clk.now_wall_epoch_s()));
+
+        // 3. Soft-purged tagged key: recovered as STALE with SWR preserved, still tag-purgeable!
+        {
+            const auto r = read_l2_sync(*mgr2.l2(), k_l2_soft_tag);
+            ASSERT_TRUE(r.hit);
+            EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+            EXPECT_EQ(r.response->stale_while_revalidate_s, 90);
+        }
+
+        // 4. Hard prefix-purged /blog/post-1 on a.com: MUST NOT resurrect!
+        EXPECT_FALSE(mgr2.l2()->may_contain(k_l2_pref_hard.hash, clk.now_wall_epoch_s()));
+
+        // 5. Unrelated host b.com /blog/post-1: STILL FRESH after restart!
+        {
+            const auto r = read_l2_sync(*mgr2.l2(), k_l2_pref_other_host);
+            ASSERT_TRUE(r.hit);
+            EXPECT_TRUE(r.response->is_fresh(clk.now_mono_ns()));
+        }
+
+        // 6. Soft prefix-purged /news/item-1 on a.com: recovered as STALE (never fresh!), SWR preserved!
+        {
+            const auto r = read_l2_sync(*mgr2.l2(), k_l2_pref_soft);
+            ASSERT_TRUE(r.hit);
+            EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+            EXPECT_EQ(r.response->stale_while_revalidate_s, 80);
+        }
+
+        mgr2.shutdown();
+    }
+
+    // Phase 3: Advance past ALL SWR/SIE windows (200s) and reopen -> soft-purged entries cleanly pruned!
+    clk.advance(std::chrono::seconds(200));
+    {
+        CacheManager mgr3(cfg, clk);
+        ASSERT_OK(mgr3.start());
+        EXPECT_FALSE(mgr3.l2()->may_contain(k_l2_soft_swr.hash, clk.now_wall_epoch_s()));
+        EXPECT_FALSE(mgr3.l2()->may_contain(k_l2_soft_tag.hash, clk.now_wall_epoch_s()));
+        EXPECT_FALSE(mgr3.l2()->may_contain(k_l2_pref_soft.hash, clk.now_wall_epoch_s()));
+        // b.com /blog/post-1 originally had ttl=300 (now 225s elapsed) -> still fresh!
+        EXPECT_TRUE(mgr3.l2()->may_contain(k_l2_pref_other_host.hash, clk.now_wall_epoch_s()));
+        mgr3.shutdown();
+    }
+
+    std::filesystem::remove_all(dir);
+}

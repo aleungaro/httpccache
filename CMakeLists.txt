@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.30)
 
 project(httpccache
-    VERSION 2.1.0
+    VERSION 2.2.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )

@@ -269,13 +269,42 @@ void CacheManager::invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats
     }
 }
 
-uint64_t CacheManager::purge_tag(std::string_view tag, WorkerStats* stats) {
+uint64_t CacheManager::purge_tag(std::string_view tag, PurgeMode mode, WorkerStats* stats) {
     if (stats) {
         WorkerStats::inc(stats->purge_requests);
     }
     if (tag.empty()) {
         return 0;
     }
+
+    if (mode == PurgeMode::Soft) {
+        const int64_t now_wall = clock_.now_wall_epoch_s();
+        const MonotonicNs now_mono = clock_.now_mono_ns();
+        const std::vector<PrimaryKey> l1_affected =
+            l1_.soft_invalidate_tag(tag, now_wall, now_mono);
+        uint64_t affected = static_cast<uint64_t>(l1_affected.size());
+        if (l2_) {
+            std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen_l1;
+            seen_l1.reserve(l1_affected.size());
+            for (const auto& k : l1_affected) {
+                if (seen_l1.emplace(PrehashedKeyView{k.raw, k.hash}).second) {
+                    (void)l2_->soft_invalidate(k, now_wall);
+                }
+            }
+            const std::vector<PrimaryKey> l2_affected = l2_->soft_invalidate_tag(tag, now_wall);
+            for (const auto& k : l2_affected) {
+                if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
+                    (void)l1_.soft_invalidate(k, now_wall, now_mono);
+                    ++affected;
+                }
+            }
+        }
+        if (stats && affected > 0) {
+            WorkerStats::inc(stats->purge_evictions, affected);
+        }
+        return affected;
+    }
+
     const std::vector<PrimaryKey> l1_affected = l1_.purge_tag(tag);
     uint64_t evicted = static_cast<uint64_t>(l1_affected.size());
     if (l2_) {
@@ -305,6 +334,7 @@ uint64_t CacheManager::purge_tag(std::string_view tag, WorkerStats* stats) {
 uint64_t CacheManager::purge_uri(std::string_view scheme,
                                  std::string_view normalized_authority,
                                  std::string_view target_uri,
+                                 PurgeMode mode,
                                  WorkerStats* stats) {
     if (stats) {
         WorkerStats::inc(stats->purge_requests);
@@ -317,10 +347,25 @@ uint64_t CacheManager::purge_uri(std::string_view scheme,
     const PrimaryKey head_key =
         build_primary_key(http::Method::Head, scheme, normalized_authority, canon_uri);
 
-    uint64_t evicted = 0;
-    const int64_t now_wall = l2_ ? clock_.now_wall_epoch_s() : 0;
+    uint64_t affected = 0;
+    const int64_t now_wall =
+        (l2_ || mode == PurgeMode::Soft) ? clock_.now_wall_epoch_s() : 0;
+    const MonotonicNs now_mono = (mode == PurgeMode::Soft) ? clock_.now_mono_ns() : 0;
 
     auto purge_one = [&](const PrimaryKey& k) {
+        if (mode == PurgeMode::Soft) {
+            const size_t l1_soft = l1_.soft_invalidate(k, now_wall, now_mono);
+            size_t l2_soft = 0;
+            if (l2_) {
+                l2_soft = l2_->soft_invalidate(k, now_wall);
+            }
+            if (l1_soft > 0) {
+                affected += l1_soft;
+            } else if (l2_soft > 0) {
+                affected += l2_soft;
+            }
+            return;
+        }
         const size_t l1_evicted = l1_.invalidate_counted(k);
         bool l2_had = false;
         if (l2_) {
@@ -328,19 +373,71 @@ uint64_t CacheManager::purge_uri(std::string_view scheme,
             l2_->invalidate(k);
         }
         if (l1_evicted > 0) {
-            evicted += l1_evicted;
+            affected += l1_evicted;
         } else if (l2_had) {
-            ++evicted;
+            ++affected;
         }
     };
 
     purge_one(get_key);
     purge_one(head_key);
 
-    if (stats && evicted > 0) {
-        WorkerStats::inc(stats->purge_evictions, evicted);
+    if (stats && affected > 0) {
+        WorkerStats::inc(stats->purge_evictions, affected);
     }
-    return evicted;
+    return affected;
+}
+
+uint64_t CacheManager::purge_prefix(std::string_view scheme,
+                                    std::string_view normalized_authority,
+                                    std::string_view uri_prefix,
+                                    PurgeMode mode,
+                                    WorkerStats* stats,
+                                    size_t max_entries) {
+    if (stats) {
+        WorkerStats::inc(stats->purge_requests);
+    }
+    if (scheme.empty() || normalized_authority.empty() || uri_prefix.empty() || max_entries == 0) {
+        return 0;
+    }
+
+    const std::string canon_prefix = canonicalize_purge_target_uri(
+        uri_prefix, !reject_dot_segments_.load(std::memory_order_relaxed));
+    const bool soft = (mode == PurgeMode::Soft);
+    const int64_t now_wall = clock_.now_wall_epoch_s();
+    const MonotonicNs now_mono = soft ? clock_.now_mono_ns() : 0;
+
+    std::vector<PrimaryKey> l1_keys;
+    const size_t l1_affected = l1_.invalidate_prefix(
+        scheme, normalized_authority, canon_prefix, soft, now_wall, max_entries, now_mono,
+        l2_ ? &l1_keys : nullptr);
+    uint64_t affected = static_cast<uint64_t>(l1_affected);
+
+    if (l2_) {
+        std::unordered_set<PrehashedKeyView, PrehashedKeyHash, PrehashedKeyEqual> seen_l1;
+        seen_l1.reserve(l1_keys.size());
+        for (const auto& k : l1_keys) {
+            (void)seen_l1.emplace(PrehashedKeyView{k.raw, k.hash});
+        }
+        std::vector<PrimaryKey> l2_keys;
+        (void)l2_->invalidate_prefix(scheme, normalized_authority, canon_prefix, soft, now_wall,
+                                     &l2_keys);
+        for (const auto& k : l2_keys) {
+            if (!seen_l1.contains(PrehashedKeyView{k.raw, k.hash})) {
+                if (soft) {
+                    (void)l1_.soft_invalidate(k, now_wall, now_mono);
+                } else {
+                    l1_.invalidate(k);
+                }
+                ++affected;
+            }
+        }
+    }
+
+    if (stats && affected > 0) {
+        WorkerStats::inc(stats->purge_evictions, affected);
+    }
+    return affected;
 }
 
 void CacheManager::apply_live_config(const config::CacheConfig& cfg) {

@@ -1995,6 +1995,251 @@ def run_suite(binary_path):
                     auto_match = True
         assert auto_match, f"missing non-empty req_id for /t85-auto (echoed={auto_rid!r}) in:\n{err_out}"
 
+    def run_t86():
+        # v2.2.0: Per-route query-string cache-key normalization + verbatim upstream + normalized purge
+        cfg_86 = os.path.join(tmpdir, "t86_query_norm.toml")
+        p_86 = pick_free_port()
+        a_86 = pick_free_port()
+        with open(cfg_86, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_86}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_86}"\nauth_token = "t86-tok"\npurge_rate_limit_per_sec = 0\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/qstrip/"\nupstream = "u"\n'
+                f'query_key_mode = "strip_list"\nquery_strip_params = ["utm_source", "fbclid"]\nquery_sort_params = true\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/qallow/"\nupstream = "u"\n'
+                f'query_key_mode = "allow_list"\nquery_allow_params = ["page"]\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_86],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_86) and wait_port_ready(a_86)
+            state.reset()
+            state.set_route("/qstrip/item", {"sequence": [
+                {"headers": [("Cache-Control", "max-age=60")], "body": "qstrip-v1"},
+                {"headers": [("Cache-Control", "max-age=60")], "body": "qstrip-v2"},
+            ]})
+            state.set_route("/qallow/list", {"sequence": [
+                {"headers": [("Cache-Control", "max-age=60")], "body": "qallow-v1"},
+                {"headers": [("Cache-Control", "max-age=60")], "body": "qallow-v2"},
+            ]})
+
+            # 1. strip_list + sort: first request warms cache and forwards verbatim URI upstream
+            s1, _, b1, _ = raw_request(
+                p_86, b"GET /qstrip/item?b=2&utm_source=ads&a=1 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert s1 == 200 and b1 == b"qstrip-v1"
+            logs = state.get_log("/qstrip/item")
+            assert len(logs) == 1 and logs[0]["target"] == "/qstrip/item?b=2&utm_source=ads&a=1", logs
+
+            # Reordered params + different stripped param -> HIT
+            s2, h2, b2, _ = raw_request(
+                p_86, b"GET /qstrip/item?a=1&fbclid=abc&b=2 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert s2 == 200 and b2 == b"qstrip-v1" and "hit" in hdr(h2, "cache-status")
+            assert len(state.get_log("/qstrip/item")) == 1
+
+            # Purge with unnormalized query string -> MUST normalize and evict!
+            sp, _, bp, _ = raw_request(
+                a_86,
+                b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer t86-tok\r\n"
+                b"X-Purge-Host: a.com\r\nX-Purge-URI: /qstrip/item?b=2&utm_source=other&a=1\r\n"
+                b"Content-Length: 0\r\n\r\n")
+            assert sp == 200 and b'"purged":1' in bp, f"expected purged:1, got {sp} {bp}"
+
+            s3, h3, b3, _ = raw_request(
+                p_86, b"GET /qstrip/item?a=1&b=2 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert s3 == 200 and b3 == b"qstrip-v2" and "hit" not in hdr(h3, "cache-status")
+
+            # 2. allow_list: ignores non-allowlisted params
+            sa1, _, ba1, _ = raw_request(
+                p_86, b"GET /qallow/list?page=2&noise=1 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            sa2, ha2, ba2, _ = raw_request(
+                p_86, b"GET /qallow/list?noise=999&page=2 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert sa1 == 200 and sa2 == 200 and ba1 == ba2 == b"qallow-v1"
+            assert "hit" in hdr(ha2, "cache-status")
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t87():
+        # v2.2.0: Soft-purge (X-Purge-Mode: soft) serves stale under SWR and refreshes asynchronously
+        cfg_87 = os.path.join(tmpdir, "t87_soft_purge.toml")
+        p_87 = pick_free_port()
+        a_87 = pick_free_port()
+        with open(cfg_87, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_87}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_87}"\nauth_token = "t87-tok"\npurge_rate_limit_per_sec = 0\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\nstale_while_revalidate_enabled = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_87],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_87) and wait_port_ready(a_87)
+            state.reset()
+            state.set_route("/t87/swr", {"sequence": [
+                {"headers": [("Cache-Control", "public, max-age=60, stale-while-revalidate=60")], "body": "soft-v1"},
+                {"headers": [("Cache-Control", "public, max-age=60, stale-while-revalidate=60")], "body": "soft-v2"},
+            ]})
+
+            # Warm cache with v1
+            s1, _, b1, _ = raw_request(p_87, b"GET /t87/swr HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert s1 == 200 and b1 == b"soft-v1"
+            s2, h2, b2, _ = raw_request(p_87, b"GET /t87/swr HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert s2 == 200 and b2 == b"soft-v1" and "hit" in hdr(h2, "cache-status")
+
+            # Soft-purge via X-Purge-Mode: soft
+            sp, _, bp, _ = raw_request(
+                a_87,
+                b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer t87-tok\r\n"
+                b"X-Purge-Host: a.com\r\nX-Purge-URI: /t87/swr\r\nX-Purge-Mode: soft\r\n"
+                b"Content-Length: 0\r\n\r\n")
+            assert sp == 200 and b'"purged":1' in bp and b'"mode":"soft"' in bp, f"got {sp} {bp}"
+
+            # Immediate GET serves stale v1 while triggering background SWR refresh
+            s3, h3, b3, _ = raw_request(p_87, b"GET /t87/swr HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert s3 == 200 and b3 == b"soft-v1" and "hit" in hdr(h3, "cache-status"), hdr(h3, "cache-status")
+
+            # Poll until background SWR completes and subsequent GET serves v2
+            got_v2 = False
+            for _ in range(50):
+                time.sleep(0.03)
+                sr, _, br, _ = raw_request(p_87, b"GET /t87/swr HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                if sr == 200 and br == b"soft-v2":
+                    got_v2 = True
+                    break
+            assert got_v2, "background SWR revalidation after soft-purge did not populate v2"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t88():
+        # v2.2.0: Host-scoped prefix purge (X-Purge-Prefix)
+        cfg_88 = os.path.join(tmpdir, "t88_prefix_purge.toml")
+        p_88 = pick_free_port()
+        a_88 = pick_free_port()
+        with open(cfg_88, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_88}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_88}"\nauth_token = "t88-tok"\npurge_rate_limit_per_sec = 0\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_88],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_88) and wait_port_ready(a_88)
+            state.reset()
+            for pth in ("/assets/a.js", "/assets/b.css", "/other/c.js"):
+                state.set_route(pth, {"sequence": [
+                    {"headers": [("Cache-Control", "max-age=60")], "body": f"{pth}-v1"},
+                    {"headers": [("Cache-Control", "max-age=60")], "body": f"{pth}-v2"},
+                    {"headers": [("Cache-Control", "max-age=60")], "body": f"{pth}-v3"},
+                ]})
+
+            assert raw_request(p_88, b"GET /assets/a.js HTTP/1.1\r\nHost: a.com\r\n\r\n")[2] == b"/assets/a.js-v1"
+            assert raw_request(p_88, b"GET /assets/b.css HTTP/1.1\r\nHost: a.com\r\n\r\n")[2] == b"/assets/b.css-v1"
+            assert raw_request(p_88, b"GET /other/c.js HTTP/1.1\r\nHost: a.com\r\n\r\n")[2] == b"/other/c.js-v1"
+            assert raw_request(p_88, b"GET /assets/a.js HTTP/1.1\r\nHost: b.com\r\n\r\n")[2] == b"/assets/a.js-v2"
+
+            # Purge /assets/ on a.com ONLY
+            sp, _, bp, _ = raw_request(
+                a_88,
+                b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer t88-tok\r\n"
+                b"X-Purge-Host: a.com\r\nX-Purge-Prefix: /assets/\r\n"
+                b"Content-Length: 0\r\n\r\n")
+            assert sp == 200 and b'"purged":2' in bp, f"expected purged:2, got {sp} {bp}"
+
+            # a.com /assets/* are evicted (miss -> new origin versions)
+            _, ha, ba, _ = raw_request(p_88, b"GET /assets/a.js HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            _, hb, bb, _ = raw_request(p_88, b"GET /assets/b.css HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert "hit" not in hdr(ha, "cache-status") and "hit" not in hdr(hb, "cache-status")
+            assert ba == b"/assets/a.js-v3" and bb == b"/assets/b.css-v2"
+
+            # a.com /other/c.js AND b.com /assets/a.js remain HIT with their original cached bodies
+            _, ho, bo, _ = raw_request(p_88, b"GET /other/c.js HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            _, hbh, bbh, _ = raw_request(p_88, b"GET /assets/a.js HTTP/1.1\r\nHost: b.com\r\n\r\n")
+            assert "hit" in hdr(ho, "cache-status") and bo == b"/other/c.js-v1"
+            assert "hit" in hdr(hbh, "cache-status") and bbh == b"/assets/a.js-v2"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t89():
+        # v2.2.0: JSON batch POST /purge (urls + prefixes + tags) + 413/400 validation
+        cfg_89 = os.path.join(tmpdir, "t89_json_batch.toml")
+        p_89 = pick_free_port()
+        a_89 = pick_free_port()
+        with open(cfg_89, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_89}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_89}"\nauth_token = "t89-tok"\npurge_rate_limit_per_sec = 0\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_89],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_89) and wait_port_ready(a_89)
+            state.reset()
+            for pth, extra in [
+                ("/b/u1", []),
+                ("/b/pfx/1", []),
+                ("/b/pfx/2", []),
+                ("/b/tagged", [("Surrogate-Key", "t89-tag")]),
+                ("/b/keep", []),
+            ]:
+                state.set_route(pth, {"sequence": [
+                    {"headers": [("Cache-Control", "max-age=60")] + extra, "body": f"{pth}-v1"},
+                    {"headers": [("Cache-Control", "max-age=60")] + extra, "body": f"{pth}-v2"},
+                ]})
+                assert raw_request(p_89, f"GET {pth} HTTP/1.1\r\nHost: a.com\r\n\r\n".encode())[0] == 200
+
+            def post_json(body_bytes, extra_hdrs=b""):
+                req = (
+                    b"POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer t89-tok\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + extra_hdrs
+                    + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode()
+                    + body_bytes
+                )
+                return raw_request(a_89, req)
+
+            # 1. Oversized body (> 65536 bytes) -> 413 Payload Too Large
+            big_body = b'{"tags":["' + (b"a" * 66000) + b'"]}'
+            s_big, _, _, _ = post_json(big_body)
+            assert s_big == 413, f"expected 413 for >64KiB JSON batch, got {s_big}"
+
+            # 2. Malformed JSON -> 400
+            assert post_json(b'{"host":"a.com",')[0] == 400
+            # 3. Missing host when urls present -> 400
+            assert post_json(b'{"urls":["/b/u1"]}')[0] == 400
+            # 4. Empty batch -> 400
+            assert post_json(b'{"host":"a.com","urls":[]}')[0] == 400
+            # 5. > 256 operations -> 400
+            too_many = ('{"tags":[' + ",".join(f'"t{i}"' for i in range(257)) + ']}').encode()
+            assert post_json(too_many)[0] == 400
+
+            # 6. Valid mixed batch (urls + prefixes + tags)
+            batch = b'{"mode":"hard","host":"a.com","urls":["/b/u1"],"prefixes":["/b/pfx/"],"tags":["t89-tag"]}'
+            sb, _, bb, _ = post_json(batch)
+            assert sb == 200 and b'"purged":4' in bb and b'"ops":3' in bb and b'"mode":"hard"' in bb, f"got {sb} {bb}"
+
+            # Verify evicted vs spared
+            for pth in ("/b/u1", "/b/pfx/1", "/b/pfx/2", "/b/tagged"):
+                _, hh, bb2, _ = raw_request(p_89, f"GET {pth} HTTP/1.1\r\nHost: a.com\r\n\r\n".encode())
+                assert "hit" not in hdr(hh, "cache-status") and bb2 == f"{pth}-v2".encode()
+            _, hk, bk, _ = raw_request(p_89, b"GET /b/keep HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert "hit" in hdr(hk, "cache-status") and bk == b"/b/keep-v1"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
@@ -2009,6 +2254,10 @@ def run_suite(binary_path):
         ("T83", "v2.1.0: Admin require_metrics_auth + auth_token_file (0600) + purge_rate_limit_per_sec 429", run_t83),
         ("T84", "v2.1.0: WCD guard — route default_ttl blocks Cookie caching unless allow_ttl_synthesis_with_cookie=true", run_t84),
         ("T85", "v2.1.0: server.access_log=true emits comp=access at info level with req_id + X-Request-Id correlation", run_t85),
+        ("T86", "v2.2.0: Per-route query-string cache-key normalization + verbatim upstream + normalized POST /purge", run_t86),
+        ("T87", "v2.2.0: Soft-purge (X-Purge-Mode: soft) serves stale under SWR and refreshes asynchronously", run_t87),
+        ("T88", "v2.2.0: Host-scoped prefix purge (X-Purge-Prefix) evicts matching host+prefix only", run_t88),
+        ("T89", "v2.2.0: JSON batch POST /purge (urls+prefixes+tags) + 413/400 validation", run_t89),
     ]:
         try:
             fn()

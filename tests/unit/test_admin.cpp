@@ -823,14 +823,14 @@ TEST(AdminServer, RoutingErrorsLimitsAndCleanRestart) {
         EXPECT_EQ(r.status, 431);
     }
 
-    // 413 Content Too Large (> 16 KiB body)
+    // 413 Content Too Large (> 64 KiB body)
     {
         const auto r = send_raw_request(
             port,
             "POST /purge?tag=x HTTP/1.1\r\n"
             "Host: localhost\r\n"
             "Authorization: Bearer tok\r\n"
-            "Content-Length: 20000\r\n\r\n");
+            "Content-Length: 70000\r\n\r\n");
         EXPECT_EQ(r.status, 413);
     }
 
@@ -1622,3 +1622,641 @@ TEST(AdminServer, V210AdminTlsRejectedWithoutTlsBuild) {
 }
 
 #endif // HTTPCCACHE_ENABLE_TLS
+
+TEST(AdminServer, V220SoftPurgeAndFallbackSemantics) {
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = "secret-v220";
+
+    std::mutex mu;
+    struct UriModeCall {
+        std::string scheme;
+        std::string host;
+        std::string uri;
+        bool soft{false};
+    };
+    struct TagModeCall {
+        std::string tag;
+        bool soft{false};
+    };
+    std::vector<UriModeCall> uri_calls;
+    std::vector<TagModeCall> tag_calls;
+    std::atomic<uint64_t> req_count{0};
+
+    proxy::AdminHooks hooks;
+    hooks.purge_uri_mode = [&](std::string_view scheme,
+                               std::string_view host,
+                               std::string_view uri,
+                               bool soft) -> uint64_t {
+        std::scoped_lock lk(mu);
+        uri_calls.push_back({std::string(scheme), std::string(host), std::string(uri), soft});
+        return soft ? 4 : 2;
+    };
+    hooks.purge_tag_mode = [&](std::string_view tag, bool soft) -> uint64_t {
+        std::scoped_lock lk(mu);
+        tag_calls.push_back({std::string(tag), soft});
+        return soft ? 5 : 3;
+    };
+    hooks.record_purge_request = [&]() { req_count.fetch_add(1, std::memory_order_relaxed); };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    // 1. Soft URI purge via X-Purge-Mode header (case-insensitive) + X-Purge-URL alias
+    {
+        const auto r = send_raw_request(
+            port,
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v220\r\n"
+            "X-Purge-Host: example.com\r\n"
+            "X-Purge-URL: /docs/guide\r\n"
+            "X-Purge-Scheme: https\r\n"
+            "X-Purge-Mode: SOFT\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":4,\"mode\":\"soft\",\"ops\":1}\n");
+    }
+
+    // 2. Hard URI purge via ?mode=HARD + ?url= alias
+    {
+        const auto r = send_raw_request(
+            port,
+            "POST /purge?host=example.com&url=%2Fhome&mode=HARD HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v220\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":2,\"mode\":\"hard\",\"ops\":1}\n");
+    }
+
+    // 3. Soft tag purge via X-Purge-Tag + ?mode=soft
+    {
+        const auto r = send_raw_request(
+            port,
+            "POST /purge?mode=soft HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v220\r\n"
+            "X-Purge-Tag: tag-a tag-b\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":10,\"mode\":\"soft\",\"ops\":2}\n");
+    }
+
+    // 4. Legacy hard tag purge (no mode param) preserves {"purged":N}\n format
+    {
+        const auto r = send_raw_request(
+            port,
+            "POST /purge?tag=legacy-tag HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer secret-v220\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":3}\n");
+    }
+
+    {
+        std::scoped_lock lk(mu);
+        ASSERT_EQ(uri_calls.size(), 2u);
+        EXPECT_EQ(uri_calls[0].scheme, "https");
+        EXPECT_EQ(uri_calls[0].host, "example.com");
+        EXPECT_EQ(uri_calls[0].uri, "/docs/guide");
+        EXPECT_TRUE(uri_calls[0].soft);
+
+        EXPECT_EQ(uri_calls[1].scheme, "");
+        EXPECT_EQ(uri_calls[1].host, "example.com");
+        EXPECT_EQ(uri_calls[1].uri, "/home");
+        EXPECT_FALSE(uri_calls[1].soft);
+
+        ASSERT_EQ(tag_calls.size(), 3u);
+        EXPECT_EQ(tag_calls[0].tag, "tag-a");
+        EXPECT_TRUE(tag_calls[0].soft);
+        EXPECT_EQ(tag_calls[1].tag, "tag-b");
+        EXPECT_TRUE(tag_calls[1].soft);
+        EXPECT_EQ(tag_calls[2].tag, "legacy-tag");
+        EXPECT_FALSE(tag_calls[2].soft);
+    }
+
+    // 5. Invalid / conflicting mode values -> 400
+    {
+        const char* bad_mode_reqs[] = {
+            "POST /purge?tag=t1&mode=invalid HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n",
+            "POST /purge?tag=t1&mode= HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n",
+            "POST /purge?tag=t1 HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n"
+            "X-Purge-Mode: medium\r\n\r\n",
+            "POST /purge?tag=t1 HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n"
+            "X-Purge-Mode: \r\n\r\n",
+            "POST /purge?tag=t1&mode=hard HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n"
+            "X-Purge-Mode: soft\r\n\r\n",
+            "POST /purge?tag=t1&mode=soft HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n"
+            "X-Purge-Mode: soft\r\n\r\n",
+            "POST /purge?tag=t1&mode=soft&mode=hard HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n",
+            "POST /purge?tag=t1 HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n"
+            "X-Purge-Mode: soft\r\nX-Purge-Mode: hard\r\n\r\n",
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n"
+            "Surrogate-Key: a\r\nX-Purge-Tag: b\r\n\r\n",
+        };
+        for (const char* req : bad_mode_reqs) {
+            EXPECT_EQ(send_raw_request(port, req).status, 400);
+        }
+    }
+    EXPECT_EQ(req_count.load(std::memory_order_relaxed), 4u);
+    srv.stop();
+
+    // 6. Fallback behavior: legacy purge_uri/purge_tag invoked ONLY when !soft
+    std::atomic<uint64_t> legacy_uri_calls{0};
+    std::atomic<uint64_t> legacy_tag_calls{0};
+    proxy::AdminHooks legacy_hooks;
+    legacy_hooks.purge_uri = [&](std::string_view, std::string_view, std::string_view) -> uint64_t {
+        legacy_uri_calls.fetch_add(1, std::memory_order_relaxed);
+        return 7;
+    };
+    legacy_hooks.purge_tag = [&](std::string_view) -> uint64_t {
+        legacy_tag_calls.fetch_add(1, std::memory_order_relaxed);
+        return 6;
+    };
+
+    admin::AdminServer legacy_srv(cfg, std::move(legacy_hooks));
+    ASSERT_OK(legacy_srv.start());
+    const uint16_t lport = legacy_srv.bound_port();
+
+    // Hard mode falls back to legacy hooks
+    EXPECT_EQ(send_raw_request(
+                  lport,
+                  "POST /purge?host=a.com&uri=/x&mode=hard HTTP/1.1\r\n"
+                  "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n")
+                  .body,
+              "{\"purged\":7,\"mode\":\"hard\",\"ops\":1}\n");
+    EXPECT_EQ(send_raw_request(
+                  lport,
+                  "POST /purge?tag=t1&mode=hard HTTP/1.1\r\n"
+                  "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n")
+                  .body,
+              "{\"purged\":6,\"mode\":\"hard\",\"ops\":1}\n");
+    EXPECT_EQ(legacy_uri_calls.load(std::memory_order_relaxed), 1u);
+    EXPECT_EQ(legacy_tag_calls.load(std::memory_order_relaxed), 1u);
+
+    // Soft mode MUST NOT fall back to hard legacy hooks
+    EXPECT_EQ(send_raw_request(
+                  lport,
+                  "POST /purge?host=a.com&uri=/x&mode=soft HTTP/1.1\r\n"
+                  "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n")
+                  .body,
+              "{\"purged\":0,\"mode\":\"soft\",\"ops\":1}\n");
+    EXPECT_EQ(send_raw_request(
+                  lport,
+                  "POST /purge?tag=t1&mode=soft HTTP/1.1\r\n"
+                  "Host: localhost\r\nAuthorization: Bearer secret-v220\r\n\r\n")
+                  .body,
+              "{\"purged\":0,\"mode\":\"soft\",\"ops\":1}\n");
+    EXPECT_EQ(legacy_uri_calls.load(std::memory_order_relaxed), 1u);
+    EXPECT_EQ(legacy_tag_calls.load(std::memory_order_relaxed), 1u);
+
+    legacy_srv.stop();
+}
+
+TEST(AdminServer, V220PrefixPurgeAndValidation) {
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = "prefix-secret";
+
+    std::mutex mu;
+    struct PrefixCall {
+        std::string scheme;
+        std::string host;
+        std::string prefix;
+        bool soft{false};
+    };
+    std::vector<PrefixCall> calls;
+
+    proxy::AdminHooks hooks;
+    hooks.purge_prefix_mode = [&](std::string_view scheme,
+                                  std::string_view host,
+                                  std::string_view prefix,
+                                  bool soft) -> uint64_t {
+        std::scoped_lock lk(mu);
+        calls.push_back({std::string(scheme), std::string(host), std::string(prefix), soft});
+        return soft ? 9 : 4;
+    };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    // 1. Hard prefix purge via headers (omitted scheme -> empty string for dual-scheme handling)
+    {
+        const auto r = send_raw_request(
+            port,
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: cdn.example.com\r\n"
+            "X-Purge-Prefix: /assets/\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":4,\"mode\":\"hard\",\"ops\":1}\n");
+    }
+
+    // 2. Soft prefix purge via query params + scheme
+    {
+        const auto r = send_raw_request(
+            port,
+            "POST /purge?host=cdn.example.com&prefix=%2Fimg%2Fv2%2F&scheme=HTTPS&mode=soft "
+            "HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer prefix-secret\r\n\r\n");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":9,\"mode\":\"soft\",\"ops\":1}\n");
+    }
+
+    // 3. Max-length prefix (4096 bytes) succeeds; 4097 bytes -> 400
+    {
+        std::string p4096 = "/" + std::string(4095, 'a');
+        ASSERT_EQ(p4096.size(), 4096u);
+        const auto ok_r = send_raw_request(
+            port,
+            std::format("POST /purge HTTP/1.1\r\n"
+                        "Host: localhost\r\n"
+                        "Authorization: Bearer prefix-secret\r\n"
+                        "X-Purge-Host: example.com\r\n"
+                        "X-Purge-Prefix: {}\r\n\r\n",
+                        p4096));
+        EXPECT_EQ(ok_r.status, 200);
+
+        std::string p4097 = "/" + std::string(4096, 'a');
+        ASSERT_EQ(p4097.size(), 4097u);
+        const auto bad_r = send_raw_request(
+            port,
+            std::format("POST /purge HTTP/1.1\r\n"
+                        "Host: localhost\r\n"
+                        "Authorization: Bearer prefix-secret\r\n"
+                        "X-Purge-Host: example.com\r\n"
+                        "X-Purge-Prefix: {}\r\n\r\n",
+                        p4097));
+        EXPECT_EQ(bad_r.status, 400);
+    }
+
+    {
+        std::scoped_lock lk(mu);
+        ASSERT_EQ(calls.size(), 3u);
+        EXPECT_EQ(calls[0].scheme, "");
+        EXPECT_EQ(calls[0].host, "cdn.example.com");
+        EXPECT_EQ(calls[0].prefix, "/assets/");
+        EXPECT_FALSE(calls[0].soft);
+
+        EXPECT_EQ(calls[1].scheme, "https");
+        EXPECT_EQ(calls[1].host, "cdn.example.com");
+        EXPECT_EQ(calls[1].prefix, "/img/v2/");
+        EXPECT_TRUE(calls[1].soft);
+
+        EXPECT_EQ(calls[2].prefix.size(), 4096u);
+    }
+
+    // 4. Invalid/conflicting prefix purge requests -> 400
+    {
+        const char* bad_reqs[] = {
+            // Missing host
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Prefix: /assets/\r\n\r\n",
+            "POST /purge?prefix=/assets/ HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n\r\n",
+            // Does not start with '/'
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-Prefix: assets/\r\n\r\n",
+            // Whitespace / CTL / NUL in prefix
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-Prefix: /has space/\r\n\r\n",
+            "POST /purge?host=example.com&prefix=%2Fbad%20space HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n\r\n",
+            "POST /purge?host=example.com&prefix=%2Fbad%00nul HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n\r\n",
+            "POST /purge?host=example.com&prefix=%2Fbad%0Anl HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n\r\n",
+            // Conflicts with URI / URL / Tag
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-Prefix: /a/\r\nX-Purge-URI: /a/1\r\n\r\n",
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-Prefix: /a/\r\nX-Purge-URL: /a/1\r\n\r\n",
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-Prefix: /a/\r\nSurrogate-Key: t1\r\n\r\n",
+            "POST /purge?tag=t1 HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Host: example.com\r\nX-Purge-Prefix: /a/\r\n\r\n",
+            // Duplicate / conflicting prefix
+            "POST /purge?host=example.com&prefix=/a/&prefix=/b/ HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n\r\n",
+            "POST /purge?host=example.com&prefix=/a/ HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n"
+            "X-Purge-Prefix: /a/\r\n\r\n",
+            // Bad host
+            "POST /purge?host=bad%20host&prefix=/a/ HTTP/1.1\r\n"
+            "Host: localhost\r\nAuthorization: Bearer prefix-secret\r\n\r\n",
+        };
+        for (const char* req : bad_reqs) {
+            EXPECT_EQ(send_raw_request(port, req).status, 400);
+        }
+    }
+
+    srv.stop();
+}
+
+TEST(AdminServer, V220JsonBatchPurgeLimitsValidationAndAudit) {
+    struct LogSinkGuard {
+        std::FILE* fp{nullptr};
+        LogLevel prev_lvl{LogLevel::Info};
+        explicit LogSinkGuard(std::FILE* f) : fp(f), prev_lvl(Logger::instance().level()) {
+            Logger::instance().set_level(LogLevel::Info);
+            Logger::instance().set_sink_for_test(fp, /*allow_async=*/false);
+        }
+        ~LogSinkGuard() {
+            Logger::instance().set_sink_for_test(nullptr, false);
+            Logger::instance().set_level(prev_lvl);
+            if (fp != nullptr) {
+                std::fclose(fp);
+            }
+        }
+        std::string read_all() const {
+            if (!fp) return {};
+            std::fflush(fp);
+            std::rewind(fp);
+            std::string out;
+            char buf[512];
+            while (size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
+                out.append(buf, n);
+            }
+            return out;
+        }
+    };
+
+    std::FILE* tmp_log = std::tmpfile();
+    ASSERT_TRUE(tmp_log != nullptr);
+    LogSinkGuard log_guard(tmp_log);
+
+    const std::string kSecret = "batch-super-secret-v220";
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = kSecret;
+    cfg.purge_rate_limit_per_sec = 0; // unlimited for validation suite
+
+    std::mutex mu;
+    std::vector<std::tuple<std::string, std::string, std::string, bool>> uri_calls;
+    std::vector<std::tuple<std::string, std::string, std::string, bool>> prefix_calls;
+    std::vector<std::pair<std::string, bool>> tag_calls;
+    std::atomic<uint64_t> req_count{0};
+
+    proxy::AdminHooks hooks;
+    hooks.purge_uri_mode = [&](std::string_view s, std::string_view h, std::string_view u,
+                               bool soft) -> uint64_t {
+        std::scoped_lock lk(mu);
+        uri_calls.emplace_back(std::string(s), std::string(h), std::string(u), soft);
+        return 1;
+    };
+    hooks.purge_prefix_mode = [&](std::string_view s, std::string_view h, std::string_view p,
+                                  bool soft) -> uint64_t {
+        std::scoped_lock lk(mu);
+        prefix_calls.emplace_back(std::string(s), std::string(h), std::string(p), soft);
+        return 3;
+    };
+    hooks.purge_tag_mode = [&](std::string_view t, bool soft) -> uint64_t {
+        std::scoped_lock lk(mu);
+        tag_calls.emplace_back(std::string(t), soft);
+        return 2;
+    };
+    hooks.record_purge_request = [&]() { req_count.fetch_add(1, std::memory_order_relaxed); };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    auto post_json = [&](std::string_view body,
+                         std::string_view path = "/purge",
+                         std::string_view extra_headers = "",
+                         std::string_view ct = "application/json; charset=utf-8") {
+        std::string req = std::format(
+            "POST {} HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer {}\r\n"
+            "Content-Type: {}\r\n"
+            "{}"
+            "Content-Length: {}\r\n\r\n",
+            path, kSecret, ct, extra_headers, body.size());
+        req.append(body);
+        return send_raw_request(port, req);
+    };
+
+    // 1. Mixed urls + prefixes + tags in soft mode with deduplication and escaped '\/'
+    {
+        const std::string body =
+            R"({"mode":"soft","scheme":"HTTPS","host":"example.com",)"
+            R"("urls":["/a","/b","/a"],"prefixes":["\/assets\/","\/assets\/"],"tags":["t1","t2","t1"]})";
+        const auto r = post_json(body);
+        EXPECT_EQ(r.status, 200);
+        // 2 unique urls (2*1=2) + 1 unique prefix (1*3=3) + 2 unique tags (2*2=4) = 9 purged, 5 ops
+        EXPECT_EQ(r.body, "{\"purged\":9,\"mode\":\"soft\",\"ops\":5}\n");
+        EXPECT_EQ(req_count.load(std::memory_order_relaxed), 1u);
+
+        std::scoped_lock lk(mu);
+        ASSERT_EQ(uri_calls.size(), 2u);
+        EXPECT_EQ(std::get<0>(uri_calls[0]), "https");
+        EXPECT_EQ(std::get<1>(uri_calls[0]), "example.com");
+        EXPECT_EQ(std::get<2>(uri_calls[0]), "/a");
+        EXPECT_TRUE(std::get<3>(uri_calls[0]));
+        EXPECT_EQ(std::get<2>(uri_calls[1]), "/b");
+
+        ASSERT_EQ(prefix_calls.size(), 1u);
+        EXPECT_EQ(std::get<0>(prefix_calls[0]), "https");
+        EXPECT_EQ(std::get<2>(prefix_calls[0]), "/assets/");
+        EXPECT_TRUE(std::get<3>(prefix_calls[0]));
+
+        ASSERT_EQ(tag_calls.size(), 2u);
+        EXPECT_EQ(tag_calls[0].first, "t1");
+        EXPECT_TRUE(tag_calls[0].second);
+        EXPECT_EQ(tag_calls[1].first, "t2");
+        EXPECT_TRUE(tag_calls[1].second);
+    }
+
+    // 2. Tags-only batch in default hard mode without host
+    {
+        const auto r = post_json(R"({"tags":["only-tag"]})");
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":2,\"mode\":\"hard\",\"ops\":1}\n");
+    }
+
+    // 3. Boundary: exact 65536-byte JSON body -> 200; 65537-byte body -> 413
+    {
+        std::string exact = R"({"tags":["pad-ok"]})";
+        exact.append(admin::AdminServer::kMaxBodyBytes - exact.size(), ' ');
+        ASSERT_EQ(exact.size(), 65536u);
+        EXPECT_EQ(post_json(exact).status, 200);
+
+        std::string over = exact + " ";
+        ASSERT_EQ(over.size(), 65537u);
+        EXPECT_EQ(post_json(over).status, 413);
+    }
+
+    // 4. Chunked Transfer-Encoding: valid JSON <= 64 KiB succeeds; > 64 KiB -> 413
+    {
+        const std::string chunk_payload = R"({"tags":["chunked-ok"]})";
+        const std::string chunked_ok = std::format(
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer {}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "{:x}\r\n{}\r\n0\r\n\r\n",
+            kSecret, chunk_payload.size(), chunk_payload);
+        const auto r = send_raw_request(port, chunked_ok);
+        EXPECT_EQ(r.status, 200);
+        EXPECT_EQ(r.body, "{\"purged\":2,\"mode\":\"hard\",\"ops\":1}\n");
+
+        // Chunked > 64 KiB -> 413
+        std::string big_chunk(4096, ' ');
+        std::string chunked_over = std::format(
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer {}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n",
+            kSecret);
+        for (int i = 0; i < 17; ++i) { // 17 * 4096 = 69632 > 65536
+            chunked_over.append(std::format("{:x}\r\n{}\r\n", big_chunk.size(), big_chunk));
+        }
+        chunked_over.append("0\r\n\r\n");
+        EXPECT_EQ(send_raw_request(port, chunked_over).status, 413);
+    }
+
+    // 5. Boundary: 256 total ops succeeds; 257 total ops -> 400
+    {
+        std::string ok256 = R"({"host":"example.com","urls":[)";
+        for (int i = 0; i < 100; ++i) {
+            if (i > 0) ok256.push_back(',');
+            ok256.append(std::format("\"/u{}\"", i));
+        }
+        ok256.append(R"(],"prefixes":[)");
+        for (int i = 0; i < 100; ++i) {
+            if (i > 0) ok256.push_back(',');
+            ok256.append(std::format("\"/p{}/\"", i));
+        }
+        ok256.append(R"(],"tags":[)");
+        for (int i = 0; i < 56; ++i) {
+            if (i > 0) ok256.push_back(',');
+            ok256.append(std::format("\"t{}\"", i));
+        }
+        ok256.append("]}");
+        const auto r_ok = post_json(ok256);
+        EXPECT_EQ(r_ok.status, 200);
+        EXPECT_EQ(r_ok.body, "{\"purged\":512,\"mode\":\"hard\",\"ops\":256}\n");
+
+        std::string bad257 = R"({"tags":[)";
+        for (int i = 0; i < 257; ++i) {
+            if (i > 0) bad257.push_back(',');
+            bad257.append(std::format("\"t{}\"", i));
+        }
+        bad257.append("]}");
+        EXPECT_EQ(post_json(bad257).status, 400);
+    }
+
+    // 6. Strict RFC 8259 & semantic validation rejections -> 400
+    {
+        const std::string bad_bodies[] = {
+            "",
+            "{}",
+            R"({"urls":[],"prefixes":[],"tags":[]})",
+            R"(["/a"])",
+            R"({"tags":["t1",]})",
+            R"({"tags":["t1"],})",
+            R"({"tags":["t1"]} trailing)",
+            R"({"tags":["t1", 123]})",
+            R"({"urls":[null],"host":"example.com"})",
+            R"({"prefixes":[true],"host":"example.com"})",
+            R"({"tags":[{}]})",
+            R"({"unknown":"x","tags":["t1"]})",
+            R"({"tags":["a"],"tags":["b"]})",
+            R"({"mode":"invalid","tags":["t1"]})",
+            R"({"mode":1,"tags":["t1"]})",
+            R"({"scheme":"ftp","host":"example.com","urls":["/a"]})",
+            R"({"scheme":"https","tags":["t1"]})",
+            R"({"urls":["/a"]})",
+            R"({"prefixes":["/assets/"]})",
+            R"({"host":"bad host","urls":["/a"]})",
+            R"({"host":"example.com","urls":["relative"]})",
+            R"({"host":"example.com","urls":["/bad space"]})",
+            R"({"host":"example.com","prefixes":["no-slash"]})",
+            R"({"tags":[""]})",
+            R"({"tags":["has space"]})",
+            R"({"tags":["bad\ntag"]})",
+            R"({"tags":["\u0000"]})",
+            R"({"tags":["\uD800"]})",
+            std::string("{\"tags\":[\"raw\nctl\"]}"),
+            std::string("{\"tags\":[\"raw\0nul\"]}", 21),
+        };
+        for (const auto& body : bad_bodies) {
+            EXPECT_EQ(post_json(body).status, 400);
+        }
+
+        // Non-JSON body without header/query targets -> 400
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge", "", "text/plain").status, 400);
+        // Non-UTF-8 JSON charset -> 400
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge", "", "application/json; charset=utf-16")
+                      .status,
+                  400);
+        // Mixing JSON batch with single-item headers or query params -> 400
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge?tag=t2").status, 400);
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge?prefix=/a/").status, 400);
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge", "X-Purge-URL: /a\r\n").status, 400);
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge", "X-Purge-Prefix: /a/\r\n").status, 400);
+        EXPECT_EQ(post_json(R"({"tags":["t1"]})", "/purge", "X-Purge-Tag: t2\r\n").status, 400);
+        EXPECT_EQ(post_json(R"({"mode":"soft","tags":["t1"]})", "/purge", "X-Purge-Mode: hard\r\n")
+                      .status,
+                  400);
+    }
+
+    srv.stop();
+
+    // 7. Rate-limit counts 1 request per batch & audit log records mode/ops/affected without secret
+    cfg.purge_rate_limit_per_sec = 2;
+    proxy::AdminHooks rl_hooks;
+    rl_hooks.purge_tag_mode = [](std::string_view, bool) -> uint64_t { return 1; };
+    admin::AdminServer rl_srv(cfg, std::move(rl_hooks));
+    ASSERT_OK(rl_srv.start());
+    const uint16_t rl_port = rl_srv.bound_port();
+
+    auto send_rl_batch = [&]() {
+        const std::string body = R"({"mode":"soft","tags":["a","b","c","d","e"]})";
+        std::string req = std::format(
+            "POST /purge HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Authorization: Bearer {}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: {}\r\n\r\n{}",
+            kSecret, body.size(), body);
+        return send_raw_request(rl_port, req);
+    };
+    EXPECT_EQ(send_rl_batch().status, 200);
+    EXPECT_EQ(send_rl_batch().status, 200);
+    EXPECT_EQ(send_rl_batch().status, 429);
+    rl_srv.stop();
+
+    const std::string logs = log_guard.read_all();
+    EXPECT_NE(logs.find("comp=admin_audit"), std::string::npos);
+    EXPECT_NE(logs.find("batch=1"), std::string::npos);
+    EXPECT_NE(logs.find("peer=127.0.0.1"), std::string::npos);
+    EXPECT_NE(logs.find("mode=soft"), std::string::npos);
+    EXPECT_NE(logs.find("ops=5"), std::string::npos);
+    EXPECT_NE(logs.find("affected=9"), std::string::npos);
+    EXPECT_EQ(logs.find(kSecret), std::string::npos);
+}

@@ -49,6 +49,12 @@ struct AdminHooks {
     std::function<uint64_t(std::string_view host, std::string_view uri, std::string_view scheme)>
         purge_uri{};
     std::function<uint64_t(std::string_view tag)> purge_tag{};
+    // v2.2.0 soft-purge & prefix-purge hooks (scheme is "" when unspecified, or "http"/"https").
+    std::function<uint64_t(std::string_view scheme, std::string_view host, std::string_view uri, bool soft)>
+        purge_uri_mode{};
+    std::function<uint64_t(std::string_view tag, bool soft)> purge_tag_mode{};
+    std::function<uint64_t(std::string_view scheme, std::string_view host, std::string_view prefix, bool soft)>
+        purge_prefix_mode{};
     // Called once per valid HTTP POST /purge request so purge_requests counts requests, not tags.
     std::function<void()> record_purge_request{};
 

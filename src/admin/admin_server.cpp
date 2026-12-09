@@ -138,10 +138,27 @@ void append_escaped_prom_label(std::string& out, std::string_view value) {
 }
 
 [[nodiscard]] bool is_valid_origin_form_uri(std::string_view uri) noexcept {
-    if (uri.empty() || uri.front() != '/') {
+    if (uri.empty() || uri.size() > AdminServer::kMaxPurgeUriBytes || uri.front() != '/') {
         return false;
     }
     for (char c : uri) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc <= 0x20u || uc == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_valid_origin_form_prefix(std::string_view prefix) noexcept {
+    return is_valid_origin_form_uri(prefix);
+}
+
+[[nodiscard]] bool is_valid_purge_tag(std::string_view tag) noexcept {
+    if (tag.empty() || tag.size() > AdminServer::kMaxPurgeUriBytes) {
+        return false;
+    }
+    for (char c : tag) {
         const auto uc = static_cast<unsigned char>(c);
         if (uc <= 0x20u || uc == 0x7Fu) {
             return false;
@@ -159,6 +176,458 @@ void append_escaped_prom_label(std::string& out, std::string_view value) {
     }
     return std::nullopt;
 }
+
+[[nodiscard]] std::optional<bool> parse_purge_mode(std::string_view raw) noexcept {
+    if (ascii_iequals(raw, "hard")) {
+        return false;
+    }
+    if (ascii_iequals(raw, "soft")) {
+        return true;
+    }
+    return std::nullopt;
+}
+
+enum class JsonContentType : uint8_t {
+    NotJson = 0,
+    ValidJson,
+    InvalidCharset,
+};
+
+[[nodiscard]] JsonContentType classify_json_content_type(std::string_view raw) noexcept {
+    const std::string_view trimmed = trim_ows(raw);
+    const size_t semi = trimmed.find(';');
+    const std::string_view media =
+        trim_ows(semi == std::string_view::npos ? trimmed : trimmed.substr(0, semi));
+    if (!ascii_iequals(media, "application/json")) {
+        return JsonContentType::NotJson;
+    }
+    if (semi == std::string_view::npos) {
+        return JsonContentType::ValidJson;
+    }
+    std::string_view params = trimmed.substr(semi + 1);
+    while (!params.empty()) {
+        const size_t next_semi = params.find(';');
+        const std::string_view param =
+            trim_ows(next_semi == std::string_view::npos ? params : params.substr(0, next_semi));
+        if (!param.empty()) {
+            const size_t eq = param.find('=');
+            if (eq != std::string_view::npos) {
+                const std::string_view k = trim_ows(param.substr(0, eq));
+                std::string_view v = trim_ows(param.substr(eq + 1));
+                if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+                    v = v.substr(1, v.size() - 2);
+                }
+                if (ascii_iequals(k, "charset") && !ascii_iequals(v, "utf-8")) {
+                    return JsonContentType::InvalidCharset;
+                }
+            }
+        }
+        if (next_semi == std::string_view::npos) {
+            break;
+        }
+        params = params.substr(next_semi + 1);
+    }
+    return JsonContentType::ValidJson;
+}
+
+struct BatchPurgeRequest {
+    std::optional<bool> soft{};
+    std::optional<std::string> scheme{};
+    std::optional<std::string> host{};
+    std::vector<std::string> urls{};
+    std::vector<std::string> prefixes{};
+    std::vector<std::string> tags{};
+    size_t raw_ops{0};
+};
+
+// Strict, zero-dependency RFC 8259 JSON object parser tailored to the POST /purge batch schema:
+// {"mode":"hard"|"soft","scheme":"http"|"https","host":"...","urls":[...],"prefixes":[...],"tags":[...]}
+class BatchPurgeJsonParser {
+public:
+    explicit BatchPurgeJsonParser(std::string_view src) noexcept : src_(src) {}
+
+    [[nodiscard]] bool parse(BatchPurgeRequest& out) {
+        skip_ws();
+        if (pos_ >= src_.size() || src_[pos_] != '{') {
+            return fail("invalid_json", "invalid JSON: expected top-level object\n");
+        }
+        ++pos_;
+        skip_ws();
+
+        bool seen_mode = false;
+        bool seen_scheme = false;
+        bool seen_host = false;
+        bool seen_urls = false;
+        bool seen_prefixes = false;
+        bool seen_tags = false;
+
+        std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> seen_url_set;
+        std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>
+            seen_prefix_set;
+        std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> seen_tag_set;
+
+        if (pos_ < src_.size() && src_[pos_] == '}') {
+            ++pos_;
+        } else {
+            while (true) {
+                skip_ws();
+                if (pos_ >= src_.size() || src_[pos_] != '"') {
+                    return fail("invalid_json", "invalid JSON: expected object key string\n");
+                }
+                std::string key;
+                if (!parse_string(key)) {
+                    return false;
+                }
+                skip_ws();
+                if (pos_ >= src_.size() || src_[pos_] != ':') {
+                    return fail("invalid_json", "invalid JSON: expected ':' after key\n");
+                }
+                ++pos_;
+                skip_ws();
+
+                if (key == "mode") {
+                    if (seen_mode) {
+                        return fail("duplicate_json_key", "duplicate 'mode' key in JSON batch\n");
+                    }
+                    seen_mode = true;
+                    std::string val;
+                    if (!parse_string(val)) {
+                        return false;
+                    }
+                    auto mode = parse_purge_mode(val);
+                    if (!mode) {
+                        return fail("invalid_mode", "invalid mode: expected hard or soft\n");
+                    }
+                    out.soft = *mode;
+                } else if (key == "scheme") {
+                    if (seen_scheme) {
+                        return fail("duplicate_json_key", "duplicate 'scheme' key in JSON batch\n");
+                    }
+                    seen_scheme = true;
+                    std::string val;
+                    if (!parse_string(val)) {
+                        return false;
+                    }
+                    auto scheme = normalize_purge_scheme(val);
+                    if (!scheme) {
+                        return fail("invalid_scheme", "invalid scheme: expected http or https\n");
+                    }
+                    out.scheme = std::move(*scheme);
+                } else if (key == "host") {
+                    if (seen_host) {
+                        return fail("duplicate_json_key", "duplicate 'host' key in JSON batch\n");
+                    }
+                    seen_host = true;
+                    std::string val;
+                    if (!parse_string(val)) {
+                        return false;
+                    }
+                    if (val.empty() || contains_control_chars(val)) {
+                        return fail("invalid_host", "invalid purge host in JSON batch\n");
+                    }
+                    out.host = std::move(val);
+                } else if (key == "urls") {
+                    if (seen_urls) {
+                        return fail("duplicate_json_key", "duplicate 'urls' key in JSON batch\n");
+                    }
+                    seen_urls = true;
+                    if (!parse_string_array(out.urls, seen_url_set, out.raw_ops,
+                                            is_valid_origin_form_uri, "invalid_uri",
+                                            "invalid URI in JSON batch: must be origin-form "
+                                            "starting with '/' without whitespace (max 4096 bytes)\n")) {
+                        return false;
+                    }
+                } else if (key == "prefixes") {
+                    if (seen_prefixes) {
+                        return fail("duplicate_json_key",
+                                    "duplicate 'prefixes' key in JSON batch\n");
+                    }
+                    seen_prefixes = true;
+                    if (!parse_string_array(out.prefixes, seen_prefix_set, out.raw_ops,
+                                            is_valid_origin_form_prefix, "invalid_prefix",
+                                            "invalid prefix in JSON batch: must be origin-form "
+                                            "starting with '/' without whitespace (max 4096 bytes)\n")) {
+                        return false;
+                    }
+                } else if (key == "tags") {
+                    if (seen_tags) {
+                        return fail("duplicate_json_key", "duplicate 'tags' key in JSON batch\n");
+                    }
+                    seen_tags = true;
+                    if (!parse_string_array(out.tags, seen_tag_set, out.raw_ops,
+                                            is_valid_purge_tag, "invalid_tag",
+                                            "invalid tag in JSON batch\n")) {
+                        return false;
+                    }
+                } else {
+                    return fail("unknown_json_key", "unknown key in JSON purge batch\n");
+                }
+
+                skip_ws();
+                if (pos_ >= src_.size()) {
+                    return fail("invalid_json", "invalid JSON: unterminated object\n");
+                }
+                if (src_[pos_] == '}') {
+                    ++pos_;
+                    break;
+                }
+                if (src_[pos_] == ',') {
+                    ++pos_;
+                    continue;
+                }
+                return fail("invalid_json", "invalid JSON: expected ',' or '}'\n");
+            }
+        }
+
+        skip_ws();
+        if (pos_ != src_.size()) {
+            return fail("trailing_garbage", "invalid JSON: trailing content after object\n");
+        }
+        return true;
+    }
+
+    [[nodiscard]] std::string_view error_reason() const noexcept { return error_reason_; }
+    [[nodiscard]] std::string_view error_message() const noexcept { return error_message_; }
+
+private:
+    void skip_ws() noexcept {
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool fail(std::string_view reason, std::string_view msg) {
+        error_reason_.assign(reason);
+        error_message_.assign(msg);
+        return false;
+    }
+
+    static bool append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+            return true;
+        }
+        if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            return true;
+        }
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            return true;
+        }
+        if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::optional<uint16_t> parse_hex4() noexcept {
+        if (pos_ + 4 > src_.size()) {
+            return std::nullopt;
+        }
+        uint16_t val = 0;
+        for (size_t i = 0; i < 4; ++i) {
+            const auto d = hex_value(src_[pos_ + i]);
+            if (!d) {
+                return std::nullopt;
+            }
+            val = static_cast<uint16_t>((val << 4u) | *d);
+        }
+        pos_ += 4;
+        return val;
+    }
+
+    [[nodiscard]] bool parse_string(std::string& out) {
+        out.clear();
+        if (pos_ >= src_.size() || src_[pos_] != '"') {
+            return fail("invalid_json", "invalid JSON: expected string\n");
+        }
+        ++pos_;
+        while (pos_ < src_.size()) {
+            const unsigned char uc = static_cast<unsigned char>(src_[pos_]);
+            if (uc == '"') {
+                ++pos_;
+                return true;
+            }
+            if (uc < 0x20u || uc == 0x7Fu) {
+                return fail("control_char", "invalid JSON: control character in string\n");
+            }
+            if (uc == '\\') {
+                ++pos_;
+                if (pos_ >= src_.size()) {
+                    return fail("invalid_json", "invalid JSON: unterminated escape sequence\n");
+                }
+                const char esc = src_[pos_++];
+                switch (esc) {
+                    case '"':  out.push_back('"');  break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/');  break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        const auto u1 = parse_hex4();
+                        if (!u1) {
+                            return fail("invalid_json", "invalid JSON: bad \\u escape\n");
+                        }
+                        uint32_t cp = *u1;
+                        if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            return fail("invalid_json", "invalid JSON: unpaired low surrogate\n");
+                        }
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos_ + 2 > src_.size() || src_[pos_] != '\\' ||
+                                src_[pos_ + 1] != 'u') {
+                                return fail("invalid_json",
+                                            "invalid JSON: unpaired high surrogate\n");
+                            }
+                            pos_ += 2;
+                            const auto u2 = parse_hex4();
+                            if (!u2 || *u2 < 0xDC00u || *u2 > 0xDFFFu) {
+                                return fail("invalid_json",
+                                            "invalid JSON: invalid surrogate pair\n");
+                            }
+                            cp = 0x10000u + ((cp - 0xD800u) << 10u) +
+                                 (static_cast<uint32_t>(*u2) - 0xDC00u);
+                        }
+                        if (cp < 0x20u || cp == 0x7Fu) {
+                            return fail("control_char",
+                                        "invalid JSON: escaped control character not allowed\n");
+                        }
+                        if (!append_utf8(out, cp)) {
+                            return fail("invalid_json", "invalid JSON: invalid unicode scalar\n");
+                        }
+                        break;
+                    }
+                    default:
+                        return fail("invalid_json", "invalid JSON: unknown escape sequence\n");
+                }
+                continue;
+            }
+            if (uc < 0x80u) {
+                out.push_back(static_cast<char>(uc));
+                ++pos_;
+                continue;
+            }
+            // Validate multi-byte UTF-8 sequences per RFC 8259 / RFC 3629.
+            if (uc >= 0xC2u && uc <= 0xDFu) {
+                if (pos_ + 2 > src_.size()) {
+                    return fail("invalid_json", "invalid JSON: truncated UTF-8\n");
+                }
+                const auto b1 = static_cast<unsigned char>(src_[pos_ + 1]);
+                if ((b1 & 0xC0u) != 0x80u) {
+                    return fail("invalid_json", "invalid JSON: malformed UTF-8\n");
+                }
+                out.append(src_.substr(pos_, 2));
+                pos_ += 2;
+            } else if (uc >= 0xE0u && uc <= 0xEFu) {
+                if (pos_ + 3 > src_.size()) {
+                    return fail("invalid_json", "invalid JSON: truncated UTF-8\n");
+                }
+                const auto b1 = static_cast<unsigned char>(src_[pos_ + 1]);
+                const auto b2 = static_cast<unsigned char>(src_[pos_ + 2]);
+                const bool b1_ok = (uc == 0xE0u) ? (b1 >= 0xA0u && b1 <= 0xBFu)
+                                 : (uc == 0xEDu) ? (b1 >= 0x80u && b1 <= 0x9Fu)
+                                                 : ((b1 & 0xC0u) == 0x80u);
+                if (!b1_ok || (b2 & 0xC0u) != 0x80u) {
+                    return fail("invalid_json", "invalid JSON: malformed UTF-8\n");
+                }
+                out.append(src_.substr(pos_, 3));
+                pos_ += 3;
+            } else if (uc >= 0xF0u && uc <= 0xF4u) {
+                if (pos_ + 4 > src_.size()) {
+                    return fail("invalid_json", "invalid JSON: truncated UTF-8\n");
+                }
+                const auto b1 = static_cast<unsigned char>(src_[pos_ + 1]);
+                const auto b2 = static_cast<unsigned char>(src_[pos_ + 2]);
+                const auto b3 = static_cast<unsigned char>(src_[pos_ + 3]);
+                const bool b1_ok = (uc == 0xF0u) ? (b1 >= 0x90u && b1 <= 0xBFu)
+                                 : (uc == 0xF4u) ? (b1 >= 0x80u && b1 <= 0x8Fu)
+                                                 : ((b1 & 0xC0u) == 0x80u);
+                if (!b1_ok || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                    return fail("invalid_json", "invalid JSON: malformed UTF-8\n");
+                }
+                out.append(src_.substr(pos_, 4));
+                pos_ += 4;
+            } else {
+                return fail("invalid_json", "invalid JSON: invalid UTF-8 lead byte\n");
+            }
+        }
+        return fail("invalid_json", "invalid JSON: unterminated string\n");
+    }
+
+    template <typename Validator>
+    [[nodiscard]] bool parse_string_array(
+        std::vector<std::string>& out,
+        std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>& seen,
+        size_t& raw_ops,
+        Validator&& validator,
+        std::string_view invalid_reason,
+        std::string_view invalid_msg) {
+        if (pos_ >= src_.size() || src_[pos_] != '[') {
+            return fail("invalid_json", "invalid JSON: expected array\n");
+        }
+        ++pos_;
+        skip_ws();
+        if (pos_ < src_.size() && src_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        while (true) {
+            skip_ws();
+            if (pos_ >= src_.size() || src_[pos_] != '"') {
+                return fail("invalid_json", "invalid JSON: array elements must be strings\n");
+            }
+            std::string elem;
+            if (!parse_string(elem)) {
+                return false;
+            }
+            ++raw_ops;
+            if (raw_ops > AdminServer::kMaxPurgeBatchOps) {
+                return fail("too_many_batch_ops",
+                            "batch purge exceeds maximum 256 operations\n");
+            }
+            if (!validator(elem)) {
+                return fail(invalid_reason, invalid_msg);
+            }
+            if (!seen.contains(elem)) {
+                seen.insert(elem);
+                out.push_back(std::move(elem));
+            }
+            skip_ws();
+            if (pos_ >= src_.size()) {
+                return fail("invalid_json", "invalid JSON: unterminated array\n");
+            }
+            if (src_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            if (src_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            return fail("invalid_json", "invalid JSON: expected ',' or ']'\n");
+        }
+    }
+
+    std::string_view src_;
+    size_t pos_{0};
+    std::string error_reason_;
+    std::string error_message_;
+};
 
 struct PairViewHash {
     size_t operator()(const std::pair<std::string_view, std::string_view>& p) const noexcept {
@@ -227,6 +696,8 @@ struct AdminServer::AdminConn {
     http::HttpParser parser;
     State state{State::ReadingHead};
     size_t body_bytes_read{0};
+    bool buffer_body{false};
+    std::string body_buf;
     std::string write_buf;
     size_t write_offset{0};
     bool sent_100_continue{false};
@@ -685,6 +1156,10 @@ void AdminServer::on_conn_read(AdminConn& conn) {
             }
 
             const auto& head = conn.parser.head();
+            const std::string_view head_base = conn.parser.head_buf();
+            const std::string_view req_path =
+                head.path.empty() ? std::string_view{"/"} : head.path.view(head_base);
+            conn.buffer_body = (head.method == http::Method::Post && req_path == "/purge");
             if (head.framing == http::BodyFraming::ContentLength) {
                 if (head.content_length > kMaxBodyBytes) {
                     send_response(conn, 413, "text/plain; charset=utf-8",
@@ -694,6 +1169,9 @@ void AdminServer::on_conn_read(AdminConn& conn) {
                 if (head.content_length == 0) {
                     dispatch_request(conn);
                     return;
+                }
+                if (conn.buffer_body) {
+                    conn.body_buf.reserve(static_cast<size_t>(head.content_length));
                 }
                 conn.state = AdminConn::State::ReadingBody;
             } else if (head.framing == http::BodyFraming::Chunked) {
@@ -708,11 +1186,15 @@ void AdminServer::on_conn_read(AdminConn& conn) {
             bool body_too_large = false;
             const auto res = conn.parser.consume_body(
                 data, [&](std::span<const std::byte> chunk) -> bool {
-                    if (conn.body_bytes_read + chunk.size() > kMaxBodyBytes) {
+                    if (chunk.size() > kMaxBodyBytes - conn.body_bytes_read) {
                         body_too_large = true;
                         return false;
                     }
                     conn.body_bytes_read += chunk.size();
+                    if (conn.buffer_body && !chunk.empty()) {
+                        conn.body_buf.append(reinterpret_cast<const char*>(chunk.data()),
+                                             chunk.size());
+                    }
                     return true;
                 });
 
@@ -1497,18 +1979,40 @@ void AdminServer::handle_purge(AdminConn& conn) {
         send_response(conn, 400, "text/plain; charset=utf-8", body);
     };
 
-    // 3. Extract purge target from headers (X-Purge-Host + X-Purge-URI [+ X-Purge-Scheme],
-    //    Surrogate-Key) or query params (?host=...&uri=...[&scheme=...], ?tag=...).
+    // 3. Extract purge parameters from headers (X-Purge-Host, X-Purge-URI/X-Purge-URL,
+    //    X-Purge-Prefix, X-Purge-Scheme, X-Purge-Mode, Surrogate-Key/X-Purge-Tag),
+    //    query params (?host=&uri=&url=&prefix=&scheme=&mode=&tag=), or JSON batch body.
     std::optional<std::string> host_param;
     std::optional<std::string> uri_param;
+    std::optional<std::string> prefix_param;
     std::optional<std::string> scheme_param;
+    std::optional<bool> mode_param;
     std::vector<std::string> tag_params;
     std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> seen_tags;
 
+    const auto ct_headers = head.all_headers(base, "Content-Type");
+    if (ct_headers.size() > 1) {
+        reject_bad_purge("duplicate_content_type", "duplicate Content-Type header\n");
+        return;
+    }
+    bool is_json_ct = false;
+    if (ct_headers.size() == 1) {
+        const auto ct_kind = classify_json_content_type(ct_headers[0]);
+        if (ct_kind == JsonContentType::InvalidCharset) {
+            reject_bad_purge("unsupported_charset", "JSON Content-Type requires UTF-8 charset\n");
+            return;
+        }
+        is_json_ct = (ct_kind == JsonContentType::ValidJson);
+    }
+
     const auto x_hosts = head.all_headers(base, "X-Purge-Host");
     const auto x_uris = head.all_headers(base, "X-Purge-URI");
+    const auto x_urls = head.all_headers(base, "X-Purge-URL");
+    const auto x_prefixes = head.all_headers(base, "X-Purge-Prefix");
     const auto x_schemes = head.all_headers(base, "X-Purge-Scheme");
-    if (x_hosts.size() > 1 || x_uris.size() > 1 || x_schemes.size() > 1) {
+    const auto x_modes = head.all_headers(base, "X-Purge-Mode");
+    if (x_hosts.size() > 1 || (x_uris.size() + x_urls.size()) > 1 || x_prefixes.size() > 1 ||
+        x_schemes.size() > 1 || x_modes.size() > 1) {
         reject_bad_purge("duplicate_headers", "duplicate purge headers\n");
         return;
     }
@@ -1520,13 +2024,22 @@ void AdminServer::handle_purge(AdminConn& conn) {
         }
         host_param = std::string(v);
     }
-    if (x_uris.size() == 1) {
-        const std::string_view v = trim_ows(x_uris[0]);
+    if (x_uris.size() == 1 || x_urls.size() == 1) {
+        const std::string_view raw = (x_uris.size() == 1) ? x_uris[0] : x_urls[0];
+        const std::string_view v = trim_ows(raw);
         if (v.empty() || contains_control_chars(v)) {
             reject_bad_purge("invalid_uri_header", "invalid X-Purge-URI\n");
             return;
         }
         uri_param = std::string(v);
+    }
+    if (x_prefixes.size() == 1) {
+        const std::string_view v = trim_ows(x_prefixes[0]);
+        if (v.empty() || contains_control_chars(v)) {
+            reject_bad_purge("invalid_prefix_header", "invalid X-Purge-Prefix\n");
+            return;
+        }
+        prefix_param = std::string(v);
     }
     if (x_schemes.size() == 1) {
         const std::string_view v = trim_ows(x_schemes[0]);
@@ -1538,9 +2051,26 @@ void AdminServer::handle_purge(AdminConn& conn) {
         }
         scheme_param = std::move(*norm_scheme);
     }
+    if (x_modes.size() == 1) {
+        const std::string_view v = trim_ows(x_modes[0]);
+        auto parsed_mode = parse_purge_mode(v);
+        if (!parsed_mode) {
+            reject_bad_purge("invalid_mode_header",
+                             "invalid X-Purge-Mode: expected hard or soft\n");
+            return;
+        }
+        mode_param = *parsed_mode;
+    }
 
     const auto sk_headers = head.all_headers(base, "Surrogate-Key");
-    for (std::string_view sk : sk_headers) {
+    const auto x_tag_headers = head.all_headers(base, "X-Purge-Tag");
+    if (!sk_headers.empty() && !x_tag_headers.empty()) {
+        reject_bad_purge("conflicting_tag_headers",
+                         "conflicting Surrogate-Key and X-Purge-Tag headers\n");
+        return;
+    }
+    const auto& active_tag_headers = !sk_headers.empty() ? sk_headers : x_tag_headers;
+    for (std::string_view sk : active_tag_headers) {
         for (char c : sk) {
             const auto uc = static_cast<unsigned char>(c);
             if ((uc < 0x20u && c != '\t') || uc == 0x7Fu) {
@@ -1553,11 +2083,12 @@ void AdminServer::handle_purge(AdminConn& conn) {
             return;
         }
     }
-    const bool saw_header_tag = !sk_headers.empty();
+    const bool saw_header_tag = !active_tag_headers.empty();
+    bool saw_query_tag = false;
 
     // RFC 3986 query decoding: query values are percent-decoded once (e.g., %2F -> /, %2520 -> %20)
-    // and then strictly validated (spaces/CTLs in decoded URI are rejected below with 400).
-    // Duplicate or header-conflicting host/uri/scheme/tag parameters are rejected with 400.
+    // and then strictly validated (spaces/CTLs in decoded URI/prefix are rejected below with 400).
+    // Duplicate or header-conflicting parameters are rejected with 400.
     const std::string_view query = head.query.view(base);
     if (!query.empty()) {
         size_t pos = 0;
@@ -1584,7 +2115,7 @@ void AdminServer::handle_purge(AdminConn& conn) {
                             return;
                         }
                         host_param = std::move(*decoded);
-                    } else if (key == "uri") {
+                    } else if (key == "uri" || key == "url") {
                         if (uri_param.has_value()) {
                             reject_bad_purge("duplicate_uri",
                                              "duplicate or conflicting uri parameter\n");
@@ -1596,6 +2127,19 @@ void AdminServer::handle_purge(AdminConn& conn) {
                             return;
                         }
                         uri_param = std::move(*decoded);
+                    } else if (key == "prefix") {
+                        if (prefix_param.has_value()) {
+                            reject_bad_purge("duplicate_prefix",
+                                             "duplicate or conflicting prefix parameter\n");
+                            return;
+                        }
+                        auto decoded = percent_decode_param(raw_val);
+                        if (!decoded || decoded->empty()) {
+                            reject_bad_purge("invalid_prefix_query",
+                                             "invalid prefix query parameter\n");
+                            return;
+                        }
+                        prefix_param = std::move(*decoded);
                     } else if (key == "scheme") {
                         if (scheme_param.has_value()) {
                             reject_bad_purge("duplicate_scheme",
@@ -1610,6 +2154,20 @@ void AdminServer::handle_purge(AdminConn& conn) {
                             return;
                         }
                         scheme_param = std::move(*norm_scheme);
+                    } else if (key == "mode") {
+                        if (mode_param.has_value()) {
+                            reject_bad_purge("duplicate_mode",
+                                             "duplicate or conflicting mode parameter\n");
+                            return;
+                        }
+                        auto decoded = percent_decode_param(raw_val);
+                        auto parsed_mode = decoded ? parse_purge_mode(*decoded) : std::nullopt;
+                        if (!parsed_mode) {
+                            reject_bad_purge("invalid_mode_query",
+                                             "invalid mode query parameter: expected hard or soft\n");
+                            return;
+                        }
+                        mode_param = *parsed_mode;
                     } else if (key == "tag") {
                         if (saw_header_tag) {
                             reject_bad_purge("conflicting_tag",
@@ -1621,6 +2179,7 @@ void AdminServer::handle_purge(AdminConn& conn) {
                             reject_bad_purge("invalid_tag_query", "invalid tag query parameter\n");
                             return;
                         }
+                        saw_query_tag = true;
                         if (!append_unique_whitespace_tokens(*decoded, tag_params, seen_tags)) {
                             reject_bad_purge("too_many_tags", "too many purge tags (max 128)\n");
                             return;
@@ -1635,36 +2194,205 @@ void AdminServer::handle_purge(AdminConn& conn) {
         }
     }
 
+    auto exec_purge_uri = [&](std::string_view scheme,
+                              std::string_view host,
+                              std::string_view uri,
+                              bool soft) -> uint64_t {
+        if (hooks_.purge_uri_mode) {
+            return hooks_.purge_uri_mode(scheme, host, uri, soft);
+        }
+        if (!soft && hooks_.purge_uri) {
+            return hooks_.purge_uri(host, uri, scheme);
+        }
+        return 0;
+    };
+    auto exec_purge_tag = [&](std::string_view tag, bool soft) -> uint64_t {
+        if (hooks_.purge_tag_mode) {
+            return hooks_.purge_tag_mode(tag, soft);
+        }
+        if (!soft && hooks_.purge_tag) {
+            return hooks_.purge_tag(tag);
+        }
+        return 0;
+    };
+    auto exec_purge_prefix = [&](std::string_view scheme,
+                                 std::string_view host,
+                                 std::string_view prefix,
+                                 bool soft) -> uint64_t {
+        if (hooks_.purge_prefix_mode) {
+            return hooks_.purge_prefix_mode(scheme, host, prefix, soft);
+        }
+        return 0;
+    };
+
     const bool has_host = host_param.has_value();
     const bool has_uri = uri_param.has_value();
+    const bool has_prefix = prefix_param.has_value();
     const bool has_scheme = scheme_param.has_value();
     const bool has_tags = !tag_params.empty();
+    const bool has_any_single_target =
+        has_host || has_uri || has_prefix || has_scheme || saw_header_tag || saw_query_tag;
+    const bool has_body = !conn.body_buf.empty();
 
-    // Reject partial URI specification (host without uri, uri without host, or scheme without URI).
-    if (has_host != has_uri) {
+    // 4. JSON Batch POST /purge (Content-Type: application/json)
+    if (is_json_ct) {
+        if (has_any_single_target) {
+            reject_bad_purge("mixed_batch_and_single",
+                             "cannot mix JSON batch body with single-item purge parameters\n");
+            return;
+        }
+        if (!has_body) {
+            reject_bad_purge("empty_json_body", "empty JSON purge batch body\n");
+            return;
+        }
+
+        BatchPurgeRequest batch;
+        BatchPurgeJsonParser json_parser(conn.body_buf);
+        if (!json_parser.parse(batch)) {
+            reject_bad_purge(json_parser.error_reason(), json_parser.error_message());
+            return;
+        }
+
+        if (batch.soft.has_value() && mode_param.has_value()) {
+            reject_bad_purge("conflicting_mode",
+                             "conflicting purge mode in JSON body and header/query\n");
+            return;
+        }
+        const bool soft_mode = batch.soft.value_or(mode_param.value_or(false));
+        const size_t total_ops = batch.urls.size() + batch.prefixes.size() + batch.tags.size();
+        if (total_ops == 0) {
+            reject_bad_purge("empty_batch",
+                             "JSON purge batch must contain at least one url, prefix, or tag\n");
+            return;
+        }
+
+        const bool needs_host = !batch.urls.empty() || !batch.prefixes.empty();
+        if (needs_host && !batch.host.has_value()) {
+            reject_bad_purge("missing_host",
+                             "host is required when urls or prefixes are specified\n");
+            return;
+        }
+        if (batch.scheme.has_value() && !batch.host.has_value()) {
+            reject_bad_purge("scheme_without_host", "scheme parameter requires host\n");
+            return;
+        }
+        if (batch.host.has_value()) {
+            std::string norm_host_check;
+            const std::string_view validation_scheme =
+                batch.scheme.has_value() ? std::string_view{*batch.scheme}
+                                         : std::string_view{"http"};
+            if (!http::HttpParser::validate_and_normalize_host(
+                    *batch.host, validation_scheme, norm_host_check)) {
+                reject_bad_purge("invalid_host", "invalid purge host\n");
+                return;
+            }
+        }
+
+        if (hooks_.record_purge_request) {
+            hooks_.record_purge_request();
+        }
+
+        const std::string_view scheme_arg =
+            batch.scheme.has_value() ? std::string_view{*batch.scheme} : std::string_view{};
+        uint64_t total_purged = 0;
+        for (const auto& u : batch.urls) {
+            total_purged += exec_purge_uri(scheme_arg, *batch.host, u, soft_mode);
+        }
+        for (const auto& p : batch.prefixes) {
+            total_purged += exec_purge_prefix(scheme_arg, *batch.host, p, soft_mode);
+        }
+        for (const auto& t : batch.tags) {
+            total_purged += exec_purge_tag(t, soft_mode);
+        }
+
+        const std::string_view mode_str = soft_mode ? "soft" : "hard";
+        log_info("admin_audit",
+                 "action=purge result=ok batch=1 peer={} mode={} ops={} affected={} purged={} "
+                 "host={} urls={} prefixes={} tags={}",
+                 peer,
+                 mode_str,
+                 total_ops,
+                 total_purged,
+                 total_purged,
+                 batch.host.has_value() ? format_logfmt_value(*batch.host) : std::string("-"),
+                 batch.urls.size(),
+                 batch.prefixes.size(),
+                 batch.tags.size());
+
+        send_response(conn, 200, "application/json",
+                      std::format("{{\"purged\":{},\"mode\":\"{}\",\"ops\":{}}}\n",
+                                  total_purged, mode_str, total_ops));
+        return;
+    }
+
+    // 5. Single-item purge (non-JSON body without header/query targets is rejected with 400).
+    if (!has_any_single_target) {
+        if (has_body) {
+            reject_bad_purge(
+                "non_json_body",
+                "non-JSON request body without purge targets; set Content-Type: application/json "
+                "for JSON batch purge\n");
+            return;
+        }
+        reject_bad_purge(
+            "missing_target",
+            "missing purge target: provide X-Purge-Host+X-Purge-URI, X-Purge-Host+X-Purge-Prefix, "
+            "Surrogate-Key, query params (?host=&uri= / ?host=&prefix= / ?tag=), or JSON batch\n");
+        return;
+    }
+
+    // Reject conflicting or partial single-item target combinations.
+    if (has_prefix && has_uri) {
+        reject_bad_purge("conflicting_prefix_uri",
+                         "cannot combine prefix purge with URI purge\n");
+        return;
+    }
+    if (has_prefix && (has_tags || saw_header_tag || saw_query_tag)) {
+        reject_bad_purge("conflicting_prefix_tag",
+                         "cannot combine prefix purge with tag purge\n");
+        return;
+    }
+    if (has_prefix && !has_host) {
+        reject_bad_purge("prefix_without_host",
+                         "both host and prefix are required for prefix purge\n");
+        return;
+    }
+    if (has_uri && !has_host) {
         reject_bad_purge("partial_uri", "both host and uri are required for URI purge\n");
         return;
     }
-    if (has_scheme && !has_host) {
-        reject_bad_purge("scheme_without_uri", "scheme parameter requires host and uri\n");
+    if (has_host && !has_uri && !has_prefix) {
+        reject_bad_purge("partial_uri", "both host and uri (or prefix) are required for purge\n");
         return;
     }
-
+    if (has_scheme && !has_host) {
+        reject_bad_purge("scheme_without_uri",
+                         "scheme parameter requires host and uri or prefix\n");
+        return;
+    }
     if (!has_host && !has_tags) {
         reject_bad_purge(
             "missing_target",
-            "missing purge target: provide X-Purge-Host+X-Purge-URI, Surrogate-Key, "
-            "or query params (?host=&uri= / ?tag=)\n");
+            "missing purge target: provide X-Purge-Host+X-Purge-URI, X-Purge-Host+X-Purge-Prefix, "
+            "Surrogate-Key, or query params (?host=&uri= / ?host=&prefix= / ?tag=)\n");
         return;
     }
 
-    if (has_host && has_uri) {
-        if (!is_valid_origin_form_uri(*uri_param)) {
-            reject_bad_purge(
-                "invalid_uri",
-                "invalid purge URI: must be origin-form starting with '/' without whitespace\n");
-            return;
-        }
+    if (has_uri && !is_valid_origin_form_uri(*uri_param)) {
+        reject_bad_purge(
+            "invalid_uri",
+            "invalid purge URI: must be origin-form starting with '/' without whitespace "
+            "(max 4096 bytes)\n");
+        return;
+    }
+    if (has_prefix && !is_valid_origin_form_prefix(*prefix_param)) {
+        reject_bad_purge(
+            "invalid_prefix",
+            "invalid purge prefix: must be origin-form starting with '/' without whitespace "
+            "(max 4096 bytes)\n");
+        return;
+    }
+    if (has_host) {
         std::string norm_host_check;
         const std::string_view validation_scheme =
             has_scheme ? std::string_view{*scheme_param} : std::string_view{"http"};
@@ -1679,27 +2407,48 @@ void AdminServer::handle_purge(AdminConn& conn) {
         hooks_.record_purge_request();
     }
 
+    const bool soft_mode = mode_param.value_or(false);
+    const std::string_view scheme_arg =
+        has_scheme ? std::string_view{*scheme_param} : std::string_view{};
     uint64_t total_purged = 0;
-    if (has_host && has_uri && hooks_.purge_uri) {
-        const std::string_view scheme_arg =
-            has_scheme ? std::string_view{*scheme_param} : std::string_view{};
-        total_purged += hooks_.purge_uri(*host_param, *uri_param, scheme_arg);
+    size_t total_ops = 0;
+    if (has_host && has_uri) {
+        total_purged += exec_purge_uri(scheme_arg, *host_param, *uri_param, soft_mode);
+        ++total_ops;
     }
-    if (has_tags && hooks_.purge_tag) {
+    if (has_host && has_prefix) {
+        total_purged += exec_purge_prefix(scheme_arg, *host_param, *prefix_param, soft_mode);
+        ++total_ops;
+    }
+    if (has_tags) {
         for (const auto& tag : tag_params) {
-            total_purged += hooks_.purge_tag(tag);
+            total_purged += exec_purge_tag(tag, soft_mode);
+            ++total_ops;
         }
     }
 
-    log_info("admin_audit", "action=purge result=ok peer={} host={} uri={} tags={} purged={}",
+    const std::string_view mode_str = soft_mode ? "soft" : "hard";
+    log_info("admin_audit",
+             "action=purge result=ok peer={} mode={} ops={} affected={} purged={} "
+             "host={} uri={} prefix={} tags={}",
              peer,
+             mode_str,
+             total_ops,
+             total_purged,
+             total_purged,
              has_host ? format_logfmt_value(*host_param) : std::string("-"),
              has_uri ? format_safe_log_uri(*uri_param) : std::string("-"),
-             tag_params.size(),
-             total_purged);
+             has_prefix ? format_safe_log_uri(*prefix_param) : std::string("-"),
+             tag_params.size());
 
-    send_response(conn, 200, "application/json",
-                  std::format("{{\"purged\":{}}}\n", total_purged));
+    if (!mode_param.has_value() && !has_prefix) {
+        send_response(conn, 200, "application/json",
+                      std::format("{{\"purged\":{}}}\n", total_purged));
+    } else {
+        send_response(conn, 200, "application/json",
+                      std::format("{{\"purged\":{},\"mode\":\"{}\",\"ops\":{}}}\n",
+                                  total_purged, mode_str, total_ops));
+    }
 }
 
 } // namespace httpccache::admin

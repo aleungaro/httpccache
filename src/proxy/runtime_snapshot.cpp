@@ -253,6 +253,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 .path_prefix = r.prefix,
                 .route_idx = i,
                 .allow_ttl_synthesis_with_cookie = r.allow_ttl_synthesis_with_cookie,
+                .query_key_policy = cache::query_key_policy_from_route(r),
             };
             if (r.host == "*") {
                 if (!snap->route_meta_default) snap->route_meta_default.emplace();
@@ -522,6 +523,7 @@ std::optional<RuntimeSnapshot::RouteMeta> RuntimeSnapshot::match_route_meta(
                 return RouteMeta{
                     .route_idx = r.route_idx,
                     .allow_ttl_synthesis_with_cookie = r.allow_ttl_synthesis_with_cookie,
+                    .query_key_policy = r.query_key_policy,
                 };
             }
         }

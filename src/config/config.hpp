@@ -26,6 +26,13 @@ enum class BalancerPolicy : uint8_t {
     RoundRobin = 1,
 };
 
+enum class QueryKeyMode : uint8_t {
+    Raw = 0,
+    StripAll = 1,
+    StripList = 2,
+    AllowList = 3,
+};
+
 struct ServerTlsConfig {
     bool enabled{false};
     std::string cert_file{};
@@ -36,6 +43,7 @@ struct ServerTlsConfig {
     bool http2{true};
     uint32_t max_concurrent_streams{128};
     bool session_tickets{false};
+    uint32_t auto_reload_interval_ms{0}; // 0 = disabled (manual SIGHUP); else [1000, 86400000]
 
     [[nodiscard]] bool operator==(const ServerTlsConfig&) const noexcept = default;
 };
@@ -190,6 +198,10 @@ struct RouteConfig {
     std::optional<std::chrono::milliseconds> min_ttl{std::nullopt};
     std::optional<std::chrono::milliseconds> max_ttl{std::nullopt};
     bool allow_ttl_synthesis_with_cookie{false};
+    QueryKeyMode query_key_mode{QueryKeyMode::Raw};
+    std::vector<std::string> query_strip_params{};
+    std::vector<std::string> query_allow_params{};
+    bool query_sort_params{false};
 
     [[nodiscard]] bool operator==(const RouteConfig&) const noexcept = default;
 };

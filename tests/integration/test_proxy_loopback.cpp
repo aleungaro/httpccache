@@ -1486,3 +1486,304 @@ TEST(ProxyLoopback, V210PerIpCapAccessLogTracingServerTimingAndWcdCookieGuard) {
     EXPECT_TRUE(log_contents.find("peer_ip=127.0.0.1") != std::string::npos);
     EXPECT_TRUE(log_contents.find("upstream=origin") != std::string::npos);
 }
+
+TEST(ProxyLoopback, V220QueryKeyNormSoftPurgePrefixAndJsonBatch) {
+    // v2.2.0 end-to-end integration test covering:
+    // 1. Per-route query-string cache-key normalization (strip_list+sort, strip_all) +
+    //    verbatim upstream forwarding + normalized POST /purge matching
+    // 2. Soft-purge (X-Purge-Mode: soft) serving stale under SWR + background revalidation
+    // 3. Host-scoped prefix purge (X-Purge-Prefix)
+    // 4. JSON batch POST /purge (urls + prefixes + tags)
+    std::atomic<int> norm_hits{0};
+    std::atomic<int> strip_all_hits{0};
+    std::atomic<int> swr_version{1};
+    std::atomic<int> swr_hits{0};
+    std::atomic<int> pfx_hits{0};
+    std::atomic<int> batch_hits{0};
+    std::mutex uri_mu;
+    std::string last_norm_uri;
+
+    MockOrigin origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view uri = req.path.view(base);
+        if (uri == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (uri.starts_with("/norm/")) {
+            const int n = norm_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            {
+                std::scoped_lock lk(uri_mu);
+                last_norm_uri.assign(req.raw_target.view(base));
+            }
+            const std::string b = std::format("norm-{}", n);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\n\r\n{}",
+                b.size(), b);
+        }
+        if (uri.starts_with("/strip-all/")) {
+            const int n = strip_all_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::string b = std::format("sa-{}", n);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\n\r\n{}",
+                b.size(), b);
+        }
+        if (uri == "/swr/doc") {
+            swr_hits.fetch_add(1, std::memory_order_relaxed);
+            const int v = swr_version.load(std::memory_order_acquire);
+            const std::string b = std::format("swr-v{}", v);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60, stale-while-revalidate=60\r\n"
+                "Surrogate-Key: swr-tag\r\nContent-Length: {}\r\n\r\n{}",
+                b.size(), b);
+        }
+        if (uri.starts_with("/assets/") || uri.starts_with("/other/")) {
+            const int n = pfx_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::string b = std::format("pfx-{}-{}", uri, n);
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: {}\r\n\r\n{}",
+                b.size(), b);
+        }
+        if (uri.starts_with("/batch/")) {
+            const int n = batch_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::string b = std::format("batch-{}-{}", uri, n);
+            const std::string sk = (uri == "/batch/tagged") ? "Surrogate-Key: batch-tag\r\n" : "";
+            return std::format(
+                "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\n{}Content-Length: {}\r\n\r\n{}",
+                sk, b.size(), b);
+        }
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Error;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+
+    cfg->admin.enabled = true;
+    cfg->admin.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->admin.auth_token = "v22-secret";
+    cfg->admin.purge_rate_limit_per_sec = 0;
+
+    cfg->cache.l0.enabled = true;
+    cfg->cache.l1.shards = 4;
+    cfg->cache.l1.max_bytes = 8ULL * 1024 * 1024;
+    cfg->cache.max_object_bytes = 256 * 1024;
+    cfg->cache.cache_status_header = true;
+    cfg->cache.stale_while_revalidate_enabled = true;
+
+    config::UpstreamConfig up;
+    up.name = "origin";
+    up.servers.push_back(config::EndpointAddr{"127.0.0.1", origin_port});
+    up.header_timeout = std::chrono::milliseconds(2000);
+    up.body_timeout = std::chrono::milliseconds(2000);
+    up.health_check_path = "/healthz";
+    up.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(up);
+
+    // Route 0: /norm/ -> strip_list + sort
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/norm/",
+        .upstream = "origin",
+        .cache_enabled = true,
+        .query_key_mode = config::QueryKeyMode::StripList,
+        .query_strip_params = {"utm_source", "fbclid"},
+        .query_sort_params = true,
+    });
+    // Route 1: /strip-all/ -> strip_all
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/strip-all/",
+        .upstream = "origin",
+        .cache_enabled = true,
+        .query_key_mode = config::QueryKeyMode::StripAll,
+    });
+    // Route 2: catch-all raw
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/",
+        .upstream = "origin",
+        .cache_enabled = true,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    const uint16_t admin_port = server.admin_bound_port();
+
+    auto admin_req = [&](std::string_view raw) -> SimpleResponse {
+        TestClient ac;
+        if (!ac.connect_to(admin_port)) return {};
+        return ac.request(raw);
+    };
+
+    TestClient c;
+    ASSERT_TRUE(c.connect_to(proxy_port));
+
+    // 1. Query-string key normalization + verbatim upstream URI + normalized POST /purge
+    {
+        const auto r1 = c.request(
+            "GET /norm/item?b=2&utm_source=ads&a=1 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r1.status, 200u);
+        EXPECT_EQ(r1.body, "norm-1");
+        {
+            std::scoped_lock lk(uri_mu);
+            EXPECT_EQ(last_norm_uri, "/norm/item?b=2&utm_source=ads&a=1");
+        }
+
+        // Reordered params + different stripped param -> MUST HIT!
+        const auto r2 = c.request(
+            "GET /norm/item?a=1&fbclid=xyz&b=2 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r2.status, 200u);
+        EXPECT_EQ(r2.body, "norm-1");
+        EXPECT_TRUE(r2.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_EQ(norm_hits.load(), 1);
+
+        // Different retained param -> MISS
+        const auto r3 = c.request(
+            "GET /norm/item?a=1&b=3 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r3.status, 200u);
+        EXPECT_EQ(r3.body, "norm-2");
+
+        // Purge using unnormalized query string -> MUST normalize and evict normalized key!
+        const auto pr = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v22-secret\r\n"
+            "X-Purge-Host: app.local\r\nX-Purge-URI: /norm/item?b=2&utm_source=email&a=1\r\n"
+            "Content-Length: 0\r\n\r\n");
+        ASSERT_EQ(pr.status, 200u);
+        EXPECT_TRUE(pr.body.find("\"purged\":1") != std::string::npos);
+
+        const auto r4 = c.request(
+            "GET /norm/item?a=1&b=2 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r4.status, 200u);
+        EXPECT_EQ(r4.body, "norm-3");
+
+        // strip_all route + purge
+        const auto sa1 = c.request(
+            "GET /strip-all/p?foo=1 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto sa2 = c.request(
+            "GET /strip-all/p?bar=2 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(sa1.status, 200u);
+        ASSERT_EQ(sa2.status, 200u);
+        EXPECT_EQ(sa1.body, sa2.body);
+        EXPECT_TRUE(sa2.header("Cache-Status").find("hit") != std::string::npos);
+
+        const auto sa_pr = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v22-secret\r\n"
+            "X-Purge-Host: app.local\r\nX-Purge-URI: /strip-all/p?baz=99\r\n"
+            "Content-Length: 0\r\n\r\n");
+        ASSERT_EQ(sa_pr.status, 200u);
+        EXPECT_TRUE(sa_pr.body.find("\"purged\":1") != std::string::npos);
+        const auto sa3 = c.request(
+            "GET /strip-all/p?foo=1 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_NE(sa3.body, sa1.body);
+    }
+
+    // 2. Soft-purge + SWR serving stale immediately + background revalidation
+    {
+        const auto s1 = c.request("GET /swr/doc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(s1.status, 200u);
+        EXPECT_EQ(s1.body, "swr-v1");
+        const auto s2 = c.request("GET /swr/doc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(s2.status, 200u);
+        EXPECT_TRUE(s2.header("Cache-Status").find("hit") != std::string::npos);
+
+        swr_version.store(2, std::memory_order_release);
+        const auto sp = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v22-secret\r\n"
+            "X-Purge-Host: app.local\r\nX-Purge-URI: /swr/doc\r\nX-Purge-Mode: soft\r\n"
+            "Content-Length: 0\r\n\r\n");
+        ASSERT_EQ(sp.status, 200u);
+        EXPECT_TRUE(sp.body.find("\"purged\":1") != std::string::npos);
+        EXPECT_TRUE(sp.body.find("\"mode\":\"soft\"") != std::string::npos);
+
+        // Next request gets stale v1 immediately and triggers async SWR background refresh!
+        const auto s_stale = c.request("GET /swr/doc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(s_stale.status, 200u);
+        EXPECT_EQ(s_stale.body, "swr-v1");
+        EXPECT_TRUE(s_stale.header("Cache-Status").find("hit") != std::string::npos);
+
+        // Poll briefly until background SWR stores v2.
+        std::string refreshed_body;
+        for (int i = 0; i < 60; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto r = c.request("GET /swr/doc HTTP/1.1\r\nHost: app.local\r\n\r\n");
+            if (r.status == 200u && r.body == "swr-v2") {
+                refreshed_body = r.body;
+                break;
+            }
+        }
+        EXPECT_EQ(refreshed_body, "swr-v2");
+    }
+
+    // 3. Host-scoped prefix purge
+    {
+        const auto a1 = c.request("GET /assets/a.js HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto a2 = c.request("GET /assets/b.css HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto o1 = c.request("GET /other/c.js HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto h2 = c.request("GET /assets/a.js HTTP/1.1\r\nHost: other.local\r\n\r\n");
+        ASSERT_EQ(a1.status, 200u);
+        ASSERT_EQ(a2.status, 200u);
+        ASSERT_EQ(o1.status, 200u);
+        ASSERT_EQ(h2.status, 200u);
+
+        const auto pp = admin_req(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v22-secret\r\n"
+            "X-Purge-Host: app.local\r\nX-Purge-Prefix: /assets/\r\n"
+            "Content-Length: 0\r\n\r\n");
+        ASSERT_EQ(pp.status, 200u);
+        EXPECT_TRUE(pp.body.find("\"purged\":2") != std::string::npos);
+
+        // Evicted on app.local /assets/*
+        EXPECT_NE(c.request("GET /assets/a.js HTTP/1.1\r\nHost: app.local\r\n\r\n").body, a1.body);
+        EXPECT_NE(c.request("GET /assets/b.css HTTP/1.1\r\nHost: app.local\r\n\r\n").body, a2.body);
+        // Spared on app.local /other/* AND other.local /assets/*
+        const auto o1_after = c.request("GET /other/c.js HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_EQ(o1_after.body, o1.body);
+        EXPECT_TRUE(o1_after.header("Cache-Status").find("hit") != std::string::npos);
+        const auto h2_after = c.request("GET /assets/a.js HTTP/1.1\r\nHost: other.local\r\n\r\n");
+        EXPECT_EQ(h2_after.body, h2.body);
+        EXPECT_TRUE(h2_after.header("Cache-Status").find("hit") != std::string::npos);
+    }
+
+    // 4. JSON batch POST /purge (urls + prefixes + tags)
+    {
+        const auto bu1 = c.request("GET /batch/u1 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto bp1 = c.request("GET /batch/pfx/1 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto bp2 = c.request("GET /batch/pfx/2 HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto bt1 = c.request("GET /batch/tagged HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        const auto bkeep = c.request("GET /batch/keep HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(bu1.status, 200u);
+        ASSERT_EQ(bp1.status, 200u);
+        ASSERT_EQ(bp2.status, 200u);
+        ASSERT_EQ(bt1.status, 200u);
+        ASSERT_EQ(bkeep.status, 200u);
+
+        const std::string jbody =
+            R"({"mode":"hard","host":"app.local","urls":["/batch/u1"],"prefixes":["/batch/pfx/"],"tags":["batch-tag"]})";
+        const std::string jreq = std::format(
+            "POST /purge HTTP/1.1\r\nHost: admin\r\nAuthorization: Bearer v22-secret\r\n"
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            jbody.size(), jbody);
+        const auto br = admin_req(jreq);
+        ASSERT_EQ(br.status, 200u);
+        EXPECT_TRUE(br.body.find("\"purged\":4") != std::string::npos);
+        EXPECT_TRUE(br.body.find("\"ops\":3") != std::string::npos);
+        EXPECT_TRUE(br.body.find("\"mode\":\"hard\"") != std::string::npos);
+
+        EXPECT_NE(c.request("GET /batch/u1 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, bu1.body);
+        EXPECT_NE(c.request("GET /batch/pfx/1 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, bp1.body);
+        EXPECT_NE(c.request("GET /batch/pfx/2 HTTP/1.1\r\nHost: app.local\r\n\r\n").body, bp2.body);
+        EXPECT_NE(c.request("GET /batch/tagged HTTP/1.1\r\nHost: app.local\r\n\r\n").body, bt1.body);
+        const auto bk_after = c.request("GET /batch/keep HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_EQ(bk_after.body, bkeep.body);
+        EXPECT_TRUE(bk_after.header("Cache-Status").find("hit") != std::string::npos);
+    }
+
+    server.shutdown_gracefully();
+    origin.stop();
+}

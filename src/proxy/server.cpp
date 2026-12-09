@@ -1,10 +1,19 @@
 #include "proxy/server.hpp"
 
+#include "cache/key.hpp"
 #include "config/reloader.hpp"
 #include "http/parser.hpp"
 #include "net/reactor.hpp"
 #ifdef HTTPCCACHE_ENABLE_TLS
 #include "net/tls_transport.hpp"
+#include "util/unique_fd.hpp"
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 #ifdef HTTPCCACHE_ENABLE_H2
 #include "proxy/h2_session.hpp"
@@ -204,6 +213,142 @@ std::vector<std::string> resolve_server_alpn(const config::Config& cfg,
     return {"http/1.1"};
 }
 
+#ifdef HTTPCCACHE_ENABLE_TLS
+struct EvpMdCtxGuard {
+    EVP_MD_CTX* ptr{nullptr};
+    ~EvpMdCtxGuard() noexcept {
+        if (ptr != nullptr) {
+            EVP_MD_CTX_free(ptr);
+        }
+    }
+};
+
+struct BufferCleanseGuard {
+    void* ptr{nullptr};
+    size_t len{0};
+    ~BufferCleanseGuard() noexcept {
+        if (ptr != nullptr && len > 0) {
+            OPENSSL_cleanse(ptr, len);
+        }
+    }
+};
+
+// Hash a configured TLS file using bounded non-blocking reads and OPENSSL_cleanse()
+// so private-key bytes never linger on the stack. Returns false if the file is transiently
+// missing, empty, non-regular, unreadable, or (for private keys) has insecure mode bits.
+bool hash_tls_file_into(EVP_MD_CTX* md,
+                        std::string_view tag,
+                        const std::string& path,
+                        bool is_private_key) noexcept {
+    const uint64_t tlen = static_cast<uint64_t>(tag.size());
+    (void)EVP_DigestUpdate(md, &tlen, sizeof(tlen));
+    if (!tag.empty()) {
+        (void)EVP_DigestUpdate(md, tag.data(), tag.size());
+    }
+    const uint64_t plen = static_cast<uint64_t>(path.size());
+    (void)EVP_DigestUpdate(md, &plen, sizeof(plen));
+    if (path.empty()) {
+        return true;
+    }
+    (void)EVP_DigestUpdate(md, path.data(), path.size());
+
+    UniqueFd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    constexpr mode_t kForbiddenPrivateKeyModeBits = S_IRWXO | S_IWGRP;
+    if (is_private_key && ((st.st_mode & kForbiddenPrivateKeyModeBits) != 0)) {
+        return false;
+    }
+    if (st.st_size <= 0) {
+        return false;
+    }
+    const uint64_t size_u64 = static_cast<uint64_t>(st.st_size);
+    (void)EVP_DigestUpdate(md, &size_u64, sizeof(size_u64));
+
+    constexpr size_t kMaxHashedFileBytes = 4 * 1024 * 1024;
+    std::array<unsigned char, 4096> buf{};
+    BufferCleanseGuard cleanse{buf.data(), buf.size()};
+    size_t total = 0;
+    while (total < kMaxHashedFileBytes) {
+        const size_t want = std::min(buf.size(), kMaxHashedFileBytes - total);
+        const ssize_t n = ::read(fd.get(), buf.data(), want);
+        if (n > 0) {
+            (void)EVP_DigestUpdate(md, buf.data(), static_cast<size_t>(n));
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            return false;
+        }
+        break;
+    }
+    return total > 0;
+}
+
+[[nodiscard]] std::optional<std::array<unsigned char, 32>> compute_tls_files_fingerprint(
+    const config::Config& cfg) noexcept {
+    bool any_file = false;
+    EvpMdCtxGuard md{EVP_MD_CTX_new()};
+    if (!md.ptr || EVP_DigestInit_ex(md.ptr, EVP_sha256(), nullptr) != 1) {
+        return std::nullopt;
+    }
+
+    if (cfg.server.tls.enabled) {
+        any_file = true;
+        if (!hash_tls_file_into(md.ptr, "srv_cert", cfg.server.tls.cert_file, false) ||
+            !hash_tls_file_into(md.ptr, "srv_key", cfg.server.tls.key_file, true)) {
+            return std::nullopt;
+        }
+        if (!cfg.server.tls.client_ca_file.empty()) {
+            if (!hash_tls_file_into(md.ptr, "srv_ca", cfg.server.tls.client_ca_file, false)) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    for (const auto& u : cfg.upstreams) {
+        if (!u.tls) continue;
+        if (u.tls_verify && !u.tls_ca_file.empty()) {
+            any_file = true;
+            if (!hash_tls_file_into(md.ptr, "up_ca", u.tls_ca_file, false)) {
+                return std::nullopt;
+            }
+        }
+        if (!u.tls_client_cert.empty()) {
+            any_file = true;
+            if (!hash_tls_file_into(md.ptr, "up_cert", u.tls_client_cert, false)) {
+                return std::nullopt;
+            }
+        }
+        if (!u.tls_client_key.empty()) {
+            any_file = true;
+            if (!hash_tls_file_into(md.ptr, "up_key", u.tls_client_key, true)) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    std::array<unsigned char, 32> digest{};
+    if (!any_file) {
+        return digest;
+    }
+    unsigned int digest_len = 0;
+    if (EVP_DigestFinal_ex(md.ptr, digest.data(), &digest_len) != 1 ||
+        digest_len != digest.size()) {
+        return std::nullopt;
+    }
+    return digest;
+}
+#endif
+
 } // namespace
 
 struct Server::SignalLoopDnsBridge {
@@ -351,6 +496,9 @@ VoidResult Server::start() {
                 if (srv.dns_refresher_) {
                     srv.dns_refresher_->request_stop();
                 }
+#ifdef HTTPCCACHE_ENABLE_TLS
+                srv.stop_tls_watcher();
+#endif
                 if (srv.health_checker_) {
                     srv.health_checker_->stop();
                     srv.health_checker_.reset();
@@ -534,16 +682,44 @@ VoidResult Server::start() {
         hooks.record_purge_request = [this]() {
             WorkerStats::inc(admin_purge_stats_.purge_requests);
         };
-        hooks.purge_uri = [this](std::string_view host, std::string_view uri,
-                                 std::string_view scheme) -> uint64_t {
+        auto purge_uri_impl = [this](std::string_view scheme, std::string_view host,
+                                     std::string_view uri, bool soft) -> uint64_t {
             if (!cache_mgr_) return 0;
             auto snap_now = load_active_snapshot();
+            const cache::PurgeMode mode = soft ? cache::PurgeMode::Soft : cache::PurgeMode::Hard;
+
+            std::string_view raw_path = uri;
+            if (const size_t qpos = raw_path.find('?'); qpos != std::string_view::npos) {
+                raw_path = raw_path.substr(0, qpos);
+            }
+            std::string collapsed_path;
+            if (raw_path.find("//") != std::string_view::npos) {
+                collapsed_path.reserve(raw_path.size());
+                for (char ch : raw_path) {
+                    if (ch == '/' && !collapsed_path.empty() && collapsed_path.back() == '/') {
+                        continue;
+                    }
+                    collapsed_path.push_back(ch);
+                }
+                raw_path = collapsed_path;
+            }
+
             auto purge_one_scheme = [&](std::string_view s) -> uint64_t {
                 std::string norm_host;
                 if (!http::HttpParser::validate_and_normalize_host(host, s, norm_host)) {
                     return 0;
                 }
-                return cache_mgr_->purge_uri(s, norm_host, uri, /*stats=*/nullptr);
+                std::string normalized_uri;
+                std::string_view effective_uri = uri;
+                if (snap_now) {
+                    if (const auto meta = snap_now->match_route_meta(norm_host, raw_path);
+                        meta && !meta->query_key_policy.is_identity()) {
+                        normalized_uri =
+                            cache::normalize_target_uri_query(uri, meta->query_key_policy);
+                        effective_uri = normalized_uri;
+                    }
+                }
+                return cache_mgr_->purge_uri(s, norm_host, effective_uri, mode, /*stats=*/nullptr);
             };
 
             uint64_t evicted = 0;
@@ -570,9 +746,56 @@ VoidResult Server::start() {
             }
             return evicted;
         };
-        hooks.purge_tag = [this](std::string_view tag) -> uint64_t {
+        auto purge_tag_impl = [this](std::string_view tag, bool soft) -> uint64_t {
             if (!cache_mgr_) return 0;
-            const uint64_t evicted = cache_mgr_->purge_tag(tag, /*stats=*/nullptr);
+            const cache::PurgeMode mode = soft ? cache::PurgeMode::Soft : cache::PurgeMode::Hard;
+            const uint64_t evicted = cache_mgr_->purge_tag(tag, mode, /*stats=*/nullptr);
+            if (evicted > 0) {
+                WorkerStats::inc(admin_purge_stats_.purge_evictions, evicted);
+            }
+            return evicted;
+        };
+        hooks.purge_uri = [purge_uri_impl](std::string_view host, std::string_view uri,
+                                           std::string_view scheme) -> uint64_t {
+            return purge_uri_impl(scheme, host, uri, /*soft=*/false);
+        };
+        hooks.purge_tag = [purge_tag_impl](std::string_view tag) -> uint64_t {
+            return purge_tag_impl(tag, /*soft=*/false);
+        };
+        hooks.purge_uri_mode = purge_uri_impl;
+        hooks.purge_tag_mode = purge_tag_impl;
+        hooks.purge_prefix_mode = [this](std::string_view scheme, std::string_view host,
+                                         std::string_view prefix, bool soft) -> uint64_t {
+            if (!cache_mgr_) return 0;
+            auto snap_now = load_active_snapshot();
+            const cache::PurgeMode mode = soft ? cache::PurgeMode::Soft : cache::PurgeMode::Hard;
+            auto purge_one_scheme = [&](std::string_view s) -> uint64_t {
+                std::string norm_host;
+                if (!http::HttpParser::validate_and_normalize_host(host, s, norm_host)) {
+                    return 0;
+                }
+                return cache_mgr_->purge_prefix(s, norm_host, prefix, mode, /*stats=*/nullptr);
+            };
+
+            uint64_t evicted = 0;
+            if (!scheme.empty()) {
+                evicted = purge_one_scheme(scheme);
+            } else {
+                const bool has_trusted =
+                    (snap_now && snap_now->cfg && !snap_now->cfg->server.trusted_proxies.empty());
+                if (has_trusted) {
+                    evicted += purge_one_scheme("http");
+                    evicted += purge_one_scheme("https");
+                } else {
+                    const std::string_view default_s =
+                        (snap_now && snap_now->cfg)
+                            ? (snap_now->cfg->server.tls.enabled
+                                   ? std::string_view("https")
+                                   : std::string_view(snap_now->cfg->server.default_scheme))
+                            : std::string_view("http");
+                    evicted = purge_one_scheme(default_s);
+                }
+            }
             if (evicted > 0) {
                 WorkerStats::inc(admin_purge_stats_.purge_evictions, evicted);
             }
@@ -671,6 +894,15 @@ VoidResult Server::start() {
         startup_guard.run();
         return r;
     }
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+    {
+        std::scoped_lock lk(tls_watch_mu_);
+        tls_watch_stop_ = false;
+    }
+    configure_tls_watcher(cur_snap->cfg->server.tls.auto_reload_interval_ms,
+                          compute_tls_files_fingerprint(*cur_snap->cfg));
+#endif
 
     started_ = true;
     stopped_ = false;
@@ -905,6 +1137,12 @@ VoidResult Server::run_signal_loop() {
                     }
                     auto published = std::move(res->new_snap);
                     store_active_snapshot(published);
+#ifdef HTTPCCACHE_ENABLE_TLS
+                    if (res->from_file) {
+                        configure_tls_watcher(published->cfg->server.tls.auto_reload_interval_ms,
+                                              compute_tls_files_fingerprint(*published->cfg));
+                    }
+#endif
                     for (auto& w : workers_) {
                         try {
                             w->post(EvReloadSnapshot{.snapshot = published});
@@ -1097,6 +1335,10 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
     auto published = std::move(*new_snap);
     store_active_snapshot(published);
     last_reload_success_.store(true, std::memory_order_release);
+#ifdef HTTPCCACHE_ENABLE_TLS
+    configure_tls_watcher(published->cfg->server.tls.auto_reload_interval_ms,
+                          compute_tls_files_fingerprint(*published->cfg));
+#endif
     for (auto& w : workers_) {
         w->post(EvReloadSnapshot{.snapshot = published});
     }
@@ -1134,6 +1376,9 @@ void Server::shutdown_gracefully() {
     if (dns_refresher_) {
         dns_refresher_->request_stop();
     }
+#ifdef HTTPCCACHE_ENABLE_TLS
+    stop_tls_watcher();
+#endif
     if (health_checker_) {
         health_checker_->stop();
     }
@@ -1194,5 +1439,172 @@ void Server::log_stats_summary() const {
     const StatsSnapshot snap = stats_snapshot();
     log_info("stats", "{}", snap.format_logfmt());
 }
+
+#ifdef HTTPCCACHE_ENABLE_TLS
+void Server::configure_tls_watcher(uint32_t interval_ms, std::optional<TlsFilesDigest> baseline) {
+    {
+        std::scoped_lock lk(tls_watch_mu_);
+        tls_watch_interval_ms_ = interval_ms;
+        if (baseline) {
+            tls_watch_baseline_ = *baseline;
+        }
+        if (interval_ms > 0 && !tls_watch_stop_ && !tls_watch_thread_.joinable() &&
+            !draining_.load(std::memory_order_acquire)) {
+            try {
+                tls_watch_thread_ = std::thread([this]() { tls_watch_loop(); });
+            } catch (const std::exception& ex) {
+                log_warn("tls_watch", "failed to spawn TLS watcher thread: {}", ex.what());
+            } catch (...) {
+                log_warn("tls_watch", "failed to spawn TLS watcher thread");
+            }
+        }
+    }
+    tls_watch_cv_.notify_all();
+}
+
+void Server::stop_tls_watcher() noexcept {
+    std::thread to_join;
+    {
+        std::scoped_lock lk(tls_watch_mu_);
+        tls_watch_stop_ = true;
+        to_join = std::move(tls_watch_thread_);
+    }
+    tls_watch_cv_.notify_all();
+    if (to_join.joinable()) {
+        try {
+            to_join.join();
+        } catch (...) {
+        }
+    }
+}
+
+void Server::tls_watch_loop() {
+    for (;;) {
+        uint32_t interval_ms = 0;
+        std::optional<TlsFilesDigest> baseline;
+        {
+            std::unique_lock lk(tls_watch_mu_);
+            if (tls_watch_stop_) {
+                break;
+            }
+            if (tls_watch_interval_ms_ == 0) {
+                tls_watch_cv_.wait(lk, [&]() {
+                    return tls_watch_stop_ || tls_watch_interval_ms_ > 0;
+                });
+                continue;
+            }
+            interval_ms = tls_watch_interval_ms_;
+            const bool woken = tls_watch_cv_.wait_for(
+                lk, std::chrono::milliseconds(interval_ms), [&]() {
+                    return tls_watch_stop_ || tls_watch_interval_ms_ != interval_ms;
+                });
+            if (tls_watch_stop_) {
+                break;
+            }
+            if (woken) {
+                continue;
+            }
+            baseline = tls_watch_baseline_;
+        }
+
+        if (draining_.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        auto snap_now = load_active_snapshot();
+        if (!snap_now || !snap_now->cfg) {
+            continue;
+        }
+
+        const auto current_fp = compute_tls_files_fingerprint(*snap_now->cfg);
+        if (!current_fp) {
+            try {
+                log_warn("tls_watch",
+                         "configured TLS file transiently unreadable or invalid; keeping active snapshot");
+            } catch (...) {
+            }
+            continue;
+        }
+        if (baseline && *current_fp == *baseline) {
+            continue;
+        }
+        try {
+            reload_tls_files_sync(*current_fp);
+        } catch (const std::exception& ex) {
+            try {
+                log_warn("tls_watch", "automatic TLS reload exception: {}", ex.what());
+            } catch (...) {
+            }
+        } catch (...) {
+        }
+    }
+}
+
+void Server::reload_tls_files_sync(const TlsFilesDigest& observed_fp) {
+    if (draining_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock apply_lk(reload_apply_mu_);
+    if (draining_.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto base_snap = load_active_snapshot();
+    if (!base_snap || !base_snap->cfg) {
+        return;
+    }
+    {
+        std::scoped_lock wlk(tls_watch_mu_);
+        if (tls_watch_stop_) {
+            return;
+        }
+        if (tls_watch_baseline_ && *tls_watch_baseline_ == observed_fp) {
+            return;
+        }
+    }
+
+    const auto pre_resolved = extract_dns_baselines(*base_snap);
+    SnapshotBuildOptions opts;
+    opts.pre_resolved = &pre_resolved;
+    opts.allow_prev_dns_fallback = true;
+    opts.reuse_prev_tls = false;
+    opts.cancel_flag = &draining_;
+
+    auto new_snap = build_runtime_snapshot(
+        base_snap->cfg, base_snap.get(),
+        resolve_server_alpn(*base_snap->cfg, tls_alpn_protocols_), opts);
+    if (!new_snap) {
+        if (!draining_.load(std::memory_order_acquire)) {
+            log_warn("tls_watch",
+                     "automatic TLS reload failed (keeping active snapshot, will retry): {}",
+                     new_snap.error().format());
+        }
+        return;
+    }
+
+    std::vector<upstream::ProbeTarget> probe_targets;
+    if (health_checker_) {
+        probe_targets = build_probe_targets(**new_snap);
+    }
+    if (health_checker_) {
+        health_checker_->update_targets(std::move(probe_targets));
+    }
+
+    auto published = std::move(*new_snap);
+    store_active_snapshot(published);
+    reload_total_.fetch_add(1, std::memory_order_relaxed);
+    last_reload_success_.store(true, std::memory_order_release);
+    {
+        std::scoped_lock wlk(tls_watch_mu_);
+        tls_watch_baseline_ = observed_fp;
+    }
+    for (auto& w : workers_) {
+        try {
+            w->post(EvReloadSnapshot{.snapshot = published});
+        } catch (...) {
+        }
+    }
+    log_info("tls_watch", "automatically reloaded TLS certificates gen={}", published->generation);
+}
+#endif
 
 } // namespace httpccache::proxy

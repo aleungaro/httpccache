@@ -178,10 +178,33 @@ public:
     // Same as invalidate(), returning the number of evicted Response entries.
     size_t invalidate_counted(const PrimaryKey& key);
 
+    // Mark all variants of primary_key immediately stale (preserving SWR/SIE windows)
+    // and bump inval_epochs_ so worker L0 hot caches stop serving them as fresh.
+    // Returns the number of Response entries marked stale.
+    size_t soft_invalidate(const PrimaryKey& key, int64_t now_s, MonotonicNs now_mono_ns = 0);
+
     // Purge all entries tagged with a Surrogate-Key across shards in O(shards + K),
     // bumping inval_epochs_ for each affected key (auto-invalidating L0), and returning
     // all affected PrimaryKeys.
     [[nodiscard]] std::vector<PrimaryKey> purge_tag(std::string_view tag);
+
+    // Soft-purge all entries tagged with a Surrogate-Key across shards, clamping freshness
+    // to stale while preserving SWR/SIE windows and tag index links, bumping inval_epochs_.
+    [[nodiscard]] std::vector<PrimaryKey> soft_invalidate_tag(std::string_view tag,
+                                                              int64_t now_s,
+                                                              MonotonicNs now_mono_ns = 0);
+
+    // Hard- or soft-invalidate all entries matching exact normalized (scheme, host) and
+    // target_uri starting with uri_prefix across all shards (capped at max_entries),
+    // bumping inval_epochs_ for every affected bucket.
+    size_t invalidate_prefix(std::string_view scheme,
+                             std::string_view host,
+                             std::string_view uri_prefix,
+                             bool soft,
+                             int64_t now_s,
+                             size_t max_entries = 10000,
+                             MonotonicNs now_mono_ns = 0,
+                             std::vector<PrimaryKey>* affected_keys_out = nullptr);
 
     // Evict a single matching variant (e.g., 304 added no-store) and bump invalidation epoch.
     // When expected_epoch is set, verifies the epoch atomically under shard.mu_ and returns false

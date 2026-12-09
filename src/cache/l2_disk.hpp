@@ -62,7 +62,12 @@ public:
     static constexpr uint32_t kRecordMagic = 0x52454331u;    // "REC1"
     static constexpr uint32_t kTombstoneMagic = 0x544F4D42u; // "TOMB" (SEC2-HIGH-07)
     static constexpr uint32_t kFormatVersion = 4u;           // v4: persist SWR/SIE, Surrogate-Key, CDN/Surrogate-Control
+    static constexpr uint16_t kRecordForbidStaleFlag = 1u;
+    static constexpr uint16_t kRecordRequiresRevalFlag = 2u;
+    static constexpr uint16_t kRecordHasStaleWindowFlag = 4u;
     static constexpr uint16_t kTombstoneVariantFlag = 1u;    // Variant-scoped tombstone (meta = VaryRule)
+    static constexpr uint16_t kTombstoneSoftFlag = 2u;       // Soft-purge tombstone (stored_at_wall_s = soft_purge_wall_s)
+    static constexpr uint16_t kTombstonePrefixFlag = 4u;     // Prefix tombstone (key = "scheme\0host\0uri_prefix")
     static constexpr uint32_t kDataStartOffset = 4096u;
 
     enum class WriteStatus : uint8_t {
@@ -131,10 +136,26 @@ public:
     // restarts never resurrect invalidated responses (SEC2-HIGH-07).
     void invalidate(const PrimaryKey& key);
     void invalidate(uint64_t primary_hash);
+    // Soft-purge all L2Index slots for primary_key at wall time now_s (preserving SWR/SIE
+    // slots as immediately stale, evicting entries with no remaining SWR/SIE window) and
+    // persist a soft tombstone so restarts never resurrect them as fresh.
+    // Returns number of affected slots / queued entries.
+    size_t soft_invalidate(const PrimaryKey& key, int64_t now_s);
     // HIGH-02: Purge all L2 entries carrying a Surrogate-Key tag (cancelling queued writes,
     // erasing indexed slots across shards, and writing on-disk tombstones). Returns all
     // affected PrimaryKeys so CacheManager can also bump inval_epochs_ / evict L0/L1.
     [[nodiscard]] std::vector<PrimaryKey> purge_tag(std::string_view tag);
+    // Soft-purge all L2 entries carrying a Surrogate-Key tag at now_s, persisting soft
+    // tombstones and returning affected PrimaryKeys.
+    [[nodiscard]] std::vector<PrimaryKey> soft_invalidate_tag(std::string_view tag, int64_t now_s);
+    // Hard- or soft-invalidate all L2 entries matching exact normalized (scheme, host) and
+    // target_uri starting with uri_prefix, persisting a durable prefix tombstone.
+    size_t invalidate_prefix(std::string_view scheme,
+                             std::string_view host,
+                             std::string_view uri_prefix,
+                             bool soft,
+                             int64_t now_s,
+                             std::vector<PrimaryKey>* affected_keys_out = nullptr);
     // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06: Variant-scoped, reverse-pipeline
     // sequence-ordered invalidation on fresh L1 overwrites — preserves sibling Vary variants,
     // cancels queued older demotions, records a bounded overwrite fence when stack-local demotes
@@ -246,11 +267,15 @@ private:
         uint64_t vary_sig_hash{0};
         uint64_t vary_names_hash{0}; // GAP-HIGH-07: Enforce single active Vary header schema per key
         uint64_t generation{0};
-        uint64_t put_seq{0}; // Per-L1-shard monotonic sequence (0 = recovered from prior run)
+        uint64_t put_seq{0};         // Per-L1-shard monotonic sequence (0 = recovered from prior run)
+        uint64_t write_seq{0};       // Monotonic L2 write/tombstone sequence (0 = recovered)
         uint32_t seg_id{0};
         uint32_t offset{0};
         uint32_t total_record_bytes{0};
         int64_t expires_at_wall_s{0};
+        int64_t stale_window_s{0};        // max(swr_s, sie_s) if stale serving allowed, else 0
+        int64_t stale_until_wall_s{0};    // Wall epoch s until which slot is usable (fresh or SWR/SIE)
+        int64_t soft_purged_at_wall_s{0}; // 0 if fresh/normal; >0 wall epoch s when soft-purged
     };
 
     // PERF5-H4: Compact L2Bucket (~64 B for 1-slot keys instead of 384 B inline array).
@@ -259,6 +284,7 @@ private:
     };
 
     struct L2Bucket {
+        std::string primary_key; // Full PrimaryKey::raw for exact prefix-purge matching
         L2Slot first{};
         std::unique_ptr<L2BucketOverflow> extra;
         uint8_t count{0};
@@ -345,12 +371,16 @@ private:
     struct WriteJob {
         bool is_tombstone{false};
         bool is_variant_tombstone{false};
+        bool is_soft_tombstone{false};
+        bool is_prefix_tombstone{false};
+        int64_t soft_purge_wall_s{0};
         PrimaryKey key;
         std::shared_ptr<const StoredResponse> resp;
         VaryRule tombstone_vary;
         size_t est_bytes{0};
         std::optional<uint64_t> expected_epoch;
         uint64_t put_seq{0};
+        uint64_t write_seq{0};
     };
 
     // PERF5-M2: Inline 128-byte key buffer eliminates heap alloc per L2 read for typical URLs.
@@ -434,13 +464,33 @@ private:
     void record_crc_error(std::string_view reason, uint32_t seg_id, uint64_t off) noexcept;
     void record_tombstone_drop(std::string_view reason, size_t queue_size) noexcept;
     void enqueue_whole_key_tombstone(const PrimaryKey& key);
+    uint64_t enqueue_soft_tombstone(const PrimaryKey& key, int64_t soft_wall_s);
+    uint64_t enqueue_prefix_tombstone(const PrimaryKey& encoded_prefix_key,
+                                      bool soft,
+                                      int64_t soft_wall_s);
     bool advance_writer_segment();
     bool upsert_index(uint64_t primary_hash,
                       const L2Slot& slot,
                       std::optional<uint64_t> expected_epoch = std::nullopt,
                       std::string_view primary_key_raw = {},
                       std::span<const std::string> tags = {});
-    void erase_from_index(uint64_t primary_hash, std::optional<uint64_t> max_gen = std::nullopt);
+    void erase_from_index(uint64_t primary_hash,
+                          std::optional<uint64_t> max_gen = std::nullopt,
+                          std::optional<uint64_t> max_write_seq_exclusive = std::nullopt);
+    size_t soft_invalidate_index(uint64_t primary_hash,
+                                 int64_t soft_wall_s,
+                                 int64_t prune_now_s,
+                                 std::optional<uint64_t> max_gen = std::nullopt,
+                                 std::optional<uint64_t> max_write_seq_exclusive = std::nullopt);
+    size_t apply_prefix_to_index(std::string_view norm_scheme,
+                                 std::string_view norm_host,
+                                 std::string_view uri_prefix,
+                                 bool soft,
+                                 int64_t soft_wall_s,
+                                 int64_t prune_now_s,
+                                 std::optional<uint64_t> max_gen = std::nullopt,
+                                 std::optional<uint64_t> max_write_seq_exclusive = std::nullopt,
+                                 std::vector<PrimaryKey>* affected_keys_out = nullptr);
     bool erase_variant_from_index(uint64_t primary_hash,
                                   uint64_t vary_sig_hash,
                                   uint64_t vary_names_hash,
@@ -497,6 +547,7 @@ private:
     std::array<const WriteJob*, kWriteBatchCap> active_batch_writes_{};
     size_t active_batch_write_count_{0};
     size_t pending_write_bytes_{0};
+    uint64_t next_write_seq_{1};
     bool write_stopping_{false};
 
     static constexpr size_t kMaxWriteJobs = 512;

@@ -1166,3 +1166,98 @@ TEST(CachePolicy, WcdGuardBlocksRouteTtlSynthesisWithCookieByDefault) {
     ASSERT_TRUE(mb_opt.updated != nullptr);
     EXPECT_EQ(mb_opt.updated->freshness_lifetime_s, 60);
 }
+
+TEST(CachePolicy, QueryStringKeyNormalizationAndPrimaryKeyEquivalence) {
+    using config::QueryKeyMode;
+
+    // 1. Raw mode without sort: fast-path leaves target_uri completely unchanged.
+    {
+        QueryKeyPolicy raw{};
+        EXPECT_TRUE(raw.is_identity());
+        EXPECT_EQ(normalize_target_uri_query("/items?b=2&a=1&utm_source=x", raw),
+                  "/items?b=2&a=1&utm_source=x");
+        EXPECT_EQ(normalize_target_uri_query("/items?", raw), "/items?");
+        EXPECT_EQ(normalize_target_uri_query("/no-query", raw), "/no-query");
+    }
+
+    // 2. Raw mode + sort_params: sorts by (key, full_segment), drops empty & segments and #fragment.
+    {
+        QueryKeyPolicy raw_sort{.mode = QueryKeyMode::Raw, .params = {}, .sort_params = true};
+        EXPECT_FALSE(raw_sort.is_identity());
+        EXPECT_EQ(normalize_target_uri_query("/items?b=2&a=2&a=1&&flag&#frag", raw_sort),
+                  "/items?a=1&a=2&b=2&flag");
+        EXPECT_EQ(normalize_target_uri_query("/items?#frag", raw_sort), "/items");
+        EXPECT_EQ(normalize_target_uri_query("/items?&&", raw_sort), "/items");
+        EXPECT_EQ(normalize_target_uri_query("/items#frag", raw_sort), "/items");
+    }
+
+    // 3. StripAll mode: drops entire query string and fragment.
+    {
+        QueryKeyPolicy strip_all{.mode = QueryKeyMode::StripAll, .params = {}, .sort_params = false};
+        EXPECT_EQ(normalize_target_uri_query("/static/app.js?v=123&cb=999#top", strip_all),
+                  "/static/app.js");
+        EXPECT_EQ(normalize_target_uri_query("/static/app.js?", strip_all), "/static/app.js");
+        EXPECT_EQ(normalize_target_uri_query("/static/app.js", strip_all), "/static/app.js");
+    }
+
+    // 4. StripList mode: drops listed params (including bare key without '='), preserves order unless sorted.
+    {
+        const std::vector<std::string> strip_params{"utm_source", "utm_medium", "fbclid", "debug"};
+        QueryKeyPolicy strip_nosort{
+            .mode = QueryKeyMode::StripList, .params = strip_params, .sort_params = false};
+        EXPECT_EQ(normalize_target_uri_query(
+                      "/p?z=1&utm_source=google&a=2&debug&fbclid=xyz&utm_medium=cpc#sec",
+                      strip_nosort),
+                  "/p?z=1&a=2");
+        EXPECT_EQ(normalize_target_uri_query("/p?utm_source=google&debug", strip_nosort), "/p");
+
+        QueryKeyPolicy strip_sorted{
+            .mode = QueryKeyMode::StripList, .params = strip_params, .sort_params = true};
+        EXPECT_EQ(normalize_target_uri_query(
+                      "/p?z=1&utm_source=google&a=2&debug&fbclid=xyz", strip_sorted),
+                  "/p?a=2&z=1");
+    }
+
+    // 5. AllowList mode: keeps only listed params, drops everything else.
+    {
+        const std::vector<std::string> allow_params{"id", "lang"};
+        QueryKeyPolicy allow_sorted{
+            .mode = QueryKeyMode::AllowList, .params = allow_params, .sort_params = true};
+        EXPECT_EQ(normalize_target_uri_query(
+                      "/product?lang=en&utm=1&id=42&extra=99#details", allow_sorted),
+                  "/product?id=42&lang=en");
+        EXPECT_EQ(normalize_target_uri_query("/product?utm=1&ref=home", allow_sorted), "/product");
+        // Empty allowlist drops all params.
+        QueryKeyPolicy allow_empty{
+            .mode = QueryKeyMode::AllowList, .params = {}, .sort_params = false};
+        EXPECT_EQ(normalize_target_uri_query("/product?id=42", allow_empty), "/product");
+    }
+
+    // 6. build_primary_key / build_primary_key_into equivalence across normalized variants + route helper.
+    {
+        config::RouteConfig rt;
+        rt.query_key_mode = QueryKeyMode::StripList;
+        rt.query_strip_params = {"utm_source", "fbclid"};
+        rt.query_sort_params = true;
+        const QueryKeyPolicy pol = query_key_policy_from_route(rt);
+
+        const PrimaryKey k1 = build_primary_key(
+            Method::Get, "https", "shop.example.com", "/item?b=2&utm_source=ad&a=1", pol);
+        const PrimaryKey k2 = build_primary_key(
+            Method::Get, "https", "shop.example.com", "/item?a=1&fbclid=999&b=2#top", pol);
+        const PrimaryKey k_canon = build_primary_key(
+            Method::Get, "https", "shop.example.com", "/item?a=1&b=2");
+        EXPECT_EQ(k1, k2);
+        EXPECT_EQ(k1, k_canon);
+
+        PrimaryKey k_into;
+        build_primary_key_into(k_into, Method::Get, "https", "shop.example.com",
+                               "/item?utm_source=nl&b=2&a=1", pol);
+        EXPECT_EQ(k_into, k_canon);
+
+        // Unrelated query params still remain distinct.
+        const PrimaryKey k_diff = build_primary_key(
+            Method::Get, "https", "shop.example.com", "/item?a=1&b=3", pol);
+        EXPECT_NE(k1, k_diff);
+    }
+}

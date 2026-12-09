@@ -1133,3 +1133,141 @@ TEST(Config, AdminAuthTokenFileSecurityChecksAndHotReload) {
 
     std::filesystem::remove_all(tmp_dir);
 }
+
+TEST(Config, V220QueryKeyPolicyAndTlsAutoReloadValidationAndHotReload) {
+    // 1. Defaults on minimal config.
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_EQ(def_cfg->server.tls.auto_reload_interval_ms, 0u);
+    EXPECT_EQ(def_cfg->routes[0].query_key_mode, QueryKeyMode::Raw);
+    EXPECT_TRUE(def_cfg->routes[0].query_strip_params.empty());
+    EXPECT_TRUE(def_cfg->routes[0].query_allow_params.empty());
+    EXPECT_FALSE(def_cfg->routes[0].query_sort_params);
+
+    // 2. Valid parsing of all 4 query_key_mode values + lists + sort + auto_reload_interval_ms.
+    constexpr std::string_view kV220Toml = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[server.tls]
+auto_reload_interval_ms = 60000
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+
+[[routes]]
+host = "a.example.com"
+prefix = "/raw"
+upstream = "app"
+query_key_mode = "raw"
+query_sort_params = true
+
+[[routes]]
+host = "a.example.com"
+prefix = "/strip-all"
+upstream = "app"
+query_key_mode = "strip_all"
+
+[[routes]]
+host = "a.example.com"
+prefix = "/strip-list"
+upstream = "app"
+query_key_mode = "strip_list"
+query_strip_params = ["utm_source", "utm_medium", "fbclid"]
+query_sort_params = true
+
+[[routes]]
+host = "a.example.com"
+prefix = "/allow-list"
+upstream = "app"
+query_key_mode = "allow_list"
+query_allow_params = ["id", "page"]
+query_sort_params = false
+)toml";
+    auto parsed = parse_config_string(kV220Toml);
+    ASSERT_OK(parsed);
+    EXPECT_EQ(parsed->server.tls.auto_reload_interval_ms, 60'000u);
+    ASSERT_EQ(parsed->routes.size(), 4u);
+    EXPECT_EQ(parsed->routes[0].query_key_mode, QueryKeyMode::Raw);
+    EXPECT_TRUE(parsed->routes[0].query_sort_params);
+    EXPECT_EQ(parsed->routes[1].query_key_mode, QueryKeyMode::StripAll);
+    EXPECT_EQ(parsed->routes[2].query_key_mode, QueryKeyMode::StripList);
+    ASSERT_EQ(parsed->routes[2].query_strip_params.size(), 3u);
+    EXPECT_EQ(parsed->routes[2].query_strip_params[0], "utm_source");
+    EXPECT_TRUE(parsed->routes[2].query_sort_params);
+    EXPECT_EQ(parsed->routes[3].query_key_mode, QueryKeyMode::AllowList);
+    ASSERT_EQ(parsed->routes[3].query_allow_params.size(), 2u);
+    EXPECT_EQ(parsed->routes[3].query_allow_params[1], "page");
+    EXPECT_FALSE(parsed->routes[3].query_sort_params);
+
+    // Boundary values for auto_reload_interval_ms (0, 1000, 86400000 valid; 1, 999, 86400001 invalid).
+    EXPECT_OK(parse_config_string(std::string(kMinimalValidConfig) +
+                                  "\n[server.tls]\nauto_reload_interval_ms = 0\n"));
+    EXPECT_OK(parse_config_string(std::string(kMinimalValidConfig) +
+                                  "\n[server.tls]\nauto_reload_interval_ms = 1000\n"));
+    EXPECT_OK(parse_config_string(std::string(kMinimalValidConfig) +
+                                  "\n[server.tls]\nauto_reload_interval_ms = 86400000\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[server.tls]\nauto_reload_interval_ms = 1\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[server.tls]\nauto_reload_interval_ms = 999\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[server.tls]\nauto_reload_interval_ms = 86400001\n"));
+
+    // Invalid query_key_mode and invalid query_*_params entries.
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+query_key_mode = "unknown_mode"
+)toml"));
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+query_key_mode = "strip_list"
+query_strip_params = [""]
+)toml"));
+    for (std::string_view bad_param : {"a=b", "a&b", "a?b", "bad\nparam"}) {
+        Config bad = *def_cfg;
+        bad.routes[0].query_key_mode = QueryKeyMode::StripList;
+        bad.routes[0].query_strip_params = {std::string(bad_param)};
+        EXPECT_ERR(validate_config(bad));
+
+        Config bad_allow = *def_cfg;
+        bad_allow.routes[0].query_key_mode = QueryKeyMode::AllowList;
+        bad_allow.routes[0].query_allow_params = {std::string(bad_param)};
+        EXPECT_ERR(validate_config(bad_allow));
+    }
+    {
+        Config too_many = *def_cfg;
+        too_many.routes[0].query_key_mode = QueryKeyMode::StripList;
+        for (int i = 0; i < 129; ++i) {
+            too_many.routes[0].query_strip_params.push_back("p" + std::to_string(i));
+        }
+        EXPECT_ERR(validate_config(too_many));
+
+        too_many.routes[0].query_strip_params.pop_back();
+        EXPECT_OK(validate_config(too_many));
+    }
+
+    // 3. Hot reload: query key fields live-reload via "routes", auto_reload_interval_ms via "server.tls".
+    auto plan = merge_for_hot_reload(*def_cfg, *parsed);
+    ASSERT_OK(plan);
+    EXPECT_FALSE(plan->diff.has_restart_required());
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "server.tls"));
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "routes"));
+    EXPECT_EQ(plan->effective->server.tls.auto_reload_interval_ms, 60'000u);
+    ASSERT_EQ(plan->effective->routes.size(), 4u);
+    EXPECT_EQ(plan->effective->routes[2].query_key_mode, QueryKeyMode::StripList);
+    EXPECT_TRUE(plan->effective->routes[2].query_sort_params);
+}

@@ -96,7 +96,8 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
         active.server.tls.require_client_cert != candidate.server.tls.require_client_cert ||
         active.server.tls.http2 != candidate.server.tls.http2 ||
         active.server.tls.max_concurrent_streams != candidate.server.tls.max_concurrent_streams ||
-        active.server.tls.session_tickets != candidate.server.tls.session_tickets) {
+        active.server.tls.session_tickets != candidate.server.tls.session_tickets ||
+        active.server.tls.auto_reload_interval_ms != candidate.server.tls.auto_reload_interval_ms) {
         diff.live_changes.emplace_back("server.tls");
     }
     if (active.admin.auth_token_file == candidate.admin.auth_token_file &&

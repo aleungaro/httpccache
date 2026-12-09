@@ -1,13 +1,13 @@
 # Multi-stage hardened production build for httpccache (C++23)
 #
 # Default zero-dependency HTTP/1.1 build (zero OpenSSL / nghttp2 linkage):
-#   docker build -t httpccache:2.1.0 .
+#   docker build -t httpccache:2.2.0 .
 #
 # Opt-in native TLS 1.3 ingress + upstream HTTPS/mTLS:
-#   docker build --build-arg ENABLE_TLS=ON -t httpccache:2.1.0-tls .
+#   docker build --build-arg ENABLE_TLS=ON -t httpccache:2.2.0-tls .
 #
 # Opt-in TLS 1.3 + HTTP/2 ingress (ENABLE_H2=ON automatically enables TLS):
-#   docker build --build-arg ENABLE_H2=ON -t httpccache:2.1.0-h2 .
+#   docker build --build-arg ENABLE_H2=ON -t httpccache:2.2.0-h2 .
 #
 # Benchmark/loadgen tools image:
 #   docker build --target tools -t httpccache:tools .
@@ -98,7 +98,7 @@ ARG ENABLE_H2=OFF
 
 LABEL org.opencontainers.image.title="httpccache" \
       org.opencontainers.image.description="C++23 HTTP/1.1 & opt-in TLS 1.3/HTTP/2 caching reverse proxy for Linux" \
-      org.opencontainers.image.version="2.1.0" \
+      org.opencontainers.image.version="2.2.0" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN set -eu; \

@@ -1,4 +1,4 @@
-# httpccache example configuration (v2.1.0)
+# httpccache example configuration (v2.2.0)
 # Validate before deploying: httpccache --check-config config/httpccache.example.toml
 
 [server]
@@ -29,6 +29,7 @@ require_client_cert = false      # Set true with client_ca_file for strict ingre
 http2 = true                     # Advertise ALPN "h2" when built with -DHTTPCCACHE_ENABLE_H2=ON
 max_concurrent_streams = 128     # HTTP/2 MAX_CONCURRENT_STREAMS per connection in [1, 1024]
 session_tickets = false          # Disabled by default for forward secrecy (live-reloadable on SIGHUP)
+auto_reload_interval_ms = 0      # Automatic TLS cert/key/CA file watcher interval in ms (0 = manual SIGHUP, else [1000, 86400000])
 
 [admin]
 enabled = false                  # Dedicated admin listener (/healthz, /readyz, /metrics, /purge)
@@ -149,6 +150,10 @@ cache_enabled = true
 # min_ttl = "5s"                 # Optional per-route minimum TTL floor
 # max_ttl = "10m"                # Optional per-route maximum TTL ceiling
 # allow_ttl_synthesis_with_cookie = false  # WCD guard: keep false to block TTL synthesis on Cookie requests
+# query_key_mode = "raw"         # Cache-key query normalization: raw | strip_all | strip_list | allow_list (upstream URI stays verbatim)
+# query_strip_params = ["utm_source", "utm_medium", "fbclid"]  # Used when query_key_mode = "strip_list"
+# query_allow_params = ["page", "sort"]                        # Used when query_key_mode = "allow_list"
+# query_sort_params = false      # Sort retained query parameters lexicographically for higher cache hit ratio
 
 [[routes]]
 host = "*"
@@ -160,3 +165,7 @@ cache_enabled = true
 # min_ttl = "5s"                 # Optional per-route minimum TTL floor
 # max_ttl = "10m"                # Optional per-route maximum TTL ceiling
 # allow_ttl_synthesis_with_cookie = false  # WCD guard: keep false to block TTL synthesis on Cookie requests
+# query_key_mode = "raw"         # Cache-key query normalization: raw | strip_all | strip_list | allow_list (upstream URI stays verbatim)
+# query_strip_params = ["utm_source", "utm_medium", "fbclid"]  # Used when query_key_mode = "strip_list"
+# query_allow_params = ["page", "sort"]                        # Used when query_key_mode = "allow_list"
+# query_sort_params = false      # Sort retained query parameters lexicographically for higher cache hit ratio

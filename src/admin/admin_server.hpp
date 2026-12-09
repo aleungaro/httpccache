@@ -28,9 +28,11 @@ namespace httpccache::admin {
 class AdminServer {
 public:
     static constexpr size_t kMaxHeaderBytes = 8 * 1024;
-    static constexpr size_t kMaxBodyBytes = 16 * 1024;
+    static constexpr size_t kMaxBodyBytes = 64 * 1024;
     static constexpr size_t kMaxConnections = 64;
     static constexpr size_t kMaxPurgeTagsPerRequest = 128;
+    static constexpr size_t kMaxPurgeBatchOps = 256;
+    static constexpr size_t kMaxPurgeUriBytes = 4096;
     static constexpr std::chrono::milliseconds kConnTimeout{5'000};
 
     AdminServer(config::AdminConfig cfg, proxy::AdminHooks hooks);

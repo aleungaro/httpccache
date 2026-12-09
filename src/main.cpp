@@ -96,11 +96,11 @@ int main(int argc, char** argv) {
         }
         if (arg == "--version") {
 #if defined(HTTPCCACHE_ENABLE_TLS) && defined(HTTPCCACHE_ENABLE_H2)
-            std::printf("httpccache 2.1.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
+            std::printf("httpccache 2.2.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
 #elif defined(HTTPCCACHE_ENABLE_TLS)
-            std::printf("httpccache 2.1.0+tls (C++23, Linux epoll, OpenSSL TLS)\n");
+            std::printf("httpccache 2.2.0+tls (C++23, Linux epoll, OpenSSL TLS)\n");
 #else
-            std::printf("httpccache 2.1.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 2.2.0 (C++23, zero-dep Linux epoll)\n");
 #endif
             return 0;
         }

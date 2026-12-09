@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.2.0] - 2026-12-09
+
+### Added
+- **Per-Route Query-String Cache-Key Normalization (`[[routes]]`)**:
+  - New live-reloadable per-route options: `query_key_mode` (`"raw"` | `"strip_all"` | `"strip_list"` | `"allow_list"`), `query_strip_params`, `query_allow_params` (up to 128 validated parameter names), and `query_sort_params`.
+  - Applied strictly to cache primary keys while forwarding the original client request target URI verbatim upstream; both RFC 9111 §4.4 unsafe-method invalidations and `POST /purge` URI lookups normalize against the matching route's `QueryKeyPolicy` so purges always hit the normalized key.
+- **Soft-Purge (SWR/SIE-Compatible) Across L0, L1 & L2**:
+  - Added `X-Purge-Mode: soft|hard` and `?mode=soft|hard` on `POST /purge` (URI, `Surrogate-Key` tag, prefix, and JSON batch).
+  - Soft-purge expires stored freshness (`stored_freshness_lifetime_s = 0`) while preserving the response body and validators so RFC 5861 `stale-while-revalidate` and `stale-if-error` can serve stale immediately and refresh asynchronously in the background; persisted durably across restarts via L2 Format v4 soft tombstones (`kTombstoneSoftFlag`).
+- **Host-Scoped Prefix Purge (`X-Purge-Prefix` / `?prefix=`)**:
+  - Added `CacheManager::purge_prefix()` across L0, L1, and L2 (both hard and soft modes, with durable L2 prefix tombstones) scoped strictly to normalized `(scheme, host)` and origin-form URI prefix, wired to `POST /purge` with dual-scheme support when `X-Purge-Scheme` is omitted under `trusted_proxies`.
+- **JSON Batch `POST /purge` API (`Content-Type: application/json`)**:
+  - Zero-dependency RFC 8259 JSON object parser supporting `{"mode", "scheme", "host", "urls", "prefixes", "tags"}` in a single authenticated, rate-limited, audit-logged request (bounded to 64 KiB body / `413 Payload Too Large` and <= 256 total deduplicated operations / `400 Bad Request`).
+- **Automatic TLS Certificate File Watcher (`[server.tls].auto_reload_interval_ms`)**:
+  - Opt-in live-reloadable background watcher (`0` = manual `SIGHUP`, else `[1000, 86400000]` ms) that periodically computes bounded SHA-256 fingerprints (`O_RDONLY | O_CLOEXEC | O_NONBLOCK` + `OPENSSL_cleanse()`) across configured server and upstream TLS cert/key/CA files and automatically triggers zero-downtime `RuntimeSnapshot` reloads on change without blocking `SIGTERM` or DNS; transiently unreadable/mismatched files during atomic swaps log `Warn`, retain the active snapshot, and retry on the next tick.
+- **Verification & Conformance**:
+  - Extended black-box conformance suite to **89 cases (`T01`–`T89`)** covering query-key normalization + purge (`T86`), soft-purge + SWR (`T87`), host-scoped prefix purge (`T88`), and JSON batch purge + validation (`T89`), plus end-to-end integration tests in `test_proxy_loopback` and live automatic TLS rotation tests in `test_tls`.
+
+---
+
 ## [2.1.0] - 2026-12-09
 
 ### Added

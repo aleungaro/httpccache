@@ -288,7 +288,8 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
         if (auto r = check_allowed_keys(
                 *tls, "server.tls",
                 {"enabled", "cert_file", "key_file", "min_version", "client_ca_file",
-                 "require_client_cert", "http2", "max_concurrent_streams", "session_tickets"});
+                 "require_client_cert", "http2", "max_concurrent_streams", "session_tickets",
+                 "auto_reload_interval_ms"});
             !r) {
             return r;
         }
@@ -303,6 +304,9 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
             return r;
         }
         if (auto r = read_bool(*tls, "session_tickets", out.tls.session_tickets); !r) return r;
+        if (auto r = read_u32(*tls, "auto_reload_interval_ms", out.tls.auto_reload_interval_ms); !r) {
+            return r;
+        }
     }
 
     return {};
@@ -563,7 +567,8 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     if (auto r = check_allowed_keys(
             tbl, "routes",
             {"host", "prefix", "upstream", "strip_prefix", "cache_enabled",
-             "default_ttl", "min_ttl", "max_ttl", "allow_ttl_synthesis_with_cookie"});
+             "default_ttl", "min_ttl", "max_ttl", "allow_ttl_synthesis_with_cookie",
+             "query_key_mode", "query_strip_params", "query_allow_params", "query_sort_params"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -581,6 +586,38 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
     if (auto r = read_bool(tbl, "allow_ttl_synthesis_with_cookie",
                            out.allow_ttl_synthesis_with_cookie);
         !r) {
+        return std::unexpected(r.error());
+    }
+    if (const auto* qkm = tbl.find_value("query_key_mode")) {
+        if (!qkm->is_string()) {
+            return std::unexpected(Error::make_at(
+                ErrorCode::ConfigError, qkm->line, qkm->col,
+                "route.query_key_mode expects string"));
+        }
+        const std::string_view v = qkm->as_string();
+        if (v == "raw") {
+            out.query_key_mode = QueryKeyMode::Raw;
+        } else if (v == "strip_all") {
+            out.query_key_mode = QueryKeyMode::StripAll;
+        } else if (v == "strip_list") {
+            out.query_key_mode = QueryKeyMode::StripList;
+        } else if (v == "allow_list") {
+            out.query_key_mode = QueryKeyMode::AllowList;
+        } else {
+            return std::unexpected(Error::make_at(
+                ErrorCode::ConfigError, qkm->line, qkm->col,
+                std::format(
+                    "invalid query_key_mode '{}' (expected raw|strip_all|strip_list|allow_list)",
+                    v)));
+        }
+    }
+    if (auto r = read_string_array(tbl, "query_strip_params", out.query_strip_params); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = read_string_array(tbl, "query_allow_params", out.query_allow_params); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = read_bool(tbl, "query_sort_params", out.query_sort_params); !r) {
         return std::unexpected(r.error());
     }
     return out;
@@ -807,6 +844,12 @@ VoidResult validate_config(const Config& cfg) {
     if (cfg.server.tls.max_concurrent_streams == 0 ||
         cfg.server.tls.max_concurrent_streams > 1024u) {
         return err("server.tls.max_concurrent_streams must be in [1, 1024]");
+    }
+    if (cfg.server.tls.auto_reload_interval_ms != 0u &&
+        (cfg.server.tls.auto_reload_interval_ms < 1000u ||
+         cfg.server.tls.auto_reload_interval_ms > 86'400'000u)) {
+        return err(
+            "server.tls.auto_reload_interval_ms must be 0 (disabled) or in [1000, 86400000]");
     }
     if (has_ctl_or_nul(cfg.server.tls.cert_file) || has_ctl_or_nul(cfg.server.tls.key_file) ||
         has_ctl_or_nul(cfg.server.tls.client_ca_file)) {
@@ -1086,6 +1129,33 @@ VoidResult validate_config(const Config& cfg) {
         }
         if (rt.min_ttl && rt.max_ttl && *rt.min_ttl > *rt.max_ttl) {
             return err("route.min_ttl must be <= route.max_ttl");
+        }
+        auto validate_query_params = [&](const std::vector<std::string>& params,
+                                         std::string_view field_name) -> VoidResult {
+            constexpr size_t kMaxQueryParams = 128;
+            if (params.size() > kMaxQueryParams) {
+                return err(std::format("route.{} exceeds max {} entries", field_name,
+                                       kMaxQueryParams));
+            }
+            for (const auto& p : params) {
+                if (p.empty()) {
+                    return err(std::format("route.{} cannot contain empty parameter name",
+                                           field_name));
+                }
+                if (has_ctl_or_nul(p) || p.find('=') != std::string::npos ||
+                    p.find('&') != std::string::npos || p.find('?') != std::string::npos) {
+                    return err(std::format(
+                        "route.{} entry '{}' cannot contain '=', '&', '?', or control characters",
+                        field_name, p));
+                }
+            }
+            return {};
+        };
+        if (auto r = validate_query_params(rt.query_strip_params, "query_strip_params"); !r) {
+            return r;
+        }
+        if (auto r = validate_query_params(rt.query_allow_params, "query_allow_params"); !r) {
+            return r;
         }
     }
 

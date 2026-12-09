@@ -6,8 +6,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace httpccache::cache {
 
@@ -21,16 +23,67 @@ struct PrimaryKey {
     }
 };
 
+// Per-route query-string normalization policy applied ONLY to the cache key
+// (the upstream request target URI is always forwarded verbatim).
+struct QueryKeyPolicy {
+    config::QueryKeyMode mode{config::QueryKeyMode::Raw};
+    std::span<const std::string> params{};
+    bool sort_params{false};
+
+    [[nodiscard]] bool is_identity() const noexcept {
+        return mode == config::QueryKeyMode::Raw && !sort_params;
+    }
+};
+
+[[nodiscard]] inline QueryKeyPolicy query_key_policy_from_route(
+    const config::RouteConfig& route) noexcept {
+    std::span<const std::string> list{};
+    if (route.query_key_mode == config::QueryKeyMode::StripList) {
+        list = route.query_strip_params;
+    } else if (route.query_key_mode == config::QueryKeyMode::AllowList) {
+        list = route.query_allow_params;
+    }
+    return QueryKeyPolicy{
+        .mode = route.query_key_mode,
+        .params = list,
+        .sort_params = route.query_sort_params,
+    };
+}
+
+// Normalize a target URI's query string according to `policy` for cache-key construction.
+[[nodiscard]] std::string normalize_target_uri_query(std::string_view target_uri,
+                                                     const QueryKeyPolicy& policy);
+
+// Exact match helper for "<METHOD>\0<scheme>\0<normalized_authority>\0<target_uri>"
+// against normalized lowercase (scheme, host) and target URI prefix.
+[[nodiscard]] bool primary_key_matches_prefix(std::string_view primary_key_raw,
+                                              std::string_view norm_scheme,
+                                              std::string_view norm_host,
+                                              std::string_view uri_prefix) noexcept;
+
 void build_primary_key_into(PrimaryKey& dst,
                             http::Method method,
                             std::string_view scheme,
                             std::string_view normalized_authority,
                             std::string_view target_uri);
 
+void build_primary_key_into(PrimaryKey& dst,
+                            http::Method method,
+                            std::string_view scheme,
+                            std::string_view normalized_authority,
+                            std::string_view target_uri,
+                            const QueryKeyPolicy& query_policy);
+
 [[nodiscard]] PrimaryKey build_primary_key(http::Method method,
                                            std::string_view scheme,
                                            std::string_view normalized_authority,
                                            std::string_view target_uri);
+
+[[nodiscard]] PrimaryKey build_primary_key(http::Method method,
+                                           std::string_view scheme,
+                                           std::string_view normalized_authority,
+                                           std::string_view target_uri,
+                                           const QueryKeyPolicy& query_policy);
 
 // Validated and normalized request identity (enforces Golden Anti-Differential Invariant:
 // exact normalized_host and target_uri used in PrimaryKey are forwarded verbatim upstream).

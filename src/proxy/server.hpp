@@ -12,7 +12,9 @@
 #include "util/error.hpp"
 #include "util/stats.hpp"
 
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -73,6 +75,13 @@ private:
     void store_active_snapshot(std::shared_ptr<const RuntimeSnapshot> snap) noexcept;
     [[nodiscard]] bool apply_dns_refresh_sync(
         const upstream::DnsRefresher::ResolvedMap& resolved_map);
+#ifdef HTTPCCACHE_ENABLE_TLS
+    using TlsFilesDigest = std::array<unsigned char, 32>;
+    void configure_tls_watcher(uint32_t interval_ms, std::optional<TlsFilesDigest> baseline);
+    void stop_tls_watcher() noexcept;
+    void tls_watch_loop();
+    void reload_tls_files_sync(const TlsFilesDigest& observed_fp);
+#endif
 
     std::string config_path_;
     std::optional<LogLevel> cli_log_level_override_;
@@ -96,6 +105,14 @@ private:
     std::atomic<bool> draining_{false};
     std::atomic<bool> last_reload_success_{true};
     std::atomic<uint64_t> reload_total_{0};
+#ifdef HTTPCCACHE_ENABLE_TLS
+    std::mutex tls_watch_mu_;
+    std::condition_variable tls_watch_cv_;
+    std::thread tls_watch_thread_;
+    uint32_t tls_watch_interval_ms_{0};
+    std::optional<TlsFilesDigest> tls_watch_baseline_{};
+    bool tls_watch_stop_{false};
+#endif
     uint16_t bound_port_{0};
     bool started_{false};
     bool stopped_{false};

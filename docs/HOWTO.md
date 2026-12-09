@@ -42,10 +42,10 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 2.1.0 (C++23, zero-dep Linux epoll)
+httpccache 2.2.0 (C++23, zero-dep Linux epoll)
 # Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
-# httpccache 2.1.0+tls (C++23, Linux epoll, OpenSSL TLS)
-# httpccache 2.1.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 2.2.0+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 2.2.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit
@@ -435,6 +435,27 @@ curl -fsS -X POST http://127.0.0.1:9090/purge \
 curl -fsS -X POST http://127.0.0.1:9090/purge \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "Surrogate-Key: catalog-v1 homepage"
+
+# Soft purge (marks entries stale so SWR/SIE can serve stale while revalidating in background)
+curl -fsS -X POST http://127.0.0.1:9090/purge \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "X-Purge-Host: 127.0.0.1:8080" \
+  -H "X-Purge-URI: /api/items" \
+  -H "X-Purge-Mode: soft"
+# -> {"purged":1,"mode":"soft","ops":1}
+
+# Host-scoped prefix purge
+curl -fsS -X POST http://127.0.0.1:9090/purge \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "X-Purge-Host: 127.0.0.1:8080" \
+  -H "X-Purge-Prefix: /static/"
+
+# JSON batch purge (up to 256 total ops, 64 KiB body cap, supports hard/soft modes)
+curl -fsS -X POST http://127.0.0.1:9090/purge \
+  -H "Authorization: Bearer ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"soft","host":"127.0.0.1:8080","urls":["/api/items"],"prefixes":["/static/"],"tags":["catalog-v1"]}'
+# -> {"purged":...,"mode":"soft","ops":3}
 ```
 
 > See [`docs/RUNBOOK.md#2-emergency-cache-invalidation-uri--surrogate-key-purge`](RUNBOOK.md#2-emergency-cache-invalidation-uri--surrogate-key-purge) for fleet-wide fan-out and emergency cold-wipe procedures.
@@ -452,7 +473,7 @@ Opt-in TLS 1.3 (`-DHTTPCCACHE_ENABLE_TLS=ON`) and HTTP/2 (`-DHTTPCCACHE_ENABLE_H
 cmake --preset release-h2
 cmake --build --preset release-h2 -j
 ./build/release-h2/httpccache --version
-# httpccache 2.1.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 2.2.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 ```
 
 ### Step 6.2 — Generate a Local Self-Signed Certificate (Strict `0600` Key Permissions)
@@ -487,6 +508,8 @@ min_version = "1.3"
 http2 = true
 max_concurrent_streams = 128
 session_tickets = false
+# Optional automatic cert/key/CA file watcher (ms; 0 = manual SIGHUP, else [1000, 86400000]):
+# auto_reload_interval_ms = 5000
 # Optional ingress mTLS:
 # client_ca_file = "/etc/httpccache/tls/ca.crt"
 # require_client_cert = true
@@ -629,20 +652,20 @@ Build the image once and mount your own TOML config:
 
 ```bash
 # Default zero-dependency image
-docker build -t httpccache:2.1.0 .
+docker build -t httpccache:2.2.0 .
 
 # Or build with native OpenSSL TLS 1.3 + nghttp2 HTTP/2 support
-docker build --build-arg ENABLE_TLS=ON --build-arg ENABLE_H2=ON -t httpccache:2.1.0-h2 .
+docker build --build-arg ENABLE_TLS=ON --build-arg ENABLE_H2=ON -t httpccache:2.2.0-h2 .
 
 # Validate your config inside the container
 docker run --rm \
   -v "$PWD/config/httpccache.example.toml:/etc/httpccache/httpccache.toml:ro" \
-  httpccache:2.1.0 --check-config /etc/httpccache/httpccache.toml
+  httpccache:2.2.0 --check-config /etc/httpccache/httpccache.toml
 
 # Run with host networking (useful for proxying localhost origins on Linux)
 docker run --rm --network host \
   -v "$PWD/config/httpccache.local-multi.toml:/etc/httpccache/httpccache.toml:ro" \
-  httpccache:2.1.0 --config /etc/httpccache/httpccache.toml --log-level debug
+  httpccache:2.2.0 --config /etc/httpccache/httpccache.toml --log-level debug
 ```
 
 ### Option C — Kubernetes (Helm Chart) & Prometheus Alerts
@@ -651,12 +674,12 @@ docker run --rm --network host \
 # Dry-run render the Helm chart (stateless Deployment by default; set l2.enabled=true for StatefulSet PVC)
 helm template httpccache deploy/helm/httpccache \
   --set image.repository=ghcr.io/your-org/httpccache \
-  --set image.tag=2.1.0
+  --set image.tag=2.2.0
 
 # Install / upgrade in Kubernetes
 helm upgrade --install httpccache deploy/helm/httpccache \
   --namespace edge-cache --create-namespace \
-  --set image.tag=2.1.0
+  --set image.tag=2.2.0
 
 # Apply the 14 Prometheus alert rules (linked to docs/RUNBOOK.md)
 kubectl apply -f deploy/monitoring/prometheus-rules.yaml
@@ -795,7 +818,7 @@ cmake --preset tsan-h2 && cmake --build --preset tsan-h2 -j
 setarch x86_64 -R ctest --preset tsan-h2 --output-on-failure
 ```
 
-### 85-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T85`)
+### 89-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T89`)
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache

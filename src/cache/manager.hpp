@@ -16,6 +16,11 @@
 
 namespace httpccache::cache {
 
+enum class PurgeMode : uint8_t {
+    Hard = 0,
+    Soft = 1,
+};
+
 // Unified caching facade coordinating L0 hot caches, 64-shard S3-FIFO L1,
 // 256-bucket invalidation epochs, Singleflight coalescing, optional L2 disk tier,
 // and bounded global in-flight fetch assembly memory.
@@ -67,15 +72,36 @@ public:
     void invalidate_keys(std::span<const PrimaryKey> keys, WorkerStats* stats = nullptr);
 
     // Purge all entries carrying a Surrogate-Key tag across L1, L0 (via epoch bump),
-    // and L2 (via tombstone). Returns number of evicted entries.
-    uint64_t purge_tag(std::string_view tag, WorkerStats* stats = nullptr);
+    // and L2 (via hard or soft tombstone). Returns number of affected entries.
+    uint64_t purge_tag(std::string_view tag,
+                       PurgeMode mode = PurgeMode::Hard,
+                       WorkerStats* stats = nullptr);
+    uint64_t purge_tag(std::string_view tag, WorkerStats* stats) {
+        return purge_tag(tag, PurgeMode::Hard, stats);
+    }
 
     // Purge GET and HEAD entries for (scheme, normalized_authority, target_uri) across
-    // L1, L0 (via epoch bump), and L2 (via tombstone). Returns number of evicted entries.
+    // L1, L0 (via epoch bump), and L2 (via hard or soft tombstone). Returns number of affected entries.
     uint64_t purge_uri(std::string_view scheme,
                        std::string_view normalized_authority,
                        std::string_view target_uri,
+                       PurgeMode mode = PurgeMode::Hard,
                        WorkerStats* stats = nullptr);
+    uint64_t purge_uri(std::string_view scheme,
+                       std::string_view normalized_authority,
+                       std::string_view target_uri,
+                       WorkerStats* stats) {
+        return purge_uri(scheme, normalized_authority, target_uri, PurgeMode::Hard, stats);
+    }
+
+    // Hard- or soft-purge all entries matching exact normalized (scheme, host) and
+    // target_uri starting with uri_prefix across L1, L0 (via epoch bump), and L2.
+    uint64_t purge_prefix(std::string_view scheme,
+                          std::string_view normalized_authority,
+                          std::string_view uri_prefix,
+                          PurgeMode mode = PurgeMode::Hard,
+                          WorkerStats* stats = nullptr,
+                          size_t max_entries = 10000);
 
     // Live SIGHUP update of L1 memory ceiling & Singleflight/in-flight limits.
     void apply_live_config(const config::CacheConfig& cfg);

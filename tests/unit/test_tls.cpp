@@ -1404,3 +1404,80 @@ TEST(TlsContext, SessionTicketsToggleControlsSslOpNoTicket) {
     EXPECT_EQ(SSL_CTX_get_options((*ctx_with_tickets)->native_handle()) & SSL_OP_NO_TICKET, 0u);
     EXPECT_GT(SSL_CTX_get_num_tickets((*ctx_with_tickets)->native_handle()), 0u);
 }
+
+TEST(TlsReload, AutoWatcherRotatesServerCertWithoutSighup) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    const fs::path live_cert = pki.dir / "watched_server.crt";
+    const fs::path live_key = pki.dir / "watched_server.key";
+    fs::copy_file(pki.server1.cert_path, live_cert, fs::copy_options::overwrite_existing);
+    fs::copy_file(pki.server1.key_path, live_key, fs::copy_options::overwrite_existing);
+    ASSERT_EQ(::chmod(live_key.c_str(), 0600), 0);
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = live_cert.string();
+    cfg.server.tls.key_file = live_key.string();
+    cfg.server.tls.min_version = "1.3";
+    cfg.server.tls.auto_reload_interval_ms = 1000; // minimum supported watch interval
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    constexpr std::string_view req =
+        "GET /auto-watch HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // 1. Initial handshake observes server1 (serial 1001, CN=localhost).
+    const auto before = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(before.handshake_ok);
+    EXPECT_EQ(before.peer_serial, 1001L);
+    EXPECT_EQ(before.peer_cn, "localhost");
+
+    // 2. Simulate a transient mid-swap mismatch: replace only cert (leaving server1 key).
+    // Watcher must log Warn, retain the active snapshot, and keep serving serial 1001.
+    {
+        const fs::path cert_tmp = pki.dir / "watched_server.crt.tmp";
+        fs::copy_file(pki.server2.cert_path, cert_tmp, fs::copy_options::overwrite_existing);
+        fs::rename(cert_tmp, live_cert);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    const auto mid_swap = send_https_request(port, req, pki.ca1.cert_path);
+    ASSERT_TRUE(mid_swap.handshake_ok);
+    EXPECT_EQ(mid_swap.peer_serial, 1001L);
+
+    // 3. Complete the atomic rotation by swapping live_key (chmod 0600) — NO SIGHUP!
+    {
+        const fs::path key_tmp = pki.dir / "watched_server.key.tmp";
+        fs::copy_file(pki.server2.key_path, key_tmp, fs::copy_options::overwrite_existing);
+        ASSERT_EQ(::chmod(key_tmp.c_str(), 0600), 0);
+        fs::rename(key_tmp, live_key);
+    }
+
+    // 4. Poll until the automatic watcher picks up the rotated pair and serves serial 2002.
+    TlsClientReply after;
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        after = send_https_request(port, req, pki.ca1.cert_path);
+        if (after.handshake_ok && after.peer_serial == 2002L) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(after.handshake_ok);
+    EXPECT_EQ(after.peer_serial, 2002L);
+    EXPECT_EQ(after.peer_cn, "reloaded.localhost");
+    EXPECT_TRUE(after.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    // 5. Verify shutdown_gracefully() wakes the watcher immediately without waiting for the 1s tick.
+    const auto t0 = std::chrono::steady_clock::now();
+    server.shutdown_gracefully();
+    const auto shutdown_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(shutdown_ms, 800);
+}

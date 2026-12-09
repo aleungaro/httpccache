@@ -129,6 +129,113 @@ void canonicalize_and_collapse_into(std::string& out, std::string_view raw_path)
 
 } // namespace
 
+std::string normalize_target_uri_query(std::string_view target_uri, const QueryKeyPolicy& policy) {
+    if (policy.is_identity()) {
+        return std::string(target_uri);
+    }
+
+    // Strip #fragment if present.
+    if (const size_t hash_pos = target_uri.find('#'); hash_pos != std::string_view::npos) {
+        target_uri = target_uri.substr(0, hash_pos);
+    }
+
+    const size_t q_pos = target_uri.find('?');
+    if (q_pos == std::string_view::npos) {
+        return std::string(target_uri);
+    }
+
+    const std::string_view path = target_uri.substr(0, q_pos);
+    const std::string_view query = target_uri.substr(q_pos + 1);
+
+    if (policy.mode == config::QueryKeyMode::StripAll || query.empty()) {
+        return std::string(path);
+    }
+
+    struct QuerySeg {
+        std::string_view key;
+        std::string_view full;
+    };
+
+    auto param_in_list = [&](std::string_view k) noexcept -> bool {
+        for (const auto& entry : policy.params) {
+            if (entry == k) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<QuerySeg> kept;
+    size_t pos = 0;
+    while (pos < query.size()) {
+        const size_t amp = query.find('&', pos);
+        const std::string_view seg =
+            (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        if (!seg.empty()) {
+            const size_t eq = seg.find('=');
+            const std::string_view k = (eq == std::string_view::npos) ? seg : seg.substr(0, eq);
+            bool keep = true;
+            if (policy.mode == config::QueryKeyMode::StripList) {
+                keep = !param_in_list(k);
+            } else if (policy.mode == config::QueryKeyMode::AllowList) {
+                keep = param_in_list(k);
+            }
+            if (keep) {
+                kept.push_back(QuerySeg{.key = k, .full = seg});
+            }
+        }
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+
+    if (kept.empty()) {
+        return std::string(path);
+    }
+
+    if (policy.sort_params && kept.size() > 1) {
+        std::stable_sort(kept.begin(), kept.end(), [](const QuerySeg& a, const QuerySeg& b) noexcept {
+            if (a.key != b.key) return a.key < b.key;
+            return a.full < b.full;
+        });
+    }
+
+    size_t out_len = path.size() + 1 + (kept.size() - 1);
+    for (const auto& s : kept) {
+        out_len += s.full.size();
+    }
+    std::string out;
+    out.reserve(out_len);
+    out.append(path);
+    out.push_back('?');
+    for (size_t i = 0; i < kept.size(); ++i) {
+        if (i > 0) out.push_back('&');
+        out.append(kept[i].full);
+    }
+    return out;
+}
+
+bool primary_key_matches_prefix(std::string_view primary_key_raw,
+                                std::string_view norm_scheme,
+                                std::string_view norm_host,
+                                std::string_view uri_prefix) noexcept {
+    if (norm_scheme.empty() || norm_host.empty() || uri_prefix.empty()) {
+        return false;
+    }
+    const size_t p1 = primary_key_raw.find('\0');
+    if (p1 == std::string_view::npos) return false;
+    const size_t p2 = primary_key_raw.find('\0', p1 + 1);
+    if (p2 == std::string_view::npos) return false;
+    if (primary_key_raw.substr(p1 + 1, p2 - (p1 + 1)) != norm_scheme) {
+        return false;
+    }
+    const size_t p3 = primary_key_raw.find('\0', p2 + 1);
+    if (p3 == std::string_view::npos) return false;
+    if (primary_key_raw.substr(p2 + 1, p3 - (p2 + 1)) != norm_host) {
+        return false;
+    }
+    return primary_key_raw.substr(p3 + 1).starts_with(uri_prefix);
+}
+
 void build_primary_key_into(PrimaryKey& dst,
                             http::Method method,
                             std::string_view scheme,
@@ -162,12 +269,38 @@ void build_primary_key_into(PrimaryKey& dst,
     dst.hash = hash64(dst.raw);
 }
 
+void build_primary_key_into(PrimaryKey& dst,
+                            http::Method method,
+                            std::string_view scheme,
+                            std::string_view normalized_authority,
+                            std::string_view target_uri,
+                            const QueryKeyPolicy& query_policy) {
+    if (query_policy.is_identity() ||
+        (target_uri.find('?') == std::string_view::npos &&
+         target_uri.find('#') == std::string_view::npos)) {
+        build_primary_key_into(dst, method, scheme, normalized_authority, target_uri);
+        return;
+    }
+    const std::string norm_uri = normalize_target_uri_query(target_uri, query_policy);
+    build_primary_key_into(dst, method, scheme, normalized_authority, norm_uri);
+}
+
 PrimaryKey build_primary_key(http::Method method,
                              std::string_view scheme,
                              std::string_view normalized_authority,
                              std::string_view target_uri) {
     PrimaryKey key;
     build_primary_key_into(key, method, scheme, normalized_authority, target_uri);
+    return key;
+}
+
+PrimaryKey build_primary_key(http::Method method,
+                             std::string_view scheme,
+                             std::string_view normalized_authority,
+                             std::string_view target_uri,
+                             const QueryKeyPolicy& query_policy) {
+    PrimaryKey key;
+    build_primary_key_into(key, method, scheme, normalized_authority, target_uri, query_policy);
     return key;
 }
 

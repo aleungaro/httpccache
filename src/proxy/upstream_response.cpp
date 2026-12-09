@@ -253,13 +253,15 @@ void ClientConn::handle_upstream_headers() {
         size_t invalidated_count = 0;
         if (!resp.has_flag(http::kHdrLocation | http::kHdrContentLocation)) [[likely]] {
             cache::build_primary_key_into(primary_key_, http::Method::Get, target_.scheme,
-                                          target_.normalized_authority, target_.target_uri);
+                                          target_.normalized_authority, target_.target_uri,
+                                          route_query_policy_);
             worker_.cache_mgr().invalidate_keys(
                 std::span<const cache::PrimaryKey>{&primary_key_, 1}, &worker_.stats());
             invalidated_count = 1;
             if (include_head) {
                 cache::build_primary_key_into(get_key_, http::Method::Head, target_.scheme,
-                                              target_.normalized_authority, target_.target_uri);
+                                              target_.normalized_authority, target_.target_uri,
+                                              route_query_policy_);
                 worker_.cache_mgr().invalidate_keys(
                     std::span<const cache::PrimaryKey>{&get_key_, 1}, &worker_.stats());
                 invalidated_count = 2;
@@ -267,8 +269,34 @@ void ClientConn::handle_upstream_headers() {
         } else {
             const std::string_view stripped_pfx =
                 route_strip_prefix_ ? route_matched_prefix_ : std::string_view{};
-            const auto keys = cache::collect_invalidation_keys(
+            auto keys = cache::collect_invalidation_keys(
                 req.method, resp.status_code, target_, resp, resp_base, include_head, stripped_pfx);
+            // v2.2.0: Normalize query strings in invalidation keys according to each target URI's
+            // matching route QueryKeyPolicy so POST/PUT/DELETE invalidations hit normalized cache keys.
+            for (auto& k : keys) {
+                const std::string_view raw = k.raw;
+                const size_t n1 = raw.find('\0');
+                if (n1 == std::string_view::npos) continue;
+                const size_t n2 = raw.find('\0', n1 + 1);
+                if (n2 == std::string_view::npos) continue;
+                const size_t n3 = raw.find('\0', n2 + 1);
+                if (n3 == std::string_view::npos) continue;
+                const std::string_view k_uri = raw.substr(n3 + 1);
+                std::string_view k_path = k_uri;
+                if (const size_t qpos = k_path.find('?'); qpos != std::string_view::npos) {
+                    k_path = k_path.substr(0, qpos);
+                }
+                const std::string_view k_host = raw.substr(n2 + 1, n3 - n2 - 1);
+                const auto meta = snap.match_route_meta(k_host, k_path);
+                if (meta && !meta->query_key_policy.is_identity()) {
+                    const std::string_view k_method_sv = raw.substr(0, n1);
+                    const http::Method k_method =
+                        (k_method_sv == "HEAD") ? http::Method::Head : http::Method::Get;
+                    const std::string_view k_scheme = raw.substr(n1 + 1, n2 - n1 - 1);
+                    k = cache::build_primary_key(k_method, k_scheme, k_host, k_uri,
+                                                 meta->query_key_policy);
+                }
+            }
             worker_.cache_mgr().invalidate_keys(keys, &worker_.stats());
             invalidated_count = keys.size();
         }

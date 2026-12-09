@@ -947,12 +947,15 @@ void ClientConn::handle_parsed_request() {
     if (cfg.routes.size() == 1) [[likely]] {
         route_idx_ = 0;
         route_ttl_.allow_ttl_synthesis_with_cookie = cfg.routes[0].allow_ttl_synthesis_with_cookie;
+        route_query_policy_ = cache::query_key_policy_from_route(cfg.routes[0]);
     } else if (const auto meta = snap.match_route_meta(target_.normalized_authority, norm_path)) {
         route_idx_ = meta->route_idx;
         route_ttl_.allow_ttl_synthesis_with_cookie = meta->allow_ttl_synthesis_with_cookie;
+        route_query_policy_ = meta->query_key_policy;
     } else {
         route_idx_ = 0;
         route_ttl_.allow_ttl_synthesis_with_cookie = false;
+        route_query_policy_ = {};
     }
 
     req_cache_mode_ = route_cache_enabled_
@@ -988,11 +991,12 @@ void ClientConn::handle_parsed_request() {
     }
 
     cache::build_primary_key_into(
-        primary_key_, req.method, target_.scheme, target_.normalized_authority, target_.target_uri);
+        primary_key_, req.method, target_.scheme, target_.normalized_authority, target_.target_uri,
+        route_query_policy_);
     if (req.method == http::Method::Head) {
         cache::build_primary_key_into(
             get_key_, http::Method::Get, target_.scheme, target_.normalized_authority,
-            target_.target_uri);
+            target_.target_uri, route_query_policy_);
     }
 
     try_serve_from_l0_or_l1();
@@ -1118,6 +1122,7 @@ void ClientConn::reset_transaction_state() {
     route_strip_prefix_ = false;
     route_matched_prefix_ = {};
     route_ttl_ = {};
+    route_query_policy_ = {};
     using_inline_l0_wire_ = false;
     inline_wire_ptr_ = nullptr;
     inline_prefix_len_ = 0;

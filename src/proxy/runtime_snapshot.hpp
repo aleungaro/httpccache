@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cache/key.hpp"
 #include "config/config.hpp"
 #ifdef HTTPCCACHE_ENABLE_TLS
 #include "net/tls_context.hpp"
@@ -40,11 +41,13 @@ struct RuntimeSnapshot {
     struct RouteMeta {
         size_t route_idx{0};
         bool allow_ttl_synthesis_with_cookie{false};
+        cache::QueryKeyPolicy query_key_policy{};
     };
     struct RouteMetaRule {
         std::string path_prefix{};
         size_t route_idx{0};
         bool allow_ttl_synthesis_with_cookie{false};
+        cache::QueryKeyPolicy query_key_policy{};
     };
     struct RouteMetaHost {
         std::vector<RouteMetaRule> rules;
