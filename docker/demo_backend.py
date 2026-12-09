@@ -8,7 +8,6 @@ unbounded thread creation, and unbounded path-map growth.
 from __future__ import annotations
 
 import argparse
-import email.utils
 import http.server
 import json
 import os
@@ -114,7 +113,6 @@ def make_handler(state: State) -> type[http.server.BaseHTTPRequestHandler]:
             if not no_body:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-            self.send_header("Date", email.utils.formatdate(usegmt=True))
             self.send_header("X-Backend", state.name)
             if force_close:
                 self.send_header("Connection", "close")

@@ -359,4 +359,56 @@ TEST(CachePolicy, MixedWildcardConditionalsAndUnsizedHeadContentLength) {
     const std::string_view mhdrs(reinterpret_cast<const char*>(merged.updated->storage.get()),
                                  merged.updated->static_hdr_len);
     EXPECT_TRUE(mhdrs.find("Content-Length:") == std::string_view::npos);
+
+    // V1610-HIGH-01: merge_304_response() with SetCookiePolicy::StripAndStore and Set-Cookie
+    // preceding SSO Expires / Last-Modified + heap X-Next must NOT dangle string_views or corrupt
+    // updated->last_modified, and must strip Set-Cookie from serialized headers!
+    {
+        config::CacheConfig sc_cfg;
+        sc_cfg.set_cookie_policy = config::SetCookiePolicy::StripAndStore;
+        auto req_sc = parse_req("GET /sc304 HTTP/1.1\r\nHost: a.com\r\n\r\n");
+        auto orig_resp = parse_resp(
+            "HTTP/1.1 200 OK\r\nETag: \"sc1\"\r\nExpires: Wed, 21 Oct 2035 07:28:00 GMT\r\n"
+            "Content-Length: 2\r\n\r\n");
+        const auto dec_sc = evaluate_storability(req_sc.head(), req_sc.head_buf(), orig_resp.head(),
+                                                 orig_resp.head_buf(), 2, true, clk.now_mono_ns(),
+                                                 clk.now_mono_ns(), clk.now_wall_epoch_s(), sc_cfg);
+        ASSERT_TRUE(dec_sc.should_store);
+        auto e_sc = build_stored_response(orig_resp.head(), orig_resp.head_buf(),
+                                          as_bytes_sv("ok"), dec_sc, clk.now_mono_ns(),
+                                          clk.now_wall_epoch_s());
+        clk.advance(std::chrono::seconds(20));
+        auto r304_sc = parse_resp(
+            "HTTP/1.1 304 Not Modified\r\nETag: \"sc1\"\r\nSet-Cookie: sid=1\r\n"
+            "Last-Modified: short\r\nX-Next: 0123456789abcdef0123456789abcdef\r\n"
+            "Expires: 0\r\n\r\n");
+        const auto m_sc = merge_304_response(*e_sc, req_sc.head(), req_sc.head_buf(),
+                                             r304_sc.head(), r304_sc.head_buf(), clk.now_mono_ns(),
+                                             clk.now_mono_ns(), clk.now_wall_epoch_s(), sc_cfg);
+        ASSERT_TRUE(m_sc.updated != nullptr);
+        EXPECT_FALSE(m_sc.should_evict);
+        EXPECT_EQ(m_sc.updated->last_modified, "short");
+        EXPECT_EQ(m_sc.updated->freshness_lifetime_s, 0);
+        const std::string_view sc_hdrs(reinterpret_cast<const char*>(m_sc.updated->storage.get()),
+                                       m_sc.updated->static_hdr_len);
+        EXPECT_TRUE(sc_hdrs.find("Set-Cookie") == std::string_view::npos);
+    }
+
+    // V1610-LOW-01: max-age=0 entry must NEVER report is_fresh() == true even if another worker's
+    // cached_mono_ns lags behind response_mono_ns by 1ms.
+    {
+        auto req_z = parse_req("GET /zero-ttl HTTP/1.1\r\nHost: a.com\r\n\r\n");
+        auto resp_z = parse_resp(
+            "HTTP/1.1 200 OK\r\nETag: \"z1\"\r\nCache-Control: max-age=0\r\n"
+            "Content-Length: 2\r\n\r\n");
+        const auto dec_z = evaluate_storability(req_z.head(), req_z.head_buf(), resp_z.head(),
+                                                resp_z.head_buf(), 2, true, clk.now_mono_ns(),
+                                                clk.now_mono_ns(), clk.now_wall_epoch_s(), cfg);
+        ASSERT_TRUE(dec_z.should_store);
+        auto e_z = build_stored_response(resp_z.head(), resp_z.head_buf(), as_bytes_sv("ok"), dec_z,
+                                         clk.now_mono_ns(), clk.now_wall_epoch_s());
+        EXPECT_EQ(e_z->fresh_until_mono_ns, 0);
+        EXPECT_FALSE(e_z->is_fresh(clk.now_mono_ns() - 1'000'000LL));
+        EXPECT_FALSE(e_z->is_fresh(clk.now_mono_ns()));
+    }
 }

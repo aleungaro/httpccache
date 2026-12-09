@@ -150,7 +150,9 @@ struct alignas(64) StoredResponse {
 
     void update_fresh_until() noexcept {
         if (requires_revalidation || freshness_lifetime_s <= corrected_initial_age_s) {
-            fresh_until_mono_ns = response_mono_ns;
+            // V1610-LOW-01: Leave 0 so is_fresh() falls through to freshness_lifetime_s > current_age_s()
+            // (unconditionally false even under cross-worker cached_mono_ns skew).
+            fresh_until_mono_ns = 0;
             return;
         }
         const int64_t rem_s = freshness_lifetime_s - corrected_initial_age_s;

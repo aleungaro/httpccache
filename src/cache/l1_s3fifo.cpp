@@ -317,11 +317,14 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
                                         std::optional<uint64_t> expected_epoch,
                                         MonotonicNs now_mono_ns,
                                         std::vector<L1DemoteCandidate>* demote_out,
-                                        L1EvictionCounters* evict_out) {
-    if (!resp) return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0};
+                                        L1EvictionCounters* evict_out,
+                                        bool force_bump_epoch) {
+    if (!resp) {
+        return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0, .bumped_epoch = false};
+    }
 
     if (resp->body_len > live_max_object_bytes_.load(std::memory_order_relaxed)) {
-        return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0};
+        return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0, .bumped_epoch = false};
     }
 
     const size_t charge = sizeof(CacheEntry) + key.raw.capacity() + resp->total_charge_bytes();
@@ -351,25 +354,42 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
 
     SmallDropBuf deferred_drops;
     uint64_t assigned_seq = 0;
+    bool bumped_epoch = false;
 
     {
         std::scoped_lock lk(shard.mu_);
         // SEC-21: check shard.budget_bytes strictly under shard.mu_ (raced with SIGHUP set_max_bytes).
         if (charge > shard.budget_bytes) {
-            return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0};
+            return L1PutResult{.status = StoreStatus::Rejected, .put_seq = 0, .bumped_epoch = false};
         }
         auto& epoch_slot = inval_epochs_[key.hash & (kNumEpochSlots - 1)];
 
         // Epoch guard: refuse stale write-back if an invalidation happened after fetch started.
         if (expected_epoch.has_value() &&
             epoch_slot.epoch.load(std::memory_order_acquire) != *expected_epoch) {
-            return L1PutResult{.status = StoreStatus::EpochMismatch, .put_seq = 0};
+            return L1PutResult{
+                .status = StoreStatus::EpochMismatch, .put_seq = 0, .bumped_epoch = false};
+        }
+
+        auto it = shard.primary_index.find(PrehashedKeyView{node->primary_key, node->primary_hash});
+        // V1610-HIGH-02: Never let a lagging L2 promotion (l2_generation != 0) overwrite a live
+        // L1 Response variant (which may be a fresher upstream store with a lower put_seq).
+        if (node->response->l2_generation != 0 && it != shard.primary_index.end()) {
+            const auto& existing_bucket = it->second;
+            for (uint8_t i = 0; i < existing_bucket.size(); ++i) {
+                const CacheEntry* existing = existing_bucket.at(i);
+                if (existing->kind == EntryKind::Response &&
+                    (existing->vary == node->vary ||
+                     existing->vary.header_names != node->vary.header_names)) {
+                    return L1PutResult{
+                        .status = StoreStatus::EpochMismatch, .put_seq = 0, .bumped_epoch = false};
+                }
+            }
         }
 
         assigned_seq = shard.next_put_seq++;
         node->put_seq = assigned_seq;
 
-        auto it = shard.primary_index.find(PrehashedKeyView{node->primary_key, node->primary_hash});
         if (it == shard.primary_index.end()) {
             it = shard.primary_index
                      .emplace(PrehashedKey{.raw = node->primary_key, .hash = node->primary_hash},
@@ -445,14 +465,22 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
             shard.small_bytes += raw->charge_bytes;
         }
 
-        if (replaced_existing) {
+        if (replaced_existing || force_bump_epoch) {
             epoch_slot.epoch.fetch_add(1, std::memory_order_release);
+            bumped_epoch = true;
         }
 
         evict_until_within_budget(shard, now_mono_ns, deferred_drops, demote_out, evict_out);
     }
 
-    return L1PutResult{.status = StoreStatus::Stored, .put_seq = assigned_seq};
+    return L1PutResult{
+        .status = StoreStatus::Stored, .put_seq = assigned_seq, .bumped_epoch = bumped_epoch};
+}
+
+void L1S3FifoCache::bump_epoch(uint64_t primary_hash) {
+    auto& shard = *shards_[shard_index(primary_hash)];
+    std::scoped_lock lk(shard.mu_);
+    inval_epochs_[primary_hash & (kNumEpochSlots - 1)].epoch.fetch_add(1, std::memory_order_release);
 }
 
 void L1S3FifoCache::put_hit_for_miss(const PrimaryKey& key,

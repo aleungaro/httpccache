@@ -81,21 +81,33 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
     const uint64_t src_l2_gen = resp ? resp->l2_generation : 0;
     const VaryRule resp_vary = (l2_ && resp && src_l2_gen == 0) ? resp->vary : VaryRule{};
     const MonotonicNs ts = now_mono_ns > 0 ? now_mono_ns : clock_.now_mono_ns();
+    // V1610-HIGH-02: If a fresh upstream write (l2_generation == 0) targets a key resident in L2,
+    // bump inval_epochs_ atomically inside l1_.put_detailed() so in-flight L2 reads of stale V1
+    // observe an epoch mismatch and neither serve nor promote V1 over fresh V2.
+    const int64_t wall_for_l2 =
+        (l2_ && src_l2_gen == 0) ? (now_wall_s > 0 ? now_wall_s : clock_.now_wall_epoch_s()) : 0;
+    const bool force_bump_epoch =
+        (l2_ && src_l2_gen == 0 && l2_->may_contain(key.hash, wall_for_l2));
     const L1PutResult put_res = l1_.put_detailed(
         key, std::move(resp), expected_epoch, ts, l2_ ? &demotes : nullptr,
-        stats ? &evicts : nullptr);
+        stats ? &evicts : nullptr, force_bump_epoch);
     if (stats) {
         if (evicts.small_evictions > 0) WorkerStats::inc(stats->l1_evictions_small, evicts.small_evictions);
         if (evicts.main_evictions > 0) WorkerStats::inc(stats->l1_evictions_main, evicts.main_evictions);
     }
 
     if (l2_) {
-        // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06 + V162-MED-02: Variant-scoped,
-        // reverse-pipeline sequence-ordered invalidation when a fresh upstream response overwrites
-        // L1, excluding this thread's own demotes when checking for concurrent stack-local demoters.
+        // GAP-HIGH-08 + CONF-MED-05/06 + V161-HIGH-02/MED-06 + V162-MED-02 + V1610-HIGH-02:
+        // Variant-scoped, reverse-pipeline sequence-ordered invalidation when a fresh upstream
+        // response overwrites L1, excluding this thread's own demotes when checking for concurrent
+        // stack-local demoters.
         if (put_res.status == StoreStatus::Stored && src_l2_gen == 0) {
             const bool has_other_demotes = l1_.has_other_inflight_demotes(demotes.size());
-            l2_->invalidate_variant_before_seq(key, resp_vary, put_res.put_seq, has_other_demotes);
+            const bool l2_superseded = l2_->invalidate_variant_before_seq(
+                key, resp_vary, put_res.put_seq, has_other_demotes);
+            if (l2_superseded && !put_res.bumped_epoch) {
+                l1_.bump_epoch(key.hash);
+            }
         }
         const int64_t wall =
             (!demotes.empty() && now_wall_s <= 0) ? clock_.now_wall_epoch_s() : now_wall_s;

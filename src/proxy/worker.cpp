@@ -284,7 +284,18 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                     for (const auto& ep : snapshot_->changed_ip_endpoints) {
                         pool_.purge_endpoint(ep);
                     }
-                    pool_.sync_backends(snapshot_->clusters);
+                    // V1610-LOW-03: Isolate optional pool dense-ID sync so OOM cannot skip
+                    // balancer_.sync_backends() / prune_except() for DNS-changed endpoints.
+                    try {
+                        pool_.sync_backends(snapshot_->clusters);
+                    } catch (const std::exception& ex) {
+                        try {
+                            log_error("worker", "worker={} pool_sync_exception={}", worker_id_,
+                                      ex.what());
+                        } catch (...) {
+                        }
+                    } catch (...) {
+                    }
                     // SEC3-HIGH-04: Run sync_backends() BEFORE prune_except() so removed dense entries
                     // are flushed to states_ first and then pruned cleanly.
                     balancer_.sync_backends(

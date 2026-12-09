@@ -94,7 +94,9 @@ public:
             write_pos_ = unread;
         }
 
-        const size_t writable_now = std::min(cap_ - write_pos_, avail_budget);
+        // V1610-MED-01: Clamp returned writable slice to `target` (<= desired) so streaming
+        // per-tick read caps are honored even after the buffer has grown to max_capacity_.
+        const size_t writable_now = std::min(cap_ - write_pos_, target);
         return {buf_.get() + write_pos_, writable_now};
     }
 

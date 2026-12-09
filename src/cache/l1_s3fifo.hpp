@@ -90,6 +90,7 @@ enum class StoreStatus : uint8_t {
 struct L1PutResult {
     StoreStatus status{StoreStatus::Rejected};
     uint64_t put_seq{0};
+    bool bumped_epoch{false};
 };
 
 struct L1LookupResult {
@@ -151,7 +152,8 @@ public:
                                            std::optional<uint64_t> expected_epoch,
                                            MonotonicNs now_mono_ns,
                                            std::vector<L1DemoteCandidate>* demote_out = nullptr,
-                                           L1EvictionCounters* evict_out = nullptr);
+                                           L1EvictionCounters* evict_out = nullptr,
+                                           bool force_bump_epoch = false);
 
     bool put(const PrimaryKey& key,
              std::shared_ptr<const StoredResponse> resp,
@@ -172,6 +174,8 @@ public:
 
     // Evict a single matching variant (e.g., 304 added no-store) and bump invalidation epoch.
     void invalidate_variant(const PrimaryKey& key, const VaryRule& vary);
+    // V1610-HIGH-02: Bump key epoch under owning shard lock without evicting L1 entries.
+    void bump_epoch(uint64_t primary_hash);
 
     // Live SIGHUP budget & limit adjustments (triggers soft eviction across shards).
     void set_max_bytes(uint64_t new_max_bytes,

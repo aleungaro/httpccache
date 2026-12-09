@@ -841,11 +841,9 @@ Merge304Result merge_304_response(const StoredResponse& existing,
             res.should_evict = true;
         }
     }
-    if (strip_sc) {
-        std::erase_if(merged, [](const http::OwnedHeader& h) {
-            return ascii_iequals(h.name, "Set-Cookie");
-        });
-    }
+    // V1610-HIGH-01: Do NOT std::erase_if(merged, ...) here — expires_vals and lm_val hold
+    // std::string_view references into merged[i].value until line 891. serialize_static_response_headers()
+    // already strips Set-Cookie when strip_sc is true.
 
     // Compute refreshed freshness lifetime
     // GAP-HIGH-09: Derive date_ref strictly from resp304's own Date header (or resp_wall_s),

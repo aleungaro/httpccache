@@ -1138,6 +1138,68 @@ TEST(CacheL1L2, VariantScopedL2OverwritePreservesSiblingsAndPutSeqOrdering) {
             l2_res.shutdown();
             std::filesystem::remove_all(dir_rescue);
         }
+
+        // V1610-HIGH-02: Fresh upstream write (l2_generation == 0) for a key currently absent from
+        // L1 but resident in L2 must bump inval_epochs_, AND a lagging L2 promotion
+        // (l2_generation != 0) must NEVER overwrite a live L1 Response variant!
+        {
+            const std::string dir_l2p = dir + "_l2_promo_guard";
+            std::filesystem::remove_all(dir_l2p);
+            config::CacheConfig pcfg = ccfg;
+            pcfg.l2.dir = dir_l2p;
+            CacheManager mgr_p(pcfg, clk);
+            ASSERT_OK(mgr_p.start());
+
+            const PrimaryKey k_p = build_primary_key(Method::Get, "http", "a.com", "/l2-promo");
+            auto v1 = make_stored("v1-in-l2", 300, clk);
+            ASSERT_EQ(mgr_p.l2()->try_enqueue_write_status(k_p, v1, std::nullopt,
+                                                           clk.now_wall_epoch_s(), /*put_seq=*/1),
+                      L2DiskCache::WriteStatus::Enqueued);
+            mgr_p.l2()->flush_writes_for_test();
+
+            // Simulate lagging L2 read capturing epoch E0 and reading V1 (l2_generation != 0).
+            const uint64_t e0 = mgr_p.l1().current_epoch(k_p.hash);
+            std::shared_ptr<const StoredResponse> v1_from_l2;
+            {
+                std::promise<L2ReadResult> prom;
+                auto fut = prom.get_future();
+                ASSERT_TRUE(mgr_p.l2()->try_enqueue_read(
+                    k_p, {}, [&](L2ReadResult r) { prom.set_value(std::move(r)); }));
+                auto r = fut.get();
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                ASSERT_GT(r.response->l2_generation, 0u);
+                v1_from_l2 = std::move(r.response);
+            }
+
+            // Concurrent fresh upstream write V2 (l2_generation == 0) stores into empty L1:
+            // must bump epoch (e1 != e0) because k_p was resident in L2!
+            auto v2 = make_stored("v2-fresh", 300, clk);
+            ASSERT_EQ(mgr_p.store_detailed(k_p, v2, e0, nullptr, clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s()),
+                      StoreStatus::Stored);
+            const uint64_t e1 = mgr_p.l1().current_epoch(k_p.hash);
+            EXPECT_NE(e1, e0);
+
+            // Even if caller passes current epoch e1 (or nullopt), L2 promotion MUST be rejected
+            // rather than overwriting live V2 in L1!
+            EXPECT_EQ(mgr_p.store_detailed(k_p, v1_from_l2, e0, nullptr, clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s()),
+                      StoreStatus::EpochMismatch);
+            EXPECT_EQ(mgr_p.store_detailed(k_p, v1_from_l2, e1, nullptr, clk.now_mono_ns(),
+                                           clk.now_wall_epoch_s()),
+                      StoreStatus::EpochMismatch);
+
+            // Verify L1 still serves V2 ("v2-fresh")!
+            auto req_p = make_get("/l2-promo");
+            const auto lk = mgr_p.l1().lookup(k_p, req_p.head(), req_p.head_buf(), clk.now_mono_ns());
+            ASSERT_EQ(lk.status, L1LookupResult::Status::Hit);
+            const auto body = lk.response->body_bytes();
+            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body.data()), body.size()),
+                      "v2-fresh");
+
+            mgr_p.shutdown();
+            std::filesystem::remove_all(dir_l2p);
+        }
         std::filesystem::remove_all(dir_seq);
     }
 

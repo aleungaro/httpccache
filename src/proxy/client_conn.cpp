@@ -2975,6 +2975,18 @@ void ClientConn::finish_upstream_response() {
                 primary_key_, stored_resp, start_inval_epoch_, &worker_.stats(), resp_mono,
                 resp_wall);
         }
+        // V1610-MED-02: If a buffered non-304 revalidation response fails final storability or
+        // L1 budget/size checks (StoreStatus::Rejected), evict the superseded stale variant
+        // (matching the 304/non-buffered/overflow revalidation eviction paths).
+        if (up.stale_entry && store_st == cache::StoreStatus::Rejected) {
+            const cache::PrimaryKey& stale_key =
+                up.head_revalidating_get ? get_key_ : primary_key_;
+            const uint64_t expected_ep =
+                up.head_revalidating_get ? up.get_inval_epoch : start_inval_epoch_;
+            if (worker_.cache_mgr().l1().current_epoch(stale_key.hash) == expected_ep) {
+                invalidate_l1_and_l2_variant(worker_.cache_mgr(), stale_key, up.stale_entry->vary);
+            }
+        }
         const bool stored = (store_st == cache::StoreStatus::Stored);
 
         if (stored) {

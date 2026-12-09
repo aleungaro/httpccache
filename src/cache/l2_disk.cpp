@@ -818,22 +818,22 @@ void L2DiskCache::invalidate(uint64_t primary_hash) {
     erase_from_index(primary_hash, std::nullopt);
 }
 
-void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
+bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                                                 const VaryRule& vary,
                                                 uint64_t max_put_seq,
                                                 bool record_overwrite_fence) {
-    if (!opened_.load(std::memory_order_acquire)) return;
+    if (!opened_.load(std::memory_order_acquire)) return false;
 
     // V161-HIGH-02: Scan strictly in REVERSE pipeline order (write_queue_ & active_batch_hashes_
     // FIRST, then L2Index) so a write finishing upsert_index() and clearing active_batch_hashes_
     // can NEVER slip past both checks!
     bool in_active_batch = false;
+    bool erased_queued = false;
     bool queue_became_empty = false;
     if (pending_or_inflight_writes_.load(std::memory_order_acquire) > 0) {
         std::scoped_lock lk(write_mu_);
-        if (write_stopping_) return;
+        if (write_stopping_) return false;
 
-        bool erased_queued = false;
         for (auto it = write_queue_.begin(); it != write_queue_.end();) {
             if (!it->is_tombstone && it->key.hash == key.hash && it->put_seq < max_put_seq &&
                 it->resp &&
@@ -945,21 +945,23 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
         }
     }
 
+    const bool superseded = erased_queued || in_active_batch || erased_from_index;
+
     // V162-MED-03: Also persist a trailing variant tombstone whenever record_overwrite_fence is
     // true (another thread holds stack-local demotes that could pwrite between Step 1 and Step 2).
     if (!in_active_batch && !erased_from_index && !record_overwrite_fence) {
-        return;
+        return superseded;
     }
 
     // 3. Persist variant-scoped tombstone so restarts never resurrect the older on-disk slot.
     const size_t est = key.raw.size() + vary.approx_bytes() + sizeof(RecordHeader) + 16;
     if (est + kDataStartOffset > cfg_.segment_size) {
-        return;
+        return superseded;
     }
     bool notify = false;
     {
         std::scoped_lock lk(write_mu_);
-        if (write_stopping_) return;
+        if (write_stopping_) return superseded;
         if (write_queue_.size() >= kMaxWriteJobs * 2) {
             for (auto it = write_queue_.end(); it != write_queue_.begin();) {
                 --it;
@@ -991,6 +993,7 @@ void L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
     if (notify) {
         write_cv_.notify_one();
     }
+    return superseded;
 }
 
 void L2DiskCache::invalidate_if_present(const PrimaryKey& key) {

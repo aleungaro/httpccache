@@ -276,3 +276,14 @@ TEST(Hash, Crc32cThreeWayHardwareMatchesSoftwareExact) {
     EXPECT_EQ(siphash13("GET\0http\0a.com\0/items"sv, k), siphash13("GET\0http\0a.com\0/items"sv, k));
     EXPECT_NE(siphash13("GET\0http\0a.com\0/items"sv, k), siphash13("GET\0http\0a.com\0/item2"sv, k));
 }
+
+TEST(IoBuffer, PrepareWriteClampsToDesiredCap) {
+    // V1610-MED-01: prepare_write(desired) must never return a span larger than desired even after
+    // the buffer has grown to max_capacity_.
+    IoBuffer buf(65536, 65536);
+    auto sp1 = buf.prepare_write(100);
+    EXPECT_EQ(sp1.size(), 100u);
+    buf.commit(100);
+    auto sp2 = buf.prepare_write(16384);
+    EXPECT_EQ(sp2.size(), 16384u);
+}

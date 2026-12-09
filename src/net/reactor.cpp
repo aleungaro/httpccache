@@ -126,10 +126,13 @@ void Reactor::remove_fd(FdToken& tok) noexcept {
     s.events = 0;
     if (++s.gen == 0u) s.gen = 1u;
     // Note: if called from inside the active callback, Reactor::run() moved s.cb onto the stack,
-    // so s.cb is empty here (zero allocation!). Only if removing another FD's callback do we drop it.
-    s.cb = nullptr;
-    free_slots_.push_back(tok.slot);
+    // so s.cb is empty here (zero allocation!). Otherwise move to a local and destroy AFTER
+    // updating free_slots_ and clearing tok (V1610-LOW-02, matching TimerHeap::cancel()).
+    const uint32_t slot = tok.slot;
+    FdCallback old_cb = std::move(s.cb);
+    free_slots_.push_back(slot);
     tok = FdToken{};
+    old_cb = nullptr;
 }
 
 void Reactor::notify_wakeup() noexcept {

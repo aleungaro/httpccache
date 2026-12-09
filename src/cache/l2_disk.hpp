@@ -122,7 +122,8 @@ public:
     // sequence-ordered invalidation on fresh L1 overwrites — preserves sibling Vary variants,
     // cancels queued older demotions, records a bounded overwrite fence when stack-local demotes
     // are in flight, and never wipes newer (put_seq >= max_put_seq) demotions from other workers.
-    void invalidate_variant_before_seq(const PrimaryKey& key,
+    // Returns true if an older queued, in-flight, or indexed L2 entry was superseded.
+    bool invalidate_variant_before_seq(const PrimaryKey& key,
                                        const VaryRule& vary,
                                        uint64_t max_put_seq,
                                        bool record_overwrite_fence = false);
