@@ -1,4 +1,4 @@
-# httpccache example configuration (v2.4.0)
+# httpccache example configuration (v3.0.0)
 # Validate before deploying: httpccache --check-config config/httpccache.example.toml
 
 [server]
@@ -87,6 +87,7 @@ stale_while_revalidate_enabled = true  # RFC 5861 background revalidation
 stale_if_error_enabled = true          # RFC 5861 serve stale on upstream 5xx/timeout/error
 max_tags_per_object = 32               # Surrogate-Key tag cap per cached object
 max_tag_length = 128                   # Max byte length per Surrogate-Key tag
+serve_range_from_cache = true          # Serve zero-copy 206 Partial Content / 416 / If-Range from cached 200 responses (live-reloadable)
 
 [cache.l0]
 enabled = true                   # Per-worker lock-free hot-key cache (zero cross-core atomics)
@@ -152,6 +153,7 @@ passive_fail_threshold = 5
 passive_eject_duration = "10s"
 dns_refresh_interval = "30s"     # Periodic multi-IP DNS refresh ("0s" or 0 to disable)
 tls = false                      # Set true for upstream HTTPS/mTLS (requires -DHTTPCCACHE_ENABLE_TLS=ON)
+http2 = false                    # Set true with tls=true for multiplexed HTTP/2 upstream pooling (requires -DHTTPCCACHE_ENABLE_H2=ON; ALPN falls back to HTTP/1.1)
 tls_sni = ""                     # Optional SNI override (defaults to server hostname)
 tls_ca_file = ""                 # Optional custom CA bundle for upstream verification
 tls_crl_file = ""                # Optional PEM CRL revocation file for upstream verification (requires tls_verify=true)
@@ -196,6 +198,7 @@ cache_enabled = true
 # query_allow_params = ["page", "sort"]                        # Used when query_key_mode = "allow_list"
 # query_sort_params = false      # Sort retained query parameters lexicographically for higher cache hit ratio
 # max_stream_duration_ms = 0     # Hard cap on total streaming duration in ms (0 = unlimited, idle-progress timeout only)
+# allow_websocket = false        # Opt-in RFC 6455 WebSocket 101 Switching Protocols bidirectional tunnel (live-reloadable)
 
 [[routes]]
 host = "*"
@@ -212,3 +215,4 @@ cache_enabled = true
 # query_allow_params = ["page", "sort"]                        # Used when query_key_mode = "allow_list"
 # query_sort_params = false      # Sort retained query parameters lexicographically for higher cache hit ratio
 # max_stream_duration_ms = 0     # Hard cap on total streaming duration in ms (0 = unlimited, idle-progress timeout only)
+# allow_websocket = false        # Opt-in RFC 6455 WebSocket 101 Switching Protocols bidirectional tunnel (live-reloadable)

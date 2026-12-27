@@ -32,11 +32,40 @@ void on_l2_read_batch_trampoline(void* ctx, std::span<cache::L2ReadCompletion> i
 void ClientConn::try_serve_from_l0_or_l1() {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     // CONF-MED-04: Always sample current reactor timestamp so RetryLookup re-entry after
     // singleflight wait never evaluates freshness/Age against stale req_start_mono_ns_.
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    const bool is_range_lookup = (req_cache_mode_ == cache::RequestCacheMode::RangeLookup);
+
+    auto is_only_if_cached = [&]() -> bool {
+        if (!cfg.cache.respect_client_cache_control || !req.has_flag(http::kHdrCacheControl)) {
+            return false;
+        }
+        return http::parse_cache_control(req.all_headers(req_base, "Cache-Control")).only_if_cached;
+    };
+
+    auto send_only_if_cached_504 = [&]() {
+        const std::string cs = cfg.cache.cache_status_header
+                                   ? http::format_cache_status({
+                                         .proxy_name = cfg.server.via_pseudonym,
+                                         .detail = "only-if-cached",
+                                     })
+                                   : std::string{};
+        send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
+    };
+
+    auto fallback_range_to_origin_bypass = [&]() {
+        if (is_only_if_cached()) {
+            send_only_if_cached_504();
+            return;
+        }
+        req_cache_mode_ = cache::RequestCacheMode::Bypass;
+        pin_snapshot();
+        WorkerStats::inc(worker_.stats().bypasses);
+        start_upstream_fetch(/*is_retry=*/false);
+    };
 
     // 1. Thread-local lock-free L0 hot cache (0 locks, 0 atomic writes, 0 heap allocs!).
     auto try_l0_key = [&](const cache::PrimaryKey& key) -> bool {
@@ -56,11 +85,21 @@ void ClientConn::try_serve_from_l0_or_l1() {
                 req, req_base, l0_hit->freshness_lifetime_s, age,
                 /*requires_revalidation=*/false, l0_hit->forbid_stale, cfg.cache);
             if (action == cache::ReuseAction::ServeFresh) {
+                if (is_range_lookup) [[unlikely]] {
+                    if (l0_hit->status_code == 200 &&
+                        try_serve_range_from_cached(std::move(l0_hit), /*is_l2_hit=*/false, age,
+                                                    ttl)) {
+                        WorkerStats::inc(worker_.stats().l0_hits);
+                        return true;
+                    }
+                    fallback_range_to_origin_bypass();
+                    return true;
+                }
                 WorkerStats::inc(worker_.stats().l0_hits);
                 // PERF3-M2: Direct inline L0 fast path (skips std::variant, 10-field extraction,
                 // and flush_to_client() indirection on synchronous hits).
-                if (keep_alive_client_ && req.minor_version == 1 && client_write_buf_.empty() &&
-                    !debug_log_enabled() &&
+                if (sink_ == nullptr && keep_alive_client_ && req.minor_version == 1 &&
+                    client_write_buf_.empty() && !debug_log_enabled() &&
                     cache::evaluate_client_conditionals(
                         req, req_base, l0_hit->status_code, l0_hit->etag,
                         l0_hit->last_modified_epoch_s) == cache::ClientConditionalAction::ServeFull) {
@@ -102,6 +141,24 @@ void ClientConn::try_serve_from_l0_or_l1() {
             entry.requires_revalidation, entry.forbid_stale, cfg.cache,
             entry.stale_while_revalidate_s);
 
+        if (is_range_lookup) [[unlikely]] {
+            if (action == cache::ReuseAction::ServeFresh && entry.status_code == 200) {
+                if (res.eligible_for_l0 && worker_.l0().should_admit(key.hash)) {
+                    worker_.l0().promote(key, res.observed_epoch, entry);
+                }
+                if (try_serve_range_from_cached(std::move(res.response), /*is_l2_hit=*/false, age,
+                                                ttl)) {
+                    WorkerStats::inc(worker_.stats().l1_hits);
+                    return true;
+                }
+            } else if (action == cache::ReuseAction::OnlyIfCachedMiss) {
+                send_only_if_cached_504();
+                return true;
+            }
+            fallback_range_to_origin_bypass();
+            return true;
+        }
+
         if (action == cache::ReuseAction::ServeFresh) {
             WorkerStats::inc(worker_.stats().l1_hits);
             if (res.eligible_for_l0 && worker_.l0().should_admit(key.hash)) {
@@ -126,13 +183,7 @@ void ClientConn::try_serve_from_l0_or_l1() {
             return true;
         }
         if (action == cache::ReuseAction::OnlyIfCachedMiss) {
-            const std::string cs = cfg.cache.cache_status_header
-                                       ? http::format_cache_status({
-                                             .proxy_name = cfg.server.via_pseudonym,
-                                             .detail = "only-if-cached",
-                                         })
-                                       : std::string{};
-            send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
+            send_only_if_cached_504();
             return true;
         }
         if (action == cache::ReuseAction::Revalidate) {
@@ -170,20 +221,25 @@ void ClientConn::try_serve_from_l0_or_l1() {
         start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
     }
 
-    // Complete L1 miss (including HitForMiss, V161-MED-04): check client only-if-cached before
-    // touching L2 or origin per RFC 9111 §5.2.1.7.
-    if (req.has_flag(http::kHdrCacheControl)) {
-        const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
-        if (cfg.cache.respect_client_cache_control && req_cc.only_if_cached) {
-            const std::string cs = cfg.cache.cache_status_header
-                                       ? http::format_cache_status({
-                                             .proxy_name = cfg.server.via_pseudonym,
-                                             .detail = "only-if-cached",
-                                         })
-                                       : std::string{};
-            send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
+    // RangeLookup on L1 miss: check L2 (if configured & not HitForMiss) without joining
+    // singleflight, otherwise fall back cleanly to origin bypass (or 504 on only-if-cached).
+    if (is_range_lookup) [[unlikely]] {
+        if (l1_res.status != cache::L1LookupResult::Status::HitForMiss &&
+            worker_.cache_mgr().l2() != nullptr) {
+            consume_pending_head_materialized();
+            pin_snapshot();
+            start_l2_or_upstream();
             return;
         }
+        fallback_range_to_origin_bypass();
+        return;
+    }
+
+    // Complete L1 miss (including HitForMiss, V161-MED-04): check client only-if-cached before
+    // touching L2 or origin per RFC 9111 §5.2.1.7.
+    if (is_only_if_cached()) {
+        send_only_if_cached_504();
+        return;
     }
 
     if (l1_res.status == cache::L1LookupResult::Status::HitForMiss) {
@@ -205,8 +261,8 @@ void ClientConn::enter_singleflight_or_fetch(const std::vector<std::string>& kno
     pin_snapshot();
     auto& up = ensure_up();
     const auto& cfg = *active_snap().cfg;
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
 
     if (up.bypass_coalesce || req_cache_mode_ == cache::RequestCacheMode::NoCoalesce) {
         start_upstream_fetch(/*is_retry=*/false);
@@ -268,7 +324,7 @@ void ClientConn::start_l2_or_upstream() {
             .flight_id = read_id,
         };
         if (l2->try_enqueue_read_fused(
-                primary_key_, req_parser_.head(), req_parser_.head_buf(), now_wall, target)) {
+                primary_key_, req_head(), req_head_buf(), now_wall, target)) {
             state_ = State::WaitingDiskRead;
             // SEC2-MED-05: Use dedicated DiskRead timer so timeout falls back to upstream cleanly.
             arm_timer(TimerKind::DiskRead, active_snap().cfg->cache.singleflight_wait_timeout);
@@ -276,6 +332,27 @@ void ClientConn::start_l2_or_upstream() {
             return;
         }
         up.l2_read_id = 0;
+    }
+
+    if (req_cache_mode_ == cache::RequestCacheMode::RangeLookup) {
+        const auto& cfg = *active_snap().cfg;
+        const auto& req = req_head();
+        const std::string_view req_base = req_head_buf();
+        if (cfg.cache.respect_client_cache_control && req.has_flag(http::kHdrCacheControl)) {
+            const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
+            if (req_cc.only_if_cached) {
+                const std::string cs = cfg.cache.cache_status_header
+                                           ? http::format_cache_status({
+                                                 .proxy_name = cfg.server.via_pseudonym,
+                                                 .detail = "only-if-cached",
+                                             })
+                                           : std::string{};
+                send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
+                return;
+            }
+        }
+        req_cache_mode_ = cache::RequestCacheMode::Bypass;
+        WorkerStats::inc(worker_.stats().bypasses);
     }
 
     start_upstream_fetch(/*is_retry=*/false);
@@ -305,10 +382,12 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
     up_->l2_read_id = 0;
     cancel_timer();
 
+    const bool is_range_lookup = (req_cache_mode_ == cache::RequestCacheMode::RangeLookup);
+
     if (result.hit && result.response) {
         const auto& cfg = *active_snap().cfg;
-        const auto& req = req_parser_.head();
-        const std::string_view req_base = req_parser_.head_buf();
+        const auto& req = req_head();
+        const std::string_view req_base = req_head_buf();
         const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
 
         const uint64_t cur_epoch = worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
@@ -322,7 +401,8 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
                 result.response->requires_revalidation, result.response->forbid_stale, cfg.cache,
                 result.response->stale_while_revalidate_s);
 
-            if (reuse == cache::ReuseAction::ServeFresh) {
+            if (reuse == cache::ReuseAction::ServeFresh &&
+                (!is_range_lookup || result.response->status_code == 200)) {
                 const bool promote_to_l1 = worker_.should_promote_l2(primary_key_.hash);
                 bool valid_to_serve = true;
                 if (promote_to_l1) {
@@ -346,17 +426,26 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
                     }
                 }
                 if (valid_to_serve) {
-                    WorkerStats::inc(worker_.stats().l2_hits);
-                    release_singleflight_cached_if_leader(result.response);
-                    if (orphaned_) {
-                        destroy_self();
+                    if (is_range_lookup) {
+                        if (try_serve_range_from_cached(std::move(result.response),
+                                                        /*is_l2_hit=*/true, age, ttl)) {
+                            WorkerStats::inc(worker_.stats().l2_hits);
+                            return;
+                        }
+                    } else {
+                        WorkerStats::inc(worker_.stats().l2_hits);
+                        release_singleflight_cached_if_leader(result.response);
+                        if (orphaned_) {
+                            destroy_self();
+                            return;
+                        }
+                        serve_cached_hit(std::move(result.response), /*is_l2_hit=*/true, false, {},
+                                         std::nullopt, false, age, ttl);
                         return;
                     }
-                    serve_cached_hit(std::move(result.response), /*is_l2_hit=*/true, false, {},
-                                     std::nullopt, false, age, ttl);
-                    return;
                 }
-            } else if (reuse == cache::ReuseAction::ServeStaleWhileRevalidate && !orphaned_) {
+            } else if (!is_range_lookup && reuse == cache::ReuseAction::ServeStaleWhileRevalidate &&
+                       !orphaned_) {
                 WorkerStats::inc(worker_.stats().stale_while_revalidate_hits);
                 release_singleflight_pass_if_leader();
                 launch_swr_revalidation(
@@ -379,7 +468,7 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
                                            : std::string{};
                 send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
                 return;
-            } else if (reuse == cache::ReuseAction::Revalidate) {
+            } else if (!is_range_lookup && reuse == cache::ReuseAction::Revalidate) {
                 up_->stale_entry = std::move(result.response);
                 start_upstream_fetch(/*is_retry=*/false);
                 return;
@@ -387,6 +476,27 @@ void ClientConn::on_disk_read_done_impl(uint64_t flight_id, cache::L2ReadResult 
         } else {
             start_inval_epoch_ = cur_epoch;
         }
+    }
+
+    if (is_range_lookup) {
+        const auto& cfg = *active_snap().cfg;
+        const auto& req = req_head();
+        const std::string_view req_base = req_head_buf();
+        if (cfg.cache.respect_client_cache_control && req.has_flag(http::kHdrCacheControl)) {
+            const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
+            if (req_cc.only_if_cached) {
+                const std::string cs = cfg.cache.cache_status_header
+                                           ? http::format_cache_status({
+                                                 .proxy_name = cfg.server.via_pseudonym,
+                                                 .detail = "only-if-cached",
+                                             })
+                                           : std::string{};
+                send_local_error(504, "Gateway Timeout\n", keep_alive_client_, cs);
+                return;
+            }
+        }
+        req_cache_mode_ = cache::RequestCacheMode::Bypass;
+        WorkerStats::inc(worker_.stats().bypasses);
     }
 
     start_upstream_fetch(/*is_retry=*/false);
@@ -422,8 +532,8 @@ void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
 
     if (notif.outcome == cache::CoalesceOutcome::CachedHit && notif.response) {
         const auto& cfg = *active_snap().cfg;
-        const auto& req = req_parser_.head();
-        const std::string_view req_base = req_parser_.head_buf();
+        const auto& req = req_head();
+        const std::string_view req_base = req_head_buf();
         const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
 
         const bool vary_ok = notif.response->vary.matches(req, req_base);
@@ -461,7 +571,7 @@ void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
         up_->flight_leader_gen = notif.leader_gen;
         up_->was_coalesced_waiter = false;
         const uint64_t cur_primary_ep =
-            (req_parser_.head().method == http::Method::Head)
+            (req_head().method == http::Method::Head)
                 ? (worker_.cache_mgr().l1().mark_head_entries_seen(),
                    worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash))
                 : worker_.cache_mgr().l1().current_epoch(primary_key_.hash);
@@ -488,7 +598,7 @@ void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
             try_serve_from_l0_or_l1();
             return;
         }
-        if (req_parser_.head().method == http::Method::Head) {
+        if (req_head().method == http::Method::Head) {
             worker_.cache_mgr().l1().mark_head_entries_seen();
             start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
         } else {
@@ -502,7 +612,7 @@ void ClientConn::on_coalesce_done_impl(cache::CoalesceNotification notif) {
     if (notif.outcome == cache::CoalesceOutcome::BypassToUpstream) {
         up_->stale_entry.reset();
         up_->head_revalidating_get = false;
-        if (req_parser_.head().method == http::Method::Head) {
+        if (req_head().method == http::Method::Head) {
             worker_.cache_mgr().l1().mark_head_entries_seen();
             start_inval_epoch_ = worker_.cache_mgr().l1().current_epoch_seq_cst(primary_key_.hash);
         } else {
@@ -549,8 +659,8 @@ bool ClientConn::try_serve_waiter_stale_if_error(
         return false;
     }
     const auto& cfg = *active_snap().cfg;
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     if (!stale->vary.matches(req, req_base)) {
         return false;
@@ -640,8 +750,8 @@ void ClientConn::launch_swr_revalidation(
         return;
     }
     try {
-        const auto& req = req_parser_.head();
-        const std::string_view req_base = req_parser_.head_buf();
+        const auto& req = req_head();
+        const std::string_view req_base = req_head_buf();
         if (req_base.empty()) return;
 
         BackgroundRevalParams rp;
@@ -675,7 +785,8 @@ void ClientConn::launch_swr_revalidation(
         rp.peer_ip = peer_ip_;
         rp.scheme = target_.scheme;
         rp.peer_is_trusted = target_.peer_is_trusted;
-        rp.raw_req_head.assign(req_base.data(), req_base.size());
+        rp.req_head = req;
+        rp.req_head_buf.assign(req_base.data(), req_base.size());
         worker_.start_background_reval(std::move(rp));
     } catch (...) {
         // Never fail client if background SWR cannot start.

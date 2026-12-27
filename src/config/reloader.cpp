@@ -140,7 +140,8 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
         active.cache.stale_while_revalidate_enabled != candidate.cache.stale_while_revalidate_enabled ||
         active.cache.stale_if_error_enabled != candidate.cache.stale_if_error_enabled ||
         active.cache.max_tags_per_object != candidate.cache.max_tags_per_object ||
-        active.cache.max_tag_length != candidate.cache.max_tag_length) {
+        active.cache.max_tag_length != candidate.cache.max_tag_length ||
+        active.cache.serve_range_from_cache != candidate.cache.serve_range_from_cache) {
         diff.live_changes.emplace_back("cache.policy");
     }
     if (active.cache.l1.max_bytes != candidate.cache.l1.max_bytes) {

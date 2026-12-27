@@ -2730,6 +2730,279 @@ def run_suite(binary_path):
         )
         assert rc4 == 0 and "Configuration OK" in out4, f"expected hardened strict_edge OK: {rc4} {out4}"
 
+    def run_t98():
+        # v3.0.0: Zero-copy 206 Partial Content (bytes=0-9, bytes=-5), 416 Range Not Satisfiable,
+        # and If-Range matching strong ETag (206) vs mismatched/weak ETag (200) served from cache.
+        cfg_98 = os.path.join(tmpdir, "t98_range.toml")
+        p_98 = pick_free_port()
+        with open(cfg_98, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_98}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\nserve_range_from_cache = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = true\n'
+            )
+
+        pr = subprocess.Popen([binary_path, "--config", cfg_98],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_98)
+            state.reset()
+            payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            state.set_route(
+                "/range-obj",
+                {
+                    "headers": [
+                        ("Cache-Control", "public, max-age=60"),
+                        ("ETag", '"v3-strong-1"'),
+                    ],
+                    "body": payload,
+                },
+            )
+            # 1. Warm cache with full GET
+            st0, _, b0, _ = raw_request(p_98, b"GET /range-obj HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st0 == 200 and b0 == payload.encode(), f"warm GET failed: {st0}"
+            assert len(state.get_log("/range-obj")) == 1
+
+            # 2. Range: bytes=0-9 -> 206 Partial Content from cache
+            st1, h1, b1, _ = raw_request(
+                p_98, b"GET /range-obj HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-9\r\n\r\n"
+            )
+            assert st1 == 206, f"expected 206 for bytes=0-9, got {st1}"
+            assert b1 == b"0123456789", f"unexpected 206 body: {b1!r}"
+            assert hdr(h1, "content-range") == f"bytes 0-9/{len(payload)}", f"bad CR: {h1}"
+            assert hdr(h1, "accept-ranges") == "bytes", f"missing Accept-Ranges: {h1}"
+            assert "hit" in hdr(h1, "cache-status"), f"expected hit Cache-Status: {h1}"
+
+            # 3. Suffix range: bytes=-5 -> 206 Partial Content from cache
+            st2, h2, b2, _ = raw_request(
+                p_98, b"GET /range-obj HTTP/1.1\r\nHost: a.com\r\nRange: bytes=-5\r\n\r\n"
+            )
+            assert st2 == 206 and b2 == b"VWXYZ", f"expected suffix 206 VWXYZ, got {st2} {b2!r}"
+            assert hdr(h2, "content-range") == f"bytes {len(payload)-5}-{len(payload)-1}/{len(payload)}"
+
+            # 4. Unsatisfiable range -> 416 Range Not Satisfiable with Content-Range: bytes */len
+            st3, h3, b3, _ = raw_request(
+                p_98, b"GET /range-obj HTTP/1.1\r\nHost: a.com\r\nRange: bytes=999-\r\n\r\n"
+            )
+            assert st3 == 416 and b3 == b"", f"expected 416 empty body, got {st3} {b3!r}"
+            assert hdr(h3, "content-range") == f"bytes */{len(payload)}", f"bad 416 CR: {h3}"
+
+            # 5. If-Range matching strong ETag -> 206
+            st4, h4, b4, _ = raw_request(
+                p_98,
+                b'GET /range-obj HTTP/1.1\r\nHost: a.com\r\nRange: bytes=10-15\r\n'
+                b'If-Range: "v3-strong-1"\r\n\r\n',
+            )
+            assert st4 == 206 and b4 == b"ABCDEF", f"If-Range strong match failed: {st4} {b4!r}"
+            assert hdr(h4, "content-range") == f"bytes 10-15/{len(payload)}"
+
+            # 6. If-Range mismatched ETag -> full 200
+            st5, _, b5, _ = raw_request(
+                p_98,
+                b'GET /range-obj HTTP/1.1\r\nHost: a.com\r\nRange: bytes=10-15\r\n'
+                b'If-Range: "different"\r\n\r\n',
+            )
+            assert st5 == 200 and b5 == payload.encode(), f"If-Range mismatch should return 200: {st5}"
+
+            # 7. If-Range weak ETag -> RFC 9110 §13.1.5 requires strong comparison -> full 200
+            st6, _, b6, _ = raw_request(
+                p_98,
+                b'GET /range-obj HTTP/1.1\r\nHost: a.com\r\nRange: bytes=10-15\r\n'
+                b'If-Range: W/"v3-strong-1"\r\n\r\n',
+            )
+            assert st6 == 200 and b6 == payload.encode(), f"If-Range weak ETag should return 200: {st6}"
+
+            # All 7 requests served from a SINGLE origin fetch!
+            assert len(state.get_log("/range-obj")) == 1, (
+                f"expected 1 origin fetch, got {len(state.get_log('/range-obj'))}"
+            )
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t99():
+        # v3.0.0: Opt-in WebSocket 101 Switching Protocols bidirectional echo tunnel on
+        # allow_websocket=true route, and Upgrade stripping / 101->502 rejection on default route.
+        ws_seen_headers = []
+        ws_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ws_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ws_srv.bind(("127.0.0.1", 0))
+        ws_port = ws_srv.getsockname()[1]
+        ws_srv.listen(16)
+        ws_srv.settimeout(0.2)
+        ws_stop = threading.Event()
+
+        def ws_origin_loop():
+            while not ws_stop.is_set():
+                try:
+                    c, _ = ws_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                def handle_ws(conn):
+                    try:
+                        conn.settimeout(3.0)
+                        data = b""
+                        while b"\r\n\r\n" not in data:
+                            chunk = conn.recv(4096)
+                            if not chunk:
+                                return
+                            data += chunk
+                        head_end = data.index(b"\r\n\r\n")
+                        head_txt = data[:head_end].decode("latin1")
+                        ws_seen_headers.append(head_txt)
+                        if "/ws-101-reject" in head_txt:
+                            # Origin illegally replies 101 even without Upgrade -> proxy must 502!
+                            conn.sendall(
+                                b"HTTP/1.1 101 Switching Protocols\r\n"
+                                b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                            )
+                            return
+                        if "upgrade: websocket" in head_txt.lower():
+                            conn.sendall(
+                                b"HTTP/1.1 101 Switching Protocols\r\n"
+                                b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+                            )
+                            rest = data[head_end + 4:]
+                            if rest:
+                                conn.sendall(b"echo:" + rest)
+                            while True:
+                                frame = conn.recv(4096)
+                                if not frame:
+                                    break
+                                conn.sendall(b"echo:" + frame)
+                        else:
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                                b"Connection: close\r\n\r\nno-upgrade"
+                            )
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                threading.Thread(target=handle_ws, args=(c,), daemon=True).start()
+
+        ws_thr = threading.Thread(target=ws_origin_loop, daemon=True)
+        ws_thr.start()
+
+        cfg_99 = os.path.join(tmpdir, "t99_ws.toml")
+        p_99 = pick_free_port()
+        with open(cfg_99, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_99}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\n'
+                f'[[upstreams]]\nname = "ws_u"\nservers = ["127.0.0.1:{ws_port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/ws"\nupstream = "ws_u"\nallow_websocket = true\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "ws_u"\nallow_websocket = false\n'
+            )
+
+        pr = subprocess.Popen([binary_path, "--config", cfg_99],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_99)
+
+            ws_req_tpl = (
+                "GET {path} HTTP/1.1\r\n"
+                "Host: ws.test\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+
+            # 1. allow_websocket=true route -> 101 Switching Protocols + bidirectional echo tunnel
+            with socket.create_connection(("127.0.0.1", p_99), timeout=5.0) as s:
+                s.settimeout(5.0)
+                s.sendall(ws_req_tpl.format(path="/ws/chat").encode("latin1"))
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = s.recv(4096)
+                    assert chunk, "EOF before 101 response"
+                    resp += chunk
+                assert b"HTTP/1.1 101 " in resp, f"expected 101 Switching Protocols, got {resp!r}"
+                assert b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in resp
+
+                s.sendall(b"ping-1")
+                got1 = s.recv(4096)
+                assert got1 == b"echo:ping-1", f"WS echo 1 failed: {got1!r}"
+
+                s.sendall(b"ping-2")
+                got2 = s.recv(4096)
+                assert got2 == b"echo:ping-2", f"WS echo 2 failed: {got2!r}"
+
+            # 2. Default allow_websocket=false route -> Upgrade stripped from upstream request
+            st_no, _, b_no, _ = raw_request(
+                p_99, ws_req_tpl.format(path="/no-ws").encode("latin1")
+            )
+            assert st_no == 200 and b_no == b"no-upgrade", (
+                f"expected Upgrade stripped (200 no-upgrade), got {st_no} {b_no!r}"
+            )
+
+            # 3. Default allow_websocket=false route -> upstream 101 rejected as 502 Bad Gateway
+            st_502, _, _, _ = raw_request(
+                p_99, ws_req_tpl.format(path="/ws-101-reject").encode("latin1")
+            )
+            assert st_502 == 502, f"expected 502 when allow_websocket=false gets 101, got {st_502}"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+            ws_stop.set()
+            ws_srv.close()
+            ws_thr.join(timeout=3)
+
+    def run_t100():
+        # v3.0.0: serve_range_from_cache=false falls back to origin on Range requests, and
+        # httpccache --version reports 3.0.0.
+        ver = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=10)
+        assert ver.returncode == 0 and "3.0.0" in ver.stdout, (
+            f"expected --version to report 3.0.0, got rc={ver.returncode} out={ver.stdout!r}"
+        )
+
+        cfg_100 = os.path.join(tmpdir, "t100_range_off.toml")
+        p_100 = pick_free_port()
+        with open(cfg_100, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_100}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = true\nserve_range_from_cache = false\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = true\n'
+            )
+
+        pr = subprocess.Popen([binary_path, "--config", cfg_100],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_100)
+            state.reset()
+            state.set_route(
+                "/range-off",
+                {
+                    "headers": [("Cache-Control", "public, max-age=60")],
+                    "body": "0123456789ABCDEF",
+                },
+            )
+            st1, _, b1, _ = raw_request(p_100, b"GET /range-off HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"0123456789ABCDEF"
+            assert len(state.get_log("/range-off")) == 1
+
+            # With serve_range_from_cache=false, Range MUST bypass cache and contact origin!
+            st2, h2, _, _ = raw_request(
+                p_100, b"GET /range-off HTTP/1.1\r\nHost: a.com\r\nRange: bytes=0-4\r\n\r\n"
+            )
+            assert st2 == 200, f"expected origin bypass response, got {st2}"
+            assert "bypass" in hdr(h2, "cache-status"), f"expected fwd=bypass: {h2}"
+            assert len(state.get_log("/range-off")) == 2, (
+                f"expected Range bypass to hit origin (count=2), got {len(state.get_log('/range-off'))}"
+            )
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
@@ -2756,6 +3029,9 @@ def run_suite(binary_path):
         ("T95", "v2.4.0: [shield] per-IP RPS rate limiter returning 429 + Retry-After and allowlisted IP bypass", run_t95),
         ("T96", "v2.4.0: [shield] declarative L7 rules (methods/path/header/UA/query) + live SIGHUP reload", run_t96),
         ("T97", "v2.4.0: server.strict_edge=true rejects insecure configs on --check-config and accepts hardened edge config", run_t97),
+        ("T98", "v3.0.0: Zero-copy 206 Partial Content (bytes=0-9, bytes=-5), 416, and If-Range strong/weak ETag from cache", run_t98),
+        ("T99", "v3.0.0: Opt-in WebSocket 101 bidirectional echo tunnel (allow_websocket=true) and rejection when false", run_t99),
+        ("T100", "v3.0.0: cache.serve_range_from_cache=false bypasses to origin on Range and --version reports 3.0.0", run_t100),
     ]:
         try:
             fn()

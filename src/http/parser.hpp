@@ -84,6 +84,8 @@ public:
 
     void reset(Mode mode, bool request_was_head = false);
     void set_limits(ParserLimits limits) noexcept { limits_ = limits; }
+    void set_allow_101(bool allow) noexcept { allow_101_ = allow; }
+    [[nodiscard]] bool allow_101() const noexcept { return allow_101_; }
 
     [[nodiscard]] State state() const noexcept { return state_; }
     [[nodiscard]] const ParsedHead& head() const noexcept { return head_; }
@@ -188,6 +190,7 @@ private:
     Mode mode_{Mode::Request};
     ParserLimits limits_;
     bool request_was_head_{false};
+    bool allow_101_{false};
     State state_{State::StartLine};
     ParseError last_error_{ParseError::None};
 
@@ -203,5 +206,12 @@ private:
     uint8_t crlf_seen_{0};
     size_t trailer_bytes_{0};
 };
+
+// RFC 6455 §4.2.1 WebSocket upgrade request validation (pure, zero-alloc).
+// Checks: GET, HTTP/1.1, Connection contains "upgrade", Upgrade == "websocket" (case-insensitive),
+// single non-empty Sec-WebSocket-Key, single Sec-WebSocket-Version == "13", and no request body
+// (!has_content_length && !has_transfer_encoding && framing == None).
+[[nodiscard]] bool is_valid_websocket_upgrade_request(const ParsedHead& req,
+                                                      std::string_view base) noexcept;
 
 } // namespace httpccache::http

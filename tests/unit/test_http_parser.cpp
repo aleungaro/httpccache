@@ -3,9 +3,11 @@
 #include "http/cache_control.hpp"
 #include "http/date.hpp"
 #include "http/parser.hpp"
+#include "http/range.hpp"
 #include "http/serializer.hpp"
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -598,4 +600,308 @@ TEST(HttpParser, V221TraceHeaderFlagsAndStaticStripXRequestId) {
         EXPECT_EQ(s2.find("client-A"), std::string::npos);
         EXPECT_NE(s2.find("X-Custom: keep-me\r\n"), std::string::npos);
     }
+}
+
+TEST(HttpRange, ParseSingleByteRangeAllFormsOverflowsAndEdgeCases) {
+    // Empty / OWS -> None
+    {
+        const auto r1 = parse_single_byte_range("", 100);
+        EXPECT_EQ(r1.status, RangeStatus::None);
+        EXPECT_EQ(r1.content_length(), 0u);
+        const auto r2 = parse_single_byte_range("   \t ", 100);
+        EXPECT_EQ(r2.status, RangeStatus::None);
+    }
+
+    // Standard bytes=start-end (normal, single byte, clamping, case-insensitive unit)
+    {
+        const auto r = parse_single_byte_range("bytes=0-9", 100);
+        EXPECT_EQ(r.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(r.start, 0u);
+        EXPECT_EQ(r.end, 9u);
+        EXPECT_EQ(r.total_len, 100u);
+        EXPECT_EQ(r.content_length(), 10u);
+
+        const auto single = parse_single_byte_range("BYTES=0-0", 1);
+        EXPECT_EQ(single.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(single.start, 0u);
+        EXPECT_EQ(single.end, 0u);
+        EXPECT_EQ(single.content_length(), 1u);
+
+        const auto clamped = parse_single_byte_range("  Bytes=5-999  ", 10);
+        EXPECT_EQ(clamped.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(clamped.start, 5u);
+        EXPECT_EQ(clamped.end, 9u);
+        EXPECT_EQ(clamped.content_length(), 5u);
+    }
+
+    // Open-ended bytes=start-
+    {
+        const auto r = parse_single_byte_range("bytes=50-", 100);
+        EXPECT_EQ(r.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(r.start, 50u);
+        EXPECT_EQ(r.end, 99u);
+        EXPECT_EQ(r.content_length(), 50u);
+
+        const auto last_byte = parse_single_byte_range("bytes=99-", 100);
+        EXPECT_EQ(last_byte.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(last_byte.start, 99u);
+        EXPECT_EQ(last_byte.end, 99u);
+        EXPECT_EQ(last_byte.content_length(), 1u);
+    }
+
+    // Suffix bytes=-suffix (normal, full-size, oversized without underflow)
+    {
+        const auto r = parse_single_byte_range("bytes=-20", 100);
+        EXPECT_EQ(r.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(r.start, 80u);
+        EXPECT_EQ(r.end, 99u);
+        EXPECT_EQ(r.content_length(), 20u);
+
+        const auto exact = parse_single_byte_range("bytes=-100", 100);
+        EXPECT_EQ(exact.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(exact.start, 0u);
+        EXPECT_EQ(exact.end, 99u);
+        EXPECT_EQ(exact.content_length(), 100u);
+
+        const auto huge = parse_single_byte_range("bytes=-18446744073709551615", 10);
+        EXPECT_EQ(huge.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(huge.start, 0u);
+        EXPECT_EQ(huge.end, 9u);
+        EXPECT_EQ(huge.content_length(), 10u);
+    }
+
+    // Unsatisfiable: total_len == 0, start >= total_len, suffix == 0
+    {
+        EXPECT_EQ(parse_single_byte_range("bytes=0-0", 0).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=0-", 0).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=-1", 0).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=-0", 100).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=-0", 0).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=100-150", 100).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=100-", 100).status, RangeStatus::Unsatisfiable);
+        EXPECT_EQ(parse_single_byte_range("bytes=18446744073709551615-", 100).status,
+                  RangeStatus::Unsatisfiable);
+    }
+
+    // UINT64_MAX boundary without arithmetic overflow
+    {
+        constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+        const auto all = parse_single_byte_range("bytes=0-18446744073709551615", kMaxU64);
+        EXPECT_EQ(all.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(all.start, 0u);
+        EXPECT_EQ(all.end, kMaxU64 - 1);
+        EXPECT_EQ(all.content_length(), kMaxU64);
+
+        const auto tail =
+            parse_single_byte_range("bytes=18446744073709551614-18446744073709551615", kMaxU64);
+        EXPECT_EQ(tail.status, RangeStatus::Satisfiable);
+        EXPECT_EQ(tail.start, kMaxU64 - 1);
+        EXPECT_EQ(tail.end, kMaxU64 - 1);
+        EXPECT_EQ(tail.content_length(), 1u);
+    }
+
+    // Unsupported multi-range, non-bytes units, malformed syntax, and >uint64 overflows
+    const char* unsupported[] = {
+        "bytes=0-1, 2-3",
+        "bytes=0-1,2-3",
+        "items=0-5",
+        "kilobytes=0-1",
+        "bytes 0-5",
+        "bytes=",
+        "bytes=-",
+        "bytes=5-2",
+        "bytes=-1-2",
+        "bytes=1-2-3",
+        "bytes=0 - 5",
+        "bytes=a-b",
+        "bytes=+0-5",
+        "bytes=0-99999999999999999999999999",
+        "bytes=99999999999999999999999999-",
+        "bytes=-99999999999999999999999999",
+    };
+    for (const char* hdr : unsupported) {
+        const auto r = parse_single_byte_range(hdr, 100);
+        EXPECT_EQ(r.status, RangeStatus::UnsupportedMultiOrSyntax);
+        EXPECT_EQ(r.content_length(), 0u);
+    }
+}
+
+TEST(HttpRange, EvaluateIfRangeStrongEtagWeakEtagAndHttpDate) {
+    constexpr std::string_view kStrong = "\"etag-v1\"";
+    constexpr std::string_view kWeak = "W/\"etag-v1\"";
+    constexpr std::string_view kLm = "Sun, 06 Nov 1994 08:49:37 GMT";
+
+    // Strong ETag exact match
+    EXPECT_TRUE(evaluate_if_range("\"etag-v1\"", kStrong, kLm));
+    EXPECT_TRUE(evaluate_if_range("  \"etag-v1\"  ", kStrong, kLm));
+    // Strong ETag mismatch
+    EXPECT_FALSE(evaluate_if_range("\"etag-v2\"", kStrong, kLm));
+    // Weak ETag in If-Range MUST ALWAYS fail (RFC 9110 §13.1.5)
+    EXPECT_FALSE(evaluate_if_range("W/\"etag-v1\"", kStrong, kLm));
+    EXPECT_FALSE(evaluate_if_range("W/\"etag-v1\"", kWeak, kLm));
+    // Weak cached ETag MUST fail against strong If-Range
+    EXPECT_FALSE(evaluate_if_range("\"etag-v1\"", kWeak, kLm));
+    // Missing/malformed ETag
+    EXPECT_FALSE(evaluate_if_range("\"etag-v1\"", "", kLm));
+    EXPECT_FALSE(evaluate_if_range("\"unterminated", kStrong, kLm));
+    EXPECT_FALSE(evaluate_if_range("", kStrong, kLm));
+
+    // HTTP-date exact match (IMF-fixdate + equivalent RFC 850 / asctime)
+    EXPECT_TRUE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, kLm));
+    EXPECT_TRUE(evaluate_if_range("Sunday, 06-Nov-94 08:49:37 GMT", kStrong, kLm));
+    EXPECT_TRUE(evaluate_if_range("Sun Nov  6 08:49:37 1994", kStrong, kLm));
+    // HTTP-date mismatch (1 second later or earlier) -> must return false (full 200)
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:38 GMT", kStrong, kLm));
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:36 GMT", kStrong, kLm));
+    // Missing cached Last-Modified or invalid date
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, ""));
+    EXPECT_FALSE(evaluate_if_range("not-a-date", kStrong, kLm));
+}
+
+TEST(WebSocket, ValidationAllow101AndUpstreamSerialization) {
+    // 1. Valid WebSocket upgrade request + kHdrUpgrade flag
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view raw =
+            "GET /chat HTTP/1.1\r\n"
+            "Host: ws.example.com\r\n"
+            "Connection: keep-alive, Upgrade\r\n"
+            "Upgrade: WebSocket\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Sec-WebSocket-Protocol: chat, superchat\r\n"
+            "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+            "\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(raw)).status, HttpParser::StepStatus::HeadComplete);
+        EXPECT_TRUE(p.head().has_flag(kHdrUpgrade));
+        EXPECT_TRUE(p.head().has_flag(kHdrConnection));
+        EXPECT_FALSE(p.head().has_flag(kHdrRange));
+        EXPECT_FALSE(p.head().has_flag(kHdrIfRange));
+        EXPECT_TRUE(is_valid_websocket_upgrade_request(p.head(), p.head_buf()));
+
+        const UpstreamRequestOptions opts{
+            .method = "GET",
+            .target_uri = "/chat",
+            .normalized_host = "ws.example.com",
+            .peer_ip = "198.51.100.7",
+            .scheme = "http",
+            .via_pseudonym = "httpccache",
+            .keep_alive = true,
+        };
+
+        // Default forward_websocket_upgrade=false strips Upgrade, Connection: Upgrade, Sec-WebSocket-*
+        const std::string normal_out =
+            serialize_upstream_request_head(p.head(), p.head_buf(), opts);
+        EXPECT_EQ(normal_out.find("Upgrade:"), std::string::npos);
+        EXPECT_EQ(normal_out.find("Sec-WebSocket-Key:"), std::string::npos);
+        EXPECT_EQ(normal_out.find("Sec-WebSocket-Version:"), std::string::npos);
+        EXPECT_EQ(normal_out.find("Sec-WebSocket-Protocol:"), std::string::npos);
+        EXPECT_NE(normal_out.find("Connection: keep-alive\r\n\r\n"), std::string::npos);
+
+        // forward_websocket_upgrade=true emits Upgrade: websocket, Connection: Upgrade, preserves Sec-WebSocket-*
+        const std::string ws_out =
+            serialize_upstream_request_head(p.head(), p.head_buf(), opts, /*forward_websocket_upgrade=*/true);
+        EXPECT_NE(ws_out.find("Upgrade: websocket\r\n"), std::string::npos);
+        EXPECT_NE(ws_out.find("Connection: Upgrade\r\n\r\n"), std::string::npos);
+        EXPECT_NE(ws_out.find("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"), std::string::npos);
+        EXPECT_NE(ws_out.find("Sec-WebSocket-Version: 13\r\n"), std::string::npos);
+        EXPECT_NE(ws_out.find("Sec-WebSocket-Protocol: chat, superchat\r\n"), std::string::npos);
+        EXPECT_NE(ws_out.find("Sec-WebSocket-Extensions: permessage-deflate\r\n"), std::string::npos);
+        EXPECT_EQ(ws_out.find("Connection: keep-alive"), std::string::npos);
+
+        // Also works via UpstreamRequestOptions::forward_websocket_upgrade
+        UpstreamRequestOptions ws_opts = opts;
+        ws_opts.forward_websocket_upgrade = true;
+        EXPECT_EQ(serialize_upstream_request_head(p.head(), p.head_buf(), ws_opts), ws_out);
+    }
+
+    // 2. Invalid WebSocket upgrade requests rejected
+    const char* bad_ws_reqs[] = {
+        // Non-GET
+        "POST /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // HTTP/1.0
+        "GET /chat HTTP/1.0\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Missing Connection: upgrade token
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Wrong Upgrade protocol
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Missing Sec-WebSocket-Key
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n",
+        // Empty Sec-WebSocket-Key
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key:   \r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Duplicate Sec-WebSocket-Key
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: k1\r\nSec-WebSocket-Key: k2\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        // Wrong Sec-WebSocket-Version
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n",
+        // Request body present (Content-Length: 0 or >0 or chunked)
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        "Content-Length: 0\r\n\r\n",
+        "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n",
+    };
+    for (const char* raw : bad_ws_reqs) {
+        HttpParser p(HttpParser::Mode::Request);
+        ASSERT_EQ(p.consume_head(as_bytes_sv(raw)).status, HttpParser::StepStatus::HeadComplete);
+        EXPECT_FALSE(is_valid_websocket_upgrade_request(p.head(), p.head_buf()));
+    }
+
+    // 3. HttpParser::set_allow_101(false) vs (true) + reset() restores false
+    {
+        constexpr std::string_view resp_101_head =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+            "\r\n";
+        const std::string resp_101_with_frame = std::string(resp_101_head) + "\x81\x02hi";
+
+        // Default allow_101 == false -> 502 BadGateway
+        HttpParser p(HttpParser::Mode::Response);
+        EXPECT_FALSE(p.allow_101());
+        const auto r_deny = p.consume_head(as_bytes_sv(resp_101_with_frame));
+        EXPECT_EQ(r_deny.status, HttpParser::StepStatus::Error);
+        EXPECT_EQ(r_deny.error, ParseError::BadGateway);
+
+        // Opt-in allow_101 == true -> HeadComplete, State::Complete, trailing frame bytes untouched
+        p.reset(HttpParser::Mode::Response);
+        p.set_allow_101(true);
+        EXPECT_TRUE(p.allow_101());
+        const auto r_allow = p.consume_head(as_bytes_sv(resp_101_with_frame));
+        ASSERT_EQ(r_allow.status, HttpParser::StepStatus::HeadComplete);
+        EXPECT_EQ(r_allow.consumed, resp_101_head.size());
+        EXPECT_EQ(p.head().status_code, 101u);
+        EXPECT_EQ(p.head().framing, BodyFraming::None);
+        EXPECT_EQ(p.state(), HttpParser::State::Complete);
+        EXPECT_TRUE(p.head().has_flag(kHdrUpgrade));
+
+        // 101 with Content-Length or Transfer-Encoding STILL rejected even when allow_101 == true
+        p.reset(HttpParser::Mode::Response);
+        p.set_allow_101(true);
+        const auto r_bad_cl = p.consume_head(as_bytes_sv(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Content-Length: 4\r\n\r\n"));
+        EXPECT_EQ(r_bad_cl.status, HttpParser::StepStatus::Error);
+        EXPECT_EQ(r_bad_cl.error, ParseError::BadGateway);
+
+        // reset() clears allow_101 back to false so pooled parsers never leak opt-in state!
+        p.reset(HttpParser::Mode::Response);
+        EXPECT_FALSE(p.allow_101());
+        const auto r_after_reset = p.consume_head(as_bytes_sv(resp_101_head));
+        EXPECT_EQ(r_after_reset.status, HttpParser::StepStatus::Error);
+        EXPECT_EQ(r_after_reset.error, ParseError::BadGateway);
+    }
+
+    // 4. Reason phrases for 101 and 416
+    EXPECT_EQ(default_reason_phrase(101), "Switching Protocols");
+    EXPECT_EQ(default_reason_phrase(416), "Range Not Satisfiable");
 }

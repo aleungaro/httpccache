@@ -45,6 +45,9 @@ public:
     [[nodiscard]] std::string_view alpn_protocol() const noexcept override {
         return negotiated_alpn_;
     }
+    [[nodiscard]] std::string_view negotiated_alpn() const noexcept {
+        return negotiated_alpn_;
+    }
     [[nodiscard]] bool has_pending_read_bytes() const noexcept override;
     [[nodiscard]] bool is_idle_clean() const noexcept override;
     [[nodiscard]] bool is_tls() const noexcept override { return true; }

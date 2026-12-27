@@ -1,5 +1,6 @@
 #include "proxy/client_conn.hpp"
 
+#include "http/range.hpp"
 #include "http/serializer.hpp"
 #include "proxy/client_conn_internal.hpp"
 #include "proxy/worker.hpp"
@@ -13,6 +14,74 @@
 namespace httpccache::proxy {
 
 using namespace detail;
+
+namespace {
+
+// Extract raw Last-Modified header value from pre-serialized static_headers_only() wire bytes.
+std::string_view extract_header_from_static_wire(std::span<const std::byte> wire,
+                                                 std::string_view target_name) noexcept {
+    const std::string_view sv(reinterpret_cast<const char*>(wire.data()), wire.size());
+    size_t pos = 0;
+    while (pos < sv.size()) {
+        const size_t eol = sv.find("\r\n", pos);
+        if (eol == std::string_view::npos || eol == pos) break;
+        const std::string_view line = sv.substr(pos, eol - pos);
+        const size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view name = line.substr(0, colon);
+            if (name.size() == target_name.size() && ascii_iequals(name, target_name)) {
+                return trim_ows(line.substr(colon + 1));
+            }
+        }
+        pos = eol + 2;
+    }
+    return {};
+}
+
+// Append filtered static headers (skipping Content-Length, Content-Range, Accept-Ranges) for 206.
+void append_filtered_206_static_headers(std::string& dst, std::span<const std::byte> wire) {
+    const std::string_view sv(reinterpret_cast<const char*>(wire.data()), wire.size());
+    size_t pos = 0;
+    while (pos < sv.size()) {
+        const size_t eol = sv.find("\r\n", pos);
+        if (eol == std::string_view::npos || eol == pos) break;
+        const std::string_view line = sv.substr(pos, eol - pos);
+        const size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view name = line.substr(0, colon);
+            if (!ascii_iequals(name, "Content-Length") &&
+                !ascii_iequals(name, "Content-Range") &&
+                !ascii_iequals(name, "Accept-Ranges")) {
+                dst.append(line);
+                dst.append("\r\n");
+            }
+        }
+        pos = eol + 2;
+    }
+}
+
+} // namespace
+
+void ClientConn::format_server_timing_into(std::string& dst, std::string_view st_desc) const {
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    const uint64_t dur_us =
+        (req_start_mono_ns_ > 0 && now_ns > req_start_mono_ns_)
+            ? static_cast<uint64_t>((now_ns - req_start_mono_ns_) / 1000LL)
+            : 0ULL;
+    const uint64_t ms_whole = dur_us / 1000ULL;
+    const uint64_t ms_tenth = (dur_us % 1000ULL) / 100ULL;
+    dst.clear();
+    dst.append("cache;desc=");
+    dst.append(st_desc);
+    dst.append(";dur=");
+    char num_buf[24];
+    if (const auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), ms_whole);
+        ec == std::errc{}) {
+        dst.append(num_buf, static_cast<size_t>(p - num_buf));
+    }
+    dst.push_back('.');
+    dst.push_back(static_cast<char>('0' + ms_tenth));
+}
 
 void ClientConn::append_observability_headers(std::string& dst,
                                               bool emit_server_timing,
@@ -73,7 +142,7 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
         serve_cached_hit(std::move(l0_hit), false, false, {}, std::nullopt, false, age_s, ttl_s);
         return;
     }
-    const bool is_head = (req_parser_.head().method == http::Method::Head);
+    const bool is_head = (req_head().method == http::Method::Head);
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     const auto& lr = *l0_hit;
 
@@ -209,8 +278,8 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
                                   std::string_view detail_override) {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
 
     uint16_t status_code = 200;
@@ -306,6 +375,56 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     const std::string_view eff_detail =
         detail_override.empty() ? (is_l2_hit ? std::string_view("l2-hit") : std::string_view{})
                                 : detail_override;
+
+    if (sink_ != nullptr) {
+        cs_scratch_.clear();
+        if (cfg.cache.cache_status_header) {
+            http::format_cache_status_into(cs_scratch_, http::CacheStatusInfo{
+                .proxy_name = cfg.server.via_pseudonym,
+                .hit = pure_hit,
+                .ttl_s = pure_hit ? std::optional<int64_t>(ttl_s) : std::nullopt,
+                .fwd = fwd_reason,
+                .fwd_status = fwd_status,
+                .stored = stored_flag,
+                .collapsed = collapsed_waiter,
+                .detail = eff_detail,
+            });
+        }
+        if (cond == cache::ClientConditionalAction::Return412) {
+            send_local_error(412, "Precondition Failed\n", false, cs_scratch_);
+            return;
+        }
+        build_via_header_into(via_scratch_, upstream_via, cfg.server.via_pseudonym);
+        std::string st_val;
+        if (emit_st) {
+            format_server_timing_into(st_val, st_desc);
+        }
+        const bool is_304 = (cond == cache::ClientConditionalAction::Return304);
+        CachedDeliveryMeta meta;
+        meta.is_l2_hit = is_l2_hit;
+        meta.collapsed_waiter = collapsed_waiter;
+        meta.stored = stored_flag;
+        meta.fwd_reason = fwd_reason;
+        meta.fwd_status = fwd_status;
+        meta.precomputed_age_s = age_s;
+        meta.precomputed_ttl_s = ttl_s;
+        meta.detail = eff_detail;
+        meta.status_code = eff_status;
+        meta.age_s = age_s;
+        meta.via_value = via_scratch_;
+        meta.cache_status_value = cs_scratch_;
+        meta.server_timing_value = st_val;
+        meta.request_id_value = (emit_rid && req_id_len_ > 0) ? req_id_view() : std::string_view{};
+        meta.is_304 = is_304;
+        meta.is_head = is_head;
+        meta.body_offset = 0;
+        meta.body_length = (is_head || is_304 || eff_status == 204) ? 0u : body_len;
+
+        sink_->send_cached_response(std::move(handle), meta);
+        sink_response_done_ = true;
+        finish_transaction();
+        return;
+    }
 
     if (cond != cache::ClientConditionalAction::ServeFull) {
         cs_scratch_.clear();
@@ -471,6 +590,290 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     }
 }
 
+void ClientConn::serve_range_416(uint64_t total_len,
+                                 bool is_l2_hit,
+                                 bool is_l0,
+                                 int64_t ttl_s) {
+    const auto& cfg = *active_snap().cfg;
+    resp_status_ = 416;
+    resp_is_cache_hit_ = true;
+    access_cache_label_ = is_l2_hit ? "l2_hit" : (is_l0 ? "l0_hit" : "l1_hit");
+    resp_bytes_sent_ = 0;
+    if ((cfg.server.access_log || cfg.server.emit_request_id_header) && req_id_len_ == 0) {
+        ensure_req_id_generated();
+    }
+
+    char cr_buf[48];
+    std::string_view cr_val;
+    {
+        std::memcpy(cr_buf, "bytes */", 8);
+        if (const auto [p, ec] = std::to_chars(cr_buf + 8, cr_buf + sizeof(cr_buf), total_len);
+            ec == std::errc{}) {
+            cr_val = std::string_view(cr_buf, static_cast<size_t>(p - cr_buf));
+        }
+    }
+
+    cs_scratch_.clear();
+    if (cfg.cache.cache_status_header) {
+        http::format_cache_status_into(cs_scratch_, http::CacheStatusInfo{
+            .proxy_name = cfg.server.via_pseudonym,
+            .hit = true,
+            .ttl_s = ttl_s,
+            .detail = is_l2_hit ? std::string_view("l2-hit") : std::string_view{},
+        });
+    }
+
+    const bool emit_st = cfg.cache.cache_status_header;
+    const bool emit_rid = client_sent_req_id_ || cfg.server.emit_request_id_header;
+    if (sink_ != nullptr) {
+        std::array<ResponseHeaderField, 3> extra{};
+        size_t extra_n = 0;
+        if (!cr_val.empty()) {
+            extra[extra_n++] = ResponseHeaderField{"Content-Range", cr_val};
+        }
+        std::string st_val;
+        if (emit_st) {
+            format_server_timing_into(st_val, "HIT");
+            extra[extra_n++] = ResponseHeaderField{"Server-Timing", st_val};
+        }
+        if (emit_rid && req_id_len_ > 0) {
+            extra[extra_n++] = ResponseHeaderField{"X-Request-Id", req_id_view()};
+        }
+        sink_->send_local_error(416, {}, false, cs_scratch_,
+                                std::span<const ResponseHeaderField>{extra.data(), extra_n});
+        sink_response_done_ = true;
+        finish_transaction();
+        return;
+    }
+
+    consume_pending_head_materialized();
+    std::string raw;
+    raw.reserve(256);
+    raw.append(req_head().minor_version == 0 ? "HTTP/1.0 416 Range Not Satisfiable\r\n"
+                                             : "HTTP/1.1 416 Range Not Satisfiable\r\n");
+    if (!cr_val.empty()) {
+        raw.append("Content-Range: ");
+        raw.append(cr_val);
+        raw.append("\r\n");
+    }
+    raw.append("Content-Length: 0\r\n");
+    if (!cs_scratch_.empty()) {
+        raw.append("Cache-Status: ");
+        raw.append(cs_scratch_);
+        raw.append("\r\n");
+    }
+    append_observability_headers(raw, emit_st, "HIT", emit_rid);
+    raw.append(keep_alive_client_ ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+
+    if (!client_write_buf_.append(raw)) {
+        destroy_self();
+        return;
+    }
+    state_ = State::FlushingClient;
+    flush_to_client();
+    if (state_ == State::FlushingClient) {
+        arm_timer(TimerKind::ClientWrite, cfg.limits.client_write_timeout);
+    }
+}
+
+bool ClientConn::try_serve_range_from_cached(CachedPayloadHandle handle,
+                                             bool is_l2_hit,
+                                             int64_t age_s,
+                                             int64_t ttl_s) {
+    const auto& snap = active_snap();
+    const auto& cfg = *snap.cfg;
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
+
+    uint16_t status_code = 200;
+    std::string_view etag;
+    std::optional<int64_t> lm_s;
+    std::string_view lm_str;
+    std::string_view upstream_via;
+    std::span<const std::byte> stored_hdrs_wire;
+    size_t sh_len = 0;
+    size_t body_len = 0;
+    const bool is_l0 = std::holds_alternative<cache::LocalResponsePtr>(handle);
+
+    std::visit(
+        [&](const auto& ptr) {
+            using T = std::decay_t<decltype(ptr)>;
+            if constexpr (!std::is_same_v<T, std::monostate>) {
+                status_code = ptr->status_code;
+                etag = ptr->etag;
+                lm_s = ptr->last_modified_epoch_s;
+                upstream_via = ptr->upstream_via;
+                stored_hdrs_wire = ptr->static_headers_only();
+                sh_len = ptr->static_hdr_len;
+                body_len = ptr->body_len;
+                if constexpr (std::is_same_v<T, std::shared_ptr<const cache::StoredResponse>>) {
+                    lm_str = ptr->last_modified;
+                } else {
+                    lm_str = extract_header_from_static_wire(stored_hdrs_wire, "Last-Modified");
+                }
+            }
+        },
+        handle);
+
+    if (status_code != 200) {
+        return false;
+    }
+
+    // RFC 9110 §13.2.2: If-Match / If-Unmodified-Since / If-None-Match / If-Modified-Since
+    // take precedence before Range / If-Range evaluation.
+    const auto cond = cache::evaluate_client_conditionals(req, req_base, status_code, etag, lm_s);
+    if (cond != cache::ClientConditionalAction::ServeFull) {
+        serve_cached_hit(std::move(handle), is_l2_hit, false, {}, std::nullopt, false, age_s, ttl_s);
+        return true;
+    }
+
+    const auto range_vals = req.all_headers(req_base, "Range");
+    if (range_vals.size() != 1) {
+        return false;
+    }
+
+    // RFC 9110 §13.1.5: If-Range mismatch -> ignore Range and serve full cached 200.
+    if (req.has_flag(http::kHdrIfRange)) {
+        const auto if_range_vals = req.all_headers(req_base, "If-Range");
+        if (!if_range_vals.empty()) {
+            const bool if_range_ok =
+                (if_range_vals.size() == 1) &&
+                http::evaluate_if_range(if_range_vals[0], etag, lm_str);
+            if (!if_range_ok) {
+                serve_cached_hit(std::move(handle), is_l2_hit, false, {}, std::nullopt, false,
+                                 age_s, ttl_s);
+                return true;
+            }
+        }
+    }
+
+    const auto rres = http::parse_single_byte_range(range_vals[0], body_len);
+    if (rres.status == http::RangeStatus::UnsupportedMultiOrSyntax ||
+        rres.status == http::RangeStatus::None) {
+        return false;
+    }
+    if (rres.status == http::RangeStatus::Unsatisfiable) {
+        serve_range_416(body_len, is_l2_hit, is_l0, ttl_s);
+        return true;
+    }
+
+    // Satisfiable single byte range -> zero-copy 206 Partial Content!
+    const size_t start = static_cast<size_t>(rres.start);
+    const size_t range_len = static_cast<size_t>(rres.content_length());
+    char cr_buf[96];
+    std::string_view cr_val;
+    {
+        char* cur = cr_buf;
+        char* const end = cr_buf + sizeof(cr_buf);
+        std::memcpy(cur, "bytes ", 6);
+        cur += 6;
+        if (const auto [p1, ec1] = std::to_chars(cur, end, rres.start);
+            ec1 == std::errc{} && p1 < end) {
+            cur = p1;
+            *cur++ = '-';
+            if (const auto [p2, ec2] = std::to_chars(cur, end, rres.end);
+                ec2 == std::errc{} && p2 < end) {
+                cur = p2;
+                *cur++ = '/';
+                if (const auto [p3, ec3] = std::to_chars(cur, end, rres.total_len);
+                    ec3 == std::errc{}) {
+                    cr_val = std::string_view(cr_buf, static_cast<size_t>(p3 - cr_buf));
+                }
+            }
+        }
+    }
+
+    resp_status_ = 206;
+    resp_is_cache_hit_ = true;
+    access_cache_label_ = is_l2_hit ? "l2_hit" : (is_l0 ? "l0_hit" : "l1_hit");
+    resp_bytes_sent_ = range_len;
+
+    const bool emit_st = cfg.cache.cache_status_header;
+    const bool emit_rid = client_sent_req_id_ || cfg.server.emit_request_id_header;
+    const std::string_view eff_detail =
+        is_l2_hit ? std::string_view("l2-hit") : std::string_view{};
+
+    build_via_header_into(via_scratch_, upstream_via, cfg.server.via_pseudonym);
+    cs_scratch_.clear();
+    if (cfg.cache.cache_status_header) {
+        http::format_cache_status_into(cs_scratch_, http::CacheStatusInfo{
+            .proxy_name = cfg.server.via_pseudonym,
+            .hit = true,
+            .ttl_s = ttl_s,
+            .detail = eff_detail,
+        });
+    }
+
+    if (sink_ != nullptr) {
+        std::string st_val;
+        if (emit_st) {
+            format_server_timing_into(st_val, "HIT");
+        }
+        CachedDeliveryMeta meta;
+        meta.is_l2_hit = is_l2_hit;
+        meta.precomputed_age_s = age_s;
+        meta.precomputed_ttl_s = ttl_s;
+        meta.detail = eff_detail;
+        meta.status_code = 206;
+        meta.age_s = age_s;
+        meta.via_value = via_scratch_;
+        meta.cache_status_value = cs_scratch_;
+        meta.server_timing_value = st_val;
+        meta.request_id_value = (emit_rid && req_id_len_ > 0) ? req_id_view() : std::string_view{};
+        meta.content_range_value = cr_val;
+        meta.emit_accept_ranges_bytes = true;
+        meta.is_304 = false;
+        meta.is_head = false;
+        meta.body_offset = start;
+        meta.body_length = range_len;
+
+        sink_->send_cached_response(std::move(handle), meta);
+        sink_response_done_ = true;
+        finish_transaction();
+        return true;
+    }
+
+    // HTTP/1.1 zero-copy 2-iovec delivery via Path A1:
+    //   iov[0] = dynamic_prefix_ (206 head + dynamic + filtered static + Content-Range + Accept-Ranges + Content-Length + \r\n)
+    //   iov[1] = storage_base + sh_len + start  (length = range_len)
+    http::format_dynamic_response_prefix_into(dynamic_prefix_, http::DynamicPrefixOptions{
+        .status_code = 206,
+        .reason = "Partial Content",
+        .age_s = age_s,
+        .via_value = via_scratch_,
+        .cache_status_value = cs_scratch_,
+        .keep_alive = keep_alive_client_,
+        .client_minor_version = req.minor_version,
+    });
+    append_observability_headers(dynamic_prefix_, emit_st, "HIT", emit_rid);
+    append_filtered_206_static_headers(dynamic_prefix_, stored_hdrs_wire);
+    dynamic_prefix_.append("Accept-Ranges: bytes\r\nContent-Range: ");
+    dynamic_prefix_.append(cr_val);
+    dynamic_prefix_.append("\r\nContent-Length: ");
+    char cl_buf[24];
+    if (const auto [p, ec] = std::to_chars(cl_buf, cl_buf + sizeof(cl_buf), range_len);
+        ec == std::errc{}) {
+        dynamic_prefix_.append(cl_buf, static_cast<size_t>(p - cl_buf));
+    }
+    dynamic_prefix_.append("\r\n\r\n");
+
+    using_inline_l0_wire_ = false;
+    inline_wire_ptr_ = nullptr;
+    inline_prefix_len_ = 0;
+    cached_handle_ = std::move(handle);
+    active_prefix_view_ = dynamic_prefix_;
+    prefix_off_ = 0;
+    storage_off_ = sh_len + start;
+    storage_end_ = sh_len + start + range_len;
+
+    state_ = State::FlushingClient;
+    flush_to_client();
+    if (state_ == State::FlushingClient) {
+        arm_timer(TimerKind::ClientWrite, cfg.limits.client_write_timeout);
+    }
+    return true;
+}
+
 void ClientConn::send_cached_response(CachedPayloadHandle handle, const CachedDeliveryMeta& meta) {
     serve_cached_hit(std::move(handle), meta.is_l2_hit, meta.collapsed_waiter, meta.fwd_reason,
                      meta.fwd_status, meta.stored, meta.precomputed_age_s, meta.precomputed_ttl_s,
@@ -479,7 +882,10 @@ void ClientConn::send_cached_response(CachedPayloadHandle handle, const CachedDe
 
 bool ClientConn::send_interim_1xx(uint16_t status_code) {
     if (orphaned_ || state_ == State::Closed) return false;
-    if (status_code == 100 && req_parser_.head().minor_version >= 1) {
+    if (sink_ != nullptr) {
+        return sink_->send_interim_1xx(status_code);
+    }
+    if (status_code == 100 && req_head().minor_version >= 1) {
         if (!client_write_buf_.append("HTTP/1.1 100 Continue\r\n\r\n")) {
             return false;
         }
@@ -491,7 +897,21 @@ bool ClientConn::send_interim_1xx(uint16_t status_code) {
 
 bool ClientConn::send_response_headers(const StreamResponseHeaders& hdrs) {
     if (orphaned_ || state_ == State::Closed) return false;
-    const auto& req = req_parser_.head();
+    if (sink_ != nullptr) {
+        if (!sink_->send_response_headers(hdrs)) {
+            return false;
+        }
+        if (up_) {
+            up_->client_headers_sent = true;
+            up_->stream_chunked_to_client = false;
+        }
+        if (hdrs.end_stream) {
+            sink_response_done_ = true;
+            finish_transaction();
+        }
+        return state_ != State::Closed;
+    }
+    const auto& req = req_head();
     std::string out;
     out.reserve(512);
     const std::string_view reason =
@@ -548,10 +968,41 @@ bool ClientConn::send_response_headers(const StreamResponseHeaders& hdrs) {
     return state_ != State::Closed;
 }
 
+void ClientConn::drain_pending_body_to_sink() {
+    if (!up_ || !sink_ || orphaned_ || state_ == State::Closed) return;
+    auto& up = *up_;
+    while (up.pending_body_off < up.pending_body_buf.size() && !sink_->is_stream_backpressured()) {
+        const size_t rem = up.pending_body_buf.size() - up.pending_body_off;
+        const size_t take = std::min<size_t>(rem, 16 * 1024);
+        const std::span<const std::byte> slice{up.pending_body_buf.data() + up.pending_body_off,
+                                               take};
+        if (!sink_->send_response_body_chunk(slice)) {
+            destroy_self();
+            return;
+        }
+        up.pending_body_off += take;
+    }
+    if (up.pending_body_off >= up.pending_body_buf.size() && !up.pending_body_buf.empty()) {
+        free_pending_body_buf();
+    }
+}
+
 bool ClientConn::send_response_body_chunk(std::span<const std::byte> data) {
     if (orphaned_ || state_ == State::Closed) return false;
     if (data.empty()) return true;
     resp_bytes_sent_ += data.size();
+    if (sink_ != nullptr) {
+        if (up_ && (!up_->pending_body_buf.empty() || sink_->is_stream_backpressured())) {
+            up_->pending_body_buf.insert(up_->pending_body_buf.end(), data.begin(), data.end());
+            drain_pending_body_to_sink();
+            return state_ != State::Closed && !orphaned_;
+        }
+        if (!sink_->send_response_body_chunk(data)) {
+            destroy_self();
+            return false;
+        }
+        return state_ != State::Closed && !orphaned_;
+    }
     const bool chunked = up_ && up_->stream_chunked_to_client;
     const size_t needed = chunked ? (data.size() + 26) : data.size();
     if (up_ && (!up_->pending_body_buf.empty() || client_write_buf_.remaining_capacity() < needed)) {
@@ -579,6 +1030,30 @@ bool ClientConn::send_response_body_chunk(std::span<const std::byte> data) {
 
 void ClientConn::finish_response() {
     if (orphaned_ || state_ == State::Closed) return;
+    if (sink_ != nullptr) {
+        if (up_ && !up_->pending_body_buf.empty()) {
+            drain_pending_body_to_sink();
+            if (state_ == State::Closed || orphaned_) return;
+            if (up_ && !up_->pending_body_buf.empty()) {
+                state_ = State::FlushingClient;
+                const auto write_to = active_snap().cfg->limits.client_write_timeout;
+                if (up_->stream_deadline_ns > 0) {
+                    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+                    const MonotonicNs cand = now_ns + write_to.count() * 1'000'000LL;
+                    last_progress_refresh_ns_ = now_ns;
+                    arm_timer_deadline(TimerKind::ClientWrite,
+                                       std::min(cand, up_->stream_deadline_ns));
+                } else {
+                    arm_timer(TimerKind::ClientWrite, write_to);
+                }
+                return;
+            }
+        }
+        sink_->finish_response();
+        sink_response_done_ = true;
+        finish_transaction();
+        return;
+    }
     if (up_ && up_->stream_chunked_to_client) {
         if (!up_->pending_body_buf.empty() || !client_write_buf_.append(http::kFinalChunk)) {
             up_->pending_final_chunk = true;
@@ -602,14 +1077,15 @@ void ClientConn::finish_response() {
 void ClientConn::send_local_error(uint16_t status,
                                   std::string_view body,
                                   bool keep_alive,
-                                  std::string_view cache_status) {
+                                  std::string_view cache_status,
+                                  std::span<const ResponseHeaderField> extra_headers) {
     consume_pending_head_materialized();
     if (orphaned_) {
         destroy_self();
         return;
     }
     const auto& cfg = *active_snap().cfg;
-    const bool head_only = (req_parser_.head().method == http::Method::Head);
+    const bool head_only = (req_head().method == http::Method::Head);
     resp_status_ = status;
     resp_is_cache_hit_ = false;
     access_cache_label_ = "local_error";
@@ -627,14 +1103,43 @@ void ClientConn::send_local_error(uint16_t status,
                                                  : std::string_view(target_.normalized_authority);
         log_debug("access",
                   "worker={} peer={} method={} host={} uri={} status={} cache=local_error dur_us={}",
-                  worker_.id(), peer_ip_, http::to_string(req_parser_.head().method),
+                  worker_.id(), peer_ip_, http::to_string(req_head().method),
                   format_logfmt_value(host_sv), format_safe_log_uri(target_.target_uri),
                   status, dur_us);
     }
     keep_alive_client_ = keep_alive;
+
+    if (sink_ != nullptr) {
+        std::vector<ResponseHeaderField> extra(extra_headers.begin(), extra_headers.end());
+        std::string st_val;
+        if (cfg.cache.cache_status_header) {
+            format_server_timing_into(st_val, "MISS");
+            extra.push_back(ResponseHeaderField{"Server-Timing", st_val});
+        }
+        if ((client_sent_req_id_ || cfg.server.emit_request_id_header) && req_id_len_ > 0) {
+            extra.push_back(ResponseHeaderField{"X-Request-Id", req_id_view()});
+        }
+        sink_->send_local_error(status, body, false, cache_status, extra);
+        sink_response_done_ = true;
+        finish_transaction();
+        return;
+    }
+
     // SEC4-HIGH-02: Omit local error body bytes on HEAD responses per RFC 9112 §6.3 Rule 1.
     std::string raw =
         http::format_local_response(status, body, keep_alive, cache_status, head_only);
+    if (!extra_headers.empty()) {
+        if (const size_t pos = raw.find("\r\n\r\n"); pos != std::string::npos) {
+            std::string extra_str;
+            for (const auto& h : extra_headers) {
+                extra_str.append(h.name);
+                extra_str.append(": ");
+                extra_str.append(h.value);
+                extra_str.append("\r\n");
+            }
+            raw.insert(pos + 2, extra_str);
+        }
+    }
     insert_observability_headers_before_body(
         raw, cfg.cache.cache_status_header, "MISS",
         client_sent_req_id_ || cfg.server.emit_request_id_header);

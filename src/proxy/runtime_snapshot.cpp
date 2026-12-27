@@ -31,6 +31,7 @@ std::string make_tls_profile_suffix(const config::UpstreamConfig& u) {
     canonical.reserve(32 + u.tls_sni.size() + u.tls_ca_file.size() + u.tls_crl_file.size() +
                       u.tls_client_cert.size() + u.tls_client_key.size());
     canonical.push_back(u.tls_verify ? '1' : '0');
+    canonical.push_back(u.http2 ? '1' : '0');
     canonical.push_back('\0');
     canonical.append(u.tls_sni);
     canonical.push_back('\0');
@@ -88,6 +89,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
 
     struct PrevTlsParams {
         bool tls{false};
+        bool http2{false};
         std::string tls_sni;
         std::string tls_ca_file;
         std::string tls_crl_file;
@@ -110,6 +112,10 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     std::unordered_map<std::string_view, std::shared_ptr<const net::TlsClientContext>>
         prev_cluster_tls;
 #endif
+#ifdef HTTPCCACHE_ENABLE_H2
+    std::unordered_map<std::string_view, std::shared_ptr<const net::TlsClientContext>>
+        prev_cluster_h2_tls;
+#endif
     if (prev) {
         prev_resolved_by_base = extract_dns_baselines(*prev);
         for (const auto& cl : prev->clusters) {
@@ -120,8 +126,15 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 prev_cluster_tls.emplace(cl.name, cl.tls_ctx);
             }
 #endif
+#ifdef HTTPCCACHE_ENABLE_H2
+            if (cl.h2_tls_ctx) {
+                fp ^= cl.h2_tls_ctx->content_fingerprint();
+                prev_cluster_h2_tls.emplace(cl.name, cl.h2_tls_ctx);
+            }
+#endif
             const PrevTlsParams tp{
                 .tls = cl.cfg.tls,
+                .http2 = cl.cfg.http2,
                 .tls_sni = cl.cfg.tls_sni,
                 .tls_ca_file = cl.cfg.tls_ca_file,
                 .tls_crl_file = cl.cfg.tls_crl_file,
@@ -328,13 +341,32 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 }
             }
             if (!ci.tls_ctx) {
-                auto cli_ctx = net::TlsClientContext::create(u);
+                // Always pin HTTP/1.1 ALPN for HealthChecker probes & HTTP/1.1 fallback sockets.
+                auto cli_ctx = net::TlsClientContext::create(u, {"http/1.1"});
                 if (!cli_ctx) {
                     return std::unexpected(std::move(cli_ctx.error()));
                 }
                 ci.tls_ctx = std::move(*cli_ctx);
             }
             cur_tls_fp = ci.tls_ctx->content_fingerprint();
+#ifdef HTTPCCACHE_ENABLE_H2
+            if (u.http2) {
+                if (opts.reuse_prev_tls) {
+                    if (const auto pit = prev_cluster_h2_tls.find(u.name);
+                        pit != prev_cluster_h2_tls.end()) {
+                        ci.h2_tls_ctx = pit->second;
+                    }
+                }
+                if (!ci.h2_tls_ctx) {
+                    auto h2_ctx = net::TlsClientContext::create(u, {"h2", "http/1.1"});
+                    if (!h2_ctx) {
+                        return std::unexpected(std::move(h2_ctx.error()));
+                    }
+                    ci.h2_tls_ctx = std::move(*h2_ctx);
+                }
+                cur_tls_fp ^= ci.h2_tls_ctx->content_fingerprint();
+            }
+#endif
         }
 #else
         if (u.tls) {
@@ -349,6 +381,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         const std::string tls_suffix = make_tls_profile_suffix(u);
         const PrevTlsParams cur_tp{
             .tls = u.tls,
+            .http2 = u.http2,
             .tls_sni = u.tls_sni,
             .tls_ca_file = u.tls_ca_file,
             .tls_crl_file = u.tls_crl_file,
@@ -415,6 +448,9 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                     .health = eb.health,
 #ifdef HTTPCCACHE_ENABLE_TLS
                     .tls_ctx = ci.tls_ctx,
+#endif
+#ifdef HTTPCCACHE_ENABLE_H2
+                    .h2_tls_ctx = ci.h2_tls_ctx,
 #endif
                 };
                 ci.backends.push_back(std::move(bi));

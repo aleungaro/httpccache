@@ -1,4 +1,4 @@
-# httpccache Production Operations Runbook (`v2.3.0`)
+# httpccache Production Operations Runbook (`v3.0.0`)
 
 Concise on-call procedures for operating `httpccache` in Kubernetes, Docker, and `systemd` environments.
 
@@ -131,7 +131,7 @@ curl -fsS -X POST http://127.0.0.1:9090/purge \
 **Triggering Alerts:** `HttpccacheTlsCertExpiringSoon`, `HttpccacheTlsCertExpiringCritical`, `HttpccacheConfigReloadFailed`
 
 ### Live-Reloadable vs Restart-Required Fields
-- **Reloaded live via `SIGHUP` (zero dropped connections):** `[[routes]]` (including `query_key_mode`/`query_*` and `max_stream_duration_ms`), `[[upstreams]]` (including `required_for_readyz`, `retry_on_5xx`, `max_retries`, `retry_budget_percent`, `happy_eyeballs`), `admin.readiness_policy`, `server.tls.cert_file`, `server.tls.key_file`, `server.tls.client_ca_file`, `server.tls.min_version`, `server.tls.session_tickets`, `server.tls.auto_reload_interval_ms`, `admin.tls_*` (cert/key/CA hot-reloaded on `SIGHUP` and watcher ticks), `server.max_total_h2_streams`, `server.max_connections_per_ip`, `server.access_log`, `server.emit_request_id_header`, `server.allowed_hosts`, `server.trusted_proxies`, `server.log_level`, `upstream.tls_*`, `cache.*` live policies (`reject_dot_segments`, `max_object_bytes`, etc.).
+- **Reloaded live via `SIGHUP` (zero dropped connections):** `[[routes]]` (including `query_key_mode`/`query_*`, `max_stream_duration_ms`, and `allow_websocket`), `[[upstreams]]` (including `required_for_readyz`, `retry_on_5xx`, `max_retries`, `retry_budget_percent`, `happy_eyeballs`, and `http2`), `admin.readiness_policy`, `server.tls.cert_file`, `server.tls.key_file`, `server.tls.client_ca_file`, `server.tls.min_version`, `server.tls.session_tickets`, `server.tls.auto_reload_interval_ms`, `admin.tls_*` (cert/key/CA hot-reloaded on `SIGHUP` and watcher ticks), `server.max_total_h2_streams`, `server.max_connections_per_ip`, `server.access_log`, `server.emit_request_id_header`, `server.allowed_hosts`, `server.trusted_proxies`, `server.log_level`, `upstream.tls_*`, `cache.*` live policies (`reject_dot_segments`, `max_object_bytes`, `serve_range_from_cache`, etc.).
 - **Requires process restart:** `server.listen`, `server.workers`, `server.reuseport`, `server.tls.enabled`, `server.disable_core_dumps`, `[admin].listen`/`enabled`/`tls_enabled`/`require_metrics_auth`/`purge_rate_limit_per_sec`, `[cache.l0].*`, `[cache.l2].*` (including `sync_mode`).
 
 ### Automatic TLS File Watcher (`v2.2+`)

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.0.0] - 2026-12-27
+
+### Added
+- **Native Zero-Copy HTTP/2 `ClientSink` (`client_sink`, `h2_session`, `client_conn`, `response_delivery`, `upstream_response`)**:
+  - Retired `H2StreamTransport` and its duplicate HTTP/1.1 text serialization / re-parsing path from `Http2ClientSession`.
+  - Incoming HTTP/2 streams feed structured `ClientRequestMeta` + headers + body chunks directly into `ClientConn` (`start_h2_request` / `feed_h2_request_body`) and write responses through native `H2StreamSink : public ClientSink`.
+  - Cached hits (`200`, `304`, and `206` sub-ranges) stream **zero-copy** directly from pinned `std::shared_ptr<const cache::StoredResponse>` / `LocalResponse` buffers inside libnghttp2's `data_source_read_cb`, while HTTP/1.1 (`sink_ == nullptr`) keeps its direct non-virtual single-`send()` L0 fast path with zero regression.
+- **Unified `BackgroundReval` Exchange (`background_reval`, `client_conn`)**:
+  - Eliminated the duplicated upstream connect/TLS/pool/balancer/1xx/304/storability/retry state machine in `BackgroundReval` by driving RFC 5861 background revalidation directly through `ClientConn` (`start_background_reval()`), preserving 100% of SWR/SIE/304/coalescing and flight-key invariants.
+- **Zero-Copy `206 Partial Content`, `416 Range Not Satisfiable` & `If-Range` Serving (`http/range`, `cache/policy`, `cache_handler`, `response_delivery`, `config`)**:
+  - Added live-reloadable `cache.serve_range_from_cache` (default `true`): single byte-range requests (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`) hitting a fresh complete cached `200` serve `206 Partial Content` + `Content-Range` + `Accept-Ranges: bytes` + zero-copy sub-span body `iovec` (across both HTTP/1.1 and native HTTP/2).
+  - Evaluates RFC 9110 §13.1.5 `If-Range` (strong ETag or exact HTTP-date -> `206`; weak/mismatched -> full `200`), returns `416 Range Not Satisfiable` (`Content-Range: bytes */total`) on unsatisfiable ranges, serves `206`/`416` on `Range` + `only-if-cached` cache hits, and falls back cleanly to origin on multi-range or cache misses.
+- **Opt-In WebSocket `101 Switching Protocols` Bidirectional Tunneling (`http/parser`, `http/serializer`, `router`, `client_conn`, `upstream_exchange`, `upstream_response`)**:
+  - Added live-reloadable per-route `route.allow_websocket` (default `false`): when disabled, `Upgrade` is stripped and upstream `101` is rejected as `502` (100% unchanged).
+  - When enabled on HTTP/1.1 routes, valid RFC 6455 upgrade requests bypass cache and upstream keep-alive pooling (fresh upstream socket only) and, upon upstream `101 Switching Protocols`, enter a non-blocking backpressured bidirectional byte pipe (`State::Tunneling`) with throttled idle-progress timeouts and optional `route.max_stream_duration_ms`.
+- **Opt-In Multiplexed HTTP/2 Upstream Pooling (`upstream/h2_upstream`, `net/tls_context`, `worker`, `runtime_snapshot`, `upstream_exchange`, `upstream_response`)**:
+  - Added live-reloadable `upstream.http2` (default `false`, requires `upstream.tls = true` and `-DHTTPCCACHE_ENABLE_H2=ON`): per-worker `H2UpstreamPool` multiplexes concurrent requests over shared TLS+HTTP/2 upstream connections with `SETTINGS MAX_CONCURRENT_STREAMS` spillover, manual flow control, `GOAWAY` graceful retirement, idle sweeping, SIGHUP TLS-profile purging, and automatic ALPN fallback to HTTP/1.1 TLS.
+- **Packaging, Docs & 100-Case Conformance Suite (`deploy/*`, `config/*`, `tests/*`, `docs/*`)**:
+  - Bumped version to `3.0.0` across `CMakeLists.txt`, `src/main.cpp`, `Dockerfile`, `docker/httpccache.docker.toml`, Helm chart (`3.0.0`, exposing `serveRangeFromCache`, `allowWebsocket`, `upstream.http2`), `config/httpccache.example.toml`, and documentation.
+  - Added `test_h2_upstream` unit/integration suite, expanded `test_h2` and `test_proxy_loopback`, and extended the black-box conformance suite to **100 cases (`T01`–`T100`)**.
+
+---
+
 ## [2.4.0] - 2026-12-27
 
 ### Added

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(httpccache
-    VERSION 2.4.0
+    VERSION 3.0.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
@@ -142,6 +142,9 @@ target_link_libraries(httpccache_config
 if(HTTPCCACHE_ENABLE_TLS)
     target_compile_definitions(httpccache_config PUBLIC HTTPCCACHE_ENABLE_TLS=1)
 endif()
+if(HTTPCCACHE_ENABLE_H2)
+    target_compile_definitions(httpccache_config PUBLIC HTTPCCACHE_ENABLE_H2=1)
+endif()
 
 # Layer 1: Pure-logic HTTP/1.1 RFC 9110/9111/9112/9211 parser, serializer & headers
 add_library(httpccache_http STATIC
@@ -149,6 +152,7 @@ add_library(httpccache_http STATIC
     src/http/serializer.cpp
     src/http/date.cpp
     src/http/cache_control.cpp
+    src/http/range.cpp
 )
 target_link_libraries(httpccache_http
     PUBLIC httpccache_util
@@ -211,6 +215,13 @@ target_link_libraries(httpccache_upstream
     PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net
     PRIVATE httpccache_warnings
 )
+if(HTTPCCACHE_ENABLE_H2)
+    target_sources(httpccache_upstream PRIVATE
+        src/upstream/h2_upstream.cpp
+    )
+    target_compile_definitions(httpccache_upstream PUBLIC HTTPCCACHE_ENABLE_H2=1)
+    target_link_libraries(httpccache_upstream PUBLIC PkgConfig::NGHTTP2)
+endif()
 
 # Layer 3: Admin HTTP server (/healthz, /readyz, /metrics, /purge)
 add_library(httpccache_admin STATIC
@@ -433,6 +444,13 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
         PUBLIC httpccache_util httpccache_config httpccache_http httpccache_net_fault
         PRIVATE httpccache_warnings
     )
+    if(HTTPCCACHE_ENABLE_H2)
+        target_sources(httpccache_upstream_fault PRIVATE
+            src/upstream/h2_upstream.cpp
+        )
+        target_compile_definitions(httpccache_upstream_fault PUBLIC HTTPCCACHE_ENABLE_H2=1)
+        target_link_libraries(httpccache_upstream_fault PUBLIC PkgConfig::NGHTTP2)
+    endif()
 
     add_library(httpccache_admin_fault STATIC
         src/admin/admin_server.cpp
@@ -490,6 +508,14 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
             NAME test_h2
             SOURCES tests/unit/test_h2.cpp
             LIBS httpccache_proxy OpenSSL::SSL OpenSSL::Crypto PkgConfig::NGHTTP2
+            LABELS unit integration tls h2
+            TIMEOUT 60
+        )
+
+        httpccache_add_test(
+            NAME test_h2_upstream
+            SOURCES tests/unit/test_h2_upstream.cpp
+            LIBS httpccache_upstream OpenSSL::SSL OpenSSL::Crypto PkgConfig::NGHTTP2
             LABELS unit integration tls h2
             TIMEOUT 60
         )

@@ -1,6 +1,5 @@
 #include "proxy/h2_session.hpp"
 
-#include "http/parser.hpp"
 #include "http/types.hpp"
 #include "proxy/client_conn.hpp"
 #include "proxy/client_conn_internal.hpp"
@@ -108,41 +107,6 @@ bool parse_strict_u64(std::string_view sv, uint64_t& out) noexcept {
     return true;
 }
 
-// Append HTTP/1.1 chunked framing around H2 DATA payload into bounded IoBuffer.
-// Returns overhead bytes written via `out_overhead` on success, or false if capacity exceeded.
-bool append_chunked_bytes(IoBuffer& dst,
-                          const uint8_t* data,
-                          size_t len,
-                          size_t& out_overhead) {
-    if (len == 0) {
-        out_overhead = 0;
-        return true;
-    }
-    char hdr[32];
-    auto [p, ec] = std::to_chars(hdr, hdr + sizeof(hdr) - 2, len, 16);
-    if (ec != std::errc{}) {
-        return false;
-    }
-    *p++ = '\r';
-    *p++ = '\n';
-    const size_t hdr_len = static_cast<size_t>(p - hdr);
-    const size_t total = hdr_len + len + 2u;
-    if (dst.remaining_capacity() < total) {
-        return false;
-    }
-    auto sp = dst.prepare_write(total);
-    if (sp.size() < total) {
-        return false;
-    }
-    std::memcpy(sp.data(), hdr, hdr_len);
-    std::memcpy(sp.data() + hdr_len, data, len);
-    sp[hdr_len + len] = static_cast<std::byte>('\r');
-    sp[hdr_len + len + 1] = static_cast<std::byte>('\n');
-    dst.commit(total);
-    out_overhead = hdr_len + 2u;
-    return true;
-}
-
 nghttp2_nv make_nv(std::string_view name, std::string_view value) noexcept {
     nghttp2_nv nv{};
     nv.name = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(name.data()));
@@ -153,13 +117,59 @@ nghttp2_nv make_nv(std::string_view name, std::string_view value) noexcept {
     return nv;
 }
 
+std::string u64_to_string(uint64_t v) {
+    char buf[24];
+    auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    return ec == std::errc{} ? std::string(buf, static_cast<size_t>(p - buf)) : std::string("0");
+}
+
+std::string i64_to_string(int64_t v) {
+    char buf[24];
+    auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    return ec == std::errc{} ? std::string(buf, static_cast<size_t>(p - buf)) : std::string("0");
+}
+
 } // namespace
 
+// Native HTTP/2 ClientSink adapter directly driving nghttp2 frames from ClientConn
+// with zero HTTP/1.1 translation and zero-copy cached payload delivery.
+class Http2ClientSession::H2StreamSink final : public ClientSink {
+public:
+    explicit H2StreamSink(Http2ClientSession::StreamState& st) noexcept : st_(st) {}
+
+    [[nodiscard]] std::string_view protocol_name() const noexcept override { return "h2"; }
+    [[nodiscard]] bool is_stream_backpressured() const noexcept override;
+    [[nodiscard]] bool is_stream_closed() const noexcept override;
+
+    void send_cached_response(CachedPayloadHandle handle,
+                              const CachedDeliveryMeta& meta) override;
+    bool send_interim_1xx(uint16_t status_code) override;
+    bool send_response_headers(const StreamResponseHeaders& headers) override;
+    bool send_response_body_chunk(std::span<const std::byte> data) override;
+    void finish_response() override;
+    void send_local_error(uint16_t status,
+                          std::string_view body,
+                          bool keep_alive = false,
+                          std::string_view cache_status = {},
+                          std::span<const ResponseHeaderField> extra_headers = {}) override;
+    void request_more_body() noexcept override;
+    void detach_backend() noexcept override;
+    void abort_stream() noexcept override;
+
+private:
+    Http2ClientSession::StreamState& st_;
+};
+
 struct Http2ClientSession::StreamState {
+    StreamState() noexcept : sink(*this) {}
+    StreamState(const StreamState&) = delete;
+    StreamState& operator=(const StreamState&) = delete;
+
     int32_t stream_id{0};
     Http2ClientSession* session{nullptr};
     ClientConn* virtual_conn{nullptr};
     uint64_t virtual_conn_id{0};
+    H2StreamSink sink;
 
     // Parsed H2 request headers
     std::string method;
@@ -189,18 +199,19 @@ struct Http2ClientSession::StreamState {
     size_t header_count{0};
     size_t header_bytes{0};
 
-    // Bounded synthesized HTTP/1.1 request input queue -> ClientConn
-    // Invariant: req_buf.size() == req_hdr_bytes_remaining + req_overhead_bytes_queued + req_unconsumed_h2_data
-    IoBuffer req_buf{Http2ClientSession::kStreamReqBufCap};
-    size_t req_hdr_bytes_remaining{0};
-    size_t req_overhead_bytes_queued{0};
+    // Raw H2 request body buffer -> ClientConn::feed_h2_request_body (manual flow control)
+    IoBuffer req_body_buf{Http2ClientSession::kStreamReqBufCap};
     size_t req_unconsumed_h2_data{0};
-    bool req_chunked{false};
-    bool req_final_chunk_pending{false};
+    bool has_req_body{false};
     bool req_eof{false};
 
-    // HTTP/1.1 response parser + bounded decoded H2 response body queue <- ClientConn
-    http::HttpParser resp_parser{http::HttpParser::Mode::Response};
+    // Zero-copy pinned cached payload (L0 LocalResponsePtr or L1/L2 StoredResponse)
+    CachedPayloadHandle pinned_cached_payload;
+    const std::byte* pinned_body_ptr{nullptr};
+    size_t pinned_body_off{0};
+    size_t pinned_body_len{0};
+
+    // Bounded streaming/local-error response body queue
     IoBuffer resp_body{Http2ClientSession::kStreamRespBodyCap};
     bool resp_headers_submitted{false};
     bool resp_eof{false};
@@ -212,243 +223,297 @@ struct Http2ClientSession::StreamState {
     bool queued_writable{false};
 };
 
-// In-memory net::Transport bridge connecting a stream-scoped virtual ClientConn to an
-// Http2ClientSession stream without allocating extra file descriptors or sockets.
-class H2StreamTransport final : public net::Transport {
-public:
-    explicit H2StreamTransport(std::shared_ptr<Http2ClientSession::StreamState> state) noexcept
-        : state_(std::move(state)) {}
+bool Http2ClientSession::H2StreamSink::is_stream_backpressured() const noexcept {
+    return st_.write_backpressured || st_.resp_body.size() >= Http2ClientSession::kStreamBodyHighWater;
+}
 
-    ~H2StreamTransport() override { close(); }
+bool Http2ClientSession::H2StreamSink::is_stream_closed() const noexcept {
+    return !st_.session || st_.session->closed_ || st_.rejected_local;
+}
 
-    [[nodiscard]] int fd() const noexcept override { return -1; }
-    [[nodiscard]] bool handshake_done() const noexcept override { return true; }
-    [[nodiscard]] std::string_view alpn_protocol() const noexcept override { return "h2"; }
-    [[nodiscard]] bool is_tls() const noexcept override { return true; }
-    [[nodiscard]] bool is_idle_clean() const noexcept override { return false; }
+void Http2ClientSession::H2StreamSink::send_cached_response(CachedPayloadHandle handle,
+                                                            const CachedDeliveryMeta& meta) {
+    if (!st_.session || st_.session->closed_ || !st_.session->session_ || st_.resp_headers_submitted) {
+        return;
+    }
+    st_.resp_headers_submitted = true;
 
-    [[nodiscard]] bool has_pending_read_bytes() const noexcept override {
-        return state_ && (!state_->req_buf.empty() || state_->req_final_chunk_pending);
+    std::span<const std::byte> static_hdrs;
+    const std::byte* body_base = nullptr;
+    size_t total_body_len = 0;
+    std::visit(
+        [&](const auto& ptr) {
+            using T = std::decay_t<decltype(ptr)>;
+            if constexpr (std::is_same_v<T, cache::LocalResponsePtr>) {
+                if (ptr) {
+                    static_hdrs = ptr->static_headers_only();
+                    body_base = ptr->static_headers_and_body().data() + ptr->static_hdr_len;
+                    total_body_len = ptr->body_len;
+                }
+            } else if constexpr (std::is_same_v<T, std::shared_ptr<const cache::StoredResponse>>) {
+                if (ptr) {
+                    static_hdrs = ptr->static_headers_only();
+                    body_base = ptr->body_bytes().data();
+                    total_body_len = ptr->body_len;
+                }
+            }
+        },
+        handle);
+
+    std::vector<std::pair<std::string, std::string>> lowered;
+    lowered.reserve(24);
+    lowered.emplace_back(":status", u64_to_string(meta.status_code));
+    lowered.emplace_back("age", i64_to_string(meta.age_s));
+    if (!meta.via_value.empty()) {
+        lowered.emplace_back("via", std::string(meta.via_value));
+    }
+    if (!meta.cache_status_value.empty()) {
+        lowered.emplace_back("cache-status", std::string(meta.cache_status_value));
+    }
+    if (!meta.server_timing_value.empty()) {
+        lowered.emplace_back("server-timing", std::string(meta.server_timing_value));
+    }
+    if (!meta.request_id_value.empty()) {
+        lowered.emplace_back("x-request-id", std::string(meta.request_id_value));
     }
 
-    [[nodiscard]] net::IoResult read(std::span<std::byte> dst) noexcept override {
-        if (!state_ || closed_) {
-            return net::IoResult::eof();
+    const bool is_range_206 = !meta.content_range_value.empty();
+    const std::string_view wire_sv(reinterpret_cast<const char*>(static_hdrs.data()),
+                                   static_hdrs.size());
+    size_t pos = 0;
+    while (pos < wire_sv.size()) {
+        const size_t eol = wire_sv.find("\r\n", pos);
+        if (eol == std::string_view::npos || eol == pos) break;
+        const std::string_view line = wire_sv.substr(pos, eol - pos);
+        pos = eol + 2;
+        const size_t colon = line.find(':');
+        if (colon == std::string_view::npos || colon == 0) continue;
+        std::string lname = ascii_to_lower(line.substr(0, colon));
+        if (lname.empty() || lname[0] == ':' || is_forbidden_h2_response_header(lname) ||
+            lname == "age" || lname == "via" || lname == "cache-status" ||
+            lname == "server-timing" ||
+            (!meta.request_id_value.empty() && lname == "x-request-id")) {
+            continue;
         }
-        // Flush any deferred final chunk terminator if buffer space opened up.
-        if (state_->req_final_chunk_pending && state_->req_buf.remaining_capacity() >= 5u) {
-            try {
-                if (state_->req_buf.append(std::string_view{"0\r\n\r\n", 5})) {
-                    state_->req_overhead_bytes_queued += 5u;
-                    state_->req_final_chunk_pending = false;
-                }
-            } catch (...) {
-                return net::IoResult::error(ENOMEM);
-            }
+        if (meta.is_304 && !cache::LocalResponse::is_304_relevant_header(lname)) {
+            continue;
         }
-
-        const size_t avail = state_->req_buf.size();
-        if (avail > 0) {
-            const size_t take = std::min(avail, dst.size());
-            const auto readable = state_->req_buf.readable();
-            std::memcpy(dst.data(), readable.data(), take);
-            state_->req_buf.consume(take);
-
-            // V200-HIGH-03: Advance manual flow control window strictly for H2 DATA payload bytes
-            // drained by ClientConn (never headers or HTTP/1.1 chunk-framing overhead).
-            size_t rem = take;
-            const size_t h_take = std::min(rem, state_->req_hdr_bytes_remaining);
-            state_->req_hdr_bytes_remaining -= h_take;
-            rem -= h_take;
-
-            const size_t o_take = std::min(rem, state_->req_overhead_bytes_queued);
-            state_->req_overhead_bytes_queued -= o_take;
-            rem -= o_take;
-
-            const size_t d_take = std::min(rem, state_->req_unconsumed_h2_data);
-            state_->req_unconsumed_h2_data -= d_take;
-
-            if (state_->req_final_chunk_pending && state_->req_buf.remaining_capacity() >= 5u) {
-                try {
-                    if (state_->req_buf.append(std::string_view{"0\r\n\r\n", 5})) {
-                        state_->req_overhead_bytes_queued += 5u;
-                        state_->req_final_chunk_pending = false;
-                    }
-                } catch (...) {
-                }
-            }
-
-            if (d_take > 0 && state_->session && state_->session->session_) {
-                (void)nghttp2_session_consume(
-                    state_->session->session_.get(), state_->stream_id, d_take);
-                state_->session->schedule_flush();
-            }
-            return net::IoResult::ok(take);
+        if (is_range_206 &&
+            (lname == "content-length" || lname == "content-range" || lname == "accept-ranges")) {
+            continue;
         }
-        if (state_->req_eof && !state_->req_final_chunk_pending) {
-            return net::IoResult::eof();
-        }
-        if (!state_->session) {
-            return net::IoResult::error(EPIPE);
-        }
-        return net::IoResult::would_block();
+        const std::string_view val = trim_ows(line.substr(colon + 1));
+        lowered.emplace_back(std::move(lname), std::string(val));
     }
 
-    [[nodiscard]] net::IoResult writev(std::span<const struct iovec> iovs) noexcept override {
-        if (!state_ || closed_ || !state_->session) {
-            return net::IoResult::error(EPIPE);
+    if (is_range_206) {
+        if (meta.emit_accept_ranges_bytes) {
+            lowered.emplace_back("accept-ranges", "bytes");
         }
-        if (state_->resp_headers_submitted &&
-            state_->resp_body.size() >= Http2ClientSession::kStreamBodyHighWater) {
-            state_->write_backpressured = true;
-            return net::IoResult::would_block();
-        }
-
-        size_t total_consumed = 0;
-        bool hit_high_water = false;
-        try {
-            for (const auto& iov : iovs) {
-                if (iov.iov_len == 0) {
-                    continue;
-                }
-                std::span<const std::byte> cur{
-                    static_cast<const std::byte*>(iov.iov_base), iov.iov_len};
-
-                while (!cur.empty()) {
-                    if (!state_->resp_headers_submitted) {
-                        const auto hr = state_->resp_parser.consume_head(cur);
-                        cur = cur.subspan(hr.consumed);
-                        total_consumed += hr.consumed;
-                        if (hr.status == http::HttpParser::StepStatus::Error) {
-                            return net::IoResult::error(EIO);
-                        }
-                        if (hr.status == http::HttpParser::StepStatus::HeadComplete) {
-                            const uint16_t sc = state_->resp_parser.head().status_code;
-                            if (sc >= 100 && sc <= 199) {
-                                // #63 LOW-03: Forward interim 100 Continue via nghttp2_submit_headers.
-                                if (sc == 100 && state_->session) {
-                                    state_->session->submit_interim_100(*state_);
-                                }
-                                state_->resp_parser.reset(http::HttpParser::Mode::Response,
-                                                          state_->request_was_head);
-                                continue;
-                            }
-                            if (state_->resp_parser.state() == http::HttpParser::State::Complete) {
-                                state_->resp_eof = true;
-                            }
-                            state_->session->submit_parsed_response_headers(*state_);
-                            if (!state_->session) {
-                                return net::IoResult::error(EPIPE);
-                            }
-                            if (state_->resp_eof) {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    } else {
-                        if (state_->resp_eof) {
-                            break;
-                        }
-                        // V200-CRIT-01: Strictly cap per-writev body copy to remaining high-water
-                        // budget so large cached hits never copy multi-MiB payloads in one shot.
-                        const size_t buffered = state_->resp_body.size();
-                        if (buffered >= Http2ClientSession::kStreamBodyHighWater) {
-                            state_->write_backpressured = true;
-                            hit_high_water = true;
-                            break;
-                        }
-                        const size_t budget =
-                            Http2ClientSession::kStreamBodyHighWater - buffered;
-                        const auto slice = cur.subspan(0, std::min(cur.size(), budget));
-                        bool append_failed = false;
-                        const auto br = state_->resp_parser.consume_body(
-                            slice, [this, &append_failed](std::span<const std::byte> chunk) -> bool {
-                                if (!chunk.empty()) {
-                                    if (!state_->resp_body.append(chunk)) {
-                                        append_failed = true;
-                                        return false;
-                                    }
-                                }
-                                return true;
-                            });
-                        if (append_failed) {
-                            return net::IoResult::error(ENOMEM);
-                        }
-                        cur = cur.subspan(br.consumed);
-                        total_consumed += br.consumed;
-                        if (br.status == http::HttpParser::StepStatus::Error) {
-                            return net::IoResult::error(EIO);
-                        }
-                        if (br.status == http::HttpParser::StepStatus::BodyComplete) {
-                            state_->resp_eof = true;
-                            break;
-                        }
-                        if (state_->resp_body.size() >= Http2ClientSession::kStreamBodyHighWater) {
-                            state_->write_backpressured = true;
-                            hit_high_water = true;
-                            break;
-                        }
-                        if (br.consumed == 0) {
-                            break;
-                        }
-                    }
-                }
-
-                if (hit_high_water ||
-                    (state_->resp_headers_submitted &&
-                     state_->resp_body.size() >= Http2ClientSession::kStreamBodyHighWater)) {
-                    state_->write_backpressured = true;
-                    break;
-                }
-            }
-
-            if (state_->resp_headers_submitted && state_->session) {
-                state_->session->notify_stream_body_ready(*state_);
-            }
-        } catch (...) {
-            return net::IoResult::error(ENOMEM);
-        }
-
-        if (total_consumed == 0 && state_->write_backpressured) {
-            return net::IoResult::would_block();
-        }
-        return net::IoResult::ok(total_consumed);
+        lowered.emplace_back("content-range", std::string(meta.content_range_value));
+        lowered.emplace_back("content-length", u64_to_string(meta.body_length));
     }
 
-    void shutdown_write() noexcept override {}
-
-    void close() noexcept override {
-        if (closed_) {
-            return;
-        }
-        closed_ = true;
-        if (!state_) {
-            return;
-        }
-        state_->virtual_conn = nullptr;
-        state_->backend_closed = true;
-        if (state_->session) {
-            // Reclaim connection-level H2 window for any unread request DATA bytes.
-            if (state_->req_unconsumed_h2_data > 0 && state_->session->session_) {
-                (void)nghttp2_session_consume_connection(
-                    state_->session->session_.get(), state_->req_unconsumed_h2_data);
-                state_->req_unconsumed_h2_data = 0;
-            }
-            bool clean_eof = state_->resp_eof;
-            if (!clean_eof && state_->resp_headers_submitted &&
-                state_->resp_parser.head().framing == http::BodyFraming::CloseDelimited) {
-                (void)state_->resp_parser.finish_close_delimited();
-                clean_eof = true;
-            }
-            state_->session->notify_stream_backend_closed(*state_, clean_eof);
-        }
+    std::vector<nghttp2_nv> nva;
+    nva.reserve(lowered.size());
+    for (const auto& [k, v] : lowered) {
+        nva.push_back(make_nv(k, v));
     }
 
-private:
-    std::shared_ptr<Http2ClientSession::StreamState> state_;
-    bool closed_{false};
-};
+    const bool no_body = meta.is_head || meta.is_304 || st_.request_was_head ||
+                         meta.status_code == 204 || meta.status_code == 304 ||
+                         meta.body_length == 0 || body_base == nullptr ||
+                         meta.body_offset > total_body_len ||
+                         meta.body_length > (total_body_len - meta.body_offset);
+    int rv = 0;
+    if (no_body) {
+        st_.resp_eof = true;
+        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva.data(),
+                                     nva.size(), nullptr);
+    } else {
+        st_.pinned_cached_payload = std::move(handle);
+        st_.pinned_body_ptr = body_base + meta.body_offset;
+        st_.pinned_body_off = 0;
+        st_.pinned_body_len = meta.body_length;
+        st_.resp_eof = true;
+        nghttp2_data_provider prd{};
+        prd.source.ptr = nullptr;
+        prd.read_callback = Http2ClientSession::data_source_read_cb;
+        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva.data(),
+                                     nva.size(), &prd);
+    }
+    if (rv != 0) {
+        st_.pinned_body_ptr = nullptr;
+        st_.pinned_body_len = 0;
+        st_.pinned_cached_payload = std::monostate{};
+        st_.reset_counted = true;
+        WorkerStats::inc(st_.session->worker_.stats().h2_rst_streams);
+        (void)nghttp2_submit_rst_stream(st_.session->session_.get(), NGHTTP2_FLAG_NONE,
+                                        st_.stream_id, NGHTTP2_INTERNAL_ERROR);
+    }
+    st_.session->schedule_flush();
+}
+
+bool Http2ClientSession::H2StreamSink::send_interim_1xx(uint16_t status_code) {
+    if (!st_.session || st_.session->closed_ || !st_.session->session_ ||
+        st_.resp_headers_submitted) {
+        return false;
+    }
+    if (status_code == 100) {
+        st_.session->submit_interim_100(st_);
+    }
+    return true;
+}
+
+bool Http2ClientSession::H2StreamSink::send_response_headers(const StreamResponseHeaders& hdrs) {
+    if (!st_.session || st_.session->closed_ || !st_.session->session_ ||
+        st_.resp_headers_submitted) {
+        return false;
+    }
+    st_.resp_headers_submitted = true;
+
+    std::vector<std::pair<std::string, std::string>> lowered;
+    lowered.reserve(hdrs.headers.size() + 6);
+    lowered.emplace_back(":status", u64_to_string(hdrs.status_code));
+
+    for (const auto& h : hdrs.headers) {
+        std::string lname = ascii_to_lower(h.name);
+        if (lname.empty() || lname[0] == ':' || is_forbidden_h2_response_header(lname)) {
+            continue;
+        }
+        lowered.emplace_back(std::move(lname), std::string(h.value));
+    }
+    if (!hdrs.via_value.empty()) {
+        lowered.emplace_back("via", std::string(hdrs.via_value));
+    }
+    if (!hdrs.cache_status_value.empty()) {
+        lowered.emplace_back("cache-status", std::string(hdrs.cache_status_value));
+    }
+    if (!hdrs.server_timing_value.empty()) {
+        lowered.emplace_back("server-timing", std::string(hdrs.server_timing_value));
+    }
+    if (!hdrs.request_id_value.empty()) {
+        lowered.emplace_back("x-request-id", std::string(hdrs.request_id_value));
+    }
+    const bool suppress_cl =
+        (hdrs.status_code == 204 || (hdrs.status_code >= 100 && hdrs.status_code <= 199));
+    if (hdrs.content_length && !suppress_cl) {
+        lowered.emplace_back("content-length", u64_to_string(*hdrs.content_length));
+    }
+
+    std::vector<nghttp2_nv> nva;
+    nva.reserve(lowered.size());
+    for (const auto& [k, v] : lowered) {
+        nva.push_back(make_nv(k, v));
+    }
+
+    const bool no_body = hdrs.end_stream || st_.request_was_head || hdrs.status_code == 204 ||
+                         hdrs.status_code == 304 ||
+                         (hdrs.content_length && *hdrs.content_length == 0);
+    int rv = 0;
+    if (no_body) {
+        st_.resp_eof = true;
+        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva.data(),
+                                     nva.size(), nullptr);
+    } else {
+        nghttp2_data_provider prd{};
+        prd.source.ptr = nullptr;
+        prd.read_callback = Http2ClientSession::data_source_read_cb;
+        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva.data(),
+                                     nva.size(), &prd);
+    }
+    if (rv != 0) {
+        st_.reset_counted = true;
+        WorkerStats::inc(st_.session->worker_.stats().h2_rst_streams);
+        (void)nghttp2_submit_rst_stream(st_.session->session_.get(), NGHTTP2_FLAG_NONE,
+                                        st_.stream_id, NGHTTP2_INTERNAL_ERROR);
+        st_.session->schedule_flush();
+        return false;
+    }
+    st_.session->schedule_flush();
+    return true;
+}
+
+bool Http2ClientSession::H2StreamSink::send_response_body_chunk(std::span<const std::byte> data) {
+    if (!st_.session || st_.session->closed_ || !st_.session->session_ || st_.resp_eof) {
+        return false;
+    }
+    if (data.empty()) {
+        return true;
+    }
+    if (!st_.resp_body.append(data)) {
+        return false;
+    }
+    if (st_.resp_body.size() >= Http2ClientSession::kStreamBodyHighWater) {
+        st_.write_backpressured = true;
+    }
+    st_.session->notify_stream_body_ready(st_);
+    return true;
+}
+
+void Http2ClientSession::H2StreamSink::finish_response() {
+    if (!st_.session || st_.session->closed_ || !st_.session->session_) {
+        return;
+    }
+    st_.resp_eof = true;
+    st_.session->notify_stream_body_ready(st_);
+}
+
+void Http2ClientSession::H2StreamSink::send_local_error(
+    uint16_t status,
+    std::string_view body,
+    bool /*keep_alive*/,
+    std::string_view cache_status,
+    std::span<const ResponseHeaderField> extra_headers) {
+    if (!st_.session || st_.session->closed_ || !st_.session->session_) {
+        return;
+    }
+    st_.session->submit_local_error_response(st_.stream_id, status, body, cache_status,
+                                             extra_headers);
+}
+
+void Http2ClientSession::H2StreamSink::request_more_body() noexcept {
+    if (!st_.session || st_.session->closed_) {
+        return;
+    }
+    if (!st_.req_body_buf.empty() || st_.req_eof) {
+        st_.session->enqueue_data_stream(st_);
+        st_.session->schedule_flush();
+    }
+}
+
+void Http2ClientSession::H2StreamSink::detach_backend() noexcept {
+    st_.virtual_conn = nullptr;
+    st_.backend_closed = true;
+    if (st_.session && st_.session->session_ && st_.req_unconsumed_h2_data > 0) {
+        (void)nghttp2_session_consume_connection(
+            st_.session->session_.get(), st_.req_unconsumed_h2_data);
+        st_.req_unconsumed_h2_data = 0;
+    }
+}
+
+void Http2ClientSession::H2StreamSink::abort_stream() noexcept {
+    st_.virtual_conn = nullptr;
+    st_.backend_closed = true;
+    if (!st_.session || st_.session->closed_ || !st_.session->session_) {
+        return;
+    }
+    if (st_.req_unconsumed_h2_data > 0) {
+        (void)nghttp2_session_consume_connection(
+            st_.session->session_.get(), st_.req_unconsumed_h2_data);
+        st_.req_unconsumed_h2_data = 0;
+    }
+    if (!st_.resp_headers_submitted || !st_.resp_eof) {
+        st_.pinned_body_ptr = nullptr;
+        st_.pinned_body_len = 0;
+        st_.pinned_cached_payload = std::monostate{};
+        st_.reset_counted = true;
+        WorkerStats::inc(st_.session->worker_.stats().h2_rst_streams);
+        (void)nghttp2_submit_rst_stream(st_.session->session_.get(), NGHTTP2_FLAG_NONE,
+                                        st_.stream_id, NGHTTP2_INTERNAL_ERROR);
+        st_.session->schedule_flush();
+    }
+}
 
 Http2ClientSession::Http2ClientSession(Worker& worker,
                                        uint64_t conn_id,
@@ -563,43 +628,24 @@ void Http2ClientSession::enqueue_writable_stream(StreamState& st) {
     }
 }
 
-bool Http2ClientSession::synthesize_request_head(StreamState& st, bool end_stream) {
-    const std::string_view effective_host =
-        st.has_authority ? std::string_view(st.authority) : std::string_view(st.host_header);
-
-    std::string h1;
-    h1.reserve(256 + st.header_bytes);
-    h1.append(st.method);
-    h1.push_back(' ');
-    h1.append(st.path);
-    h1.append(" HTTP/1.1\r\nHost: ");
-    h1.append(effective_host);
-    h1.append("\r\n");
-
-    for (const auto& [k, v] : st.regular_headers) {
-        h1.append(k);
-        h1.append(": ");
-        h1.append(v);
-        h1.append("\r\n");
+void Http2ClientSession::pump_stream_req_body(StreamState& st) {
+    if (closed_ || !st.virtual_conn) {
+        return;
     }
-    if (!st.cookie_joined.empty()) {
-        h1.append("cookie: ");
-        h1.append(st.cookie_joined);
-        h1.append("\r\n");
+    if (st.req_body_buf.empty() && !st.req_eof) {
+        return;
     }
-    if (st.req_chunked) {
-        h1.append("transfer-encoding: chunked\r\n");
-    } else if (!st.has_content_length && end_stream &&
-               (st.method == "POST" || st.method == "PUT" || st.method == "PATCH")) {
-        h1.append("content-length: 0\r\n");
+    const size_t consumed =
+        st.virtual_conn->feed_h2_request_body(st.req_body_buf.readable(), st.req_eof);
+    if (consumed > 0) {
+        st.req_body_buf.consume(consumed);
+        const size_t d_take = std::min(consumed, st.req_unconsumed_h2_data);
+        st.req_unconsumed_h2_data -= d_take;
+        if (d_take > 0 && session_) {
+            (void)nghttp2_session_consume(session_.get(), st.stream_id, d_take);
+            schedule_flush();
+        }
     }
-    h1.append("connection: close\r\n\r\n");
-
-    if (!st.req_buf.append(h1)) {
-        return false;
-    }
-    st.req_hdr_bytes_remaining += h1.size();
-    return true;
 }
 
 VoidResult Http2ClientSession::start() {
@@ -635,7 +681,9 @@ VoidResult Http2ClientSession::start() {
     nghttp2_option_set_max_outbound_ack(opt.get(), 1000);
     nghttp2_option_set_max_settings(opt.get(), 32);
 #if defined(NGHTTP2_VERSION_NUM) && NGHTTP2_VERSION_NUM >= 0x013900
-    nghttp2_option_set_stream_reset_rate_limit(opt.get(), 100, 33);
+    // Keep nghttp2's internal reset limiter slightly above kMaxRstStreamsPerSec so our explicit
+    // GOAWAY(ENHANCE_YOUR_CALM, "rapid reset") always fires deterministically on reset #101.
+    nghttp2_option_set_stream_reset_rate_limit(opt.get(), kMaxRstStreamsPerSec + 20, 33);
 #endif
 #if defined(NGHTTP2_VERSION_NUM) && NGHTTP2_VERSION_NUM >= 0x013d00
     nghttp2_option_set_max_continuations(opt.get(), kMaxConsecutiveContinuations);
@@ -775,20 +823,22 @@ void Http2ClientSession::force_abort_now() noexcept {
                 worker_.release_h2_stream();
             }
             st->session = nullptr;
+            st->pinned_body_ptr = nullptr;
+            st->pinned_body_len = 0;
+            st->pinned_cached_payload = std::monostate{};
             if (st->virtual_conn) {
-                to_abort.push_back(st->virtual_conn);
+                to_abort.push_back(std::exchange(st->virtual_conn, nullptr));
             }
         }
+    }
+    for (ClientConn* vc : to_abort) {
+        vc->on_sink_closed();
     }
     streams_.clear();
     pending_ready_streams_.clear();
     pending_data_streams_.clear();
     pending_writable_streams_.clear();
     pending_closed_streams_.clear();
-
-    for (ClientConn* vc : to_abort) {
-        vc->abort_virtual_client();
-    }
 
     worker_.reactor().remove_fd(fd_tok_);
     if (transport_) {
@@ -1080,12 +1130,13 @@ void Http2ClientSession::dispatch_pending_streams() {
         pending_closed_streams_.clear();
         for (auto& st : closed_list) {
             if (st && st->virtual_conn) {
-                st->virtual_conn->abort_virtual_client();
+                ClientConn* vc = std::exchange(st->virtual_conn, nullptr);
+                vc->on_sink_closed();
             }
         }
     }
 
-    // 2. Spawn stream-scoped virtual ClientConns for newly completed HEADERS frames.
+    // 2. Spawn stream-scoped virtual ClientConns wired natively to StreamState::sink.
     if (!pending_ready_streams_.empty()) {
         auto ready = std::move(pending_ready_streams_);
         pending_ready_streams_.clear();
@@ -1102,18 +1153,9 @@ void Http2ClientSession::dispatch_pending_streams() {
                 continue;
             }
 
-            // #63 MED-04: Grant +16 KiB / +32 headers headroom to internal H2 response parser so
-            // proxy-injected Via/Cache-Status/Connection headers never falsely trip EIO.
-            auto resp_lim = detail::make_parser_limits(*worker_.snapshot()->cfg);
-            resp_lim.max_header_bytes += 16 * 1024;
-            resp_lim.max_headers_count += 32;
-            st->resp_parser.set_limits(resp_lim);
-            st->resp_parser.reset(http::HttpParser::Mode::Response, st->request_was_head);
-
-            auto vtransport = std::make_unique<H2StreamTransport>(st);
             const uint64_t vcid = worker_.next_conn_id();
             auto vconn = std::make_unique<ClientConn>(
-                worker_, vcid, std::move(vtransport), peer_ip_, client_net_key_);
+                worker_, vcid, &st->sink, peer_ip_, client_net_key_);
             ClientConn* vraw = vconn.get();
             st->virtual_conn_id = vcid;
             st->virtual_conn = vraw;
@@ -1136,7 +1178,43 @@ void Http2ClientSession::dispatch_pending_streams() {
                 }
                 continue;
             }
-            vraw->drive_virtual_read();
+
+            const std::string_view effective_host =
+                st->has_authority ? std::string_view(st->authority)
+                                  : std::string_view(st->host_header);
+            ClientRequestMeta meta;
+            meta.method = http::parse_method(st->method);
+            meta.method_raw = st->method;
+            meta.scheme = st->scheme;
+            meta.authority = effective_host;
+            meta.target_uri = st->path;
+            meta.peer_ip = peer_ip_;
+            meta.http_major = 2;
+            meta.http_minor = 0;
+            meta.peer_is_trusted = is_peer_trusted();
+            meta.is_tls = true;
+
+            std::vector<ResponseHeaderField> hdrs;
+            hdrs.reserve(st->regular_headers.size() + (st->cookie_joined.empty() ? 0u : 1u));
+            for (const auto& [k, v] : st->regular_headers) {
+                hdrs.push_back(ResponseHeaderField{k, v});
+            }
+            if (!st->cookie_joined.empty()) {
+                hdrs.push_back(ResponseHeaderField{"cookie", st->cookie_joined});
+            }
+
+            const bool head_only_done = st->req_eof && st->req_body_buf.empty();
+            const bool has_body = !head_only_done && (st->has_req_body || !st->req_body_buf.empty());
+            const std::optional<uint64_t> cl_opt =
+                st->has_content_length ? std::optional<uint64_t>(st->content_length) : std::nullopt;
+            vraw->start_h2_request(meta, hdrs, has_body, head_only_done, cl_opt,
+                                   !st->req_body_buf.empty());
+
+            // Feed any DATA/END_STREAM that already arrived alongside HEADERS in the same read.
+            if (!closed_ && st->virtual_conn != nullptr &&
+                (!st->req_body_buf.empty() || (st->req_eof && !head_only_done))) {
+                pump_stream_req_body(*st);
+            }
         }
     }
 
@@ -1156,7 +1234,7 @@ void Http2ClientSession::dispatch_pending_streams() {
             if (!it->second->virtual_conn) {
                 continue;
             }
-            it->second->virtual_conn->drive_virtual_read();
+            pump_stream_req_body(*it->second);
         }
     }
 
@@ -1176,7 +1254,7 @@ void Http2ClientSession::dispatch_pending_streams() {
             if (!it->second->virtual_conn) {
                 continue;
             }
-            it->second->virtual_conn->drive_virtual_write();
+            it->second->virtual_conn->on_sink_writable();
         }
     }
 }
@@ -1471,9 +1549,12 @@ void Http2ClientSession::submit_interim_100(StreamState& st) {
     schedule_flush();
 }
 
-void Http2ClientSession::submit_local_error_response(int32_t stream_id,
-                                                     uint16_t status,
-                                                     std::string_view body) {
+void Http2ClientSession::submit_local_error_response(
+    int32_t stream_id,
+    uint16_t status,
+    std::string_view body,
+    std::string_view cache_status,
+    std::span<const ResponseHeaderField> extra_headers) {
     if (closed_ || !session_) {
         return;
     }
@@ -1486,21 +1567,33 @@ void Http2ClientSession::submit_local_error_response(int32_t stream_id,
     st.is_local_error = true;
     st.resp_body.clear();
 
-    char status_buf[16];
-    auto [sp, sec] = std::to_chars(status_buf, status_buf + sizeof(status_buf), status);
-    const std::string_view status_sv(status_buf, sec == std::errc{} ? static_cast<size_t>(sp - status_buf) : 0u);
+    std::vector<std::pair<std::string, std::string>> lowered;
+    lowered.reserve(4 + extra_headers.size());
+    lowered.emplace_back(":status", u64_to_string(status));
+    if (!body.empty()) {
+        lowered.emplace_back("content-type", "text/plain; charset=utf-8");
+    }
+    if (status != 204 && !(status >= 100 && status <= 199)) {
+        lowered.emplace_back("content-length", u64_to_string(body.size()));
+    }
+    if (!cache_status.empty()) {
+        lowered.emplace_back("cache-status", std::string(cache_status));
+    }
+    for (const auto& h : extra_headers) {
+        std::string lname = ascii_to_lower(h.name);
+        if (lname.empty() || lname[0] == ':' || is_forbidden_h2_response_header(lname)) {
+            continue;
+        }
+        lowered.emplace_back(std::move(lname), std::string(h.value));
+    }
+
+    std::vector<nghttp2_nv> nva;
+    nva.reserve(lowered.size());
+    for (const auto& [k, v] : lowered) {
+        nva.push_back(make_nv(k, v));
+    }
 
     const bool head_only = st.request_was_head;
-    char cl_buf[24];
-    auto [cp, cec] = std::to_chars(cl_buf, cl_buf + sizeof(cl_buf), body.size());
-    const std::string_view cl_sv(cl_buf, cec == std::errc{} ? static_cast<size_t>(cp - cl_buf) : 0u);
-
-    std::array<nghttp2_nv, 3> nva{{
-        make_nv(":status", status_sv),
-        make_nv("content-type", "text/plain; charset=utf-8"),
-        make_nv("content-length", cl_sv),
-    }};
-
     if (head_only || body.empty()) {
         st.resp_eof = true;
         (void)nghttp2_submit_response(session_.get(), stream_id, nva.data(), nva.size(), nullptr);
@@ -1515,92 +1608,16 @@ void Http2ClientSession::submit_local_error_response(int32_t stream_id,
     schedule_flush();
 }
 
-void Http2ClientSession::submit_parsed_response_headers(StreamState& st) {
-    if (closed_ || !session_ || st.resp_headers_submitted) {
-        return;
-    }
-    st.resp_headers_submitted = true;
-
-    const auto& resp = st.resp_parser.head();
-    const std::string_view resp_base = st.resp_parser.head_buf();
-
-    char status_buf[16];
-    auto [sp, sec] = std::to_chars(status_buf, status_buf + sizeof(status_buf), resp.status_code);
-    const std::string status_str(
-        status_buf, sec == std::errc{} ? static_cast<size_t>(sp - status_buf) : 0u);
-
-    std::vector<std::pair<std::string, std::string>> lowered;
-    lowered.reserve(resp.headers.size() + 1);
-    lowered.emplace_back(":status", status_str);
-
-    for (const auto& h : resp.headers) {
-        std::string lname = ascii_to_lower(h.name.view(resp_base));
-        if (lname.empty() || lname[0] == ':' || is_forbidden_h2_response_header(lname)) {
-            continue;
-        }
-        lowered.emplace_back(std::move(lname), std::string(h.value.view(resp_base)));
-    }
-
-    std::vector<nghttp2_nv> nva;
-    nva.reserve(lowered.size());
-    for (const auto& [k, v] : lowered) {
-        nva.push_back(make_nv(k, v));
-    }
-
-    const bool no_body = st.request_was_head || resp.status_code == 204 ||
-                         resp.status_code == 304 ||
-                         (st.resp_eof && st.resp_body.empty());
-    int rv = 0;
-    if (no_body) {
-        st.resp_eof = true;
-        rv = nghttp2_submit_response(session_.get(), st.stream_id, nva.data(), nva.size(), nullptr);
-    } else {
-        nghttp2_data_provider prd{};
-        prd.source.ptr = nullptr;
-        prd.read_callback = data_source_read_cb;
-        rv = nghttp2_submit_response(session_.get(), st.stream_id, nva.data(), nva.size(), &prd);
-    }
-    if (rv != 0) {
-        st.reset_counted = true;
-        WorkerStats::inc(worker_.stats().h2_rst_streams);
-        (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
-                                        NGHTTP2_INTERNAL_ERROR);
-    }
-}
-
 void Http2ClientSession::notify_stream_body_ready(StreamState& st) {
     if (closed_ || !session_) {
         return;
     }
-    if (st.data_deferred && (!st.resp_body.empty() || st.resp_eof)) {
+    if (st.data_deferred &&
+        (!st.resp_body.empty() || st.pinned_body_off < st.pinned_body_len || st.resp_eof)) {
         st.data_deferred = false;
         (void)nghttp2_session_resume_data(session_.get(), st.stream_id);
     }
     schedule_flush();
-}
-
-void Http2ClientSession::notify_stream_backend_closed(StreamState& st, bool clean_eof) {
-    if (closed_ || !session_) {
-        return;
-    }
-    if (!st.resp_headers_submitted) {
-        st.reset_counted = true;
-        WorkerStats::inc(worker_.stats().h2_rst_streams);
-        (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
-                                        NGHTTP2_INTERNAL_ERROR);
-        schedule_flush();
-        return;
-    }
-    if (!clean_eof) {
-        st.reset_counted = true;
-        WorkerStats::inc(worker_.stats().h2_rst_streams);
-        (void)nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, st.stream_id,
-                                        NGHTTP2_INTERNAL_ERROR);
-        schedule_flush();
-        return;
-    }
-    st.resp_eof = true;
-    notify_stream_body_ready(st);
 }
 
 void Http2ClientSession::destroy_self() noexcept {
@@ -1909,40 +1926,21 @@ int Http2ClientSession::on_data_chunk_recv_cb(nghttp2_session* session,
 
     try {
         if (!st.headers_dispatched) {
-            // Deferred GET/HEAD without END_STREAM actually sent a non-empty body: switch to chunked.
-            st.req_chunked = true;
-            if (!self->synthesize_request_head(st, /*end_stream=*/false)) {
-                (void)nghttp2_session_consume_connection(session, len);
-                st.reset_counted = true;
-                (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
-                                                NGHTTP2_INTERNAL_ERROR);
-                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-            }
+            // Deferred GET/HEAD without END_STREAM actually sent a non-empty body.
+            st.has_req_body = true;
             st.headers_dispatched = true;
             st.deferred_deadline_ns = 0;
             self->pending_ready_streams_.push_back(stream_id);
         }
 
-        if (st.req_chunked) {
-            size_t overhead = 0;
-            if (!append_chunked_bytes(st.req_buf, data, len, overhead)) {
-                (void)nghttp2_session_consume_connection(session, len);
-                (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
-                                                NGHTTP2_FLOW_CONTROL_ERROR);
-                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-            }
-            st.req_overhead_bytes_queued += overhead;
-            st.req_unconsumed_h2_data += len;
-        } else {
-            const std::span<const std::byte> slice{reinterpret_cast<const std::byte*>(data), len};
-            if (!st.req_buf.append(slice)) {
-                (void)nghttp2_session_consume_connection(session, len);
-                (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
-                                                NGHTTP2_FLOW_CONTROL_ERROR);
-                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-            }
-            st.req_unconsumed_h2_data += len;
+        const std::span<const std::byte> slice{reinterpret_cast<const std::byte*>(data), len};
+        if (!st.req_body_buf.append(slice)) {
+            (void)nghttp2_session_consume_connection(session, len);
+            (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id,
+                                            NGHTTP2_FLOW_CONTROL_ERROR);
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         }
+        st.req_unconsumed_h2_data += len;
         self->enqueue_data_stream(st);
     } catch (...) {
         (void)nghttp2_session_consume_connection(session, len);
@@ -2079,12 +2077,12 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         const bool end_stream = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0u;
         st.request_was_head = (st.method == "HEAD");
 
-        // #63 LOW-03 + v2.2.1 (#128 High #1): Avoid adding Transfer-Encoding: chunked on bodyless
-        // GET/HEAD sent without END_STREAM on HEADERS, while enforcing client_header_timeout on
-        // completion so stalled deferred streams cannot live indefinitely.
+        // #63 LOW-03 + v2.2.1 (#128 High #1): Defer bodyless GET/HEAD sent without END_STREAM on
+        // HEADERS until empty DATA/END_STREAM arrives (avoiding bypass), while enforcing
+        // client_header_timeout so stalled deferred streams cannot live indefinitely.
         if (!end_stream && !st.has_content_length &&
             (st.method == "GET" || st.method == "HEAD")) {
-            st.req_chunked = false;
+            st.has_req_body = false;
             st.req_eof = false;
             st.headers_dispatched = false;
             const MonotonicNs now_ns = self->worker_.reactor().cached_mono_ns();
@@ -2093,15 +2091,8 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
             return 0;
         }
 
-        st.req_chunked = (!st.has_content_length && !end_stream);
+        st.has_req_body = !end_stream && (!st.has_content_length || st.content_length > 0);
         st.req_eof = end_stream;
-        if (!self->synthesize_request_head(st, end_stream)) {
-            st.rejected_local = true;
-            st.deferred_deadline_ns = 0;
-            self->submit_local_error_response(frame->hd.stream_id, 431,
-                                              "Request Header Fields Too Large\n");
-            return 0;
-        }
         st.headers_dispatched = true;
         st.deferred_deadline_ns = 0;
         self->pending_ready_streams_.push_back(frame->hd.stream_id);
@@ -2121,26 +2112,12 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
             !it->second->req_eof) {
             auto& st = *it->second;
             if (!st.headers_dispatched) {
-                st.req_chunked = false;
+                st.has_req_body = false;
                 st.req_eof = true;
-                if (!self->synthesize_request_head(st, /*end_stream=*/true)) {
-                    st.rejected_local = true;
-                    st.deferred_deadline_ns = 0;
-                    self->submit_local_error_response(frame->hd.stream_id, 431,
-                                                      "Request Header Fields Too Large\n");
-                    return 0;
-                }
                 st.headers_dispatched = true;
                 st.deferred_deadline_ns = 0;
                 self->pending_ready_streams_.push_back(frame->hd.stream_id);
                 return 0;
-            }
-            if (st.req_chunked) {
-                if (st.req_buf.append(std::string_view{"0\r\n\r\n", 5})) {
-                    st.req_overhead_bytes_queued += 5u;
-                } else {
-                    st.req_final_chunk_pending = true;
-                }
             }
             st.req_eof = true;
             self->enqueue_data_stream(st);
@@ -2191,6 +2168,9 @@ int Http2ClientSession::on_stream_close_cb(nghttp2_session* session,
                 st->req_unconsumed_h2_data = 0;
             }
             st->session = nullptr;
+            st->pinned_body_ptr = nullptr;
+            st->pinned_body_len = 0;
+            st->pinned_cached_payload = std::monostate{};
             if (st->virtual_conn) {
                 self->pending_closed_streams_.push_back(std::move(st));
             }
@@ -2224,6 +2204,22 @@ ssize_t Http2ClientSession::data_source_read_cb(nghttp2_session* /*session*/,
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
     auto& st = *it->second;
+
+    // Zero-copy direct read from pinned L0 LocalResponse / L1+L2 StoredResponse (including 206 sub-ranges).
+    if (st.pinned_body_ptr != nullptr && st.pinned_body_off < st.pinned_body_len) {
+        const size_t rem = st.pinned_body_len - st.pinned_body_off;
+        const size_t take = std::min(rem, length);
+        std::memcpy(buf, st.pinned_body_ptr + st.pinned_body_off, take);
+        st.pinned_body_off += take;
+        if (st.pinned_body_off == st.pinned_body_len) {
+            *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+            st.pinned_body_ptr = nullptr;
+            st.pinned_body_off = 0;
+            st.pinned_body_len = 0;
+            st.pinned_cached_payload = std::monostate{};
+        }
+        return static_cast<ssize_t>(take);
+    }
 
     const size_t avail = st.resp_body.size();
     if (avail > 0) {

@@ -42,10 +42,10 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 2.4.0 (C++23, zero-dep Linux epoll)
+httpccache 3.0.0 (C++23, zero-dep Linux epoll)
 # Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
-# httpccache 2.4.0+tls (C++23, Linux epoll, OpenSSL TLS)
-# httpccache 2.4.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 3.0.0+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 3.0.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit

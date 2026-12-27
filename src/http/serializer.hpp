@@ -48,17 +48,22 @@ struct UpstreamRequestOptions {
     bool strip_expect{false};
     std::optional<std::string_view> if_none_match{};
     std::optional<std::string_view> if_modified_since{};
+    bool forward_websocket_upgrade{false};
 };
 
 // Serialize a clean HTTP/1.1 request head to send upstream (zero-alloc reuse variant).
 // Strips client Connection-nominated headers BEFORE injecting Host/Via/X-Forwarded-*.
+// When `forward_websocket_upgrade` (or `opts.forward_websocket_upgrade`) is true, emits
+// Upgrade: websocket + Connection: Upgrade and preserves Sec-WebSocket-* headers.
 void serialize_upstream_request_head_into(std::string& out,
                                           const ParsedHead& req,
                                           std::string_view req_base,
-                                          const UpstreamRequestOptions& opts);
+                                          const UpstreamRequestOptions& opts,
+                                          bool forward_websocket_upgrade = false);
 [[nodiscard]] std::string serialize_upstream_request_head(const ParsedHead& req,
                                                           std::string_view req_base,
-                                                          const UpstreamRequestOptions& opts);
+                                                          const UpstreamRequestOptions& opts,
+                                                          bool forward_websocket_upgrade = false);
 
 // Serialize static cacheable response headers (stripping hop-by-hop, Age, Via, and optionally
 // Set-Cookie) ending with the header-terminating "\r\n", ready to pack contiguously with body.

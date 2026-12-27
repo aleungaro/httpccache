@@ -1373,3 +1373,61 @@ TEST(CachePolicy, V221Merge304EdgeCasesCdnCcCookieAndStaleWindow) {
         EXPECT_EQ(m.updated->freshness_lifetime_s, 120);
     }
 }
+
+TEST(CachePolicy, V300RangeLookupModeClassification) {
+    auto get_range = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nRange: bytes=0-1023\r\n\r\n");
+    auto get_range_if = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\n"
+        "Range: bytes=0-1023\r\nIf-Range: \"etag-1\"\r\n\r\n");
+    auto get_if_only = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nIf-Range: \"etag-1\"\r\n\r\n");
+    auto get_range_nostore = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\n"
+        "Range: bytes=0-1023\r\nCache-Control: no-store\r\n\r\n");
+    auto get_range_auth = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\n"
+        "Range: bytes=0-1023\r\nAuthorization: Bearer secret\r\n\r\n");
+    auto get_range_body = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\n"
+        "Range: bytes=0-1023\r\nContent-Length: 4\r\n\r\n");
+    auto head_range = parse_req(
+        "HEAD /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nRange: bytes=0-1023\r\n\r\n");
+    auto post_range = parse_req(
+        "POST /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nRange: bytes=0-1023\r\n\r\n");
+    auto plain_get = parse_req("GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\n\r\n");
+    auto auth_get = parse_req(
+        "GET /video.mp4 HTTP/1.1\r\nHost: cdn.example.com\r\nAuthorization: Bearer s\r\n\r\n");
+
+    // Default (serve_range_from_cache = false): backward-compatible Bypass
+    EXPECT_EQ(classify_request_cache_mode(get_range.head(), get_range.head_buf()),
+              RequestCacheMode::Bypass);
+    EXPECT_EQ(classify_request_cache_mode(get_range_if.head(), get_range_if.head_buf(), false),
+              RequestCacheMode::Bypass);
+
+    // serve_range_from_cache = true: GET + Range (with or without If-Range) -> RangeLookup
+    EXPECT_EQ(classify_request_cache_mode(get_range.head(), get_range.head_buf(), true),
+              RequestCacheMode::RangeLookup);
+    EXPECT_EQ(classify_request_cache_mode(get_range_if.head(), get_range_if.head_buf(), true),
+              RequestCacheMode::RangeLookup);
+
+    // Bypass conditions still override RangeLookup (no-store, Authorization, body, non-GET, bare If-Range)
+    EXPECT_EQ(classify_request_cache_mode(get_range_nostore.head(), get_range_nostore.head_buf(), true),
+              RequestCacheMode::Bypass);
+    EXPECT_EQ(classify_request_cache_mode(get_range_auth.head(), get_range_auth.head_buf(), true),
+              RequestCacheMode::Bypass);
+    EXPECT_EQ(classify_request_cache_mode(get_range_body.head(), get_range_body.head_buf(), true),
+              RequestCacheMode::Bypass);
+    EXPECT_EQ(classify_request_cache_mode(head_range.head(), head_range.head_buf(), true),
+              RequestCacheMode::Bypass);
+    EXPECT_EQ(classify_request_cache_mode(post_range.head(), post_range.head_buf(), true),
+              RequestCacheMode::Bypass);
+    EXPECT_EQ(classify_request_cache_mode(get_if_only.head(), get_if_only.head_buf(), true),
+              RequestCacheMode::Bypass);
+
+    // Non-range requests unaffected by serve_range_from_cache = true
+    EXPECT_EQ(classify_request_cache_mode(plain_get.head(), plain_get.head_buf(), true),
+              RequestCacheMode::Cacheable);
+    EXPECT_EQ(classify_request_cache_mode(auth_get.head(), auth_get.head_buf(), true),
+              RequestCacheMode::NoCoalesce);
+}

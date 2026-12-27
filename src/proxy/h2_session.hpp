@@ -27,8 +27,8 @@ class ClientConn;
 // Opt-in HTTP/2 ingress session (compiled when -DHTTPCCACHE_ENABLE_H2=ON, requires TLS).
 // Adopted into Worker::conns_ upon ALPN "h2" handoff. Owns the TLS transport and libnghttp2
 // session, enforces RFC 9113, CVE-2023-44487 rapid-reset, MadeYouReset, and CONTINUATION flood
-// limits, and multiplexes concurrent streams through the full L0/L1/L2/Singleflight/Upstream
-// pipeline via stream-scoped virtual ClientConn instances tracked in Worker::virtual_conns_.
+// limits, and multiplexes concurrent streams directly through ClientConn + native H2StreamSink
+// with zero HTTP/1.1 translation and zero-copy cached payload delivery.
 class Http2ClientSession final : public ClientSession {
 public:
     static constexpr size_t kMaxRstStreamsPerSec = 100;
@@ -86,13 +86,15 @@ private:
     void update_interest() noexcept;
     void refresh_deadline() noexcept;
     void dispatch_pending_streams();
+    void pump_stream_req_body(StreamState& st);
     void schedule_flush() noexcept;
-    void submit_local_error_response(int32_t stream_id, uint16_t status, std::string_view body);
+    void submit_local_error_response(int32_t stream_id,
+                                     uint16_t status,
+                                     std::string_view body,
+                                     std::string_view cache_status = {},
+                                     std::span<const ResponseHeaderField> extra_headers = {});
     void submit_interim_100(StreamState& st);
-    void submit_parsed_response_headers(StreamState& st);
     void notify_stream_body_ready(StreamState& st);
-    void notify_stream_backend_closed(StreamState& st, bool clean_eof);
-    [[nodiscard]] bool synthesize_request_head(StreamState& st, bool end_stream);
     void enqueue_data_stream(StreamState& st);
     void enqueue_writable_stream(StreamState& st);
     [[nodiscard]] bool is_peer_trusted() noexcept;
@@ -150,7 +152,8 @@ private:
                                        nghttp2_data_source* source,
                                        void* user_data);
 
-    friend class H2StreamTransport;
+    class H2StreamSink;
+    friend class H2StreamSink;
 
     Worker& worker_;
     uint64_t conn_id_{0};

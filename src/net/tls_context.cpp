@@ -660,6 +660,8 @@ void hash_file_contents(EVP_MD_CTX* md,
 
     const uint8_t verify_flag = cfg.tls_verify ? 1u : 0u;
     hash_bytes(md.get(), &verify_flag, sizeof(verify_flag));
+    const uint8_t http2_flag = cfg.http2 ? 1u : 0u;
+    hash_bytes(md.get(), &http2_flag, sizeof(http2_flag));
     hash_string(md.get(), cfg.tls_sni);
 
     if (cfg.tls_verify) {
@@ -1043,7 +1045,16 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
 
     std::shared_ptr<TlsClientContext> obj(new TlsClientContext());
     obj->verify_peer_ = cfg.tls_verify;
+    obj->http2_ = cfg.http2;
     obj->sni_ = cfg.tls_sni;
+
+    if (alpn_protocols.empty()) {
+        if (cfg.http2) {
+            alpn_protocols = {"h2", "http/1.1"};
+        } else {
+            alpn_protocols = {"http/1.1"};
+        }
+    }
 
     obj->ctx_ = SSL_CTX_new(TLS_client_method());
     if (!obj->ctx_) {
@@ -1144,7 +1155,8 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
         }
     }
 
-    obj->content_fingerprint_ = compute_client_tls_fingerprint(cfg, alpn_protocols);
+    obj->alpn_protocols_ = alpn_protocols;
+    obj->content_fingerprint_ = compute_client_tls_fingerprint(cfg, obj->alpn_protocols_);
     return obj;
 }
 

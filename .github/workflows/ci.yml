@@ -148,7 +148,7 @@ jobs:
           cpack --config build/release/CPackConfig.cmake -G TGZ -B /tmp/httpccache-pkg
           ls -lh /tmp/httpccache-pkg/*.tar.gz
 
-      - name: Run black-box conformance suite (T01-T93) (${{ matrix.preset }})
+      - name: Run black-box conformance suite (T01-T100) (${{ matrix.preset }})
         if: matrix.preset == 'release' || matrix.preset == 'asan-ubsan' || matrix.preset == 'tsan'
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:check_initialization_order=1
@@ -220,7 +220,7 @@ jobs:
       - name: Run CTest (Clang C++23)
         run: ctest --test-dir build/clang-release --output-on-failure --parallel "$(nproc)"
 
-      - name: Run black-box conformance suite (T01-T93) (Clang C++23)
+      - name: Run black-box conformance suite (T01-T100) (Clang C++23)
         run: python3 tests/conformance/run_conformance.py --binary build/clang-release/httpccache
 
   tls-h2:

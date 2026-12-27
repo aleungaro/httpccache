@@ -28,6 +28,7 @@ struct RouteRule {
     std::vector<std::string> query_params{}; // Owned, pre-sorted & deduplicated
     bool query_sort_params{false};
     uint64_t max_stream_duration_ms{0};
+    bool allow_websocket{false};
 };
 
 struct RouteMatch {
@@ -42,6 +43,7 @@ struct RouteMatch {
     bool allow_ttl_synthesis_with_cookie{false};
     cache::QueryKeyPolicy query_key_policy{};
     uint64_t max_stream_duration_ms{0};
+    bool allow_websocket{false};
 };
 
 // Immutable Host + longest-prefix (segment-boundary) route table. Zero locks on hot path.

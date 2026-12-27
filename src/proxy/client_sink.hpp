@@ -46,6 +46,20 @@ struct CachedDeliveryMeta {
     std::optional<int64_t> precomputed_age_s;
     std::optional<int64_t> precomputed_ttl_s;
     std::string_view detail;
+
+    // Structured response delivery fields populated for native ClientSink implementations (e.g. HTTP/2).
+    uint16_t status_code{200};
+    int64_t age_s{0};
+    std::string_view via_value;
+    std::string_view cache_status_value;
+    std::string_view server_timing_value;
+    std::string_view request_id_value;
+    std::string_view content_range_value; // Non-empty for 206 Partial Content
+    bool emit_accept_ranges_bytes{false}; // True for 206 Partial Content
+    bool is_304{false};                   // True for 304 Not Modified (filter to 304-relevant headers)
+    bool is_head{false};                  // True for HEAD (omit response body)
+    size_t body_offset{0};                // Byte sub-range start offset (0 for full response)
+    size_t body_length{0};                // Byte length to deliver (0 for HEAD/304)
 };
 
 struct ResponseHeaderField {
@@ -60,13 +74,15 @@ struct StreamResponseHeaders {
     std::span<const ResponseHeaderField> headers;
     std::string_view via_value;
     std::string_view cache_status_value;
+    std::string_view server_timing_value;
+    std::string_view request_id_value;
     std::optional<uint64_t> content_length;
     bool stream_chunked{false};
     bool end_stream{false};
 };
 
 // Protocol-agnostic response delivery interface decoupling cache/upstream logic from HTTP framing.
-// Implemented by ClientConn (HTTP/1.1) and Wave C's Http2ClientSession stream adapters (HTTP/2).
+// Implemented by ClientConn (HTTP/1.1) and Http2ClientSession's native H2StreamSink (HTTP/2).
 class ClientSink {
 public:
     virtual ~ClientSink() = default;
@@ -75,7 +91,8 @@ public:
     [[nodiscard]] virtual bool is_stream_backpressured() const noexcept = 0;
     [[nodiscard]] virtual bool is_stream_closed() const noexcept = 0;
 
-    // Deliver a complete cached response (L0 LocalResponsePtr or L1/L2 StoredResponse).
+    // Deliver a complete cached response (L0 LocalResponsePtr or L1/L2 StoredResponse),
+    // including 200, 304, and 206 byte sub-ranges described by `meta`.
     virtual void send_cached_response(CachedPayloadHandle handle,
                                       const CachedDeliveryMeta& meta) = 0;
 
@@ -91,11 +108,18 @@ public:
     // Signal end of a streaming/passthrough response body.
     virtual void finish_response() = 0;
 
-    // Deliver a locally-generated error response (400/404/412/413/502/504/etc.).
+    // Deliver a locally-generated error response (400/404/412/413/416/502/504/etc.).
     virtual void send_local_error(uint16_t status,
                                   std::string_view body,
                                   bool keep_alive = false,
-                                  std::string_view cache_status = {}) = 0;
+                                  std::string_view cache_status = {},
+                                  std::span<const ResponseHeaderField> extra_headers = {}) = 0;
+
+    // Signal that upstream write capacity opened up and more buffered request body / EOF may be fed.
+    virtual void request_more_body() noexcept {}
+
+    // Detach backend cleanly after response submission (leaving any pinned payload draining on sink).
+    virtual void detach_backend() noexcept {}
 
     // Immediately abort/reset the client stream (TCP close for HTTP/1.1; RST_STREAM for HTTP/2).
     virtual void abort_stream() noexcept = 0;

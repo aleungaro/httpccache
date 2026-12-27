@@ -187,6 +187,7 @@ HttpParser::HttpParser(Mode mode, ParserLimits limits, bool request_was_head)
 void HttpParser::reset(Mode mode, bool request_was_head) {
     mode_ = mode;
     request_was_head_ = request_was_head;
+    allow_101_ = false;
     state_ = State::StartLine;
     last_error_ = ParseError::None;
     head_buf_.clear();
@@ -890,6 +891,11 @@ HttpParser::StepResult HttpParser::parse_header_line(size_t line_start, size_t l
                 }
             }
             break;
+        case 7:
+            if (ascii_iequals(name_sv, "Upgrade")) {
+                head_.header_flags |= kHdrUpgrade;
+            }
+            break;
         case 8:
             if (ascii_iequals(name_sv, "Location")) {
                 head_.header_flags |= kHdrLocation;
@@ -999,7 +1005,7 @@ HttpParser::StepResult HttpParser::finalize_headers(HostMemoHint* host_memo) {
 
     // RFC 9112 §6.3 / §9.1 response framing validation.
     if (mode_ == Mode::Response) {
-        if (head_.status_code == 101) {
+        if (head_.status_code == 101 && !allow_101_) {
             return fail(ParseError::BadGateway, "101 Switching Protocols not supported");
         }
         if ((head_.status_code >= 100 && head_.status_code <= 199) || head_.status_code == 204) {
@@ -1252,6 +1258,87 @@ HttpParser::StepResult HttpParser::finish_close_delimited() noexcept {
     }
     state_ = State::Complete;
     return StepResult::body_complete(0);
+}
+
+bool is_valid_websocket_upgrade_request(const ParsedHead& req, std::string_view base) noexcept {
+    if (req.method != Method::Get || req.minor_version != 1) {
+        return false;
+    }
+    if (req.has_content_length || req.has_transfer_encoding || req.framing != BodyFraming::None) {
+        return false;
+    }
+    if (!req.has_flag(kHdrUpgrade) || !req.has_flag(kHdrConnection)) {
+        return false;
+    }
+
+    bool has_conn_upgrade = false;
+    uint32_t upgrade_count = 0;
+    bool upgrade_is_ws = false;
+    uint32_t ws_key_count = 0;
+    bool ws_key_valid = false;
+    uint32_t ws_ver_count = 0;
+    bool ws_ver_is_13 = false;
+
+    for (const auto& h : req.headers) {
+        const std::string_view name = h.name.view(base);
+        const std::string_view val = trim_ows(h.value.view(base));
+        switch (name.size()) {
+            case 7:
+                if (ascii_iequals(name, "Upgrade")) {
+                    ++upgrade_count;
+                    if (ascii_iequals(val, "websocket")) {
+                        upgrade_is_ws = true;
+                    } else {
+                        return false;
+                    }
+                }
+                break;
+            case 10:
+                if (ascii_iequals(name, "Connection")) {
+                    size_t pos = 0;
+                    while (pos < val.size()) {
+                        const size_t comma = val.find(',', pos);
+                        const std::string_view tok = trim_ows(
+                            comma == std::string_view::npos ? val.substr(pos)
+                                                            : val.substr(pos, comma - pos));
+                        if (ascii_iequals(tok, "upgrade")) {
+                            has_conn_upgrade = true;
+                        }
+                        if (comma == std::string_view::npos) break;
+                        pos = comma + 1;
+                    }
+                }
+                break;
+            case 17:
+                if (ascii_iequals(name, "Sec-WebSocket-Key")) {
+                    ++ws_key_count;
+                    if (val.empty()) {
+                        return false;
+                    }
+                    bool has_ws = false;
+                    for (char c : val) {
+                        if (is_ows(c)) {
+                            has_ws = true;
+                            break;
+                        }
+                    }
+                    ws_key_valid = !has_ws;
+                }
+                break;
+            case 21:
+                if (ascii_iequals(name, "Sec-WebSocket-Version")) {
+                    ++ws_ver_count;
+                    ws_ver_is_13 = (val == "13");
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    return has_conn_upgrade && upgrade_count == 1 && upgrade_is_ws &&
+           ws_key_count == 1 && ws_key_valid &&
+           ws_ver_count == 1 && ws_ver_is_13;
 }
 
 } // namespace httpccache::http

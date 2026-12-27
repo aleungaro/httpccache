@@ -2635,3 +2635,433 @@ TEST(ProxyLoopback, V240ShieldRateLimit4xxThrottleAndDeclarativeRules) {
     server.shutdown_gracefully();
     origin.stop();
 }
+
+TEST(ProxyLoopback, V30ZeroCopyRange206And416AndIfRangeAndMultiRangeFallback) {
+    const std::string full_body = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    ASSERT_EQ(full_body.size(), 36u);
+
+    std::atomic<int> blob_hits{0};
+    std::atomic<int> miss_range_hits{0};
+
+    MockOrigin origin([&](const ParsedHead& req, std::string_view req_base) {
+        const std::string_view target = req.raw_target.view(req_base);
+        const auto range_hdr = req.find_header(req_base, "Range");
+        if (target == "/blob") {
+            blob_hits.fetch_add(1, std::memory_order_relaxed);
+            if (range_hdr) {
+                const std::string body = "origin-multi-range";
+                return std::format(
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/plain\r\n"
+                    "X-Origin-Range-Fallback: 1\r\n"
+                    "Content-Length: {}\r\n"
+                    "Connection: keep-alive\r\n\r\n{}",
+                    body.size(), body);
+            }
+            return std::format(
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Cache-Control: public, max-age=60\r\n"
+                "ETag: \"blob-v1\"\r\n"
+                "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+                "Content-Length: {}\r\n"
+                "Connection: keep-alive\r\n\r\n{}",
+                full_body.size(), full_body);
+        }
+        if (target == "/miss-range") {
+            miss_range_hits.fetch_add(1, std::memory_order_relaxed);
+            const std::string body = "0123";
+            return std::format(
+                "HTTP/1.1 206 Partial Content\r\n"
+                "Content-Range: bytes 0-3/36\r\n"
+                "Content-Length: {}\r\n"
+                "Connection: keep-alive\r\n\r\n{}",
+                body.size(), body);
+        }
+        return std::string(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n");
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = true;
+    cfg->cache.serve_range_from_cache = true;
+
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u);
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*", .prefix = "/", .upstream = "origin", .cache_enabled = true});
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    TestClient c;
+    ASSERT_TRUE(c.connect_to(proxy_port));
+
+    // 1. Warm cache with full 200 response.
+    {
+        const auto r = c.request("GET /blob HTTP/1.1\r\nHost: range.local\r\n\r\n");
+        EXPECT_EQ(r.status, 200u);
+        EXPECT_EQ(r.body, full_body);
+        EXPECT_EQ(blob_hits.load(), 1);
+    }
+
+    // 2. Single explicit byte range -> 206 Partial Content from cache.
+    {
+        const auto r = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\nRange: bytes=0-9\r\n\r\n");
+        EXPECT_EQ(r.status, 206u);
+        EXPECT_EQ(r.header("Content-Range"), "bytes 0-9/36");
+        EXPECT_EQ(r.header("Accept-Ranges"), "bytes");
+        EXPECT_EQ(r.header("Content-Length"), "10");
+        EXPECT_TRUE(r.header("Cache-Status").find("hit") != std::string::npos);
+        EXPECT_EQ(r.body, "0123456789");
+        EXPECT_EQ(blob_hits.load(), 1);
+    }
+
+    // 3. Open-ended range & suffix range -> 206 Partial Content from cache.
+    {
+        const auto r1 = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\nRange: bytes=30-\r\n\r\n");
+        EXPECT_EQ(r1.status, 206u);
+        EXPECT_EQ(r1.header("Content-Range"), "bytes 30-35/36");
+        EXPECT_EQ(r1.body, "UVWXYZ");
+
+        const auto r2 = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\nRange: bytes=-6\r\n\r\n");
+        EXPECT_EQ(r2.status, 206u);
+        EXPECT_EQ(r2.header("Content-Range"), "bytes 30-35/36");
+        EXPECT_EQ(r2.body, "UVWXYZ");
+        EXPECT_EQ(blob_hits.load(), 1);
+    }
+
+    // 4. Unsatisfiable range -> 416 Range Not Satisfiable with Content-Range: bytes */36.
+    {
+        const auto r = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\nRange: bytes=100-200\r\n\r\n");
+        EXPECT_EQ(r.status, 416u);
+        EXPECT_EQ(r.header("Content-Range"), "bytes */36");
+        EXPECT_EQ(r.header("Content-Length"), "0");
+        EXPECT_TRUE(r.body.empty());
+        EXPECT_EQ(blob_hits.load(), 1);
+    }
+
+    // 5. If-Range strong ETag match -> 206; weak ETag or mismatched ETag -> full 200!
+    {
+        const auto r_strong = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\n"
+            "Range: bytes=0-4\r\nIf-Range: \"blob-v1\"\r\n\r\n");
+        EXPECT_EQ(r_strong.status, 206u);
+        EXPECT_EQ(r_strong.body, "01234");
+
+        const auto r_weak = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\n"
+            "Range: bytes=0-4\r\nIf-Range: W/\"blob-v1\"\r\n\r\n");
+        EXPECT_EQ(r_weak.status, 200u);
+        EXPECT_EQ(r_weak.body, full_body);
+
+        const auto r_mismatch = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\n"
+            "Range: bytes=0-4\r\nIf-Range: \"other-etag\"\r\n\r\n");
+        EXPECT_EQ(r_mismatch.status, 200u);
+        EXPECT_EQ(r_mismatch.body, full_body);
+        EXPECT_EQ(blob_hits.load(), 1);
+    }
+
+    // 6. If-Range HTTP-date match -> 206; mismatched date -> full 200!
+    {
+        const auto r_match = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\n"
+            "Range: bytes=10-14\r\nIf-Range: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n");
+        EXPECT_EQ(r_match.status, 206u);
+        EXPECT_EQ(r_match.body, "ABCDE");
+
+        const auto r_miss = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\n"
+            "Range: bytes=10-14\r\nIf-Range: Thu, 22 Oct 2015 07:28:00 GMT\r\n\r\n");
+        EXPECT_EQ(r_miss.status, 200u);
+        EXPECT_EQ(r_miss.body, full_body);
+        EXPECT_EQ(blob_hits.load(), 1);
+    }
+
+    // 7. only-if-cached + Range on cached 200 -> 206 (NOT 504); on uncached -> 504!
+    {
+        const auto r_hit = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\n"
+            "Cache-Control: only-if-cached\r\nRange: bytes=0-4\r\n\r\n");
+        EXPECT_EQ(r_hit.status, 206u);
+        EXPECT_EQ(r_hit.body, "01234");
+        EXPECT_EQ(blob_hits.load(), 1);
+
+        const auto r_miss = c.request(
+            "GET /uncached-only HTTP/1.1\r\nHost: range.local\r\n"
+            "Cache-Control: only-if-cached\r\nRange: bytes=0-4\r\n\r\n");
+        EXPECT_EQ(r_miss.status, 504u);
+        EXPECT_TRUE(r_miss.header("Cache-Status").find("only-if-cached") != std::string::npos);
+    }
+
+    // 8. Multi-range falls back cleanly to origin bypass!
+    {
+        const auto r = c.request(
+            "GET /blob HTTP/1.1\r\nHost: range.local\r\nRange: bytes=0-3, 10-13\r\n\r\n");
+        EXPECT_EQ(r.status, 200u);
+        EXPECT_EQ(r.header("X-Origin-Range-Fallback"), "1");
+        EXPECT_EQ(r.body, "origin-multi-range");
+        EXPECT_EQ(blob_hits.load(), 2);
+    }
+
+    // 9. Cache miss with Range falls back cleanly to origin bypass (returning origin's 206).
+    {
+        const auto r = c.request(
+            "GET /miss-range HTTP/1.1\r\nHost: range.local\r\nRange: bytes=0-3\r\n\r\n");
+        EXPECT_EQ(r.status, 206u);
+        EXPECT_EQ(r.header("Content-Range"), "bytes 0-3/36");
+        EXPECT_EQ(r.body, "0123");
+        EXPECT_EQ(miss_range_hits.load(), 1);
+    }
+
+    server.shutdown_gracefully();
+    origin.stop();
+}
+
+TEST(ProxyLoopback, V30OptInWebSocket101TunnelAndDefaultRejection) {
+    // Minimal loopback WebSocket echo origin supporting 101 upgrades and raw bidirectional echo.
+    UniqueFd lfd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(lfd.valid());
+    int one = 1;
+    (void)::setsockopt(lfd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    ASSERT_EQ(::bind(lfd.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)), 0);
+    ASSERT_EQ(::listen(lfd.get(), 16), 0);
+    socklen_t slen = sizeof(sin);
+    ASSERT_EQ(::getsockname(lfd.get(), reinterpret_cast<sockaddr*>(&sin), &slen), 0);
+    const uint16_t origin_port = ntohs(sin.sin_port);
+
+    std::atomic<bool> stop_origin{false};
+    std::thread origin_thr([&]() {
+        std::vector<std::thread> workers;
+        while (!stop_origin.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = lfd.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1, 30) <= 0) continue;
+            const int cfd = ::accept4(lfd.get(), nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) continue;
+            workers.emplace_back([cfd, &stop_origin]() {
+                UniqueFd guard(cfd);
+                struct timeval tv{.tv_sec = 3, .tv_usec = 0};
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+                std::string buf;
+                char tmp[4096];
+                while (buf.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) return;
+                    buf.append(tmp, static_cast<size_t>(n));
+                }
+                const size_t hend = buf.find("\r\n\r\n");
+                const std::string head = buf.substr(0, hend);
+                const std::string trailing = buf.substr(hend + 4);
+
+                auto send_all = [&](std::string_view sv) -> bool {
+                    size_t off = 0;
+                    while (off < sv.size()) {
+                        const ssize_t n = ::send(cfd, sv.data() + off, sv.size() - off, MSG_NOSIGNAL);
+                        if (n <= 0) return false;
+                        off += static_cast<size_t>(n);
+                    }
+                    return true;
+                };
+
+                if (head.find("GET /force-101 ") != std::string::npos) {
+                    (void)send_all(
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n\r\n");
+                    return;
+                }
+                if (head.find("GET /ws-denied ") != std::string::npos) {
+                    const bool saw_upgrade =
+                        (head.find("Upgrade:") != std::string::npos ||
+                         head.find("Sec-WebSocket-Key:") != std::string::npos);
+                    const std::string body = saw_upgrade ? "UPGRADE-LEAKED" : "upgrade-stripped";
+                    const std::string resp = std::format(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.size(), body);
+                    (void)send_all(resp);
+                    return;
+                }
+                if (head.find("GET /ws ") != std::string::npos &&
+                    head.find("Upgrade: websocket") != std::string::npos &&
+                    head.find("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==") != std::string::npos) {
+                    // Emit 101 head + coalesced greeting bytes + echo any trailing + subsequent bytes!
+                    if (!send_all(
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+                            "WS-HELLO:")) {
+                        return;
+                    }
+                    if (!trailing.empty() && !send_all(trailing)) return;
+                    while (!stop_origin.load(std::memory_order_acquire)) {
+                        struct pollfd epfd{.fd = cfd, .events = POLLIN, .revents = 0};
+                        const int prc = ::poll(&epfd, 1, 50);
+                        if (prc == 0) continue;
+                        if (prc < 0) break;
+                        const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+                        if (n <= 0) break;
+                        if (!send_all(std::string_view(tmp, static_cast<size_t>(n)))) break;
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    });
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = true;
+
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u);
+
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/ws",
+        .upstream = "origin",
+        .cache_enabled = false,
+        .allow_websocket = true,
+    });
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/",
+        .upstream = "origin",
+        .cache_enabled = false,
+        .allow_websocket = false,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    // 1. Opt-in WebSocket tunnel on /ws (allow_websocket = true): 101 + bidirectional echo!
+    {
+        UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(fd.valid());
+        struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+        (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        sockaddr_in psin{};
+        psin.sin_family = AF_INET;
+        psin.sin_port = htons(proxy_port);
+        psin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(::connect(fd.get(), reinterpret_cast<const sockaddr*>(&psin), sizeof(psin)), 0);
+
+        auto send_all = [&](std::string_view sv) -> bool {
+            size_t off = 0;
+            while (off < sv.size()) {
+                const ssize_t n = ::send(fd.get(), sv.data() + off, sv.size() - off, MSG_NOSIGNAL);
+                if (n <= 0) return false;
+                off += static_cast<size_t>(n);
+            }
+            return true;
+        };
+
+        // Send HTTP/1.1 Upgrade request + pipelined initial WS bytes in one write!
+        const std::string upgrade_req =
+            "GET /ws HTTP/1.1\r\n"
+            "Host: ws.local\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+            "ping-1";
+        ASSERT_TRUE(send_all(upgrade_req));
+
+        std::string rx;
+        char rbuf[4096];
+        while (rx.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(fd.get(), rbuf, sizeof(rbuf), 0);
+            ASSERT_GT(n, 0);
+            rx.append(rbuf, static_cast<size_t>(n));
+        }
+        const size_t hend = rx.find("\r\n\r\n");
+        const std::string resp_head = rx.substr(0, hend);
+        std::string tunnel_rx = rx.substr(hend + 4);
+
+        EXPECT_TRUE(resp_head.find("HTTP/1.1 101 Switching Protocols") != std::string::npos);
+        EXPECT_TRUE(resp_head.find("Upgrade: websocket") != std::string::npos);
+        EXPECT_TRUE(resp_head.find("Connection: Upgrade") != std::string::npos);
+        EXPECT_TRUE(resp_head.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") !=
+                    std::string::npos);
+
+        const std::string expected_init = "WS-HELLO:ping-1";
+        while (tunnel_rx.size() < expected_init.size()) {
+            const ssize_t n = ::recv(fd.get(), rbuf, sizeof(rbuf), 0);
+            ASSERT_GT(n, 0);
+            tunnel_rx.append(rbuf, static_cast<size_t>(n));
+        }
+        EXPECT_EQ(tunnel_rx.substr(0, expected_init.size()), expected_init);
+        tunnel_rx.erase(0, expected_init.size());
+
+        // Exercise >64 KiB backpressured bidirectional tunnel echo (96 KiB payload)!
+        std::string big_payload(96u * 1024u, '\0');
+        for (size_t i = 0; i < big_payload.size(); ++i) {
+            big_payload[i] = static_cast<char>('a' + (i % 26));
+        }
+        std::thread sender([&]() { (void)send_all(big_payload); });
+        while (tunnel_rx.size() < big_payload.size()) {
+            const ssize_t n = ::recv(fd.get(), rbuf, sizeof(rbuf), 0);
+            ASSERT_GT(n, 0);
+            tunnel_rx.append(rbuf, static_cast<size_t>(n));
+        }
+        sender.join();
+        EXPECT_EQ(tunnel_rx, big_payload);
+        (void)::shutdown(fd.get(), SHUT_WR);
+    }
+
+    // 2. Default allow_websocket=false strips Upgrade/Sec-WebSocket-* on /ws-denied.
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request(
+            "GET /ws-denied HTTP/1.1\r\n"
+            "Host: ws.local\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n");
+        EXPECT_EQ(r.status, 200u);
+        EXPECT_EQ(r.body, "upgrade-stripped");
+    }
+
+    // 3. Default allow_websocket=false rejects unsolicited upstream 101 as 502 Bad Gateway.
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request("GET /force-101 HTTP/1.1\r\nHost: ws.local\r\n\r\n");
+        EXPECT_EQ(r.status, 502u);
+    }
+
+    server.shutdown_gracefully();
+    stop_origin.store(true, std::memory_order_release);
+    origin_thr.join();
+}

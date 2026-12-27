@@ -133,6 +133,7 @@ enum HeaderFlag : uint32_t {
     kHdrContentLocation   = 1u << 14,
     kHdrRequestId         = 1u << 15,
     kHdrTraceparent       = 1u << 16,
+    kHdrUpgrade           = 1u << 17,
 };
 
 struct ParsedHead {

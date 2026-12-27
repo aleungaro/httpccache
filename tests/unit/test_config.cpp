@@ -1819,3 +1819,104 @@ upstream = "app"
         EXPECT_OK(validate_config(too_many_rules));
     }
 }
+
+TEST(Config, V300Phase3FieldsValidationAndHotReload) {
+    // 1. Verify defaults on minimal config
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_TRUE(def_cfg->cache.serve_range_from_cache);
+    EXPECT_FALSE(def_cfg->routes[0].allow_websocket);
+    EXPECT_FALSE(def_cfg->upstreams[0].http2);
+
+    // 2. Parse explicit serve_range_from_cache, allow_websocket, and http2=false
+    auto explicit_cfg = parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[cache]
+serve_range_from_cache = false
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+http2 = false
+
+[[routes]]
+host = "*"
+prefix = "/ws"
+upstream = "app"
+allow_websocket = true
+)toml");
+    ASSERT_OK(explicit_cfg);
+    EXPECT_FALSE(explicit_cfg->cache.serve_range_from_cache);
+    EXPECT_FALSE(explicit_cfg->upstreams[0].http2);
+    EXPECT_TRUE(explicit_cfg->routes[0].allow_websocket);
+
+    // 3. Hot-reload classification: serve_range_from_cache -> cache.policy, allow_websocket -> routes
+    {
+        auto plan = merge_for_hot_reload(*def_cfg, *explicit_cfg);
+        ASSERT_OK(plan);
+        EXPECT_FALSE(plan->diff.has_restart_required());
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "cache.policy"));
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "routes"));
+        EXPECT_FALSE(plan->effective->cache.serve_range_from_cache);
+        EXPECT_TRUE(plan->effective->routes[0].allow_websocket);
+    }
+
+    // 4. upstream.http2 = true without tls = true MUST ALWAYS fail validation
+    {
+        auto bad_no_tls = parse_config_string(R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+tls = false
+http2 = true
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml");
+        ASSERT_ERR(bad_no_tls);
+        EXPECT_NE(bad_no_tls.error().message.find("tls=true"), std::string::npos);
+    }
+
+    // 5. upstream.http2 = true with tls = true depends on compile-time HTTPCCACHE_ENABLE_H2
+    {
+        constexpr std::string_view kH2UpstreamToml = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9443"]
+tls = true
+http2 = true
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml";
+        auto res = parse_config_string(kH2UpstreamToml);
+#ifdef HTTPCCACHE_ENABLE_H2
+        ASSERT_OK(res);
+        EXPECT_TRUE(res->upstreams[0].tls);
+        EXPECT_TRUE(res->upstreams[0].http2);
+
+        // Live-reloadable via "upstreams"
+        auto plan = merge_for_hot_reload(*def_cfg, *res);
+        ASSERT_OK(plan);
+        EXPECT_FALSE(plan->diff.has_restart_required());
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "upstreams"));
+        EXPECT_TRUE(plan->effective->upstreams[0].http2);
+#else
+        ASSERT_ERR(res);
+        EXPECT_TRUE(res.error().message.find("HTTPCCACHE_ENABLE_H2") != std::string::npos ||
+                    res.error().message.find("HTTPCCACHE_ENABLE_TLS") != std::string::npos);
+#endif
+    }
+}

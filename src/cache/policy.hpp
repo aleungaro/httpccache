@@ -18,12 +18,14 @@ namespace httpccache::cache {
 // Whether an incoming request is allowed to participate in cache lookup/storage/coalescing.
 enum class RequestCacheMode : uint8_t {
     Cacheable = 0, // GET / HEAD eligible for lookup + coalescing
-    Bypass,        // Unsafe method, Range, GET+body, req no-store -> bypass cache
+    Bypass,        // Unsafe method, GET+body, req no-store, or Range when disabled -> bypass cache
     NoCoalesce,    // Cacheable lookup/store allowed, but never coalesce (e.g., Authorization)
+    RangeLookup,   // GET with Range when serve_range_from_cache=true: lookup cached 200 for 206/416, bypass on miss
 };
 
 [[nodiscard]] RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
-                                                           std::string_view req_base);
+                                                           std::string_view req_base,
+                                                           bool serve_range_from_cache = false);
 
 struct RouteTtlOverrides {
     std::optional<int64_t> default_ttl_s{std::nullopt};

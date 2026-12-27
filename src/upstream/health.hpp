@@ -88,6 +88,9 @@ struct BackendInfo {
 #ifdef HTTPCCACHE_ENABLE_TLS
     std::shared_ptr<const net::TlsClientContext> tls_ctx{};
 #endif
+#ifdef HTTPCCACHE_ENABLE_H2
+    std::shared_ptr<const net::TlsClientContext> h2_tls_ctx{};
+#endif
 };
 
 struct ClusterInfo {
@@ -97,6 +100,9 @@ struct ClusterInfo {
     std::shared_ptr<ClusterRetryBudget> retry_budget{std::make_shared<ClusterRetryBudget>()};
 #ifdef HTTPCCACHE_ENABLE_TLS
     std::shared_ptr<const net::TlsClientContext> tls_ctx{};
+#endif
+#ifdef HTTPCCACHE_ENABLE_H2
+    std::shared_ptr<const net::TlsClientContext> h2_tls_ctx{};
 #endif
 };
 

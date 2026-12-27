@@ -2,9 +2,11 @@
 
 #include "config/config.hpp"
 #include "net/socket.hpp"
+#include "net/tls_context.hpp"
 #include "proxy/server.hpp"
 
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -1684,6 +1686,542 @@ TEST(Http2, V221UnsolicitedPingAckFloodTriggersGoawayEnhanceYourCalm) {
         client.pump_until([&]() { return client.got_goaway() || client.peer_closed(); }, 5000));
     EXPECT_TRUE(client.got_goaway());
     EXPECT_EQ(client.goaway_error_code(), static_cast<uint32_t>(NGHTTP2_ENHANCE_YOUR_CALM));
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, V30NativeClientSinkZeroCopyCachedStreamingAnd206Range) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_tls_h2_config(origin.port(), pki);
+    cfg.cache.serve_range_from_cache = true;
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    std::string expected_192k(192u * 1024u, '\0');
+    for (size_t i = 0; i < expected_192k.size(); ++i) {
+        expected_192k[i] = static_cast<char>('A' + (i % 26));
+    }
+
+    // 1. Cold cache miss populates 192 KiB object via native H2StreamSink.
+    const int32_t s1 = client.submit_request("GET", "/large-192k");
+    ASSERT_TRUE(s1 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s1).closed; }, 5000));
+    EXPECT_EQ(client.response(s1).status, 200);
+    EXPECT_EQ(client.response(s1).body, expected_192k);
+    EXPECT_EQ(origin.get_count("/large-192k"), 1u);
+
+    // 2. Warm cached hit served zero-copy from pinned StoredResponse in data_source_read_cb.
+    const int32_t s2 = client.submit_request("GET", "/large-192k");
+    ASSERT_TRUE(s2 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s2).closed; }, 5000));
+    EXPECT_EQ(client.response(s2).status, 200);
+    EXPECT_EQ(client.response(s2).body, expected_192k);
+    EXPECT_TRUE(client.response(s2).header_value("cache-status").find("hit") != std::string::npos);
+    EXPECT_EQ(origin.get_count("/large-192k"), 1u);
+
+    // 3. Single byte-range 206 Partial Content served zero-copy over HTTP/2!
+    const int32_t s3 = client.submit_request("GET", "/large-192k", {{"range", "bytes=100-599"}});
+    ASSERT_TRUE(s3 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s3).closed; }, 5000));
+    EXPECT_EQ(client.response(s3).status, 206);
+    EXPECT_EQ(client.response(s3).header_value("content-range"), "bytes 100-599/196608");
+    EXPECT_EQ(client.response(s3).header_value("accept-ranges"), "bytes");
+    EXPECT_EQ(client.response(s3).header_value("content-length"), "500");
+    EXPECT_TRUE(client.response(s3).header_value("cache-status").find("hit") != std::string::npos);
+    EXPECT_EQ(client.response(s3).body, expected_192k.substr(100, 500));
+    EXPECT_EQ(origin.get_count("/large-192k"), 1u);
+
+    // 4. Suffix byte-range 206 Partial Content over HTTP/2.
+    const int32_t s4 = client.submit_request("GET", "/large-192k", {{"range", "bytes=-256"}});
+    ASSERT_TRUE(s4 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s4).closed; }, 5000));
+    EXPECT_EQ(client.response(s4).status, 206);
+    EXPECT_EQ(client.response(s4).header_value("content-range"), "bytes 196352-196607/196608");
+    EXPECT_EQ(client.response(s4).body, expected_192k.substr(expected_192k.size() - 256));
+    EXPECT_EQ(origin.get_count("/large-192k"), 1u);
+
+    // 5. Unsatisfiable byte-range 416 Range Not Satisfiable over HTTP/2.
+    const int32_t s5 = client.submit_request("GET", "/large-192k", {{"range", "bytes=999999-"}});
+    ASSERT_TRUE(s5 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s5).closed; }, 5000));
+    EXPECT_EQ(client.response(s5).status, 416);
+    EXPECT_EQ(client.response(s5).header_value("content-range"), "bytes */196608");
+    EXPECT_EQ(client.response(s5).header_value("content-length"), "0");
+    EXPECT_TRUE(client.response(s5).body.empty());
+    EXPECT_EQ(origin.get_count("/large-192k"), 1u);
+
+    // 6. Streaming passthrough (no-store 192 KiB) via H2StreamSink backpressured body path.
+    const int32_t s6 = client.submit_request("GET", "/large-192k-nostore");
+    ASSERT_TRUE(s6 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s6).closed; }, 5000));
+    EXPECT_EQ(client.response(s6).status, 200);
+    EXPECT_EQ(client.response(s6).body, expected_192k);
+    EXPECT_TRUE(client.response(s6).header_value("cache-status").find("fwd=miss") !=
+                std::string::npos);
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+namespace {
+
+// Minimal local TLS origin supporting both HTTP/2 (libnghttp2) and HTTP/1.1 ALPN for
+// end-to-end upstream.http2=true multiplexing + cache + ALPN fallback verification.
+class MockTlsH2Origin {
+public:
+    std::vector<std::string> alpn_protocols{"h2", "http/1.1"};
+    std::atomic<uint32_t> accepted_conns{0};
+    std::atomic<uint32_t> h2_conns{0};
+    std::atomic<uint32_t> h2_requests{0};
+    std::atomic<uint32_t> h1_requests{0};
+
+    ~MockTlsH2Origin() { stop(); }
+
+    bool start(const std::string& cert_path, const std::string& key_path) {
+        auto wire = net::encode_alpn_wire(alpn_protocols);
+        if (!wire) return false;
+        alpn_wire_ = std::move(*wire);
+
+        ssl_ctx_ = UniqueSslCtx(SSL_CTX_new(TLS_server_method()));
+        if (!ssl_ctx_) return false;
+        SSL_CTX_set_min_proto_version(ssl_ctx_.get(), TLS1_2_VERSION);
+        if (SSL_CTX_use_certificate_chain_file(ssl_ctx_.get(), cert_path.c_str()) != 1) return false;
+        if (SSL_CTX_use_PrivateKey_file(ssl_ctx_.get(), key_path.c_str(), SSL_FILETYPE_PEM) != 1)
+            return false;
+        SSL_CTX_set_alpn_select_cb(ssl_ctx_.get(), &MockTlsH2Origin::alpn_cb, this);
+
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (listen_fd_ < 0) return false;
+        int one = 1;
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0)
+            return false;
+        if (::listen(listen_fd_, 32) != 0) return false;
+        socklen_t slen = sizeof(sin);
+        if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&sin), &slen) != 0) return false;
+        port_ = ::ntohs(sin.sin_port);
+        running_.store(true, std::memory_order_release);
+        accept_thread_ = std::thread([this]() { accept_loop(); });
+        return true;
+    }
+
+    [[nodiscard]] uint16_t port() const noexcept { return port_; }
+
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        if (accept_thread_.joinable()) accept_thread_.join();
+        std::vector<std::thread> workers;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            workers.swap(conn_threads_);
+        }
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+        ssl_ctx_.reset();
+    }
+
+private:
+    struct Stream {
+        std::string method;
+        std::string path;
+        std::string body;
+        size_t off{0};
+    };
+    struct ConnCtx {
+        MockTlsH2Origin* self{nullptr};
+        uint32_t conn_seq{0};
+        std::unordered_map<int32_t, std::unique_ptr<Stream>> streams;
+    };
+
+    static int alpn_cb(SSL*,
+                       const unsigned char** out,
+                       unsigned char* outlen,
+                       const unsigned char* in,
+                       unsigned int inlen,
+                       void* arg) noexcept {
+        auto* self = static_cast<MockTlsH2Origin*>(arg);
+        if (!self || self->alpn_wire_.empty()) return SSL_TLSEXT_ERR_NOACK;
+        unsigned char* sel = nullptr;
+        if (SSL_select_next_proto(&sel, outlen, self->alpn_wire_.data(),
+                                  static_cast<unsigned int>(self->alpn_wire_.size()), in,
+                                  inlen) == OPENSSL_NPN_NEGOTIATED &&
+            sel != nullptr) {
+            *out = sel;
+            return SSL_TLSEXT_ERR_OK;
+        }
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+
+    static nghttp2_nv nv(std::string_view k, std::string_view v) noexcept {
+        nghttp2_nv n{};
+        n.name = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(k.data()));
+        n.value = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(v.data()));
+        n.namelen = k.size();
+        n.valuelen = v.size();
+        return n;
+    }
+
+    static int on_begin_hdrs(nghttp2_session*, const nghttp2_frame* f, void* ud) {
+        auto* ctx = static_cast<ConnCtx*>(ud);
+        if (f->hd.type == NGHTTP2_HEADERS && f->headers.cat == NGHTTP2_HCAT_REQUEST) {
+            ctx->streams.emplace(f->hd.stream_id, std::make_unique<Stream>());
+        }
+        return 0;
+    }
+
+    static int on_hdr(nghttp2_session*,
+                      const nghttp2_frame* f,
+                      const uint8_t* k,
+                      size_t kl,
+                      const uint8_t* v,
+                      size_t vl,
+                      uint8_t,
+                      void* ud) {
+        auto* ctx = static_cast<ConnCtx*>(ud);
+        auto it = ctx->streams.find(f->hd.stream_id);
+        if (it == ctx->streams.end()) return 0;
+        const std::string_view ks(reinterpret_cast<const char*>(k), kl);
+        const std::string_view vs(reinterpret_cast<const char*>(v), vl);
+        if (ks == ":method") it->second->method = std::string(vs);
+        else if (ks == ":path") it->second->path = std::string(vs);
+        return 0;
+    }
+
+    static ssize_t read_cb(nghttp2_session*,
+                           int32_t sid,
+                           uint8_t* buf,
+                           size_t len,
+                           uint32_t* flags,
+                           nghttp2_data_source*,
+                           void* ud) {
+        auto* ctx = static_cast<ConnCtx*>(ud);
+        auto it = ctx->streams.find(sid);
+        if (it == ctx->streams.end()) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        auto& st = *it->second;
+        const size_t take = std::min(len, st.body.size() - st.off);
+        if (take > 0) {
+            std::memcpy(buf, st.body.data() + st.off, take);
+            st.off += take;
+        }
+        if (st.off == st.body.size()) *flags |= NGHTTP2_DATA_FLAG_EOF;
+        return static_cast<ssize_t>(take);
+    }
+
+    static int on_frame(nghttp2_session* sess, const nghttp2_frame* f, void* ud) {
+        auto* ctx = static_cast<ConnCtx*>(ud);
+        if ((f->hd.type == NGHTTP2_HEADERS || f->hd.type == NGHTTP2_DATA) &&
+            (f->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0u) {
+            auto it = ctx->streams.find(f->hd.stream_id);
+            if (it == ctx->streams.end()) return 0;
+            ctx->self->h2_requests.fetch_add(1, std::memory_order_relaxed);
+            auto& st = *it->second;
+            st.body = std::format("h2-origin conn={} path={}", ctx->conn_seq, st.path);
+            const std::string cl = std::to_string(st.body.size());
+            std::array<nghttp2_nv, 4> hdrs{
+                nv(":status", "200"),
+                nv("content-type", "text/plain"),
+                nv("cache-control", "public, max-age=60"),
+                nv("content-length", cl),
+            };
+            nghttp2_data_provider prd{};
+            prd.read_callback = &MockTlsH2Origin::read_cb;
+            (void)nghttp2_submit_response(sess, f->hd.stream_id, hdrs.data(), hdrs.size(), &prd);
+        }
+        return 0;
+    }
+
+    static int on_close(nghttp2_session*, int32_t sid, uint32_t, void* ud) {
+        static_cast<ConnCtx*>(ud)->streams.erase(sid);
+        return 0;
+    }
+
+    void accept_loop() {
+        while (running_.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = listen_fd_, .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1, 20) <= 0) continue;
+            while (running_.load(std::memory_order_acquire)) {
+                int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                if (cfd < 0) break;
+                const uint32_t seq = accepted_conns.fetch_add(1, std::memory_order_acq_rel) + 1;
+                std::lock_guard<std::mutex> lk(mu_);
+                conn_threads_.emplace_back([this, cfd, seq]() { serve_conn(cfd, seq); });
+            }
+        }
+    }
+
+    void serve_conn(int fd, uint32_t conn_seq) {
+        UniqueFd ufd(fd);
+        UniqueSsl ssl(SSL_new(ssl_ctx_.get()));
+        if (!ssl) return;
+        SSL_set_fd(ssl.get(), ufd.get());
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (running_.load(std::memory_order_acquire)) {
+            const int rc = SSL_accept(ssl.get());
+            if (rc == 1) break;
+            const int err = SSL_get_error(ssl.get(), rc);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return;
+            if (std::chrono::steady_clock::now() > deadline) return;
+            struct pollfd pfd{
+                .fd = ufd.get(),
+                .events = static_cast<short>(err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN),
+                .revents = 0,
+            };
+            (void)::poll(&pfd, 1, 20);
+        }
+        if (!running_.load(std::memory_order_acquire)) return;
+
+        const unsigned char* alpn = nullptr;
+        unsigned int alpn_len = 0;
+        SSL_get0_alpn_selected(ssl.get(), &alpn, &alpn_len);
+        const std::string_view proto =
+            alpn ? std::string_view(reinterpret_cast<const char*>(alpn), alpn_len)
+                 : std::string_view{};
+
+        if (proto != "h2") {
+            serve_h1(ssl.get(), ufd.get(), conn_seq);
+            return;
+        }
+        h2_conns.fetch_add(1, std::memory_order_acq_rel);
+        serve_h2(ssl.get(), ufd.get(), conn_seq);
+    }
+
+    void serve_h1(SSL* ssl, int fd, uint32_t conn_seq) {
+        std::string buf;
+        char tmp[4096];
+        while (running_.load(std::memory_order_acquire)) {
+            const int n = SSL_read(ssl, tmp, sizeof(tmp));
+            if (n > 0) {
+                buf.append(tmp, static_cast<size_t>(n));
+                const size_t pos = buf.find("\r\n\r\n");
+                if (pos != std::string::npos) {
+                    const size_t sp1 = buf.find(' ');
+                    const size_t sp2 = (sp1 != std::string::npos) ? buf.find(' ', sp1 + 1)
+                                                                  : std::string::npos;
+                    const std::string path =
+                        (sp1 != std::string::npos && sp2 != std::string::npos)
+                            ? buf.substr(sp1 + 1, sp2 - sp1 - 1)
+                            : "/";
+                    buf.erase(0, pos + 4);
+                    h1_requests.fetch_add(1, std::memory_order_relaxed);
+                    const std::string body =
+                        std::format("h1-fallback conn={} path={}", conn_seq, path);
+                    const std::string resp = std::format(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                        "Cache-Control: public, max-age=60\r\nContent-Length: {}\r\n"
+                        "Connection: close\r\n\r\n{}",
+                        body.size(), body);
+                    size_t off = 0;
+                    while (off < resp.size() && running_.load(std::memory_order_acquire)) {
+                        const int w =
+                            SSL_write(ssl, resp.data() + off, static_cast<int>(resp.size() - off));
+                        if (w > 0) {
+                            off += static_cast<size_t>(w);
+                        } else {
+                            const int err = SSL_get_error(ssl, w);
+                            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
+                            struct pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
+                            (void)::poll(&pfd, 1, 20);
+                        }
+                    }
+                    return;
+                }
+            } else {
+                const int err = SSL_get_error(ssl, n);
+                if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return;
+                struct pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+                (void)::poll(&pfd, 1, 20);
+            }
+        }
+    }
+
+    void serve_h2(SSL* ssl, int fd, uint32_t conn_seq) {
+        ConnCtx ctx{.self = this, .conn_seq = conn_seq, .streams = {}};
+        nghttp2_session_callbacks* raw_cbs = nullptr;
+        if (nghttp2_session_callbacks_new(&raw_cbs) != 0) return;
+        std::unique_ptr<nghttp2_session_callbacks, decltype(&nghttp2_session_callbacks_del)> cbs(
+            raw_cbs, &nghttp2_session_callbacks_del);
+        nghttp2_session_callbacks_set_on_begin_headers_callback(cbs.get(), on_begin_hdrs);
+        nghttp2_session_callbacks_set_on_header_callback(cbs.get(), on_hdr);
+        nghttp2_session_callbacks_set_on_frame_recv_callback(cbs.get(), on_frame);
+        nghttp2_session_callbacks_set_on_stream_close_callback(cbs.get(), on_close);
+
+        nghttp2_session* raw_sess = nullptr;
+        if (nghttp2_session_server_new(&raw_sess, cbs.get(), &ctx) != 0) return;
+        std::unique_ptr<nghttp2_session, decltype(&nghttp2_session_del)> sess(
+            raw_sess, &nghttp2_session_del);
+
+        nghttp2_settings_entry iv[1] = {{NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100}};
+        (void)nghttp2_submit_settings(sess.get(), NGHTTP2_FLAG_NONE, iv, 1);
+
+        std::vector<uint8_t> out;
+        size_t out_off = 0;
+        uint8_t rbuf[16384];
+
+        while (running_.load(std::memory_order_acquire)) {
+            if (out_off == out.size()) {
+                out.clear();
+                out_off = 0;
+                const uint8_t* ptr = nullptr;
+                const ssize_t n = nghttp2_session_mem_send(sess.get(), &ptr);
+                if (n < 0) break;
+                if (n > 0) out.assign(ptr, ptr + n);
+            }
+            while (out_off < out.size()) {
+                const int w = SSL_write(
+                    ssl, out.data() + out_off, static_cast<int>(out.size() - out_off));
+                if (w > 0) {
+                    out_off += static_cast<size_t>(w);
+                } else {
+                    const int err = SSL_get_error(ssl, w);
+                    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) break;
+                    return;
+                }
+            }
+            const int r = SSL_read(ssl, rbuf, sizeof(rbuf));
+            if (r > 0) {
+                if (nghttp2_session_mem_recv(sess.get(), rbuf, static_cast<size_t>(r)) < 0) break;
+                continue;
+            }
+            const int err = SSL_get_error(ssl, r);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
+            short ev = POLLIN;
+            if (out_off < out.size() || nghttp2_session_want_write(sess.get()) != 0) ev |= POLLOUT;
+            struct pollfd pfd{.fd = fd, .events = ev, .revents = 0};
+            (void)::poll(&pfd, 1, 15);
+        }
+    }
+
+    std::vector<uint8_t> alpn_wire_;
+    UniqueSslCtx ssl_ctx_;
+    int listen_fd_{-1};
+    uint16_t port_{0};
+    std::atomic<bool> running_{false};
+    std::thread accept_thread_;
+    std::mutex mu_;
+    std::vector<std::thread> conn_threads_;
+};
+
+} // namespace
+
+TEST(Http2, V30UpstreamH2MultiplexingCachingAndAlpnFallback) {
+    // Wave 3.3: End-to-end verification of opt-in upstream.http2=true:
+    //  1. Concurrent client requests multiplex over a SINGLE TLS+H2 upstream connection.
+    //  2. Responses from the H2 upstream are cached and served as hits without re-hitting origin.
+    //  3. When an upstream with http2=true only negotiates http/1.1 ALPN, fallback to HTTP/1.1
+    //     TLS succeeds transparently and caches cleanly.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockTlsH2Origin h2_origin;
+    h2_origin.alpn_protocols = {"h2", "http/1.1"};
+    ASSERT_TRUE(h2_origin.start(pki.server.cert_path, pki.server.key_path));
+
+    MockTlsH2Origin h1_origin;
+    h1_origin.alpn_protocols = {"http/1.1"};
+    ASSERT_TRUE(h1_origin.start(pki.server.cert_path, pki.server.key_path));
+
+    auto cfg = make_tls_h2_config(h2_origin.port(), pki);
+    cfg.upstreams[0].tls = true;
+    cfg.upstreams[0].http2 = true;
+    cfg.upstreams[0].tls_verify = true;
+    cfg.upstreams[0].tls_ca_file = pki.ca.cert_path;
+    cfg.upstreams[0].tls_sni = "localhost";
+    cfg.upstreams[0].health_check_interval = std::chrono::milliseconds(60000);
+
+    config::UpstreamConfig u_fb = cfg.upstreams[0];
+    u_fb.name = "fallback_h1";
+    u_fb.servers = {config::EndpointAddr{.host = "127.0.0.1", .port = h1_origin.port()}};
+    cfg.upstreams.push_back(std::move(u_fb));
+
+    config::RouteConfig r_fb;
+    r_fb.host = "*";
+    r_fb.prefix = "/fallback";
+    r_fb.upstream = "fallback_h1";
+    r_fb.cache_enabled = true;
+    cfg.routes.insert(cfg.routes.begin(), std::move(r_fb));
+
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    // 1. Fire 4 concurrent distinct requests to the H2 origin -> must multiplex over 1 TLS+H2 conn!
+    std::vector<int32_t> sids;
+    for (int i = 0; i < 4; ++i) {
+        const int32_t sid = client.submit_request("GET", std::format("/mux-{}", i));
+        ASSERT_TRUE(sid > 0);
+        sids.push_back(sid);
+    }
+    ASSERT_TRUE(client.flush_send());
+    ASSERT_TRUE(client.pump_until([&]() {
+        for (int32_t sid : sids) {
+            if (!client.response(sid).closed) return false;
+        }
+        return true;
+    }, 5000));
+
+    const std::string conn_prefix =
+        client.response(sids[0]).body.substr(0, client.response(sids[0]).body.find(" path="));
+    for (int i = 0; i < 4; ++i) {
+        const auto& r = client.response(sids[static_cast<size_t>(i)]);
+        EXPECT_EQ(r.status, 200);
+        EXPECT_FALSE(r.got_rst);
+        EXPECT_EQ(r.body, std::format("{} path=/mux-{}", conn_prefix, i));
+    }
+    EXPECT_EQ(h2_origin.h2_conns.load(), 1u);
+    EXPECT_EQ(h2_origin.h2_requests.load(), 4u);
+
+    // 2. Re-request /mux-0 -> must be served from cache (origin count stays at 4)!
+    const int32_t s_hit = client.submit_request("GET", "/mux-0");
+    ASSERT_TRUE(s_hit > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_hit).closed; }, 5000));
+    EXPECT_EQ(client.response(s_hit).status, 200);
+    EXPECT_EQ(client.response(s_hit).body, std::format("{} path=/mux-0", conn_prefix));
+    EXPECT_TRUE(client.response(s_hit).header_value("cache-status").find("hit") !=
+                std::string::npos);
+    EXPECT_EQ(h2_origin.h2_requests.load(), 4u);
+
+    // 3. Request /fallback/item -> origin only advertises http/1.1 ALPN -> clean fallback & cache!
+    const uint32_t h1_before = h1_origin.h1_requests.load();
+    const int32_t s_fb1 = client.submit_request("GET", "/fallback/item");
+    ASSERT_TRUE(s_fb1 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_fb1).closed; }, 5000));
+    EXPECT_EQ(client.response(s_fb1).status, 200);
+    EXPECT_TRUE(client.response(s_fb1).body.find("h1-fallback") != std::string::npos);
+    EXPECT_TRUE(client.response(s_fb1).body.find("/fallback/item") != std::string::npos);
+    EXPECT_EQ(h1_origin.h1_requests.load(), h1_before + 1u);
+
+    const int32_t s_fb2 = client.submit_request("GET", "/fallback/item");
+    ASSERT_TRUE(s_fb2 > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_fb2).closed; }, 5000));
+    EXPECT_EQ(client.response(s_fb2).status, 200);
+    EXPECT_TRUE(client.response(s_fb2).header_value("cache-status").find("hit") !=
+                std::string::npos);
+    EXPECT_EQ(h1_origin.h1_requests.load(), h1_before + 1u);
 
     client.close();
     server.shutdown_gracefully();

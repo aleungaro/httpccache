@@ -22,8 +22,8 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
     if (resp.status_code != 200) {
         return false;
     }
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     const std::string_view resp_base = up_->resp_parser.head_buf();
 
     const std::string_view etag = resp.find_header(resp_base, "ETag").value_or("");
@@ -93,11 +93,41 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
     resp_is_cache_hit_ = false;
     access_cache_label_ = "miss";
     resp_bytes_sent_ = 0;
+    const bool emit_st = cfg.cache.cache_status_header;
+    const bool emit_rid = client_sent_req_id_ || cfg.server.emit_request_id_header;
+    if (sink_ != nullptr) {
+        std::vector<ResponseHeaderField> fields;
+        fields.reserve(hdrs_304.size() + 1);
+        fields.push_back(ResponseHeaderField{"Age", "0"});
+        for (const auto& h : hdrs_304) {
+            fields.push_back(ResponseHeaderField{h.name, h.value});
+        }
+        std::string st_val;
+        if (emit_st) {
+            format_server_timing_into(st_val, "MISS");
+        }
+        StreamResponseHeaders s_hdrs;
+        s_hdrs.status_code = 304;
+        s_hdrs.reason = "Not Modified";
+        s_hdrs.headers = fields;
+        s_hdrs.via_value = via_scratch_;
+        s_hdrs.cache_status_value = cs_scratch_;
+        s_hdrs.server_timing_value = st_val;
+        s_hdrs.request_id_value =
+            (emit_rid && req_id_len_ > 0) ? req_id_view() : std::string_view{};
+        s_hdrs.end_stream = true;
+        teardown_upstream(recycle);
+        if (!sink_->send_response_headers(s_hdrs)) {
+            destroy_self();
+            return true;
+        }
+        sink_response_done_ = true;
+        finish_transaction();
+        return true;
+    }
     std::string raw304 = cache::format_cached_304_response(
         hdrs_304, /*age_s=*/0, via_scratch_, cs_scratch_, keep_alive_client_, req.minor_version);
-    insert_observability_headers_before_body(
-        raw304, cfg.cache.cache_status_header, "MISS",
-        client_sent_req_id_ || cfg.server.emit_request_id_header);
+    insert_observability_headers_before_body(raw304, emit_st, "MISS", emit_rid);
     teardown_upstream(recycle);
     if (!client_write_buf_.append(raw304)) {
         destroy_self();
@@ -115,7 +145,7 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
                                                      bool include_content_length) {
     auto& up = *up_;
     const auto& cfg = *active_snap().cfg;
-    const auto& req = req_parser_.head();
+    const auto& req = req_head();
     const auto& resp = up.resp_parser.head();
     const std::string_view resp_base = up.resp_parser.head_buf();
 
@@ -136,12 +166,69 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
         });
     }
 
-    auto& hdrs = up.passthrough_hdr_scratch;
-    hdrs.clear();
-    if (hdrs.capacity() < 512) hdrs.reserve(512);
+    const bool emit_req_id = client_sent_req_id_ || cfg.server.emit_request_id_header;
     const std::string_view reason =
         resp.reason.empty() ? http::default_reason_phrase(resp.status_code)
                             : resp.reason.view(resp_base);
+    const std::string_view st_desc =
+        (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "PASS" : "MISS";
+
+    if (sink_ != nullptr) {
+        std::vector<ResponseHeaderField> fields;
+        fields.reserve(resp.headers.size());
+        std::string up_via;
+        for (const auto& h : resp.headers) {
+            const std::string_view name = h.name.view(resp_base);
+            const std::string_view val = h.value.view(resp_base);
+            if (http::is_fixed_hop_by_hop(name) || (!nominated.empty() && is_nom(name)) ||
+                is_proxy_internal_response_header(name) || ascii_iequals(name, "Content-Length") ||
+                (emit_req_id && ascii_iequals(name, "X-Request-Id"))) {
+                continue;
+            }
+            if (ascii_iequals(name, "Via")) {
+                if (!up_via.empty()) up_via.append(", ");
+                up_via.append(val);
+                continue;
+            }
+            fields.push_back(ResponseHeaderField{name, val});
+        }
+        build_via_header_into(via_scratch_, up_via, cfg.server.via_pseudonym);
+        std::string st_val;
+        if (cfg.cache.cache_status_header) {
+            format_server_timing_into(st_val, st_desc);
+        }
+        resp_status_ = resp.status_code;
+        resp_is_cache_hit_ = false;
+        access_cache_label_ =
+            (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "bypass" : "miss";
+        resp_bytes_sent_ = 0;
+
+        const bool suppress_cl =
+            (resp.status_code == 204 || (resp.status_code >= 100 && resp.status_code <= 199));
+        StreamResponseHeaders s_hdrs;
+        s_hdrs.status_code = resp.status_code;
+        s_hdrs.reason = reason;
+        s_hdrs.headers = fields;
+        s_hdrs.via_value = via_scratch_;
+        s_hdrs.cache_status_value = cs_scratch_;
+        s_hdrs.server_timing_value = st_val;
+        s_hdrs.request_id_value =
+            (emit_req_id && req_id_len_ > 0) ? req_id_view() : std::string_view{};
+        if (include_content_length && resp.has_content_length && !suppress_cl) {
+            s_hdrs.content_length = resp.content_length;
+        }
+        s_hdrs.stream_chunked = false;
+        s_hdrs.end_stream = false;
+        if (!sink_->send_response_headers(s_hdrs)) {
+            return false;
+        }
+        up.client_headers_sent = true;
+        return true;
+    }
+
+    auto& hdrs = up.passthrough_hdr_scratch;
+    hdrs.clear();
+    if (hdrs.capacity() < 512) hdrs.reserve(512);
     hdrs.append(req.minor_version == 0 ? "HTTP/1.0 " : "HTTP/1.1 ");
     char num_buf[24];
     if (const auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), resp.status_code);
@@ -152,7 +239,6 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
     hdrs.append(reason);
     hdrs.append("\r\n");
 
-    const bool emit_req_id = client_sent_req_id_ || cfg.server.emit_request_id_header;
     std::string up_via;
     for (const auto& h : resp.headers) {
         const std::string_view name = h.name.view(resp_base);
@@ -198,8 +284,6 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
     resp_is_cache_hit_ = false;
     access_cache_label_ = (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "bypass" : "miss";
     resp_bytes_sent_ = 0;
-    const std::string_view st_desc =
-        (req_cache_mode_ == cache::RequestCacheMode::Bypass) ? "PASS" : "MISS";
     append_observability_headers(
         hdrs, cfg.cache.cache_status_header, st_desc, emit_req_id);
     hdrs.append(keep_alive_client_ ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
@@ -215,10 +299,96 @@ void ClientConn::handle_upstream_headers() {
     auto& up = *up_;
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     const auto& resp = up.resp_parser.head();
     const std::string_view resp_base = up.resp_parser.head_buf();
+
+    // Opt-in WebSocket 101 Switching Protocols upgrade handoff -> State::Tunneling.
+    if (resp.status_code == 101) {
+        if (!ws_upgrade_requested_ || orphaned_ || sink_ != nullptr) {
+            handle_upstream_io_error(false);
+            return;
+        }
+        bool has_ws_upgrade = false;
+        bool has_conn_upgrade = false;
+        for (const auto& h : resp.headers) {
+            const std::string_view name = h.name.view(resp_base);
+            const std::string_view val = trim_ows(h.value.view(resp_base));
+            if (ascii_iequals(name, "Upgrade")) {
+                if (ascii_iequals(val, "websocket")) {
+                    has_ws_upgrade = true;
+                } else {
+                    handle_upstream_io_error(false);
+                    return;
+                }
+            } else if (ascii_iequals(name, "Connection")) {
+                size_t pos = 0;
+                while (pos < val.size()) {
+                    const size_t comma = val.find(',', pos);
+                    const std::string_view tok = trim_ows(
+                        comma == std::string_view::npos ? val.substr(pos)
+                                                        : val.substr(pos, comma - pos));
+                    if (ascii_iequals(tok, "upgrade")) {
+                        has_conn_upgrade = true;
+                    }
+                    if (comma == std::string_view::npos) break;
+                    pos = comma + 1;
+                }
+            }
+        }
+        if (!has_ws_upgrade || !has_conn_upgrade) {
+            handle_upstream_io_error(false);
+            return;
+        }
+
+        if (up.upstream_started_in_balancer) {
+            const MonotonicNs now_mono = worker_.reactor().cached_mono_ns();
+            const double rtt_us =
+                static_cast<double>(
+                    std::max<MonotonicNs>(1, now_mono - up.upstream_start_mono_ns)) /
+                1000.0;
+            worker_.balancer().on_request_done(
+                up.backend_id, up.backend_endpoint_key, /*failure=*/false, rtt_us,
+                snap.clusters[cluster_idx_].cfg, now_mono, snap.generation, up.is_half_open_probe);
+            up.upstream_started_in_balancer = false;
+            up.is_half_open_probe = false;
+        }
+
+        auto& hdrs = up.passthrough_hdr_scratch;
+        hdrs.clear();
+        if (hdrs.capacity() < 512) hdrs.reserve(512);
+        const std::string_view reason =
+            resp.reason.empty() ? std::string_view("Switching Protocols")
+                                : resp.reason.view(resp_base);
+        hdrs.append("HTTP/1.1 101 ");
+        hdrs.append(reason);
+        hdrs.append("\r\n");
+        for (const auto& h : resp.headers) {
+            const std::string_view name = h.name.view(resp_base);
+            const std::string_view val = h.value.view(resp_base);
+            if (http::is_fixed_hop_by_hop(name) || is_proxy_internal_response_header(name)) {
+                continue;
+            }
+            hdrs.append(name);
+            hdrs.append(": ");
+            hdrs.append(val);
+            hdrs.append("\r\n");
+        }
+        hdrs.append("Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+        if (!client_write_buf_.append(hdrs)) {
+            teardown_upstream(false);
+            destroy_self();
+            return;
+        }
+        up.client_headers_sent = true;
+        resp_status_ = 101;
+        resp_is_cache_hit_ = false;
+        access_cache_label_ = "websocket";
+        resp_bytes_sent_ = 0;
+        enter_websocket_tunnel();
+        return;
+    }
 
     // Relay 1xx interim responses (SEC-17, SEC-20, SEC2-MED-04: cap at 8 consecutive 1xx).
     if (resp.status_code >= 100 && resp.status_code <= 199) {
@@ -235,6 +405,9 @@ void ClientConn::handle_upstream_headers() {
             if (state_ == State::Closed || !up_) return;
         }
         up.resp_parser.reset(http::HttpParser::Mode::Response, req.method == http::Method::Head);
+        if (ws_upgrade_requested_) {
+            up.resp_parser.set_allow_101(true);
+        }
         if (up.upstream_req_body_done && up.upstream_write_buf.empty()) {
             state_ = State::ReadingUpstreamHeaders;
         }
@@ -396,7 +569,7 @@ void ClientConn::handle_upstream_headers() {
         (req.framing == http::BodyFraming::None ||
          (req.framing == http::BodyFraming::ContentLength && req.content_length == 0)) &&
         !up.req_body_bytes_consumed && up.upstream_req_body_done;
-    if (ucfg.retry_on_5xx && is_retryable_5xx && is_bodyless_get_or_head &&
+    if (bg_reval_id_ == 0 && ucfg.retry_on_5xx && is_retryable_5xx && is_bodyless_get_or_head &&
         !up.client_headers_sent && up.retries < ucfg.max_retries &&
         cluster.backends.size() > 1) {
         const MonotonicNs now_retry = worker_.reactor().cached_mono_ns();
@@ -463,7 +636,8 @@ void ClientConn::handle_upstream_headers() {
     }
 
     const bool resp_already_complete =
-        (up.resp_parser.state() == http::HttpParser::State::Complete);
+        (up.resp_parser.state() == http::HttpParser::State::Complete) ||
+        (up.is_h2_upstream && up.h2_resp_end_stream);
     const size_t declared_len = resp.has_content_length ? static_cast<size_t>(resp.content_length) : 0;
     const size_t body_len_for_policy = resp_already_complete ? 0u : declared_len;
     const MonotonicNs now_mono = worker_.reactor().cached_mono_ns();
@@ -551,7 +725,12 @@ void ClientConn::handle_upstream_headers() {
                 up.upstream_started_in_balancer = false;
                 up.is_half_open_probe = false;
             }
-            teardown_upstream(false);
+            const bool recycle = resp_already_complete && resp.keep_alive &&
+                                 !up.upstream_no_recycle &&
+                                 resp.framing != http::BodyFraming::CloseDelimited &&
+                                 up.upstream_req_body_done && up.upstream_write_buf.empty() &&
+                                 up.upstream_read_buf.empty() && !worker_.is_draining();
+            teardown_upstream(recycle);
             destroy_self();
             return;
         }
@@ -565,12 +744,10 @@ void ClientConn::handle_upstream_headers() {
                 ? "bypass"
                 : (up.stale_entry ? "stale" : "miss");
 
-        const bool is_bodyless =
-            (up.resp_parser.state() == http::HttpParser::State::Complete &&
-             !resp.has_content_length);
+        const bool is_bodyless = (resp_already_complete && !resp.has_content_length);
         up.stream_chunked_to_client =
-            !is_bodyless && !resp.has_content_length && req.minor_version == 1;
-        if (!is_bodyless && !resp.has_content_length && req.minor_version == 0) {
+            (sink_ == nullptr) && !is_bodyless && !resp.has_content_length && req.minor_version == 1;
+        if (sink_ == nullptr && !is_bodyless && !resp.has_content_length && req.minor_version == 0) {
             keep_alive_client_ = false;
         }
 
@@ -581,7 +758,7 @@ void ClientConn::handle_upstream_headers() {
         }
     }
 
-    if (up.resp_parser.state() == http::HttpParser::State::Complete) {
+    if (resp_already_complete) {
         finish_upstream_response();
         return;
     }
@@ -625,7 +802,10 @@ void ClientConn::handle_upstream_body_chunk(std::span<const std::byte> data) {
         }
     }
 
-    if (state_ != State::StreamingUpstreamBody || !up_ || !up_->upstream_tok.valid()) return;
+    if (state_ != State::StreamingUpstreamBody || !up_ ||
+        (!up_->upstream_tok.valid() && !up_->is_h2_upstream)) {
+        return;
+    }
 
     if (orphaned_) {
         teardown_upstream(false);
@@ -672,9 +852,9 @@ void ClientConn::switch_buffered_to_passthrough(bool oversized) {
         return;
     }
 
-    const auto& req = req_parser_.head();
-    up.stream_chunked_to_client = (req.minor_version == 1);
-    if (!up.stream_chunked_to_client) keep_alive_client_ = false;
+    const auto& req = req_head();
+    up.stream_chunked_to_client = (sink_ == nullptr) && (req.minor_version == 1);
+    if (sink_ == nullptr && !up.stream_chunked_to_client) keep_alive_client_ = false;
 
     if (!append_passthrough_response_headers(up.stale_entry ? "stale" : "miss",
                                              /*include_content_length=*/false)) {
@@ -693,7 +873,11 @@ void ClientConn::switch_buffered_to_passthrough(bool oversized) {
         up.pending_body_buf = std::move(up.cache_body_buf);
         up.pending_body_off = 0;
         free_cache_body_buf();
-        drain_pending_body_into_write_buf();
+        if (sink_ != nullptr) {
+            drain_pending_body_to_sink();
+        } else {
+            drain_pending_body_into_write_buf();
+        }
     } else if (up.reserved_inflight_bytes > 0) {
         worker_.cache_mgr().release_inflight_bytes(up.reserved_inflight_bytes);
         up.reserved_inflight_bytes = 0;
@@ -737,8 +921,8 @@ void ClientConn::finish_upstream_response() {
     auto& up = *up_;
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     const auto& resp = up.resp_parser.head();
     const std::string_view resp_base = up.resp_parser.head_buf();
 
@@ -805,10 +989,13 @@ void ClientConn::finish_upstream_response() {
                 worker_.cache_mgr(), stale_key, up.stale_entry->vary, expected_ep);
         }
         const bool stored = (store_st == cache::StoreStatus::Stored);
-
-        if (stored) {
+        // V200-CRIT-03 defense-in-depth: Never deliver a bodyless HEAD StoredResponse onto a GET
+        // singleflight key (even if a caller ever mis-keyed flight_key).
+        const bool head_on_get_flight =
+            (req.method == http::Method::Head && up.flight_key.starts_with("GET"));
+        if (stored && !head_on_get_flight) {
             release_singleflight_cached_if_leader(stored_resp);
-        } else if (store_st == cache::StoreStatus::EpochMismatch) {
+        } else if (store_st == cache::StoreStatus::EpochMismatch || head_on_get_flight) {
             release_singleflight_retry_if_leader();
         } else {
             release_singleflight_pass_if_leader();

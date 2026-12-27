@@ -252,7 +252,8 @@ bool request_has_pragma_no_cache(const http::ParsedHead& req, std::string_view r
 } // namespace
 
 RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
-                                             std::string_view req_base) {
+                                             std::string_view req_base,
+                                             bool serve_range_from_cache) {
     if (!http::is_cacheable_method(req.method)) {
         return RequestCacheMode::Bypass;
     }
@@ -261,20 +262,30 @@ RequestCacheMode classify_request_cache_mode(const http::ParsedHead& req,
         !(req.framing == http::BodyFraming::ContentLength && req.content_length == 0)) {
         return RequestCacheMode::Bypass;
     }
-    // v1 Range policy: bypass cache (fast bitmask check)
-    if (req.has_flag(http::kHdrRange | http::kHdrIfRange)) {
-        if (req.has_header(req_base, "Range") || req.has_header(req_base, "If-Range")) {
-            return RequestCacheMode::Bypass;
-        }
-    }
     if (req.has_flag(http::kHdrCacheControl)) {
         const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
         if (req_cc.no_store) {
             return RequestCacheMode::Bypass;
         }
     }
+    const bool has_auth =
+        req.has_flag(http::kHdrAuthorization) && req.has_header(req_base, "Authorization");
+    if (req.has_flag(http::kHdrRange | http::kHdrIfRange)) {
+        const bool has_range = req.has_flag(http::kHdrRange) && req.has_header(req_base, "Range");
+        const bool has_if_range =
+            req.has_flag(http::kHdrIfRange) && req.has_header(req_base, "If-Range");
+        if (has_range) {
+            if (serve_range_from_cache && req.method == http::Method::Get && !has_auth) {
+                return RequestCacheMode::RangeLookup;
+            }
+            return RequestCacheMode::Bypass;
+        }
+        if (has_if_range) {
+            return RequestCacheMode::Bypass;
+        }
+    }
     // Never coalesce requests carrying Authorization
-    if (req.has_flag(http::kHdrAuthorization) && req.has_header(req_base, "Authorization")) {
+    if (has_auth) {
         return RequestCacheMode::NoCoalesce;
     }
     return RequestCacheMode::Cacheable;

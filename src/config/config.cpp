@@ -452,7 +452,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
              "max_variants_per_key", "singleflight_wait_timeout", "orphan_fetch_timeout",
              "max_waiters_per_flight", "max_inflight_fetch_bytes",
              "stale_while_revalidate_enabled", "stale_if_error_enabled",
-             "max_tags_per_object", "max_tag_length"},
+             "max_tags_per_object", "max_tag_length", "serve_range_from_cache"},
             {"l0", "l1", "l2"});
         !r) {
         return r;
@@ -496,6 +496,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
     if (auto r = read_bool(tbl, "stale_if_error_enabled", out.stale_if_error_enabled); !r) return r;
     if (auto r = read_u32(tbl, "max_tags_per_object", out.max_tags_per_object); !r) return r;
     if (auto r = read_u32(tbl, "max_tag_length", out.max_tag_length); !r) return r;
+    if (auto r = read_bool(tbl, "serve_range_from_cache", out.serve_range_from_cache); !r) return r;
 
     if (const auto* l0 = tbl.find_table("l0")) {
         if (auto r = check_allowed_keys(
@@ -569,7 +570,7 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
              "pool_max_idle_per_worker", "pool_idle_timeout", "health_check_path",
              "health_check_interval", "health_check_timeout", "health_fall", "health_rise",
              "passive_fail_threshold", "passive_eject_duration", "dns_refresh_interval",
-             "tls", "tls_sni", "tls_ca_file", "tls_crl_file", "tls_verify", "tls_client_cert",
+             "tls", "http2", "tls_sni", "tls_ca_file", "tls_crl_file", "tls_verify", "tls_client_cert",
              "tls_client_key", "required_for_readyz", "retry_on_5xx", "max_retries",
              "retry_budget_percent", "happy_eyeballs"});
         !r) {
@@ -632,6 +633,7 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
         }
     }
     if (auto r = read_bool(tbl, "tls", out.tls); !r) return std::unexpected(r.error());
+    if (auto r = read_bool(tbl, "http2", out.http2); !r) return std::unexpected(r.error());
     if (auto r = read_string(tbl, "tls_sni", out.tls_sni); !r) return std::unexpected(r.error());
     if (auto r = read_string(tbl, "tls_ca_file", out.tls_ca_file); !r) return std::unexpected(r.error());
     if (auto r = read_string(tbl, "tls_crl_file", out.tls_crl_file); !r) return std::unexpected(r.error());
@@ -653,7 +655,7 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
             {"host", "prefix", "upstream", "strip_prefix", "cache_enabled",
              "default_ttl", "min_ttl", "max_ttl", "allow_ttl_synthesis_with_cookie",
              "query_key_mode", "query_strip_params", "query_allow_params", "query_sort_params",
-             "max_stream_duration_ms"});
+             "max_stream_duration_ms", "allow_websocket"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -706,6 +708,9 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
         return std::unexpected(r.error());
     }
     if (auto r = read_u64(tbl, "max_stream_duration_ms", out.max_stream_duration_ms); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = read_bool(tbl, "allow_websocket", out.allow_websocket); !r) {
         return std::unexpected(r.error());
     }
     return out;
@@ -1462,6 +1467,18 @@ VoidResult validate_config(const Config& cfg) {
 #ifndef HTTPCCACHE_ENABLE_TLS
             return err(std::format(
                 "upstream '{}' tls=true requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON",
+                u.name));
+#endif
+        }
+        if (u.http2) {
+            if (!u.tls) {
+                return err(std::format(
+                    "upstream '{}' http2=true requires tls=true (h2 over TLS ALPN)",
+                    u.name));
+            }
+#ifndef HTTPCCACHE_ENABLE_H2
+            return err(std::format(
+                "upstream '{}' http2=true requires HTTP/2 support; rebuild with -DHTTPCCACHE_ENABLE_H2=ON",
                 u.name));
 #endif
         }

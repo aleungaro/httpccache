@@ -2140,3 +2140,115 @@ TEST(TlsPki, CrlRevokesClientMtlsAndUpstreamCerts) {
         EXPECT_NE((*ctx_crl_v1)->content_fingerprint(), (*ctx_crl_v2)->content_fingerprint());
     }
 }
+
+TEST(Tls, ClientAlpnHttp2NegotiationAndFingerprint) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    // Helper: perform a local non-blocking TLS handshake between TlsServerContext and
+    // TlsClientContext over a socketpair and return the client's negotiated_alpn().
+    auto run_alpn_handshake = [](const std::shared_ptr<const net::TlsServerContext>& srv_ctx,
+                                 const std::shared_ptr<const net::TlsClientContext>& cli_ctx,
+                                 std::string& out_client_alpn,
+                                 std::string& out_server_alpn) -> bool {
+        int sv[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) {
+            return false;
+        }
+        auto srv_t = net::TlsTransport::create_server(UniqueFd(sv[0]), srv_ctx);
+        auto cli_t = net::TlsTransport::create_client(UniqueFd(sv[1]), cli_ctx, "localhost");
+        if (!srv_t || !cli_t) {
+            return false;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!(*srv_t)->handshake_done() || !(*cli_t)->handshake_done()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            if (!(*cli_t)->handshake_done()) {
+                const auto r = (*cli_t)->handshake();
+                if (r.status == net::IoStatus::Error || r.status == net::IoStatus::Eof) {
+                    return false;
+                }
+            }
+            if (!(*srv_t)->handshake_done()) {
+                const auto r = (*srv_t)->handshake();
+                if (r.status == net::IoStatus::Error || r.status == net::IoStatus::Eof) {
+                    return false;
+                }
+            }
+            if (!(*srv_t)->handshake_done() || !(*cli_t)->handshake_done()) {
+                struct pollfd pfds[2]{};
+                pfds[0].fd = (*cli_t)->fd();
+                pfds[0].events = POLLIN | POLLOUT;
+                pfds[1].fd = (*srv_t)->fd();
+                pfds[1].events = POLLIN | POLLOUT;
+                (void)::poll(pfds, 2, 10);
+            }
+        }
+
+        out_client_alpn = std::string((*cli_t)->negotiated_alpn());
+        out_server_alpn = std::string((*srv_t)->negotiated_alpn());
+        return true;
+    };
+
+    config::ServerTlsConfig stls;
+    stls.enabled = true;
+    stls.cert_file = pki.server1.cert_path;
+    stls.key_file = pki.server1.key_path;
+    stls.min_version = "1.3";
+
+    auto srv_h2 = net::TlsServerContext::create(stls, {"h2", "http/1.1"});
+    ASSERT_OK(srv_h2);
+    auto srv_h1 = net::TlsServerContext::create(stls, {"http/1.1"});
+    ASSERT_OK(srv_h1);
+
+    config::UpstreamConfig ucfg_h2;
+    ucfg_h2.name = "alpn_h2";
+    ucfg_h2.tls = true;
+    ucfg_h2.http2 = true;
+    ucfg_h2.tls_verify = true;
+    ucfg_h2.tls_sni = "localhost";
+    ucfg_h2.tls_ca_file = pki.ca1.cert_path;
+
+    auto cli_h2 = net::TlsClientContext::create(ucfg_h2);
+    ASSERT_OK(cli_h2);
+    EXPECT_TRUE((*cli_h2)->http2_enabled());
+
+    config::UpstreamConfig ucfg_h1 = ucfg_h2;
+    ucfg_h1.http2 = false;
+    auto cli_h1 = net::TlsClientContext::create(ucfg_h1);
+    ASSERT_OK(cli_h1);
+    EXPECT_FALSE((*cli_h1)->http2_enabled());
+
+    // 1. Fingerprint changes when upstream.http2 toggles.
+    EXPECT_NE((*cli_h2)->content_fingerprint(), (*cli_h1)->content_fingerprint());
+
+    // 2. Client with http2=true negotiates "h2" against an H2 server.
+    {
+        std::string c_alpn;
+        std::string s_alpn;
+        ASSERT_TRUE(run_alpn_handshake(*srv_h2, *cli_h2, c_alpn, s_alpn));
+        EXPECT_EQ(c_alpn, "h2");
+        EXPECT_EQ(s_alpn, "h2");
+    }
+
+    // 3. Client with http2=true falls back to "http/1.1" against an H1-only server.
+    {
+        std::string c_alpn;
+        std::string s_alpn;
+        ASSERT_TRUE(run_alpn_handshake(*srv_h1, *cli_h2, c_alpn, s_alpn));
+        EXPECT_EQ(c_alpn, "http/1.1");
+        EXPECT_EQ(s_alpn, "http/1.1");
+    }
+
+    // 4. Client with http2=false negotiates "http/1.1" even against an H2-capable server.
+    {
+        std::string c_alpn;
+        std::string s_alpn;
+        ASSERT_TRUE(run_alpn_handshake(*srv_h2, *cli_h1, c_alpn, s_alpn));
+        EXPECT_EQ(c_alpn, "http/1.1");
+        EXPECT_EQ(s_alpn, "http/1.1");
+    }
+}

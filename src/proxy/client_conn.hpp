@@ -22,6 +22,10 @@
 #include <variant>
 #include <vector>
 
+namespace httpccache::http {
+struct UpstreamRequestOptions;
+}
+
 namespace httpccache::proxy {
 
 class Worker;
@@ -60,6 +64,9 @@ struct UpstreamTxn {
     std::string backend_endpoint_key;
     std::unique_ptr<net::Transport> upstream_io;
     net::FdToken upstream_tok;
+    uint64_t h2_stream_handle{0};
+    uint64_t h2_resp_body_bytes{0};
+    size_t h2_pending_req_body_len{0};
 
     MonotonicNs upstream_start_mono_ns{0};
     MonotonicNs upstream_headers_mono_ns{0};
@@ -100,6 +107,11 @@ struct UpstreamTxn {
     bool want_write_for_read{false};
     bool handshake_want_write{false};
     bool upstream_read_deferred{false};
+    bool tunnel_upstream_eof{false};
+    bool tunnel_upstream_shutdown_wr{false};
+    bool is_h2_upstream{false};
+    bool h2_fallback_http1{false};
+    bool h2_resp_end_stream{false};
 
     void reset_for_reuse() noexcept {
         stale_entry.reset();
@@ -119,6 +131,9 @@ struct UpstreamTxn {
             upstream_io->close();
             upstream_io.reset();
         }
+        h2_stream_handle = 0;
+        h2_resp_body_bytes = 0;
+        h2_pending_req_body_len = 0;
         upstream_start_mono_ns = 0;
         upstream_headers_mono_ns = 0;
         stream_deadline_ns = 0;
@@ -155,6 +170,11 @@ struct UpstreamTxn {
         want_write_for_read = false;
         handshake_want_write = false;
         upstream_read_deferred = false;
+        tunnel_upstream_eof = false;
+        tunnel_upstream_shutdown_wr = false;
+        is_h2_upstream = false;
+        h2_fallback_http1 = false;
+        h2_resp_end_stream = false;
         // PERF3-M4: Retain <=32 KiB cache_body_buf capacity across misses to avoid malloc/free thrash.
         if (cache_body_buf.capacity() <= 32 * 1024) {
             cache_body_buf.clear();
@@ -187,11 +207,12 @@ struct BackgroundRevalParams {
     std::string peer_ip;
     std::string scheme;
     bool peer_is_trusted{false};
-    std::string raw_req_head;
+    http::ParsedHead req_head;
+    std::string req_head_buf;
 };
 
 // Singleflight-deduped background conditional revalidation for RFC 5861 stale-while-revalidate.
-// Owned exclusively by one Worker thread and cleanly torn down on drain/shutdown.
+// Delegates 100% of upstream connect/TLS/pool/balancer/1xx/304/storability/retry to ClientConn.
 class BackgroundReval {
 public:
     BackgroundReval(Worker& worker,
@@ -207,80 +228,15 @@ public:
     void start();
     void on_timeout() noexcept;
     void on_deferred_read() noexcept;
-    [[nodiscard]] MonotonicNs deadline_ns() const noexcept { return deadline_ns_; }
+    [[nodiscard]] MonotonicNs deadline_ns() const noexcept;
 
 private:
-    enum class State : uint8_t {
-        Connecting = 0,
-        TlsHandshake,
-        Sending,
-        ReadingHeaders,
-        ReadingBody,
-        Done,
-    };
-
-    struct ReadOutcome {
-        size_t bytes{0};
-        bool hit_would_block{false};
-    };
-
-    void begin_fetch(bool is_retry);
-    void advance_handshake();
-    void on_event(uint32_t events) noexcept;
-    void on_event_impl(uint32_t events);
-    void send_request();
-    ReadOutcome read_response();
-    void schedule_deferred_read() noexcept;
-    void handle_headers();
-    void handle_complete();
-    void fail(bool is_timeout);
-    void teardown_upstream(bool recycle_to_pool) noexcept;
-    void update_interest();
-    void close_self() noexcept;
-
     Worker& worker_;
     uint64_t reval_id_{0};
     BackgroundRevalParams params_;
-    const RuntimeSnapshot* snap_{nullptr};
-
     uint64_t flight_id_{0};
     uint64_t flight_leader_gen_{0};
-    bool is_flight_leader_{false};
-
-    State state_{State::Connecting};
-    MonotonicNs deadline_ns_{0};
-    MonotonicNs start_mono_ns_{0};
-    MonotonicNs headers_mono_ns_{0};
-
-    http::HttpParser req_parser_;
-    http::HttpParser resp_parser_;
-    IoBuffer write_buf_{64 * 1024};
-    IoBuffer read_buf_{64 * 1024};
-    std::string req_scratch_;
-    std::vector<std::byte> body_buf_;
-    cache::StoreDecision prelim_decision_{};
-    bool prelim_decision_valid_{false};
-    size_t reserved_inflight_bytes_{0};
-
-    size_t backend_idx_{0};
-    uint32_t backend_id_{0};
-    uint64_t pool_purge_epoch_{0};
-    std::string backend_endpoint_key_;
-    std::unique_ptr<net::Transport> upstream_io_;
-    net::FdToken upstream_tok_{};
-
-    uint8_t interim_1xx_count_{0};
-    uint8_t epollerr_zero_reads_{0};
-    bool upstream_reused_{false};
-    bool upstream_retried_{false};
-    bool resp_bytes_received_{false};
-    bool upstream_no_recycle_{false};
-    bool upstream_started_in_balancer_{false};
-    bool is_half_open_probe_{false};
-    bool want_read_for_write_{false};
-    bool want_write_for_read_{false};
-    bool handshake_want_write_{false};
-    bool read_deferred_{false};
+    std::unique_ptr<ClientConn> conn_;
 };
 
 // Per-client HTTP/1.1 keep-alive connection and active transaction state machine.
@@ -301,6 +257,12 @@ public:
     ClientConn(Worker& worker,
                uint64_t conn_id,
                std::unique_ptr<net::Transport> transport,
+               std::string peer_ip,
+               shield::ClientNetKey client_net_key = {});
+    // Native ClientSink constructor (HTTP/2 stream via H2StreamSink; zero HTTP/1.1 translation).
+    ClientConn(Worker& worker,
+               uint64_t conn_id,
+               ClientSink* sink,
                std::string peer_ip,
                shield::ClientNetKey client_net_key = {});
     ~ClientConn() override;
@@ -336,15 +298,36 @@ public:
     void send_local_error(uint16_t status,
                           std::string_view body,
                           bool keep_alive = false,
-                          std::string_view cache_status = {}) override;
+                          std::string_view cache_status = {},
+                          std::span<const ResponseHeaderField> extra_headers = {}) override;
     void abort_stream() noexcept override { destroy_self(); }
 
-    // Virtual stream hooks (used by Http2ClientSession when custom_client_io_->fd() < 0).
-    void drive_virtual_read() noexcept;
-    void drive_virtual_write() noexcept;
-    void abort_virtual_client() noexcept;
+    // Native structured HTTP/2 request/body & sink callbacks (when sink_ != nullptr).
+    void start_h2_request(const ClientRequestMeta& meta,
+                          std::span<const ResponseHeaderField> headers,
+                          bool has_body,
+                          bool end_stream = true,
+                          std::optional<uint64_t> content_length = std::nullopt,
+                          bool has_initial_body_bytes = false);
+    [[nodiscard]] size_t feed_h2_request_body(std::span<const std::byte> data, bool end_stream);
+    void on_sink_writable() noexcept;
+    void on_sink_closed() noexcept;
+
+    // Unified background SWR revalidation entry point (called by BackgroundReval).
+    void start_background_reval(uint64_t bg_reval_id,
+                                BackgroundRevalParams params,
+                                uint64_t flight_id,
+                                uint64_t flight_leader_gen);
 
 private:
+    struct StructuredRequest {
+        http::ParsedHead head;
+        std::string buf;
+        bool body_done{true};
+        bool is_tls{false};
+        bool has_initial_body_bytes{false};
+    };
+
     enum class State : uint8_t {
         TlsHandshake = 0,
         ReadingReqHeaders,
@@ -355,6 +338,7 @@ private:
         StreamingToUpstream,
         ReadingUpstreamHeaders,
         StreamingUpstreamBody,
+        Tunneling,
         FlushingClient,
         Closed,
     };
@@ -371,6 +355,7 @@ private:
         UpstreamConnect,
         UpstreamHeader,
         UpstreamBody,
+        TunnelIdle,
     };
 
     // Zero-overhead client transport helpers (direct non-virtual dispatch on PlainTcpTransport).
@@ -380,6 +365,11 @@ private:
     [[nodiscard]] const net::Transport& client_io() const noexcept {
         return is_plain_tcp_ ? static_cast<const net::Transport&>(plain_client_io_)
                              : *custom_client_io_;
+    }
+    [[nodiscard]] bool client_is_tls() const noexcept {
+        if (structured_req_) return structured_req_->is_tls;
+        if (is_plain_tcp_) return false;
+        return custom_client_io_ ? custom_client_io_->is_tls() : false;
     }
     [[nodiscard]] net::IoResult client_read(std::span<std::byte> dst) noexcept {
         return is_plain_tcp_ ? plain_client_io_.read(dst) : custom_client_io_->read(dst);
@@ -391,7 +381,17 @@ private:
         return !is_plain_tcp_ && custom_client_io_ && custom_client_io_->has_pending_read_bytes();
     }
     [[nodiscard]] bool is_virtual_stream() const noexcept {
-        return !is_plain_tcp_ && custom_client_io_ && custom_client_io_->fd() < 0;
+        return sink_ != nullptr || bg_reval_id_ != 0;
+    }
+    [[nodiscard]] const http::ParsedHead& req_head() const noexcept {
+        return structured_req_ ? structured_req_->head : req_parser_.head();
+    }
+    [[nodiscard]] std::string_view req_head_buf() const noexcept {
+        return structured_req_ ? std::string_view(structured_req_->buf) : req_parser_.head_buf();
+    }
+    [[nodiscard]] bool is_req_body_complete() const noexcept {
+        return structured_req_ ? structured_req_->body_done
+                               : (req_parser_.state() == http::HttpParser::State::Complete);
     }
     void close_client_io() noexcept {
         if (is_plain_tcp_) {
@@ -415,8 +415,17 @@ private:
     [[nodiscard]] bool append_passthrough_response_headers(std::string_view fwd_reason,
                                                            bool include_content_length);
     void drain_pending_body_into_write_buf();
+    void drain_pending_body_to_sink();
     void abort_client_stall(uint16_t status_if_unsent);
     void pump_request_body_to_upstream();
+
+    // Opt-in WebSocket 101 bidirectional byte tunnel (src/proxy/client_conn.cpp)
+    void enter_websocket_tunnel();
+    void on_tunnel_client_event(uint32_t events);
+    void on_tunnel_upstream_event(uint32_t events);
+    void pump_tunnel();
+    void update_tunnel_interests() noexcept;
+    [[nodiscard]] std::chrono::milliseconds tunnel_idle_timeout() const noexcept;
 
     // Client socket & TLS handshake handlers (src/proxy/client_conn.cpp)
     enum class HandshakeOutcome : uint8_t {
@@ -449,6 +458,15 @@ private:
                           std::optional<int64_t> precomputed_age_s = std::nullopt,
                           std::optional<int64_t> precomputed_ttl_s = std::nullopt,
                           std::string_view detail_override = {});
+    [[nodiscard]] bool try_serve_range_from_cached(CachedPayloadHandle handle,
+                                                   bool is_l2_hit,
+                                                   int64_t age_s,
+                                                   int64_t ttl_s);
+    void serve_range_416(uint64_t total_len,
+                         bool is_l2_hit,
+                         bool is_l0,
+                         int64_t ttl_s);
+    void format_server_timing_into(std::string& dst, std::string_view st_desc) const;
 
     // Cache lookup, singleflight, L2 async read & SWR trigger (src/proxy/cache_handler.cpp)
     void try_serve_from_l0_or_l1();
@@ -481,6 +499,18 @@ private:
     };
 
     void start_upstream_fetch(bool is_retry);
+#ifdef HTTPCCACHE_ENABLE_H2
+    [[nodiscard]] bool try_start_h2_upstream_fetch(const upstream::ClusterInfo& cluster,
+                                                   const upstream::BackendInfo& backend,
+                                                   const http::UpstreamRequestOptions& uopts);
+    void on_h2_upstream_headers(
+        uint16_t status,
+        std::span<const std::pair<std::string, std::string>> headers,
+        bool end_stream);
+    void on_h2_upstream_data(std::span<const std::byte> data, bool end_stream);
+    void on_h2_upstream_fallback_http1();
+    void on_h2_upstream_error(bool during_connect);
+#endif
     void advance_upstream_handshake();
     void on_upstream_event(uint32_t events) noexcept;
     void on_upstream_event_impl(uint32_t events);
@@ -532,6 +562,7 @@ private:
 
     net::PlainTcpTransport plain_client_io_{UniqueFd{}};
     std::unique_ptr<net::Transport> custom_client_io_;
+    ClientSink* sink_{nullptr};
     net::FdToken client_tok_;
     IoBuffer client_read_buf_{kHighWater};
     IoBuffer client_write_buf_{kHighWater * 2};
@@ -547,6 +578,9 @@ private:
     bool keep_alive_client_{true};
     bool route_cache_enabled_{true};
     bool route_strip_prefix_{false};
+    bool route_allow_websocket_{false};
+    bool ws_upgrade_requested_{false};
+    bool sink_response_done_{false};
     bool using_inline_l0_wire_{false};
     bool peer_is_trusted_{false};
     bool client_interest_updated_{false};
@@ -609,6 +643,9 @@ private:
 
     // Cold upstream/singleflight/streaming state (nullptr on 100% of L0/L1 hits!)
     std::unique_ptr<UpstreamTxn> up_;
+    // Cold structured request state for native HTTP/2 & BackgroundReval (nullptr on HTTP/1.1!)
+    std::unique_ptr<StructuredRequest> structured_req_;
+    uint64_t bg_reval_id_{0};
 };
 
 } // namespace httpccache::proxy

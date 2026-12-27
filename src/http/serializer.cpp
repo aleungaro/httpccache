@@ -289,7 +289,10 @@ bool check_via_loop(const ParsedHead& head,
 void serialize_upstream_request_head_into(std::string& out,
                                           const ParsedHead& req,
                                           std::string_view req_base,
-                                          const UpstreamRequestOptions& opts) {
+                                          const UpstreamRequestOptions& opts,
+                                          bool forward_websocket_upgrade) {
+    const bool do_ws_upgrade = forward_websocket_upgrade || opts.forward_websocket_upgrade;
+
     // Collect client Connection-nominated headers FIRST so stripping happens strictly
     // before we emit proxy-owned Host, Via, X-Forwarded-For, and X-Forwarded-Proto.
     const auto nominated = collect_connection_nominated(req, req_base);
@@ -311,9 +314,13 @@ void serialize_upstream_request_head_into(std::string& out,
         const std::string_view name = h.name.view(req_base);
         const std::string_view value = h.value.view(req_base);
 
+        const bool is_ws_hdr = ascii_istarts_with(name, "Sec-WebSocket-");
+        if (is_ws_hdr && !do_ws_upgrade) {
+            continue;
+        }
         if (ascii_iequals(name, "Host") || ascii_iequals(name, "Content-Length") ||
             is_fixed_hop_by_hop(name) ||
-            (!nominated.empty() && is_in_list_lower(nominated, name)) ||
+            (!is_ws_hdr && !nominated.empty() && is_in_list_lower(nominated, name)) ||
             is_untrusted_proxy_header(name) ||
             (!opts.peer_is_trusted && is_untrusted_client_ip_header(name))) {
             continue;
@@ -402,14 +409,19 @@ void serialize_upstream_request_head_into(std::string& out,
         out.append("\r\n");
     }
 
-    out.append(opts.keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+    if (do_ws_upgrade) {
+        out.append("Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    } else {
+        out.append(opts.keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+    }
 }
 
 std::string serialize_upstream_request_head(const ParsedHead& req,
                                             std::string_view req_base,
-                                            const UpstreamRequestOptions& opts) {
+                                            const UpstreamRequestOptions& opts,
+                                            bool forward_websocket_upgrade) {
     std::string out;
-    serialize_upstream_request_head_into(out, req, req_base, opts);
+    serialize_upstream_request_head_into(out, req, req_base, opts, forward_websocket_upgrade);
     return out;
 }
 
@@ -559,6 +571,7 @@ std::string format_local_response(uint16_t status_code,
 std::string_view default_reason_phrase(uint16_t status_code) noexcept {
     switch (status_code) {
         case 100: return "Continue";
+        case 101: return "Switching Protocols";
         case 200: return "OK";
         case 201: return "Created";
         case 204: return "No Content";
@@ -576,6 +589,7 @@ std::string_view default_reason_phrase(uint16_t status_code) noexcept {
         case 412: return "Precondition Failed";
         case 413: return "Content Too Large";
         case 414: return "URI Too Long";
+        case 416: return "Range Not Satisfiable";
         case 417: return "Expectation Failed";
         case 421: return "Misdirected Request";
         case 431: return "Request Header Fields Too Large";

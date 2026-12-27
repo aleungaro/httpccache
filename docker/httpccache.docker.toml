@@ -1,4 +1,4 @@
-# httpccache multi-endpoint Docker Compose configuration (v2.4.0)
+# httpccache multi-endpoint Docker Compose configuration (v3.0.0)
 # Validate locally: ./build/release/httpccache --check-config docker/httpccache.docker.toml
 
 [server]
@@ -52,6 +52,7 @@ singleflight_wait_timeout = "15s"
 orphan_fetch_timeout = "5s"
 max_waiters_per_flight = 1024
 max_inflight_fetch_bytes = "64MiB"
+serve_range_from_cache = true    # Zero-copy 206 Partial Content / 416 / If-Range from cached 200 responses
 
 [cache.l0]
 enabled = true

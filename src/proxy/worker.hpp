@@ -11,6 +11,9 @@
 #include "shield/shield.hpp"
 #include "upstream/health.hpp"
 #include "upstream/pool.hpp"
+#ifdef HTTPCCACHE_ENABLE_H2
+#include "upstream/h2_upstream.hpp"
+#endif
 #include "util/stats.hpp"
 #include "util/unique_fd.hpp"
 
@@ -179,6 +182,11 @@ public:
     [[nodiscard]] cache::CacheManager& cache_mgr() noexcept { return cache_mgr_; }
     [[nodiscard]] cache::L0HotCache& l0() noexcept { return *l0_; }
     [[nodiscard]] upstream::UpstreamPool& pool() noexcept { return pool_; }
+#ifdef HTTPCCACHE_ENABLE_H2
+    [[nodiscard]] upstream::H2UpstreamPool& h2_upstream_pool() noexcept {
+        return h2_upstream_pool_;
+    }
+#endif
     [[nodiscard]] upstream::WorkerBalancer& balancer() noexcept { return balancer_; }
     [[nodiscard]] shield::WorkerRateLimiter& rate_limiter() noexcept { return rate_limiter_; }
     [[nodiscard]] WorkerStats& stats() noexcept { return stats_; }
@@ -299,6 +307,7 @@ private:
     void process_wheel_firing_slot(MonotonicNs now_ns, int64_t now_tick);
     void reap_pending_closes() noexcept;
     void check_drain_complete() noexcept;
+    [[nodiscard]] bool has_active_h2_upstream_conns() const noexcept;
     [[nodiscard]] ClientSession* find_session(uint64_t conn_id) noexcept;
 
     uint16_t worker_id_{0};
@@ -320,6 +329,9 @@ private:
 
     std::unique_ptr<cache::L0HotCache> l0_;
     upstream::UpstreamPool pool_;
+#ifdef HTTPCCACHE_ENABLE_H2
+    upstream::H2UpstreamPool h2_upstream_pool_;
+#endif
     upstream::WorkerBalancer balancer_;
     shield::WorkerRateLimiter rate_limiter_;
 

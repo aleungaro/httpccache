@@ -125,11 +125,15 @@ public:
 
     [[nodiscard]] static Result<std::shared_ptr<TlsClientContext>> create(
         const config::UpstreamConfig& cfg,
-        std::vector<std::string> alpn_protocols = {"http/1.1"});
+        std::vector<std::string> alpn_protocols = {});
 
     [[nodiscard]] SSL_CTX* native_handle() const noexcept { return ctx_; }
     [[nodiscard]] bool verify_peer() const noexcept { return verify_peer_; }
+    [[nodiscard]] bool http2_enabled() const noexcept { return http2_; }
     [[nodiscard]] const std::string& configured_sni() const noexcept { return sni_; }
+    [[nodiscard]] const std::vector<std::string>& alpn_protocols() const noexcept {
+        return alpn_protocols_;
+    }
     [[nodiscard]] uint64_t content_fingerprint() const noexcept { return content_fingerprint_; }
 
 private:
@@ -137,7 +141,9 @@ private:
 
     SSL_CTX* ctx_{nullptr};
     bool verify_peer_{true};
+    bool http2_{false};
     std::string sni_;
+    std::vector<std::string> alpn_protocols_;
     uint64_t content_fingerprint_{0};
 };
 

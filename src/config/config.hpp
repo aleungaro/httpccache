@@ -250,6 +250,7 @@ struct CacheConfig {
     bool stale_if_error_enabled{true};
     uint32_t max_tags_per_object{32};
     uint32_t max_tag_length{128};
+    bool serve_range_from_cache{true};
 
     CacheL0Config l0;
     CacheL1Config l1;
@@ -276,6 +277,7 @@ struct UpstreamConfig {
     std::chrono::milliseconds passive_eject_duration{10'000};
     std::chrono::milliseconds dns_refresh_interval{30'000}; // 0 = disabled
     bool tls{false};
+    bool http2{false};
     std::string tls_sni{};
     std::string tls_ca_file{};
     std::string tls_crl_file{};
@@ -306,6 +308,7 @@ struct RouteConfig {
     std::vector<std::string> query_allow_params{};
     bool query_sort_params{false};
     uint64_t max_stream_duration_ms{0}; // 0 = unlimited
+    bool allow_websocket{false};
 
     [[nodiscard]] bool operator==(const RouteConfig&) const noexcept = default;
 };

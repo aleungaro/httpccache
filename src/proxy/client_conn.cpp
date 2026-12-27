@@ -18,6 +18,134 @@ namespace httpccache::proxy {
 
 using namespace detail;
 
+namespace {
+
+bool is_valid_h2_uri_char(char c) noexcept {
+    const auto u = static_cast<unsigned char>(c);
+    return u >= 0x21 && u <= 0x7E && c != '#' && c != '\\';
+}
+
+bool validate_h2_percent_escapes(std::string_view sv) noexcept {
+    for (size_t i = 0; i < sv.size(); ++i) {
+        if (sv[i] == '%') {
+            if (i + 2 >= sv.size() || !hex_value(sv[i + 1]) || !hex_value(sv[i + 2])) {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    return true;
+}
+
+enum class H2PathHazard : uint8_t {
+    None = 0,
+    Unconditional,
+    PlainDot,
+};
+
+H2PathHazard inspect_h2_path_hazards(std::string_view path) noexcept {
+    bool saw_plain_dot = false;
+    size_t pos = 0;
+    while (pos < path.size()) {
+        if (path[pos] == '/') {
+            ++pos;
+            continue;
+        }
+        const size_t next = path.find('/', pos);
+        const std::string_view seg =
+            (next == std::string_view::npos) ? path.substr(pos) : path.substr(pos, next - pos);
+        size_t dot_count = 0;
+        bool all_dots = true;
+        bool in_matrix = false;
+        for (size_t i = 0; i < seg.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(seg[i]);
+            if (ch == '%' && i + 2 < seg.size()) {
+                const auto hi = hex_value(seg[i + 1]);
+                const auto lo = hex_value(seg[i + 2]);
+                if (hi && lo) {
+                    ch = static_cast<unsigned char>((*hi << 4) | *lo);
+                    i += 2;
+                    if (ch == 0x00 || ch == '/' || ch == '\\') {
+                        return H2PathHazard::Unconditional;
+                    }
+                }
+            }
+            if (!in_matrix) {
+                if (ch == ';') {
+                    in_matrix = true;
+                    continue;
+                }
+                if (ch == '.') {
+                    ++dot_count;
+                } else {
+                    all_dots = false;
+                }
+            }
+        }
+        if (all_dots && (dot_count == 1 || dot_count == 2)) {
+            if (in_matrix) {
+                return H2PathHazard::Unconditional;
+            }
+            saw_plain_dot = true;
+        }
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    return saw_plain_dot ? H2PathHazard::PlainDot : H2PathHazard::None;
+}
+
+uint32_t header_flag_for_name(std::string_view name) noexcept {
+    switch (name.size()) {
+        case 3:
+            if (ascii_iequals(name, "Via")) return http::kHdrVia;
+            break;
+        case 5:
+            if (ascii_iequals(name, "Range")) return http::kHdrRange;
+            break;
+        case 6:
+            if (ascii_iequals(name, "Pragma")) return http::kHdrPragma;
+            if (ascii_iequals(name, "Cookie")) return http::kHdrCookie;
+            if (ascii_iequals(name, "Expect")) return http::kHdrExpect;
+            break;
+        case 7:
+            if (ascii_iequals(name, "Upgrade")) return http::kHdrUpgrade;
+            break;
+        case 8:
+            if (ascii_iequals(name, "If-Range")) return http::kHdrIfRange;
+            if (ascii_iequals(name, "If-Match")) return http::kHdrIfMatch;
+            if (ascii_iequals(name, "Location")) return http::kHdrLocation;
+            break;
+        case 10:
+            if (ascii_iequals(name, "Connection")) return http::kHdrConnection;
+            break;
+        case 11:
+            if (ascii_iequals(name, "traceparent")) return http::kHdrTraceparent;
+            break;
+        case 12:
+            if (ascii_iequals(name, "X-Request-Id")) return http::kHdrRequestId;
+            break;
+        case 13:
+            if (ascii_iequals(name, "Cache-Control")) return http::kHdrCacheControl;
+            if (ascii_iequals(name, "Authorization")) return http::kHdrAuthorization;
+            if (ascii_iequals(name, "If-None-Match")) return http::kHdrIfNoneMatch;
+            break;
+        case 16:
+            if (ascii_iequals(name, "Content-Location")) return http::kHdrContentLocation;
+            break;
+        case 17:
+            if (ascii_iequals(name, "If-Modified-Since")) return http::kHdrIfModifiedSince;
+            break;
+        case 19:
+            if (ascii_iequals(name, "If-Unmodified-Since")) return http::kHdrIfUnmodifiedSince;
+            break;
+        default:
+            break;
+    }
+    return http::kHdrNone;
+}
+
+} // namespace
+
 ClientConn::ClientConn(Worker& worker,
                        uint64_t conn_id,
                        UniqueFd client_fd,
@@ -48,12 +176,33 @@ ClientConn::ClientConn(Worker& worker,
       custom_client_io_(std::move(transport)),
       is_plain_tcp_(false) {}
 
+ClientConn::ClientConn(Worker& worker,
+                       uint64_t conn_id,
+                       ClientSink* sink,
+                       std::string peer_ip,
+                       shield::ClientNetKey client_net_key)
+    : worker_(worker),
+      conn_id_(conn_id),
+      peer_ip_(std::move(peer_ip)),
+      client_net_key_(client_net_key.valid()
+                          ? client_net_key
+                          : shield::make_client_net_key(
+                                peer_ip_, worker.snapshot()->shield.ipv6_prefix_len())),
+      sink_(sink),
+      is_plain_tcp_(false) {}
+
 ClientConn::~ClientConn() {
     // V166-HIGH-02: Isolate potentially-allocating singleflight cleanup so ~ClientConn() can
     // never call std::terminate() on OOM; always release inflight bytes, upstream, snapshot, & FD.
     orphan_deadline_ns_ = 0;
     cancel_timer();
-    worker_.wheel_unlink(timer_node_);
+    if (bg_reval_id_ == 0) {
+        worker_.wheel_unlink(timer_node_);
+    }
+    if (sink_) {
+        sink_->detach_backend();
+        sink_ = nullptr;
+    }
     if (up_) {
         if (up_->is_flight_waiter) {
             up_->is_flight_waiter = false;
@@ -140,6 +289,9 @@ bool ClientConn::is_client_backpressured() const noexcept {
     if (orphaned_ || !up_ || up_->buffering_for_cache) {
         return false;
     }
+    if (sink_) {
+        return !up_->pending_body_buf.empty() || sink_->is_stream_backpressured();
+    }
     return !up_->pending_body_buf.empty() || client_write_buf_.size() >= kHighWater;
 }
 
@@ -165,32 +317,28 @@ void ClientConn::free_pending_body_buf() noexcept {
 }
 
 VoidResult ClientConn::start() {
+    const auto& snap = *worker_.snapshot();
+    const auto& cfg = *snap.cfg;
+    if (sink_ != nullptr) {
+        limits_snap_gen_ = snap.generation;
+        refresh_peer_trusted_if_needed(snap);
+        state_ = State::ReadingReqHeaders;
+        header_timer_armed_ = true;
+        arm_timer(TimerKind::ClientHeader, cfg.limits.client_header_timeout);
+        return {};
+    }
     if (!is_plain_tcp_ && !custom_client_io_) {
         return std::unexpected(Error::make(ErrorCode::InvalidArgument, "null client transport"));
     }
-    const auto& snap = *worker_.snapshot();
-    const auto& cfg = *snap.cfg;
-    const bool virtual_stream = is_virtual_stream();
-    auto req_lim = make_parser_limits(cfg);
-    if (virtual_stream) {
-        // #63 MED-04: Http2ClientSession already enforces exact cfg.limits on H2 headers;
-        // grant small headroom for proxy-synthesized HTTP/1.1 bridge headers (Host/Connection/TE).
-        req_lim.max_headers_count += 8;
-        req_lim.max_header_bytes += 4096;
-    }
-    req_parser_.set_limits(req_lim);
+    req_parser_.set_limits(make_parser_limits(cfg));
     limits_snap_gen_ = snap.generation;
     refresh_peer_trusted_if_needed(snap);
     req_parser_.reset(http::HttpParser::Mode::Request);
 
-    const bool need_handshake = !is_plain_tcp_ && !virtual_stream && !custom_client_io_->handshake_done();
+    const bool need_handshake = !is_plain_tcp_ && !custom_client_io_->handshake_done();
     state_ = need_handshake ? State::TlsHandshake : State::ReadingReqHeaders;
     header_timer_armed_ = !need_handshake;
     arm_timer(TimerKind::ClientHeader, cfg.limits.client_header_timeout);
-
-    if (virtual_stream) {
-        return {};
-    }
 
     auto tok = worker_.reactor().add_fd(
         client_io().fd(), EPOLLIN | EPOLLRDHUP,
@@ -215,6 +363,9 @@ VoidResult ClientConn::start() {
 }
 
 bool ClientConn::is_idle() const noexcept {
+    if (sink_ != nullptr || bg_reval_id_ != 0) {
+        return state_ == State::Closed;
+    }
     return state_ == State::ReadingReqHeaders && pending_head_consume_ == 0 &&
            req_parser_.head_buf().empty() && client_read_buf_.empty() &&
            client_write_buf_.empty() && !client_has_pending_read_bytes() &&
@@ -228,7 +379,13 @@ void ClientConn::force_abort_now() noexcept {
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
     last_progress_refresh_ns_ = 0;
-    worker_.wheel_unlink(timer_node_);
+    if (bg_reval_id_ == 0) {
+        worker_.wheel_unlink(timer_node_);
+    }
+    if (sink_) {
+        sink_->abort_stream();
+        sink_ = nullptr;
+    }
     if (up_) {
         if (up_->is_flight_waiter) {
             up_->is_flight_waiter = false;
@@ -266,6 +423,11 @@ void ClientConn::arm_timer(TimerKind kind, std::chrono::milliseconds delay) noex
 }
 
 void ClientConn::arm_timer_deadline(TimerKind kind, MonotonicNs target_dl) noexcept {
+    if (bg_reval_id_ != 0) {
+        timer_kind_ = kind;
+        deadline_ns_ = target_dl;
+        return;
+    }
     // SEC2-MED-06: While detached as an orphan leader, never extend or overwrite orphan_deadline_ns_!
     if (orphaned_ && orphan_deadline_ns_ > 0) {
         timer_kind_ = TimerKind::OrphanFetch;
@@ -280,7 +442,8 @@ void ClientConn::arm_timer_deadline(TimerKind kind, MonotonicNs target_dl) noexc
 
 void ClientConn::refresh_idle_progress_timer(TimerKind expected_kind,
                                              std::chrono::milliseconds timeout) noexcept {
-    if (timer_kind_ != expected_kind || orphaned_ || state_ == State::Closed) {
+    if (timer_kind_ != expected_kind || (orphaned_ && bg_reval_id_ == 0) ||
+        state_ == State::Closed) {
         return;
     }
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
@@ -297,6 +460,12 @@ void ClientConn::refresh_idle_progress_timer(TimerKind expected_kind,
 }
 
 void ClientConn::cancel_timer() noexcept {
+    if (bg_reval_id_ != 0) {
+        timer_kind_ = TimerKind::None;
+        deadline_ns_ = 0;
+        last_progress_refresh_ns_ = 0;
+        return;
+    }
     // SEC2-MED-06: Preserve orphan deadline across async state transitions while orphaned.
     if (orphaned_ && orphan_deadline_ns_ > 0) {
         timer_kind_ = TimerKind::OrphanFetch;
@@ -352,9 +521,11 @@ void ClientConn::on_timeout_impl() {
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
     last_progress_refresh_ns_ = 0;
-    worker_.wheel_unlink(timer_node_);
+    if (bg_reval_id_ == 0) {
+        worker_.wheel_unlink(timer_node_);
+    }
 
-    if (orphaned_ || kind == TimerKind::OrphanFetch) {
+    if ((orphaned_ && bg_reval_id_ == 0) || kind == TimerKind::OrphanFetch) {
         orphan_deadline_ns_ = 0;
         if (up_ && up_->is_flight_leader) {
             worker_.cache_mgr().coalesce().leader_abort(
@@ -402,6 +573,9 @@ void ClientConn::on_timeout_impl() {
         case TimerKind::UpstreamHeader:
         case TimerKind::UpstreamBody:
             handle_upstream_io_error(/*during_connect=*/false, /*is_timeout=*/true);
+            return;
+        case TimerKind::TunnelIdle:
+            destroy_self();
             return;
         case TimerKind::Idle:
         case TimerKind::ClientHeader:
@@ -484,10 +658,15 @@ void ClientConn::schedule_deferred_upstream_read() noexcept {
         return;
     }
     up_->upstream_read_deferred = true;
-    const uint64_t cid = conn_id_;
     Worker* wptr = &worker_;
     try {
-        worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
+        if (bg_reval_id_ != 0) {
+            const uint64_t rid = bg_reval_id_;
+            worker_.reactor().defer([wptr, rid]() { wptr->resume_bg_reval(rid); });
+        } else {
+            const uint64_t cid = conn_id_;
+            worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
+        }
     } catch (...) {
         up_->upstream_read_deferred = false;
     }
@@ -496,11 +675,14 @@ void ClientConn::schedule_deferred_upstream_read() noexcept {
 void ClientConn::update_client_interest() noexcept {
     client_interest_updated_ = true;
     if (orphaned_ || state_ == State::Closed) return;
-    if (is_virtual_stream()) {
+    if (state_ == State::Tunneling) {
+        update_tunnel_interests();
+        return;
+    }
+    if (sink_ != nullptr) {
         if (state_ == State::StreamingToUpstream && up_ && !up_->upstream_req_body_done &&
-            up_->upstream_write_buf.size() < kHighWater && client_read_buf_.remaining_capacity() > 0 &&
-            client_has_pending_read_bytes()) {
-            schedule_deferred_client_read();
+            up_->upstream_write_buf.size() < kHighWater) {
+            sink_->request_more_body();
         }
         return;
     }
@@ -572,6 +754,11 @@ void ClientConn::on_client_event(uint32_t events) noexcept {
 void ClientConn::on_client_event_impl(uint32_t events) {
     if (state_ == State::Closed || orphaned_) return;
     client_interest_updated_ = false;
+
+    if (state_ == State::Tunneling) {
+        on_tunnel_client_event(events);
+        return;
+    }
 
     // SEC2-HIGH-01: Immediate teardown/orphan on socket error or full hangup (EPOLLHUP).
     if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
@@ -672,6 +859,14 @@ void ClientConn::on_pipelined_resume_impl() {
     client_read_deferred_ = false;
     if (state_ == State::Closed) return;
 
+    if (state_ == State::Tunneling) {
+        if (up_) {
+            up_->upstream_read_deferred = false;
+        }
+        pump_tunnel();
+        return;
+    }
+
     // V200-HIGH-01: Resume deferred TLS upstream reads when SSL_pending() bytes remain buffered
     // after a per-tick/buffer cap or after client backpressure cleared.
     if (up_ && up_->upstream_read_deferred) {
@@ -692,7 +887,7 @@ void ClientConn::on_pipelined_resume_impl() {
         }
     }
 
-    if (state_ == State::Closed || orphaned_) return;
+    if (state_ == State::Closed || orphaned_ || sink_ != nullptr) return;
     const bool can_resume_client_upload =
         !is_plain_tcp_ && state_ == State::StreamingToUpstream && up_ &&
         !up_->upstream_req_body_done && up_->upstream_write_buf.size() < kHighWater;
@@ -706,22 +901,271 @@ void ClientConn::on_pipelined_resume_impl() {
     }
 }
 
-void ClientConn::drive_virtual_read() noexcept {
-    try {
-        if (state_ == State::Closed || orphaned_) return;
-        client_interest_updated_ = false;
-        read_from_client();
-        if (state_ == State::Closed || orphaned_) return;
-        if (client_eof_ && state_ == State::ReadingReqHeaders && client_read_buf_.empty()) {
-            destroy_self();
+void ClientConn::start_h2_request(const ClientRequestMeta& meta,
+                                  std::span<const ResponseHeaderField> headers,
+                                  bool has_body,
+                                  bool end_stream,
+                                  std::optional<uint64_t> content_length,
+                                  bool has_initial_body_bytes) {
+    if (state_ == State::Closed || orphaned_ || sink_ == nullptr) return;
+    const auto& snap = active_snap();
+    const auto& cfg = *snap.cfg;
+
+    // Enforce exact HTTP/1.1 URI length, character, percent-escape, and path-hazard limits.
+    if (meta.target_uri.size() > cfg.limits.max_request_line_bytes) {
+        WorkerStats::inc(worker_.stats().client_errors);
+        send_local_error(414, "URI Too Long\n", false);
+        return;
+    }
+    if (meta.target_uri.empty()) {
+        WorkerStats::inc(worker_.stats().client_errors);
+        send_local_error(400, "Bad Request\n", false);
+        return;
+    }
+
+    bool has_pct = false;
+    bool has_dot = false;
+    bool has_double_slash = false;
+    size_t first_q = std::string_view::npos;
+    char prev = '\0';
+    for (size_t i = 0; i < meta.target_uri.size(); ++i) {
+        const char c = meta.target_uri[i];
+        if (!is_valid_h2_uri_char(c)) {
+            WorkerStats::inc(worker_.stats().client_errors);
+            send_local_error(400, "Bad Request\n", false);
             return;
         }
-        if (!client_interest_updated_) {
-            update_client_interest();
+        if (c == '%') {
+            has_pct = true;
+        } else if (c == '.') {
+            has_dot = true;
+        } else if (c == '/' && prev == '/') {
+            has_double_slash = true;
+        } else if (c == '?' && first_q == std::string_view::npos) {
+            first_q = i;
+        }
+        prev = c;
+    }
+    if (has_pct && !validate_h2_percent_escapes(meta.target_uri)) {
+        WorkerStats::inc(worker_.stats().client_errors);
+        send_local_error(400, "Bad Request\n", false);
+        return;
+    }
+
+    const http::Method parsed_method = http::parse_method(meta.method_raw);
+    const bool is_asterisk = (meta.target_uri == "*");
+    if (is_asterisk) {
+        if (parsed_method != http::Method::Options) {
+            WorkerStats::inc(worker_.stats().client_errors);
+            send_local_error(400, "Bad Request\n", false);
+            return;
+        }
+    } else if (meta.target_uri.front() != '/') {
+        WorkerStats::inc(worker_.stats().client_errors);
+        send_local_error(400, "Bad Request\n", false);
+        return;
+    } else if (has_dot || has_pct) {
+        const std::string_view raw_path = (first_q == std::string_view::npos)
+                                              ? meta.target_uri
+                                              : meta.target_uri.substr(0, first_q);
+        const H2PathHazard hz = inspect_h2_path_hazards(raw_path);
+        if (hz == H2PathHazard::Unconditional ||
+            (hz == H2PathHazard::PlainDot && cfg.cache.reject_dot_segments)) {
+            WorkerStats::inc(worker_.stats().client_errors);
+            send_local_error(400, "Bad Request\n", false);
+            return;
+        }
+    }
+
+    if (!structured_req_) {
+        structured_req_ = std::make_unique<StructuredRequest>();
+    }
+    auto& sr = *structured_req_;
+    sr.head.reset_for_reuse();
+    sr.buf.clear();
+
+    size_t reserve_sz = meta.method_raw.size() + meta.target_uri.size() + meta.authority.size() + 16;
+    for (const auto& h : headers) {
+        reserve_sz += h.name.size() + h.value.size();
+    }
+    sr.buf.reserve(reserve_sz);
+
+    auto pack_slice = [&](std::string_view sv) -> http::Slice {
+        const uint32_t off = static_cast<uint32_t>(sr.buf.size());
+        sr.buf.append(sv);
+        return http::Slice{off, static_cast<uint32_t>(sv.size())};
+    };
+
+    sr.head.method = parsed_method;
+    sr.head.method_raw = pack_slice(meta.method_raw);
+    sr.head.raw_target = pack_slice(meta.target_uri);
+    sr.head.target_has_pct = has_pct;
+    sr.head.target_has_dot = has_dot;
+    sr.head.target_has_double_slash = has_double_slash;
+    if (is_asterisk) {
+        sr.head.target_form = http::TargetForm::Asterisk;
+        sr.head.path = sr.head.raw_target;
+    } else {
+        sr.head.target_form = http::TargetForm::Origin;
+        if (first_q == std::string_view::npos) {
+            sr.head.path = sr.head.raw_target;
+        } else {
+            sr.head.path = http::Slice{sr.head.raw_target.off, static_cast<uint32_t>(first_q)};
+            sr.head.query = http::Slice{
+                static_cast<uint32_t>(sr.head.raw_target.off + first_q + 1),
+                static_cast<uint32_t>(meta.target_uri.size() - first_q - 1)};
+        }
+    }
+    sr.head.host = pack_slice(meta.authority);
+    sr.head.minor_version = 1;
+    sr.head.keep_alive = false;
+
+    sr.head.headers.reserve(headers.size());
+    for (const auto& h : headers) {
+        const std::string_view val = trim_ows(h.value);
+        const uint32_t flag = header_flag_for_name(h.name);
+        sr.head.header_flags |= flag;
+        if (flag == http::kHdrExpect) {
+            if (ascii_iequals(val, "100-continue")) {
+                sr.head.expect_100_continue = true;
+            } else {
+                WorkerStats::inc(worker_.stats().client_errors);
+                send_local_error(417, "Expectation Failed\n", false);
+                return;
+            }
+        }
+        const http::Slice ns = pack_slice(h.name);
+        const http::Slice vs = pack_slice(val);
+        sr.head.headers.push_back(http::HeaderField{.name = ns, .value = vs});
+    }
+    sr.head.flags_populated = true;
+
+    if (content_length.has_value()) {
+        sr.head.has_content_length = true;
+        sr.head.content_length = *content_length;
+        sr.head.framing = http::BodyFraming::ContentLength;
+        sr.body_done = end_stream || (*content_length == 0);
+    } else if (has_body && !end_stream) {
+        sr.head.framing = http::BodyFraming::Chunked;
+        sr.body_done = false;
+    } else {
+        if (end_stream && (parsed_method == http::Method::Post ||
+                           parsed_method == http::Method::Put ||
+                           parsed_method == http::Method::Patch)) {
+            sr.head.has_content_length = true;
+            sr.head.content_length = 0;
+            sr.head.framing = http::BodyFraming::ContentLength;
+        } else {
+            sr.head.framing = http::BodyFraming::None;
+        }
+        sr.body_done = true;
+    }
+
+    sr.is_tls = meta.is_tls && (meta.scheme != "http");
+    sr.has_initial_body_bytes = has_initial_body_bytes;
+
+    handle_parsed_request();
+}
+
+size_t ClientConn::feed_h2_request_body(std::span<const std::byte> data, bool end_stream) {
+    if (state_ == State::Closed || orphaned_ || !up_ || up_->upstream_req_body_done) {
+        return 0;
+    }
+    if (state_ != State::ConnectingUpstream && state_ != State::UpstreamTlsHandshake &&
+        state_ != State::StreamingToUpstream) {
+        return 0;
+    }
+
+    const auto& cfg = *active_snap().cfg;
+    const auto& req = req_head();
+    const bool chunked = (req.framing == http::BodyFraming::Chunked);
+    const uint64_t max_req_body = cfg.limits.max_request_body_bytes;
+
+    size_t consumed = 0;
+    if (!data.empty()) {
+        const size_t avail = up_->upstream_write_buf.remaining_capacity();
+        const size_t overhead = chunked ? 48u : 0u;
+        if (avail > overhead) {
+            const size_t take = std::min(data.size(), avail - overhead);
+            if (req.has_content_length &&
+                (take > req.content_length ||
+                 up_->req_body_bytes_received > req.content_length - take)) {
+                WorkerStats::inc(worker_.stats().client_errors);
+                teardown_upstream(false);
+                release_singleflight_pass_if_leader();
+                send_local_error(400, "Bad Request\n", false);
+                return 0;
+            }
+            if (take > max_req_body || up_->req_body_bytes_received > max_req_body - take) {
+                WorkerStats::inc(worker_.stats().client_errors);
+                teardown_upstream(false);
+                release_singleflight_pass_if_leader();
+                send_local_error(413, "Content Too Large\n", false);
+                return 0;
+            }
+            const bool ok = chunked
+                                ? append_chunk_to_iobuf(up_->upstream_write_buf, data.first(take))
+                                : up_->upstream_write_buf.append(data.first(take));
+            if (ok) {
+                up_->req_body_bytes_consumed = true;
+                up_->req_body_bytes_received += take;
+                consumed = take;
+            }
+        }
+    }
+
+    if (end_stream && consumed == data.size()) {
+        if (req.has_content_length && up_->req_body_bytes_received != req.content_length) {
+            close_client_side_or_orphan();
+            return consumed;
+        }
+        bool can_finish = true;
+        if (chunked) {
+            if (!up_->upstream_write_buf.append(http::kFinalChunk)) {
+                can_finish = false;
+            }
+        }
+        if (can_finish) {
+            up_->upstream_req_body_done = true;
+            if (structured_req_) {
+                structured_req_->body_done = true;
+            }
+            if (state_ == State::StreamingToUpstream) {
+                arm_timer(TimerKind::UpstreamHeader,
+                          active_snap().clusters[cluster_idx_].cfg.header_timeout);
+                send_to_upstream();
+            }
+            return consumed;
+        }
+    }
+
+    if (consumed > 0 && state_ == State::StreamingToUpstream) {
+        refresh_idle_progress_timer(TimerKind::ClientBody, cfg.limits.client_body_timeout);
+        send_to_upstream();
+    }
+    return consumed;
+}
+
+void ClientConn::on_sink_writable() noexcept {
+    try {
+        if (state_ == State::Closed || orphaned_ || sink_ == nullptr) return;
+        if (up_ && !up_->pending_body_buf.empty()) {
+            drain_pending_body_to_sink();
+            if (state_ == State::Closed || orphaned_) return;
+            if (state_ == State::FlushingClient && up_ && up_->pending_body_buf.empty()) {
+                sink_->finish_response();
+                sink_response_done_ = true;
+                finish_transaction();
+                return;
+            }
+        }
+        if ((state_ == State::StreamingUpstreamBody || state_ == State::ReadingUpstreamHeaders) &&
+            up_ && !is_client_backpressured()) {
+            update_upstream_interest();
         }
     } catch (const std::exception& ex) {
         try {
-            log_error("conn", "worker={} conn={} virtual_read_exception={}", worker_.id(),
+            log_error("conn", "worker={} conn={} sink_writable_exception={}", worker_.id(),
                       conn_id_, ex.what());
         } catch (...) {
         }
@@ -731,33 +1175,73 @@ void ClientConn::drive_virtual_read() noexcept {
     }
 }
 
-void ClientConn::drive_virtual_write() noexcept {
+void ClientConn::on_sink_closed() noexcept {
     try {
-        if (state_ == State::Closed || orphaned_) return;
-        client_interest_updated_ = false;
-        flush_to_client();
-        if (state_ != State::Closed && !orphaned_ && !client_interest_updated_) {
-            update_client_interest();
-        }
-    } catch (const std::exception& ex) {
-        try {
-            log_error("conn", "worker={} conn={} virtual_write_exception={}", worker_.id(),
-                      conn_id_, ex.what());
-        } catch (...) {
-        }
-        destroy_self();
-    } catch (...) {
-        destroy_self();
-    }
-}
-
-void ClientConn::abort_virtual_client() noexcept {
-    try {
+        sink_ = nullptr;
         if (state_ == State::Closed || orphaned_) return;
         close_client_side_or_orphan();
     } catch (...) {
         destroy_self();
     }
+}
+
+void ClientConn::start_background_reval(uint64_t bg_reval_id,
+                                        BackgroundRevalParams params,
+                                        uint64_t flight_id,
+                                        uint64_t flight_leader_gen) {
+    bg_reval_id_ = bg_reval_id;
+    orphaned_ = true;
+    orphan_deadline_ns_ = 0;
+    pin_snapshot();
+    const auto& snap = active_snap();
+
+    if (params.cluster_idx >= snap.clusters.size() ||
+        snap.clusters[params.cluster_idx].backends.empty()) {
+        // Ensure singleflight leader is cleanly aborted before tearing down.
+        auto& up = ensure_up();
+        up.flight_key = std::move(params.flight_key);
+        up.flight_hash = params.flight_hash;
+        up.flight_id = flight_id;
+        up.flight_leader_gen = flight_leader_gen;
+        up.is_flight_leader = true;
+        destroy_self();
+        return;
+    }
+
+    structured_req_ = std::make_unique<StructuredRequest>();
+    structured_req_->head = std::move(params.req_head);
+    structured_req_->buf = std::move(params.req_head_buf);
+    structured_req_->body_done = true;
+    structured_req_->is_tls = (params.scheme == "https");
+
+    cluster_idx_ = params.cluster_idx;
+    has_route_ = true;
+    route_cache_enabled_ = true;
+    route_strip_prefix_ = false;
+    route_ttl_ = params.route_ttl;
+    req_cache_mode_ = cache::RequestCacheMode::Cacheable;
+    primary_key_ = std::move(params.primary_key);
+    get_key_ = std::move(params.get_key);
+    start_inval_epoch_ = params.start_inval_epoch;
+
+    target_.scheme = std::move(params.scheme);
+    target_.normalized_authority = std::move(params.normalized_host);
+    target_.target_uri = std::move(params.upstream_target_uri);
+    target_.peer_is_trusted = params.peer_is_trusted;
+    peer_ip_ = std::move(params.peer_ip);
+    peer_is_trusted_ = target_.peer_is_trusted;
+
+    auto& up = ensure_up();
+    up.stale_entry = std::move(params.stale_entry);
+    up.head_revalidating_get = params.head_revalidating_get;
+    up.get_inval_epoch = params.get_inval_epoch;
+    up.flight_key = std::move(params.flight_key);
+    up.flight_hash = params.flight_hash;
+    up.flight_id = flight_id;
+    up.flight_leader_gen = flight_leader_gen;
+    up.is_flight_leader = true;
+
+    start_upstream_fetch(/*is_retry=*/false);
 }
 
 void ClientConn::read_from_client() {
@@ -926,8 +1410,8 @@ void ClientConn::handle_parsed_request() {
     access_cache_label_ = "none";
     WorkerStats::inc(worker_.stats().requests_total);
 
-    const auto& req = req_parser_.head();
-    const std::string_view req_base = req_parser_.head_buf();
+    const auto& req = req_head();
+    const std::string_view req_base = req_head_buf();
     const bool need_gen_req_id = cfg.server.access_log || cfg.server.emit_request_id_header;
     if (req.has_flag(http::kHdrRequestId | http::kHdrTraceparent) || need_gen_req_id)
         [[unlikely]] {
@@ -936,10 +1420,11 @@ void ClientConn::handle_parsed_request() {
 
     // GAP-MED-05: Preserve buffered pipelined requests even when client half-closed (SHUT_WR),
     // only counting trailing bytes as pipelined when the current request has no body.
+    const bool req_body_done = is_req_body_complete();
     const bool has_pipelined_after_head =
-        (req_parser_.state() == http::HttpParser::State::Complete) &&
+        !sink_ && req_body_done &&
         (client_read_buf_.size() > pending_head_consume_ || client_has_pending_read_bytes());
-    keep_alive_client_ = req.keep_alive && !force_close_after_txn_ && !worker_.is_draining() &&
+    keep_alive_client_ = !sink_ && req.keep_alive && !force_close_after_txn_ && !worker_.is_draining() &&
                          (!client_eof_ || has_pipelined_after_head) &&
                          (requests_served_ + 1 < cfg.limits.max_requests_per_connection);
 
@@ -965,7 +1450,7 @@ void ClientConn::handle_parsed_request() {
         .collapse_dot_segments = !cfg.cache.reject_dot_segments,
     };
     const config::ServerConfig& norm_server_cfg =
-        client_io().is_tls() ? snap.tls_server_cfg : cfg.server;
+        client_is_tls() ? snap.tls_server_cfg : cfg.server;
     if (auto norm = cache::normalize_request_target_into(
             target_, req, req_base, peer_ip_, norm_server_cfg, norm_hints);
         !norm) {
@@ -984,8 +1469,7 @@ void ClientConn::handle_parsed_request() {
     }
     const auto route = snap.routes.match(target_.normalized_authority, norm_path);
     if (!route) {
-        const bool can_keep_alive =
-            keep_alive_client_ && (req_parser_.state() == http::HttpParser::State::Complete);
+        const bool can_keep_alive = keep_alive_client_ && req_body_done;
         send_local_error(404, "No Route\n", can_keep_alive);
         return;
     }
@@ -994,6 +1478,8 @@ void ClientConn::handle_parsed_request() {
     has_route_ = true;
     route_cache_enabled_ = cfg.cache.enabled && route->cache_enabled;
     route_strip_prefix_ = route->strip_prefix;
+    route_allow_websocket_ = route->allow_websocket;
+    ws_upgrade_requested_ = false;
     // GAP-LOW-09: Defer prefix use off L0/L1 hit path (zero UpstreamTxn touch on hits).
     route_matched_prefix_ = route_strip_prefix_ ? route->matched_prefix : std::string_view{};
     route_ttl_.default_ttl_s = ms_to_seconds_opt(route->default_ttl);
@@ -1011,8 +1497,7 @@ void ClientConn::handle_parsed_request() {
                 shield::make_client_net_key(peer_ip_, snap.shield.ipv6_prefix_len());
         }
         const bool allowlisted = snap.shield.is_allowlisted(client_net_key_);
-        const bool can_keep_alive =
-            keep_alive_client_ && (req_parser_.state() == http::HttpParser::State::Complete);
+        const bool can_keep_alive = keep_alive_client_ && req_body_done;
 
         if (!allowlisted) {
             if (snap.shield.has_request_rate_limit()) {
@@ -1112,15 +1597,28 @@ void ClientConn::handle_parsed_request() {
         }
     }
 
-    req_cache_mode_ = route_cache_enabled_
-                          ? cache::classify_request_cache_mode(req, req_base)
-                          : cache::RequestCacheMode::Bypass;
+    // Opt-in RFC 6455 WebSocket 101 upgrade tunneling (HTTP/1.1 only, bypasses cache & pool).
+    if (route_allow_websocket_ && sink_ == nullptr &&
+        http::is_valid_websocket_upgrade_request(req, req_base)) [[unlikely]] {
+        ws_upgrade_requested_ = true;
+        req_cache_mode_ = cache::RequestCacheMode::Bypass;
+        keep_alive_client_ = false;
+        pin_snapshot();
+        WorkerStats::inc(worker_.stats().bypasses);
+        start_upstream_fetch(/*is_retry=*/false);
+        return;
+    }
+
+    req_cache_mode_ =
+        route_cache_enabled_
+            ? cache::classify_request_cache_mode(req, req_base, cfg.cache.serve_range_from_cache)
+            : cache::RequestCacheMode::Bypass;
 
     if (req_cache_mode_ == cache::RequestCacheMode::Bypass) {
         // GAP-LOW-15 + CONF-HIGH-01 + V161-MED-04: RFC 9111 §5.2.1.7 — any cacheable method
         // (GET/HEAD) with Cache-Control: only-if-cached on a cache-enabled route that bypasses
-        // cache (Range, If-Range, no-store, or request body) cannot be satisfied from cache
-        // without contacting origin -> return 504 locally, closing keep-alive if body is unread.
+        // cache (Range when disabled, If-Range, no-store, or request body) cannot be satisfied
+        // from cache without contacting origin -> return 504 locally, closing keep-alive if body is unread.
         if (route_cache_enabled_ && cfg.cache.respect_client_cache_control &&
             http::is_cacheable_method(req.method) && req.has_flag(http::kHdrCacheControl)) {
             const auto req_cc = http::parse_cache_control(req.all_headers(req_base, "Cache-Control"));
@@ -1131,9 +1629,7 @@ void ClientConn::handle_parsed_request() {
                                                  .detail = "only-if-cached",
                                              })
                                            : std::string{};
-                const bool can_keep_alive =
-                    keep_alive_client_ &&
-                    (req_parser_.state() == http::HttpParser::State::Complete);
+                const bool can_keep_alive = keep_alive_client_ && req_body_done;
                 send_local_error(504, "Gateway Timeout\n", can_keep_alive, cs);
                 return;
             }
@@ -1174,7 +1670,7 @@ void ClientConn::send_shield_block(uint16_t status, uint32_t retry_after_s, bool
         return;
     }
     const auto& cfg = *active_snap().cfg;
-    const bool head_only = (req_parser_.head().method == http::Method::Head);
+    const bool head_only = (req_head().method == http::Method::Head);
     const std::string_view reason =
         (status == 429u) ? std::string_view("Too Many Requests")
                          : http::default_reason_phrase(status);
@@ -1195,6 +1691,34 @@ void ClientConn::send_shield_block(uint16_t status, uint32_t retry_after_s, bool
         ensure_req_id_generated();
     }
     keep_alive_client_ = keep_alive;
+
+    if (sink_ != nullptr) {
+        std::array<ResponseHeaderField, 3> extra{};
+        size_t extra_n = 0;
+        char retry_buf[24];
+        if (status == 429u && retry_after_s > 0u) {
+            if (const auto [p, ec] =
+                    std::to_chars(retry_buf, retry_buf + sizeof(retry_buf), retry_after_s);
+                ec == std::errc{}) {
+                extra[extra_n++] = ResponseHeaderField{
+                    "Retry-After",
+                    std::string_view(retry_buf, static_cast<size_t>(p - retry_buf))};
+            }
+        }
+        std::string st_val;
+        if (cfg.cache.cache_status_header) {
+            format_server_timing_into(st_val, "MISS");
+            extra[extra_n++] = ResponseHeaderField{"Server-Timing", st_val};
+        }
+        if ((client_sent_req_id_ || cfg.server.emit_request_id_header) && req_id_len_ > 0) {
+            extra[extra_n++] = ResponseHeaderField{"X-Request-Id", req_id_view()};
+        }
+        sink_->send_local_error(status, body, false, {},
+                                std::span<const ResponseHeaderField>{extra.data(), extra_n});
+        sink_response_done_ = true;
+        finish_transaction();
+        return;
+    }
 
     std::string raw;
     raw.reserve(256 + (head_only ? 0u : body.size()));
@@ -1244,7 +1768,7 @@ void ClientConn::emit_access_log(uint64_t dur_us) const {
     if (!snap.cfg->server.access_log || resp_status_ == 0 || !log_enabled(LogLevel::Info)) {
         return;
     }
-    const std::string_view method_sv = http::to_string(req_parser_.head().method);
+    const std::string_view method_sv = http::to_string(req_head().method);
     const std::string_view path_raw =
         target_.target_uri.empty() ? std::string_view("-") : std::string_view(target_.target_uri);
     const std::string_view route_sv =
@@ -1352,12 +1876,7 @@ void ClientConn::finish_transaction() {
 void ClientConn::reset_transaction_state() {
     const auto& snap = *worker_.snapshot();
     if (limits_snap_gen_ != snap.generation) [[unlikely]] {
-        auto req_lim = make_parser_limits(*snap.cfg);
-        if (is_virtual_stream()) {
-            req_lim.max_headers_count += 8;
-            req_lim.max_header_bytes += 4096;
-        }
-        req_parser_.set_limits(req_lim);
+        req_parser_.set_limits(make_parser_limits(*snap.cfg));
         limits_snap_gen_ = snap.generation;
     }
     // PERF3-H3: Consume zero-copy parsed request bytes directly (0 head_buf_ copies on L0 hits!).
@@ -1369,6 +1888,10 @@ void ClientConn::reset_transaction_state() {
     unpin_snapshot();
     header_timer_armed_ = false;
     route_strip_prefix_ = false;
+    route_allow_websocket_ = false;
+    ws_upgrade_requested_ = false;
+    sink_response_done_ = false;
+    structured_req_.reset();
     route_matched_prefix_ = {};
     route_ttl_ = {};
     route_query_policy_ = {};
@@ -1418,6 +1941,10 @@ void ClientConn::close_client_side_or_orphan() {
         if (worker_.cache_mgr().coalesce().detach_leader(
                 up_->flight_key, up_->flight_id, up_->flight_leader_gen, up_->flight_hash)) {
             orphaned_ = true;
+            if (sink_) {
+                sink_->detach_backend();
+                sink_ = nullptr;
+            }
             worker_.reactor().remove_fd(client_tok_);
             close_client_io();
             client_read_buf_.clear();
@@ -1454,7 +1981,17 @@ void ClientConn::destroy_self() noexcept {
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
     last_progress_refresh_ns_ = 0;
-    worker_.wheel_unlink(timer_node_);
+    if (bg_reval_id_ == 0) {
+        worker_.wheel_unlink(timer_node_);
+    }
+    if (sink_) {
+        if (sink_response_done_) {
+            sink_->detach_backend();
+        } else {
+            sink_->abort_stream();
+        }
+        sink_ = nullptr;
+    }
     if (up_) {
         if (up_->is_flight_waiter) {
             up_->is_flight_waiter = false;
@@ -1488,7 +2025,273 @@ void ClientConn::destroy_self() noexcept {
     cached_handle_ = std::monostate{};
     worker_.reactor().remove_fd(client_tok_);
     close_client_io();
-    worker_.close_connection(conn_id_);
+    if (bg_reval_id_ != 0) {
+        worker_.close_bg_reval(bg_reval_id_);
+    } else {
+        worker_.close_connection(conn_id_);
+    }
+}
+
+// ============================================================================
+// Opt-in RFC 6455 WebSocket 101 Bidirectional Byte Tunnel
+// ============================================================================
+
+std::chrono::milliseconds ClientConn::tunnel_idle_timeout() const noexcept {
+    const auto& snap = active_snap();
+    return std::max(snap.cfg->limits.client_write_timeout,
+                    snap.clusters[cluster_idx_].cfg.body_timeout);
+}
+
+void ClientConn::enter_websocket_tunnel() {
+    if (!up_ || orphaned_ || state_ == State::Closed) {
+        destroy_self();
+        return;
+    }
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+
+    state_ = State::Tunneling;
+    keep_alive_client_ = false;
+    up_->upstream_no_recycle = true;
+    up_->upstream_write_buf.clear();
+    up_->tunnel_upstream_eof = false;
+    up_->tunnel_upstream_shutdown_wr = false;
+
+    const auto idle_to = tunnel_idle_timeout();
+    if (route_max_stream_duration_ms_ > 0) {
+        up_->stream_deadline_ns =
+            now_ns + static_cast<MonotonicNs>(route_max_stream_duration_ms_) * 1'000'000LL;
+        const MonotonicNs cand = now_ns + idle_to.count() * 1'000'000LL;
+        last_progress_refresh_ns_ = now_ns;
+        arm_timer_deadline(TimerKind::TunnelIdle, std::min(cand, up_->stream_deadline_ns));
+    } else {
+        up_->stream_deadline_ns = 0;
+        arm_timer(TimerKind::TunnelIdle, idle_to);
+    }
+
+    pump_tunnel();
+}
+
+void ClientConn::on_tunnel_client_event(uint32_t events) {
+    if (state_ != State::Tunneling || !up_) return;
+    if ((events & (EPOLLERR | EPOLLHUP)) != 0u) {
+        destroy_self();
+        return;
+    }
+    if (client_want_read_for_write_ && (events & (EPOLLIN | EPOLLRDHUP)) != 0u) {
+        client_want_read_for_write_ = false;
+    }
+    if (client_want_write_for_read_ && (events & EPOLLOUT) != 0u) {
+        client_want_write_for_read_ = false;
+    }
+    pump_tunnel();
+}
+
+void ClientConn::on_tunnel_upstream_event(uint32_t events) {
+    if (state_ != State::Tunneling || !up_) return;
+    if ((events & EPOLLERR) != 0u) {
+        destroy_self();
+        return;
+    }
+    if ((events & EPOLLHUP) != 0u) {
+        up_->tunnel_upstream_eof = true;
+    }
+    if (up_->want_read_for_write && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
+        up_->want_read_for_write = false;
+    }
+    if (up_->want_write_for_read && (events & EPOLLOUT) != 0u) {
+        up_->want_write_for_read = false;
+    }
+    pump_tunnel();
+}
+
+void ClientConn::pump_tunnel() {
+    if (state_ != State::Tunneling || !up_ || !up_->upstream_io) return;
+
+    constexpr size_t kMaxTickBytes = 256 * 1024;
+    size_t progress_bytes = 0;
+
+    // 1. Read from client -> client_read_buf_ (backpressured at kHighWater).
+    size_t c2u_read = 0;
+    while (!client_eof_ && !client_want_write_for_read_ &&
+           client_read_buf_.remaining_capacity() > 0 && c2u_read < kMaxTickBytes) {
+        auto dst = client_read_buf_.prepare_write(
+            std::min<size_t>({16 * 1024, client_read_buf_.remaining_capacity(),
+                              kMaxTickBytes - c2u_read}));
+        if (dst.empty()) break;
+        const auto io = client_read(dst);
+        if (io.status == net::IoStatus::Ok) {
+            client_want_write_for_read_ = false;
+            client_read_buf_.commit(io.bytes);
+            c2u_read += io.bytes;
+            progress_bytes += io.bytes;
+            if (io.bytes < dst.size() && !client_has_pending_read_bytes()) break;
+        } else if (io.status == net::IoStatus::WouldBlock ||
+                   io.status == net::IoStatus::WantRead) {
+            client_want_write_for_read_ = false;
+            break;
+        } else if (io.status == net::IoStatus::WantWrite) {
+            client_want_write_for_read_ = true;
+            break;
+        } else if (io.status == net::IoStatus::Eof) {
+            client_want_write_for_read_ = false;
+            client_eof_ = true;
+            break;
+        } else {
+            destroy_self();
+            return;
+        }
+    }
+
+    // 2. Write client_read_buf_ -> upstream.
+    size_t c2u_written = 0;
+    while (!client_read_buf_.empty() && !up_->want_read_for_write &&
+           c2u_written < kMaxTickBytes) {
+        const auto span = client_read_buf_.readable();
+        struct iovec iov{};
+        iov.iov_base = const_cast<std::byte*>(span.data());
+        iov.iov_len = span.size();
+        const auto io = up_->upstream_io->writev(std::span<const struct iovec>{&iov, 1});
+        if (io.status == net::IoStatus::Ok) {
+            up_->want_read_for_write = false;
+            client_read_buf_.consume(io.bytes);
+            c2u_written += io.bytes;
+            progress_bytes += io.bytes;
+            if (io.bytes < span.size()) break;
+        } else if (io.status == net::IoStatus::WouldBlock ||
+                   io.status == net::IoStatus::WantWrite) {
+            up_->want_read_for_write = false;
+            break;
+        } else if (io.status == net::IoStatus::WantRead) {
+            up_->want_read_for_write = true;
+            break;
+        } else {
+            destroy_self();
+            return;
+        }
+    }
+
+    if (client_eof_ && client_read_buf_.empty() && !up_->tunnel_upstream_shutdown_wr) {
+        up_->tunnel_upstream_shutdown_wr = true;
+        up_->upstream_io->shutdown_write();
+    }
+
+    // 3. Read from upstream -> up_->upstream_read_buf (backpressured at kHighWater).
+    size_t u2c_read = 0;
+    while (!up_->tunnel_upstream_eof && !up_->want_write_for_read &&
+           up_->upstream_read_buf.remaining_capacity() > 0 && u2c_read < kMaxTickBytes) {
+        auto dst = up_->upstream_read_buf.prepare_write(
+            std::min<size_t>({16 * 1024, up_->upstream_read_buf.remaining_capacity(),
+                              kMaxTickBytes - u2c_read}));
+        if (dst.empty()) break;
+        const auto io = up_->upstream_io->read(dst);
+        if (io.status == net::IoStatus::Ok) {
+            up_->want_write_for_read = false;
+            up_->upstream_read_buf.commit(io.bytes);
+            u2c_read += io.bytes;
+            progress_bytes += io.bytes;
+            if (io.bytes < dst.size() && !up_->upstream_io->has_pending_read_bytes()) break;
+        } else if (io.status == net::IoStatus::WouldBlock ||
+                   io.status == net::IoStatus::WantRead) {
+            up_->want_write_for_read = false;
+            break;
+        } else if (io.status == net::IoStatus::WantWrite) {
+            up_->want_write_for_read = true;
+            break;
+        } else if (io.status == net::IoStatus::Eof) {
+            up_->want_write_for_read = false;
+            up_->tunnel_upstream_eof = true;
+            break;
+        } else {
+            destroy_self();
+            return;
+        }
+    }
+
+    // 4. Write client_write_buf_ (101 response head) then up_->upstream_read_buf -> client.
+    size_t u2c_written = 0;
+    auto write_buf_to_client = [&](IoBuffer& src) -> bool {
+        while (!src.empty() && !client_want_read_for_write_ && u2c_written < kMaxTickBytes) {
+            const auto span = src.readable();
+            struct iovec iov{};
+            iov.iov_base = const_cast<std::byte*>(span.data());
+            iov.iov_len = span.size();
+            const auto io = client_writev(std::span<const struct iovec>{&iov, 1});
+            if (io.status == net::IoStatus::Ok) {
+                client_want_read_for_write_ = false;
+                src.consume(io.bytes);
+                u2c_written += io.bytes;
+                progress_bytes += io.bytes;
+                resp_bytes_sent_ += io.bytes;
+                if (io.bytes < span.size()) break;
+            } else if (io.status == net::IoStatus::WouldBlock ||
+                       io.status == net::IoStatus::WantWrite) {
+                client_want_read_for_write_ = false;
+                break;
+            } else if (io.status == net::IoStatus::WantRead) {
+                client_want_read_for_write_ = true;
+                break;
+            } else {
+                destroy_self();
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (!client_write_buf_.empty()) {
+        if (!write_buf_to_client(client_write_buf_)) return;
+    }
+    if (client_write_buf_.empty() && !up_->upstream_read_buf.empty()) {
+        if (!write_buf_to_client(up_->upstream_read_buf)) return;
+    }
+
+    if (progress_bytes > 0) {
+        refresh_idle_progress_timer(TimerKind::TunnelIdle, tunnel_idle_timeout());
+    }
+
+    // Clean close once upstream EOF drained completely to client.
+    if (up_->tunnel_upstream_eof && client_write_buf_.empty() && up_->upstream_read_buf.empty()) {
+        destroy_self();
+        return;
+    }
+
+    update_tunnel_interests();
+}
+
+void ClientConn::update_tunnel_interests() noexcept {
+    if (state_ != State::Tunneling || !up_) return;
+    client_interest_updated_ = true;
+
+    if (client_tok_.valid()) {
+        uint32_t cmask = 0;
+        if (!client_write_buf_.empty() || !up_->upstream_read_buf.empty()) {
+            cmask |= client_want_read_for_write_ ? EPOLLIN : EPOLLOUT;
+        }
+        if (!client_eof_ && client_read_buf_.remaining_capacity() > 0) {
+            cmask |= client_want_write_for_read_ ? EPOLLOUT : (EPOLLIN | EPOLLRDHUP);
+        }
+        worker_.reactor().mod_fd(client_tok_, cmask);
+        if (!is_plain_tcp_ && !client_eof_ && !client_want_write_for_read_ &&
+            client_read_buf_.remaining_capacity() > 0 && client_has_pending_read_bytes()) {
+            schedule_deferred_client_read();
+        }
+    }
+
+    if (up_->upstream_tok.valid()) {
+        uint32_t umask = 0;
+        if (!client_read_buf_.empty()) {
+            umask |= up_->want_read_for_write ? EPOLLIN : EPOLLOUT;
+        }
+        if (!up_->tunnel_upstream_eof && up_->upstream_read_buf.remaining_capacity() > 0) {
+            umask |= up_->want_write_for_read ? EPOLLOUT : (EPOLLIN | EPOLLRDHUP);
+        }
+        worker_.reactor().mod_fd(up_->upstream_tok, umask);
+        if (!up_->tunnel_upstream_eof && !up_->want_write_for_read &&
+            up_->upstream_read_buf.remaining_capacity() > 0 && up_->upstream_io &&
+            up_->upstream_io->has_pending_read_bytes()) {
+            schedule_deferred_upstream_read();
+        }
+    }
 }
 
 } // namespace httpccache::proxy

@@ -1,4 +1,4 @@
-# Default values for httpccache (v2.4.0).
+# Default values for httpccache (v3.0.0).
 # Declare variables to be passed into your templates.
 
 # Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).
@@ -286,6 +286,7 @@ config:
     staleIfErrorEnabled: true
     maxTagsPerObject: 32
     maxTagLength: 128
+    serveRangeFromCache: true
     l0:
       enabled: true
       maxBytesPerWorker: "4MiB"
@@ -333,6 +334,7 @@ config:
       retryBudgetPercent: 20
       happyEyeballs: true
       tls: false
+      http2: false
       tlsSni: ""
       tlsCaFile: ""
       tlsCrlFile: ""
@@ -351,6 +353,7 @@ config:
       queryAllowParams: []
       querySortParams: false
       maxStreamDurationMs: 0
+      allowWebsocket: false
 
 extraArgs: []
 extraVolumes: []

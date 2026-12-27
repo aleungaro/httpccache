@@ -65,7 +65,12 @@ Worker::Worker(uint16_t worker_id,
       stats_(stats),
       snapshot_(std::move(initial_snapshot)),
       l0_(cache_mgr_.create_l0_cache()),
-      pool_(reactor_) {
+      pool_(reactor_)
+#ifdef HTTPCCACHE_ENABLE_H2
+      ,
+      h2_upstream_pool_(reactor_)
+#endif
+{
     // V166-HIGH-02 + V166-MED-01: Pre-reserve freelist and close reaper so noexcept teardown
     // paths never heap-allocate or std::terminate() under OOM.
     txn_freelist_.reserve(16);
@@ -475,10 +480,16 @@ void Worker::run_thread() {
     bg_revals_.clear();
     pending_close_bg_revals_.clear();
     pool_.close_all();
+#ifdef HTTPCCACHE_ENABLE_H2
+    h2_upstream_pool_.sweep_idle(reactor_.cached_mono_ns(), 0);
+#endif
     // Clear physical sessions (including Http2ClientSession) BEFORE virtual_conns_ so
     // Http2ClientSession::~Http2ClientSession() abort_virtual_client() sees valid pointers.
     conns_.clear();
     virtual_conns_.clear();
+#ifdef HTTPCCACHE_ENABLE_H2
+    h2_upstream_pool_.close_all();
+#endif
     unwheeled_conns_.clear();
     conn_ip_keys_.clear();
     ip_conn_counts_.clear();
@@ -544,6 +555,9 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
     bg_revals_.clear();
     pending_close_bg_revals_.clear();
     pool_.close_all();
+#ifdef HTTPCCACHE_ENABLE_H2
+    h2_upstream_pool_.sweep_idle(reactor_.cached_mono_ns(), 0);
+#endif
 
     // V166-LOW-01: Erase idle connections in-place (0 heap allocations during drain).
     // Note: Http2ClientSession enters Phase 1 GOAWAY grace in mark_force_close() and returns
@@ -585,6 +599,9 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
             }
             conns_.clear();
             virtual_conns_.clear();
+#ifdef HTTPCCACHE_ENABLE_H2
+            h2_upstream_pool_.close_all();
+#endif
             unwheeled_conns_.clear();
             conn_ip_keys_.clear();
             ip_conn_counts_.clear();
@@ -605,6 +622,9 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
         }
         conns_.clear();
         virtual_conns_.clear();
+#ifdef HTTPCCACHE_ENABLE_H2
+        h2_upstream_pool_.close_all();
+#endif
         unwheeled_conns_.clear();
         conn_ip_keys_.clear();
         ip_conn_counts_.clear();
@@ -621,6 +641,7 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                 if constexpr (std::is_same_v<T, EvReloadSnapshot>) {
                     // GAP-LOW-19: Guard against duplicate/identical snapshot reload corrupting active_snap_refs_.
                     if (e.snapshot.get() == snapshot_.get()) return;
+                    const auto prev_snap = snapshot_;
                     if (snapshot_ && active_snap_refs_ > 0) {
                         retired_snaps_.emplace_back(std::move(snapshot_), active_snap_refs_);
                         active_snap_refs_ = 0;
@@ -630,6 +651,21 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                     for (const auto& ep : snapshot_->changed_ip_endpoints) {
                         pool_.purge_endpoint(ep);
                     }
+#ifdef HTTPCCACHE_ENABLE_H2
+                    for (const auto& ep : snapshot_->changed_ip_endpoints) {
+                        h2_upstream_pool_.purge_profile(ep);
+                    }
+                    if (prev_snap) {
+                        for (const auto& old_ep : prev_snap->active_endpoints) {
+                            if (snapshot_->active_endpoints.find(old_ep) ==
+                                snapshot_->active_endpoints.end()) {
+                                h2_upstream_pool_.purge_profile(old_ep);
+                            }
+                        }
+                    }
+#else
+                    (void)prev_snap;
+#endif
                     // V1610-LOW-03: Isolate optional pool dense-ID sync so OOM cannot skip
                     // balancer_.sync_backends() / prune_except() for DNS-changed endpoints.
                     try {
@@ -655,6 +691,9 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                     start_drain(e.deadline_ns);
                 } else if constexpr (std::is_same_v<T, EvPurgeBackendIdle>) {
                     pool_.purge_endpoint(e.endpoint_key);
+#ifdef HTTPCCACHE_ENABLE_H2
+                    h2_upstream_pool_.purge_profile(e.endpoint_key);
+#endif
                     sync_idle_pool_gauge();
                 } else if constexpr (std::is_same_v<T, EvCoalesceDone>) {
                     if (ClientSession* sess = find_session(e.notif.conn_id)) {
@@ -821,11 +860,20 @@ void Worker::on_accept_ready() {
     }
 }
 
+bool Worker::has_active_h2_upstream_conns() const noexcept {
+#ifdef HTTPCCACHE_ENABLE_H2
+    return h2_upstream_pool_.active_connection_count() > 0 ||
+           h2_upstream_pool_.draining_connection_count() > 0;
+#else
+    return false;
+#endif
+}
+
 void Worker::ensure_sweep_timer_armed() {
     sync_idle_pool_gauge();
     if (!sweep_timer_.valid() &&
         (!conns_.empty() || !virtual_conns_.empty() || !bg_revals_.empty() ||
-         pool_.total_idle() > 0)) {
+         pool_.total_idle() > 0 || has_active_h2_upstream_conns())) {
         try {
             schedule_timeout_sweep();
         } catch (const std::exception& ex) {
@@ -840,7 +888,8 @@ void Worker::ensure_sweep_timer_armed() {
 
 void Worker::schedule_timeout_sweep() {
     // SEC3-MED-07: Keep sweep timer armed while client conns, virtual streams, background revals, OR idle sockets exist!
-    if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() && pool_.total_idle() == 0) {
+    if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() &&
+        pool_.total_idle() == 0 && !has_active_h2_upstream_conns()) {
         reactor_.cancel_timer(sweep_timer_);
         return;
     }
@@ -979,6 +1028,24 @@ void Worker::run_timeout_sweep() {
     const MonotonicNs now_ns = reactor_.cached_mono_ns();
     // PERF2-07: Expire idle upstream pool connections during periodic sweep (0 TimerHeap ops/req).
     pool_.sweep_expired(now_ns);
+#ifdef HTTPCCACHE_ENABLE_H2
+    if (has_active_h2_upstream_conns()) {
+        int64_t idle_ns = 60'000'000'000LL;
+        if (snapshot_) {
+            bool found = false;
+            for (const auto& cl : snapshot_->clusters) {
+                if (cl.cfg.http2 && cl.cfg.tls) {
+                    const int64_t cl_ns = cl.cfg.pool_idle_timeout.count() * 1'000'000LL;
+                    if (!found || cl_ns < idle_ns) {
+                        idle_ns = cl_ns;
+                        found = true;
+                    }
+                }
+            }
+        }
+        h2_upstream_pool_.sweep_idle(now_ns, idle_ns);
+    }
+#endif
     // PERF5-H2: Incrementally reap invalidated L0 entries so stale clones don't linger in RSS.
     l0_->reap_stale_epochs(64);
     // Sweep background SWR revalidations.
@@ -1075,7 +1142,7 @@ void Worker::run_timeout_sweep() {
     reap_pending_closes();
     sync_connection_gauges();
     if (!conns_.empty() || !virtual_conns_.empty() || !bg_revals_.empty() ||
-        pool_.total_idle() > 0) {
+        pool_.total_idle() > 0 || has_active_h2_upstream_conns()) {
         try {
             schedule_timeout_sweep();
         } catch (const std::exception& ex) {
@@ -1167,7 +1234,7 @@ void Worker::close_connection(uint64_t conn_id) noexcept {
         }
         sync_connection_gauges();
         if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() &&
-            pool_.total_idle() == 0) {
+            pool_.total_idle() == 0 && !has_active_h2_upstream_conns()) {
             reactor_.cancel_timer(sweep_timer_);
         }
         check_drain_complete();
@@ -1195,7 +1262,7 @@ void Worker::reap_pending_closes() noexcept {
     }
     sync_connection_gauges();
     if (conns_.empty() && virtual_conns_.empty() && bg_revals_.empty() &&
-        pool_.total_idle() == 0) {
+        pool_.total_idle() == 0 && !has_active_h2_upstream_conns()) {
         reactor_.cancel_timer(sweep_timer_);
     }
     check_drain_complete();
