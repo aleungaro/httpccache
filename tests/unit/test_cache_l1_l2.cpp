@@ -2838,3 +2838,274 @@ TEST(CacheL1L2, V230L2SyncModesWrapPruneAndTombstonePriorityQueue) {
         std::filesystem::remove_all(dir);
     }
 }
+
+TEST(CacheL1L2, V301L2SegKeysGrowthStaleTombstoneOrderAndSoftCapSafety) {
+    auto read_l2_sync = [](L2DiskCache& l2, const PrimaryKey& key,
+                           std::vector<OwnedHeader> hdrs = {}) {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (!l2.try_enqueue_read(key, std::move(hdrs),
+                                 [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            return L2ReadResult{.hit = false, .response = nullptr};
+        }
+        return fut.get();
+    };
+
+    auto make_tagged_swr = [](std::string_view body, int64_t ttl_s, FakeClock& clk,
+                              int64_t swr_s, std::vector<std::string> tags) {
+        auto resp = std::make_shared<StoredResponse>(*make_stored(body, ttl_s, clk));
+        resp->stale_while_revalidate_s = swr_s;
+        resp->surrogate_keys = std::move(tags);
+        return std::shared_ptr<const StoredResponse>(std::move(resp));
+    };
+
+    // 1. Geometric seg_keys_ growth + dir/segment fsync on open() + restart recovery.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v301_segkeys_fsync");
+        std::filesystem::remove_all(dir);
+
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.segment_size = 1024 * 1024; // 1 MiB
+        cfg.max_bytes = 2 * 1024 * 1024;
+        cfg.reader_threads = 1;
+        cfg.sync_mode = config::L2SyncMode::Tombstones;
+
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            EXPECT_EQ(l2.fdatasyncs_completed(), 1ULL);
+            EXPECT_EQ(l2.io_errors(), 0ULL);
+
+            for (int i = 0; i < 600; ++i) {
+                const PrimaryKey k =
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/geom/{}", i));
+                ASSERT_TRUE(l2.try_enqueue_write(k, make_stored("v", 600, clk)));
+                if ((i % 128) == 127) {
+                    l2.flush_writes_for_test();
+                }
+            }
+            l2.flush_writes_for_test();
+            EXPECT_EQ(l2.indexed_entries(), 600u);
+            EXPECT_EQ(l2.io_errors(), 0ULL);
+            l2.shutdown();
+        }
+
+        // Reopen recovers all 600 entries (seg_keys_ populated geometrically during scan_segment).
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            EXPECT_EQ(l2.indexed_entries(), 600u);
+            EXPECT_EQ(l2.io_errors(), 0ULL);
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+
+    // 2. Stale purge_tag / soft_invalidate_tag tombstones must NEVER wipe/soft-clamp fresher
+    //    post-purge writes across L2 restart.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v301_stale_tag_tomb");
+        std::filesystem::remove_all(dir);
+
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.segment_size = 512 * 1024;
+        cfg.max_bytes = 2 * 1024 * 1024;
+        cfg.reader_threads = 1;
+        cfg.sync_mode = config::L2SyncMode::None;
+
+        constexpr int kKeys = 24;
+        std::vector<PrimaryKey> keys;
+        keys.reserve(kKeys);
+        for (int i = 0; i < kKeys; ++i) {
+            keys.push_back(
+                build_primary_key(Method::Get, "http", "a.com", std::format("/tagrace/{}", i)));
+        }
+
+        // 2a. Hard purge_tag race against fresh untagged v2 write.
+        std::vector<int> live_v2_before_restart;
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& k : keys) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    k, make_tagged_swr("v1-tagged", 600, clk, 0, {"race_tag"})));
+            }
+            l2.flush_writes_for_test();
+
+            std::atomic<bool> go{false};
+            std::thread purger([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                (void)l2.purge_tag("race_tag");
+            });
+            std::thread writer([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (const auto& k : keys) {
+                    (void)l2.try_enqueue_write(k, make_stored("v2-fresh", 600, clk));
+                }
+            });
+            go.store(true, std::memory_order_release);
+            purger.join();
+            writer.join();
+            l2.flush_writes_for_test();
+
+            for (int i = 0; i < kKeys; ++i) {
+                auto r = read_l2_sync(l2, keys[static_cast<size_t>(i)]);
+                if (r.hit && r.response) {
+                    const auto body_sp = r.response->body_bytes();
+                    if (std::string_view(reinterpret_cast<const char*>(body_sp.data()),
+                                         body_sp.size()) == "v2-fresh") {
+                        live_v2_before_restart.push_back(i);
+                    }
+                }
+            }
+            l2.shutdown();
+        }
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (int idx : live_v2_before_restart) {
+                auto r = read_l2_sync(l2, keys[static_cast<size_t>(idx)]);
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                const auto body_sp = r.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body_sp.data()),
+                                           body_sp.size()),
+                          "v2-fresh");
+            }
+            l2.shutdown();
+        }
+
+        // 2b. Soft soft_invalidate_tag race against fresh untagged v3 write.
+        std::vector<int> live_fresh_v3_before_restart;
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& k : keys) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    k, make_tagged_swr("v1-swr", 600, clk, 300, {"soft_race_tag"})));
+            }
+            l2.flush_writes_for_test();
+
+            std::atomic<bool> go{false};
+            std::thread purger([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                (void)l2.soft_invalidate_tag("soft_race_tag", clk.now_wall_epoch_s());
+            });
+            std::thread writer([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (const auto& k : keys) {
+                    (void)l2.try_enqueue_write(k, make_stored("v3-fresh", 600, clk));
+                }
+            });
+            go.store(true, std::memory_order_release);
+            purger.join();
+            writer.join();
+            l2.flush_writes_for_test();
+
+            for (int i = 0; i < kKeys; ++i) {
+                auto r = read_l2_sync(l2, keys[static_cast<size_t>(i)]);
+                if (r.hit && r.response && r.response->is_fresh(clk.now_mono_ns())) {
+                    const auto body_sp = r.response->body_bytes();
+                    if (std::string_view(reinterpret_cast<const char*>(body_sp.data()),
+                                         body_sp.size()) == "v3-fresh") {
+                        live_fresh_v3_before_restart.push_back(i);
+                    }
+                }
+            }
+            l2.shutdown();
+        }
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (int idx : live_fresh_v3_before_restart) {
+                auto r = read_l2_sync(l2, keys[static_cast<size_t>(idx)]);
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                EXPECT_TRUE(r.response->is_fresh(clk.now_mono_ns()));
+                const auto body_sp = r.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body_sp.data()),
+                                           body_sp.size()),
+                          "v3-fresh");
+            }
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+
+    // 3. Soft-purge / soft-prefix purge near kMaxTombstoneJobs must NEVER resurrect hoisted
+    //    SWR/SIE writes as fresh across restart.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v301_soft_tomb_cap");
+        std::filesystem::remove_all(dir);
+
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.segment_size = 2 * 1024 * 1024;
+        cfg.max_bytes = 4 * 1024 * 1024;
+        cfg.reader_threads = 1;
+        cfg.sync_mode = config::L2SyncMode::None;
+
+        std::vector<PrimaryKey> swr_keys;
+        swr_keys.reserve(32);
+        for (int i = 0; i < 32; ++i) {
+            swr_keys.push_back(
+                build_primary_key(Method::Get, "http", "a.com", std::format("/softcap/{}", i)));
+        }
+
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+
+            // Flood tombstone_queue_ toward kMaxTombstoneJobs (4096) while interleaving queued
+            // SWR writes and soft/prefix invalidations.
+            for (int i = 0; i < 4500; ++i) {
+                l2.invalidate(
+                    build_primary_key(Method::Get, "http", "b.com", std::format("/flood/{}", i)));
+            }
+            for (int i = 0; i < 16; ++i) {
+                (void)l2.try_enqueue_write(swr_keys[static_cast<size_t>(i)],
+                                           make_tagged_swr("swr-body", 600, clk, 300, {}));
+                (void)l2.soft_invalidate(swr_keys[static_cast<size_t>(i)], clk.now_wall_epoch_s());
+            }
+            for (int i = 16; i < 32; ++i) {
+                (void)l2.try_enqueue_write(swr_keys[static_cast<size_t>(i)],
+                                           make_tagged_swr("swr-pref-body", 600, clk, 300, {}));
+            }
+            (void)l2.invalidate_prefix("http", "a.com", "/softcap/", /*soft=*/true,
+                                       clk.now_wall_epoch_s());
+            l2.flush_writes_for_test();
+            l2.shutdown();
+        }
+
+        // Restart: none of the soft-purged SWR keys may resurrect as FRESH!
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& k : swr_keys) {
+                auto r = read_l2_sync(l2, k);
+                if (r.hit && r.response) {
+                    EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+                }
+            }
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+}

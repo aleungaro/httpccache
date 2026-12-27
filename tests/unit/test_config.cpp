@@ -1631,6 +1631,7 @@ listen = "127.0.0.1:8080"
 
 [server.tls]
 enabled = false
+client_ca_file = "/etc/httpccache/clients-ca.pem"
 ocsp_staple_file = "/etc/httpccache/default.ocsp"
 crl_file = "/etc/httpccache/clients.crl"
 
@@ -1642,6 +1643,7 @@ ocsp_staple_file = "/etc/httpccache/example.ocsp"
 
 [admin]
 enabled = false
+tls_client_ca_file = "/etc/httpccache/admin-ca.pem"
 tls_crl_file = "/etc/httpccache/admin.crl"
 
 [shield]
@@ -1740,7 +1742,9 @@ upstream = "app"
 
     // Hot-reload classification: server.tls, admin.tls_crl_file, upstreams, shield all live-reload
     {
-        auto plan = merge_for_hot_reload(*def_cfg, *parsed);
+        Config reload_base = *def_cfg;
+        reload_base.admin.tls_client_ca_file = "/etc/httpccache/admin-ca.pem";
+        auto plan = merge_for_hot_reload(reload_base, *parsed);
         ASSERT_OK(plan);
         EXPECT_FALSE(plan->diff.has_restart_required());
         EXPECT_TRUE(contains_str(plan->diff.live_changes, "server.tls"));
@@ -1918,5 +1922,108 @@ upstream = "app"
         EXPECT_TRUE(res.error().message.find("HTTPCCACHE_ENABLE_H2") != std::string::npos ||
                     res.error().message.find("HTTPCCACHE_ENABLE_TLS") != std::string::npos);
 #endif
+    }
+}
+
+TEST(Config, V301StrictEdgeMetricsAuthCrlWithoutCaDuplicateSniAndStreamDurationCap) {
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+
+    // 1. #203 #8: strict_edge + off-loopback admin requires tls_client_ca_file OR require_metrics_auth=true
+    {
+        Config base = *def_cfg;
+        base.server.strict_edge = true;
+        base.server.max_connections_per_ip = 64;
+        base.server.allowed_hosts = {"example.com"};
+        base.admin.enabled = true;
+        base.admin.listen = {.host = "0.0.0.0", .port = 9090};
+        base.admin.tls_enabled = true;
+        base.admin.tls_cert_file = "/tmp/admin.crt";
+        base.admin.tls_key_file = "/tmp/admin.key";
+        base.admin.auth_token = "strong-token";
+        base.admin.require_metrics_auth = false;
+
+        // Without mTLS CA and without require_metrics_auth -> rejected!
+        auto r_unauth_metrics = validate_config(base);
+        ASSERT_ERR(r_unauth_metrics);
+        EXPECT_NE(r_unauth_metrics.error().message.find("require_metrics_auth"), std::string::npos);
+
+        // With require_metrics_auth=true -> accepted when TLS compiled in (else TLS compile error)
+        Config with_metrics_auth = base;
+        with_metrics_auth.admin.require_metrics_auth = true;
+#ifdef HTTPCCACHE_ENABLE_TLS
+        EXPECT_OK(validate_config(with_metrics_auth));
+#else
+        auto r_no_tls = validate_config(with_metrics_auth);
+        ASSERT_ERR(r_no_tls);
+        EXPECT_NE(r_no_tls.error().message.find("HTTPCCACHE_ENABLE_TLS"), std::string::npos);
+#endif
+
+        // With mTLS client CA and require_metrics_auth=false -> accepted (mTLS protects /metrics)
+        Config with_mtls = base;
+        with_mtls.admin.tls_client_ca_file = "/tmp/admin-ca.pem";
+#ifdef HTTPCCACHE_ENABLE_TLS
+        EXPECT_OK(validate_config(with_mtls));
+#else
+        auto r_no_tls_mtls = validate_config(with_mtls);
+        ASSERT_ERR(r_no_tls_mtls);
+        EXPECT_NE(r_no_tls_mtls.error().message.find("HTTPCCACHE_ENABLE_TLS"), std::string::npos);
+#endif
+    }
+
+    // 2. #203 #12: CRL without CA / tls_verify=false rejected in validate_config()
+    {
+        Config bad_srv_crl = *def_cfg;
+        bad_srv_crl.server.tls.crl_file = "/etc/httpccache/clients.crl";
+        auto r1 = validate_config(bad_srv_crl);
+        ASSERT_ERR(r1);
+        EXPECT_NE(r1.error().message.find("client_ca_file"), std::string::npos);
+
+        Config bad_adm_crl = *def_cfg;
+        bad_adm_crl.admin.tls_crl_file = "/etc/httpccache/admin.crl";
+        auto r2 = validate_config(bad_adm_crl);
+        ASSERT_ERR(r2);
+        EXPECT_NE(r2.error().message.find("tls_client_ca_file"), std::string::npos);
+
+        Config bad_up_crl = *def_cfg;
+        bad_up_crl.upstreams[0].tls_verify = false;
+        bad_up_crl.upstreams[0].tls_crl_file = "/etc/httpccache/upstream.crl";
+        auto r3 = validate_config(bad_up_crl);
+        ASSERT_ERR(r3);
+        EXPECT_NE(r3.error().message.find("tls_verify"), std::string::npos);
+    }
+
+    // 3. #203 #12: Duplicate SNI domains across [[server.tls.certificates]] rejected
+    {
+        Config dup_exact = *def_cfg;
+        dup_exact.server.tls.certificates.push_back(SniCertificateConfig{
+            .domains = {"api.example.com"}, .cert_file = "/a.crt", .key_file = "/a.key"});
+        dup_exact.server.tls.certificates.push_back(SniCertificateConfig{
+            .domains = {"API.example.com"}, .cert_file = "/b.crt", .key_file = "/b.key"});
+        auto r1 = validate_config(dup_exact);
+        ASSERT_ERR(r1);
+        EXPECT_NE(r1.error().message.find("duplicate SNI domain"), std::string::npos);
+
+        Config dup_wild = *def_cfg;
+        dup_wild.server.tls.certificates.push_back(SniCertificateConfig{
+            .domains = {"*.cdn.example.com", "*.CDN.example.com"},
+            .cert_file = "/a.crt",
+            .key_file = "/a.key"});
+        auto r2 = validate_config(dup_wild);
+        ASSERT_ERR(r2);
+        EXPECT_NE(r2.error().message.find("duplicate SNI domain"), std::string::npos);
+    }
+
+    // 4. #204 #6: route.max_stream_duration_ms capped at 31,536,000,000 ms (1 year)
+    {
+        Config ok_cap = *def_cfg;
+        ok_cap.routes[0].max_stream_duration_ms = 31'536'000'000ULL;
+        EXPECT_OK(validate_config(ok_cap));
+
+        Config bad_cap = *def_cfg;
+        bad_cap.routes[0].max_stream_duration_ms = 31'536'000'001ULL;
+        auto r = validate_config(bad_cap);
+        ASSERT_ERR(r);
+        EXPECT_NE(r.error().message.find("max_stream_duration_ms"), std::string::npos);
     }
 }

@@ -24,6 +24,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -2251,4 +2252,314 @@ TEST(Tls, ClientAlpnHttp2NegotiationAndFingerprint) {
         EXPECT_EQ(c_alpn, "http/1.1");
         EXPECT_EQ(s_alpn, "http/1.1");
     }
+}
+
+TEST(Tls, V301CrlRejectsCaInjectionSupportsMultiCrlAndHashesPast4MiB) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    CertBundle rogue_ca;
+    ASSERT_TRUE(make_cert(pki.dir.string(), "rogue_ca", "Rogue CA", 9001L, true, nullptr, nullptr,
+                          nullptr, rogue_ca));
+
+    const std::string crl1_path = (pki.dir / "ca1.crl.pem").string();
+    const std::string crl2_path = (pki.dir / "ca2.crl.pem").string();
+    ASSERT_TRUE(write_pem_crl(pki.ca1, {9101L}, crl1_path));
+    ASSERT_TRUE(write_pem_crl(pki.ca2, {9201L}, crl2_path));
+
+    auto read_all = [](const std::string& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    const std::string crl1_pem = read_all(crl1_path);
+    const std::string crl2_pem = read_all(crl2_path);
+    const std::string rogue_ca_pem = read_all(rogue_ca.cert_path);
+    ASSERT_FALSE(crl1_pem.empty());
+    ASSERT_FALSE(crl2_pem.empty());
+    ASSERT_FALSE(rogue_ca_pem.empty());
+
+    // 1. CRL file with injected CERTIFICATE block (after a valid CRL) MUST be rejected on both
+    //    TlsServerContext and TlsClientContext (never trusted as a root CA via X509_STORE_load_file).
+    const std::string poisoned_crl = (pki.dir / "poisoned.crl.pem").string();
+    {
+        std::ofstream f(poisoned_crl, std::ios::binary | std::ios::trunc);
+        f << crl1_pem << "\n" << rogue_ca_pem;
+    }
+    {
+        config::ServerTlsConfig stls;
+        stls.enabled = true;
+        stls.cert_file = pki.server1.cert_path;
+        stls.key_file = pki.server1.key_path;
+        stls.client_ca_file = pki.ca1.cert_path;
+        stls.require_client_cert = true;
+        stls.crl_file = poisoned_crl;
+        auto r = net::TlsServerContext::create(stls);
+        ASSERT_ERR(r);
+        EXPECT_NE(r.error().message.find("non-CRL PEM block"), std::string::npos);
+    }
+    {
+        config::UpstreamConfig ucfg;
+        ucfg.name = "poison_up";
+        ucfg.tls = true;
+        ucfg.tls_verify = true;
+        ucfg.tls_ca_file = pki.ca1.cert_path;
+        ucfg.tls_crl_file = poisoned_crl;
+        auto r = net::TlsClientContext::create(ucfg);
+        ASSERT_ERR(r);
+        EXPECT_NE(r.error().message.find("non-CRL PEM block"), std::string::npos);
+    }
+
+    // 2. CRL file with valid 1st CRL + truncated/corrupt 2nd CRL block MUST be rejected.
+    const std::string corrupt2_crl = (pki.dir / "corrupt2.crl.pem").string();
+    {
+        std::ofstream f(corrupt2_crl, std::ios::binary | std::ios::trunc);
+        f << crl1_pem << "\n-----BEGIN X509 CRL-----\nNOTVALIDBASE64!!!\n-----END X509 CRL-----\n";
+    }
+    {
+        config::UpstreamConfig ucfg;
+        ucfg.name = "corrupt2_up";
+        ucfg.tls = true;
+        ucfg.tls_verify = true;
+        ucfg.tls_ca_file = pki.ca1.cert_path;
+        ucfg.tls_crl_file = corrupt2_crl;
+        EXPECT_ERR(net::TlsClientContext::create(ucfg));
+    }
+
+    // 3. Multi-CRL bundle (2 valid CRLs from 2 CAs) loads cleanly into X509_STORE.
+    const std::string multi_crl = (pki.dir / "multi.crl.pem").string();
+    {
+        std::ofstream f(multi_crl, std::ios::binary | std::ios::trunc);
+        f << crl1_pem << "\n" << crl2_pem;
+    }
+    {
+        config::UpstreamConfig ucfg;
+        ucfg.name = "multi_up";
+        ucfg.tls = true;
+        ucfg.tls_verify = true;
+        ucfg.tls_ca_file = pki.ca1.cert_path;
+        ucfg.tls_crl_file = multi_crl;
+        ASSERT_OK(net::TlsClientContext::create(ucfg));
+    }
+
+    // 4. Duplicate SNI domain rejected by TlsServerContext::create().
+    {
+        config::ServerTlsConfig stls;
+        stls.enabled = true;
+        stls.cert_file = pki.server1.cert_path;
+        stls.key_file = pki.server1.key_path;
+        stls.certificates.push_back(config::SniCertificateConfig{
+            .domains = {"dup.example.com"},
+            .cert_file = pki.server1.cert_path,
+            .key_file = pki.server1.key_path,
+        });
+        stls.certificates.push_back(config::SniCertificateConfig{
+            .domains = {"DUP.example.com"},
+            .cert_file = pki.server2.cert_path,
+            .key_file = pki.server2.key_path,
+        });
+        auto r = net::TlsServerContext::create(stls);
+        ASSERT_ERR(r);
+        EXPECT_NE(r.error().message.find("duplicate"), std::string::npos);
+    }
+
+    // 5. content_fingerprint() hashes past 4 MiB (up to 16 MiB) for large CRL files of equal size.
+    {
+        const std::string big_crl = (pki.dir / "big_5mb.crl.pem").string();
+        std::string payload = crl1_pem;
+        payload.push_back('\n');
+        // Pad with harmless PEM comments past 4 MiB (4.5 MiB total)
+        const size_t target_size = 4u * 1024u * 1024u + 512u * 1024u;
+        payload.reserve(target_size + 64u);
+        while (payload.size() + 64u < target_size) {
+            payload.append("# padding line for 4MiB+ fingerprint boundary verification...\n");
+        }
+        const size_t mut_pos = payload.size() - 5u;
+
+        {
+            std::ofstream f(big_crl, std::ios::binary | std::ios::trunc);
+            f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+        config::UpstreamConfig ucfg;
+        ucfg.name = "big_crl_fp";
+        ucfg.tls = true;
+        ucfg.tls_verify = true;
+        ucfg.tls_ca_file = pki.ca1.cert_path;
+        ucfg.tls_crl_file = big_crl;
+
+        auto ctx1 = net::TlsClientContext::create(ucfg);
+        ASSERT_OK(ctx1);
+
+        // Mutate a single byte PAST 4 MiB keeping total file size identical!
+        payload[mut_pos] = (payload[mut_pos] == 'A') ? 'B' : 'A';
+        {
+            std::ofstream f(big_crl, std::ios::binary | std::ios::trunc);
+            f.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        }
+        auto ctx2 = net::TlsClientContext::create(ucfg);
+        ASSERT_OK(ctx2);
+        EXPECT_NE((*ctx1)->content_fingerprint(), (*ctx2)->content_fingerprint());
+    }
+}
+
+TEST(Tls, V301HasPendingReadBytesFalseOnPartialTlsRecordNoLivelock) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    config::ServerTlsConfig stls;
+    stls.enabled = true;
+    stls.cert_file = pki.server1.cert_path;
+    stls.key_file = pki.server1.key_path;
+    stls.min_version = "1.3";
+    auto srv_ctx = net::TlsServerContext::create(stls, {"http/1.1"});
+    ASSERT_OK(srv_ctx);
+
+    config::UpstreamConfig ucfg;
+    ucfg.name = "partial_rec";
+    ucfg.tls = true;
+    ucfg.tls_verify = true;
+    ucfg.tls_sni = "localhost";
+    ucfg.tls_ca_file = pki.ca1.cert_path;
+    auto cli_ctx = net::TlsClientContext::create(ucfg);
+    ASSERT_OK(cli_ctx);
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    auto srv_t = net::TlsTransport::create_server(UniqueFd(sv[0]), *srv_ctx);
+    auto cli_t = net::TlsTransport::create_client(UniqueFd(sv[1]), *cli_ctx, "localhost");
+    ASSERT_OK(srv_t);
+    ASSERT_OK(cli_t);
+
+    // Complete handshake over non-blocking socketpair.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!(*srv_t)->handshake_done() || !(*cli_t)->handshake_done()) {
+        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline);
+        if (!(*cli_t)->handshake_done()) (void)(*cli_t)->handshake();
+        if (!(*srv_t)->handshake_done()) (void)(*srv_t)->handshake();
+        struct pollfd pfds[2]{{(*cli_t)->fd(), POLLIN | POLLOUT, 0},
+                              {(*srv_t)->fd(), POLLIN | POLLOUT, 0}};
+        (void)::poll(pfds, 2, 10);
+    }
+
+    // 1. Send a partial TLS application record header (5-byte record header claiming 100 bytes +
+    //    only 3 payload bytes) directly over the raw peer socket fd so OpenSSL reads the header
+    //    into its internal rbio buffer and returns SSL_ERROR_WANT_READ with SSL_has_pending()==1
+    //    and SSL_pending()==0.
+    const uint8_t partial_record[8] = {
+        0x17, 0x03, 0x03, 0x00, 0x64, // TLS application_data record, length = 100
+        0x01, 0x02, 0x03,             // incomplete payload (97 bytes still missing)
+    };
+    ASSERT_EQ(::send((*cli_t)->fd(), partial_record, sizeof(partial_record), MSG_NOSIGNAL),
+              static_cast<ssize_t>(sizeof(partial_record)));
+
+    std::byte buf[64]{};
+    const auto r = (*srv_t)->read(buf);
+    EXPECT_EQ(r.status, net::IoStatus::WantRead);
+    // CRITICAL (#205 #1): has_pending_read_bytes() MUST be false so Reactor::reap_deferred()
+    // does not livelock at 100% CPU while waiting for the rest of the TLS record!
+    EXPECT_FALSE((*srv_t)->has_pending_read_bytes());
+    // Meanwhile, is_idle_clean() MUST STILL be false because an incomplete record is buffered!
+    EXPECT_FALSE((*srv_t)->is_idle_clean());
+
+    // 2. Separately verify has_pending_read_bytes() IS true when decrypted bytes remain buffered.
+    int sv2[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2), 0);
+    auto srv2 = net::TlsTransport::create_server(UniqueFd(sv2[0]), *srv_ctx);
+    auto cli2 = net::TlsTransport::create_client(UniqueFd(sv2[1]), *cli_ctx, "localhost");
+    ASSERT_OK(srv2);
+    ASSERT_OK(cli2);
+    while (!(*srv2)->handshake_done() || !(*cli2)->handshake_done()) {
+        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline);
+        if (!(*cli2)->handshake_done()) (void)(*cli2)->handshake();
+        if (!(*srv2)->handshake_done()) (void)(*srv2)->handshake();
+        struct pollfd pfds[2]{{(*cli2)->fd(), POLLIN | POLLOUT, 0},
+                              {(*srv2)->fd(), POLLIN | POLLOUT, 0}};
+        (void)::poll(pfds, 2, 10);
+    }
+
+    const std::string msg = "hello world from tls!";
+    struct iovec iov{const_cast<char*>(msg.data()), msg.size()};
+    const auto wr = (*cli2)->writev(std::span<const struct iovec>{&iov, 1});
+    ASSERT_EQ(wr.status, net::IoStatus::Ok);
+    ASSERT_EQ(wr.bytes, msg.size());
+
+    std::byte small_buf[5]{};
+    const auto rd1 = (*srv2)->read(small_buf);
+    ASSERT_EQ(rd1.status, net::IoStatus::Ok);
+    ASSERT_EQ(rd1.bytes, 5u);
+    EXPECT_TRUE((*srv2)->has_pending_read_bytes());
+}
+
+TEST(Tls, V301HealthcheckHttpsAgainstMtlsAdminServer) {
+    // v3.0.1 (#206 #6): Native `--healthcheck-https <host:port> <path> [--cert --key] [--ca]`
+    // probes an mTLS-protected AdminServer cleanly without curl.
+    const fs::path exe_path = fs::read_symlink("/proc/self/exe");
+    const fs::path bin_path = exe_path.parent_path() / "httpccache";
+    ASSERT_TRUE(fs::exists(bin_path));
+
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = false;
+    cfg.admin.enabled = true;
+    cfg.admin.listen = config::EndpointAddr{.host = "127.0.0.1", .port = 0};
+    cfg.admin.tls_enabled = true;
+    cfg.admin.tls_cert_file = pki.server1.cert_path;
+    cfg.admin.tls_key_file = pki.server1.key_path;
+    cfg.admin.tls_client_ca_file = pki.ca1.cert_path;
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t admin_port = server.admin_bound_port();
+    ASSERT_GT(admin_port, 0u);
+    const std::string target = std::format("127.0.0.1:{}", admin_port);
+
+    auto run_probe = [&](const std::vector<std::string>& args) -> int {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 2);
+            std::string bin_s = bin_path.string();
+            argv.push_back(bin_s.data());
+            std::vector<std::string> copy = args;
+            for (auto& a : copy) {
+                argv.push_back(a.data());
+            }
+            argv.push_back(nullptr);
+            ::execv(bin_s.c_str(), argv.data());
+            ::_exit(127);
+        }
+        if (pid < 0) return -1;
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    };
+
+    // 1. Valid mTLS client cert + matching CA on /healthz -> exit 0.
+    EXPECT_EQ(run_probe({"--healthcheck-https", target, "/healthz", "--cert",
+                         pki.client1.cert_path, "--key", pki.client1.key_path, "--ca",
+                         pki.ca1.cert_path}),
+              0);
+
+    // 2. Missing client cert against mTLS AdminServer -> exit 1.
+    EXPECT_EQ(run_probe({"--healthcheck-https", target, "/healthz", "--ca", pki.ca1.cert_path}), 1);
+
+    // 3. Wrong CA -> exit 1.
+    EXPECT_EQ(run_probe({"--healthcheck-https", target, "/healthz", "--cert",
+                         pki.client1.cert_path, "--key", pki.client1.key_path, "--ca",
+                         pki.ca2.cert_path}),
+              1);
+
+    // 4. Non-2xx path (/nonexistent -> 404) -> exit 1.
+    EXPECT_EQ(run_probe({"--healthcheck-https", target, "/nonexistent", "--cert",
+                         pki.client1.cert_path, "--key", pki.client1.key_path, "--ca",
+                         pki.ca1.cert_path}),
+              1);
+
+    server.shutdown_gracefully();
 }

@@ -553,6 +553,8 @@ private:
                                                   uint64_t vary_sig_hash,
                                                   uint64_t vary_names_hash,
                                                   uint64_t min_put_seq) const noexcept;
+    [[nodiscard]] bool has_newer_key_in_index(uint64_t primary_hash,
+                                              uint64_t min_write_seq) const noexcept;
     [[nodiscard]] bool is_superseded_by_overwrite_fence(uint64_t primary_hash,
                                                         uint64_t vary_sig_hash,
                                                         uint64_t vary_names_hash,

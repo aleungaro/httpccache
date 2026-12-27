@@ -754,8 +754,12 @@ void ClientConn::launch_swr_revalidation(
         const std::string_view req_base = req_head_buf();
         if (req_base.empty()) return;
 
+        const auto& snap = active_snap();
+        if (cluster_idx_ >= snap.clusters.size()) return;
+
         BackgroundRevalParams rp;
         rp.cluster_idx = cluster_idx_;
+        rp.cluster_name = snap.clusters[cluster_idx_].name;
         rp.primary_key = primary_key_;
         rp.get_key = get_key_;
         rp.head_revalidating_get = is_head_on_get;

@@ -1,4 +1,4 @@
-# httpccache Production Operations Runbook (`v3.0.0`)
+# httpccache Production Operations Runbook (`v3.0.1`)
 
 Concise on-call procedures for operating `httpccache` in Kubernetes, Docker, and `systemd` environments.
 

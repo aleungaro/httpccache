@@ -207,11 +207,17 @@ private:
     size_t trailer_bytes_{0};
 };
 
+// RFC 6455 §4.1 canonical 24-char Base64 Sec-WebSocket-Key validation (16-byte nonce).
+[[nodiscard]] bool is_valid_websocket_key(std::string_view key) noexcept;
+
 // RFC 6455 §4.2.1 WebSocket upgrade request validation (pure, zero-alloc).
 // Checks: GET, HTTP/1.1, Connection contains "upgrade", Upgrade == "websocket" (case-insensitive),
-// single non-empty Sec-WebSocket-Key, single Sec-WebSocket-Version == "13", and no request body
-// (!has_content_length && !has_transfer_encoding && framing == None).
+// single canonical 24-char Base64 Sec-WebSocket-Key, single Sec-WebSocket-Version == "13",
+// and no request body (!has_content_length && !has_transfer_encoding && framing == None).
 [[nodiscard]] bool is_valid_websocket_upgrade_request(const ParsedHead& req,
                                                       std::string_view base) noexcept;
+
+// RFC 6455 §1.3 / §4.2.2 Sec-WebSocket-Accept = Base64(SHA-1(key || GUID)) (pure, zero-dep).
+[[nodiscard]] std::string compute_websocket_accept(std::string_view key);
 
 } // namespace httpccache::http

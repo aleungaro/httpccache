@@ -44,21 +44,39 @@ void mask_ipv6_bytes(std::array<uint8_t, 16>& bytes, uint8_t prefix_len) noexcep
     }
 }
 
-[[nodiscard]] ClientNetKey normalize_v6_bytes(const uint8_t raw[16],
-                                              uint8_t ipv6_prefix_len) noexcept {
-    ClientNetKey key{};
-    if (std::memcmp(raw, kV4MappedPrefix.data(), kV4MappedPrefix.size()) == 0) {
-        key.family = static_cast<uint8_t>(AF_INET);
-        key.prefix_len = 32u;
-        std::memcpy(key.bytes.data(), raw + 12, 4);
-        return key;
+[[nodiscard]] constexpr int64_t sat_add_i64_u64(int64_t base, uint64_t delta) noexcept {
+    constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+    const uint64_t headroom =
+        (base >= 0) ? static_cast<uint64_t>(kMaxI64 - base)
+                    : static_cast<uint64_t>(kMaxI64) + static_cast<uint64_t>(-(base + 1)) + 1ULL;
+    if (delta >= headroom) {
+        return kMaxI64;
     }
-    const uint8_t pfx = clamp_v6_prefix(ipv6_prefix_len);
-    key.family = static_cast<uint8_t>(AF_INET6);
-    key.prefix_len = pfx;
-    std::memcpy(key.bytes.data(), raw, 16);
-    mask_ipv6_bytes(key.bytes, pfx);
-    return key;
+    return static_cast<int64_t>(static_cast<uint64_t>(base) + delta);
+}
+
+[[nodiscard]] constexpr uint64_t diff_pos_i64(int64_t a, int64_t b) noexcept {
+    if (a <= b) return 0ULL;
+    return static_cast<uint64_t>(a) - static_cast<uint64_t>(b);
+}
+
+[[nodiscard]] constexpr uint32_t ns_to_retry_after_s(uint64_t wait_ns) noexcept {
+    if (wait_ns == 0ULL) return 1u;
+    const uint64_t secs = (wait_ns - 1ULL) / kNsPerSec + 1ULL;
+    constexpr uint64_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    return static_cast<uint32_t>(std::min<uint64_t>(secs, kMaxU32));
+}
+
+[[nodiscard]] ClientIpAddr normalize_v6_ip_addr(const uint8_t raw[16]) noexcept {
+    ClientIpAddr addr{};
+    if (std::memcmp(raw, kV4MappedPrefix.data(), kV4MappedPrefix.size()) == 0) {
+        addr.family = static_cast<uint8_t>(AF_INET);
+        std::memcpy(addr.bytes.data(), raw + 12, 4);
+        return addr;
+    }
+    addr.family = static_cast<uint8_t>(AF_INET6);
+    std::memcpy(addr.bytes.data(), raw, 16);
+    return addr;
 }
 
 [[nodiscard]] uint32_t load_be32(const uint8_t* p) noexcept {
@@ -94,45 +112,71 @@ void mask_ipv6_bytes(std::array<uint8_t, 16>& bytes, uint8_t prefix_len) noexcep
 
 } // namespace
 
-ClientNetKey make_client_net_key(const sockaddr_storage& sa, uint8_t ipv6_prefix_len) noexcept {
-    if (sa.ss_family == AF_INET) {
-        sockaddr_in sin{};
-        std::memcpy(&sin, &sa, sizeof(sin));
+ClientNetKey ClientIpAddr::mask_for_rate_limit(uint8_t ipv6_prefix_len) const noexcept {
+    if (family == AF_INET) {
         ClientNetKey key{};
         key.family = static_cast<uint8_t>(AF_INET);
         key.prefix_len = 32u;
-        std::memcpy(key.bytes.data(), &sin.sin_addr, 4);
+        std::memcpy(key.bytes.data(), bytes.data(), 4);
         return key;
     }
-    if (sa.ss_family == AF_INET6) {
-        sockaddr_in6 sin6{};
-        std::memcpy(&sin6, &sa, sizeof(sin6));
-        return normalize_v6_bytes(sin6.sin6_addr.s6_addr, ipv6_prefix_len);
+    if (family == AF_INET6) {
+        const uint8_t pfx = clamp_v6_prefix(ipv6_prefix_len);
+        ClientNetKey key{};
+        key.family = static_cast<uint8_t>(AF_INET6);
+        key.prefix_len = pfx;
+        key.bytes = bytes;
+        mask_ipv6_bytes(key.bytes, pfx);
+        return key;
     }
     return ClientNetKey{};
 }
 
-ClientNetKey make_client_net_key(std::string_view peer_ip, uint8_t ipv6_prefix_len) noexcept {
+ClientIpAddr make_client_ip_addr(const sockaddr_storage& sa) noexcept {
+    if (sa.ss_family == AF_INET) {
+        sockaddr_in sin{};
+        std::memcpy(&sin, &sa, sizeof(sin));
+        ClientIpAddr addr{};
+        addr.family = static_cast<uint8_t>(AF_INET);
+        std::memcpy(addr.bytes.data(), &sin.sin_addr, 4);
+        return addr;
+    }
+    if (sa.ss_family == AF_INET6) {
+        sockaddr_in6 sin6{};
+        std::memcpy(&sin6, &sa, sizeof(sin6));
+        return normalize_v6_ip_addr(sin6.sin6_addr.s6_addr);
+    }
+    return ClientIpAddr{};
+}
+
+ClientIpAddr make_client_ip_addr(std::string_view peer_ip) noexcept {
     if (peer_ip.empty() || peer_ip.size() >= INET6_ADDRSTRLEN ||
         peer_ip.find('\0') != std::string_view::npos) {
-        return ClientNetKey{};
+        return ClientIpAddr{};
     }
     char buf[INET6_ADDRSTRLEN]{};
     std::memcpy(buf, peer_ip.data(), peer_ip.size());
 
     struct in_addr addr4{};
     if (::inet_pton(AF_INET, buf, &addr4) == 1) {
-        ClientNetKey key{};
-        key.family = static_cast<uint8_t>(AF_INET);
-        key.prefix_len = 32u;
-        std::memcpy(key.bytes.data(), &addr4, 4);
-        return key;
+        ClientIpAddr addr{};
+        addr.family = static_cast<uint8_t>(AF_INET);
+        std::memcpy(addr.bytes.data(), &addr4, 4);
+        return addr;
     }
     struct in6_addr addr6{};
     if (::inet_pton(AF_INET6, buf, &addr6) == 1) {
-        return normalize_v6_bytes(addr6.s6_addr, ipv6_prefix_len);
+        return normalize_v6_ip_addr(addr6.s6_addr);
     }
-    return ClientNetKey{};
+    return ClientIpAddr{};
+}
+
+ClientNetKey make_client_net_key(const sockaddr_storage& sa, uint8_t ipv6_prefix_len) noexcept {
+    return make_client_ip_addr(sa).mask_for_rate_limit(ipv6_prefix_len);
+}
+
+ClientNetKey make_client_net_key(std::string_view peer_ip, uint8_t ipv6_prefix_len) noexcept {
+    return make_client_ip_addr(peer_ip).mask_for_rate_limit(ipv6_prefix_len);
 }
 
 uint64_t hash_client_net_key(const ClientNetKey& key) noexcept {
@@ -221,12 +265,13 @@ CompiledShieldPolicy::CompiledShieldPolicy(const config::ShieldConfig& cfg)
     }
 }
 
-bool CompiledShieldPolicy::matches_cidr_list(const ClientNetKey& key,
+bool CompiledShieldPolicy::matches_cidr_list(uint8_t family,
+                                             const std::array<uint8_t, 16>& bytes,
                                              const std::vector<CompiledCidrV4>& v4,
                                              const std::vector<CompiledCidrV6>& v6) noexcept {
-    if (key.family == AF_INET) {
+    if (family == AF_INET) {
         if (v4.empty()) return false;
-        const uint32_t addr = load_be32(key.bytes.data());
+        const uint32_t addr = load_be32(bytes.data());
         for (const auto& c : v4) {
             if ((addr & c.mask) == c.network) {
                 return true;
@@ -234,10 +279,10 @@ bool CompiledShieldPolicy::matches_cidr_list(const ClientNetKey& key,
         }
         return false;
     }
-    if (key.family == AF_INET6) {
+    if (family == AF_INET6) {
         if (v6.empty()) return false;
-        const uint64_t hi = load_be64(key.bytes.data());
-        const uint64_t lo = load_be64(key.bytes.data() + 8);
+        const uint64_t hi = load_be64(bytes.data());
+        const uint64_t lo = load_be64(bytes.data() + 8);
         for (const auto& c : v6) {
             if ((hi & c.mask_hi) == c.net_hi && (lo & c.mask_lo) == c.net_lo) {
                 return true;
@@ -248,19 +293,23 @@ bool CompiledShieldPolicy::matches_cidr_list(const ClientNetKey& key,
     return false;
 }
 
-bool CompiledShieldPolicy::is_allowlisted(const ClientNetKey& key) const noexcept {
-    if (!enabled_ || !key.valid()) return false;
-    return matches_cidr_list(key, allow_v4_, allow_v6_);
+bool CompiledShieldPolicy::is_allowlisted(const ClientIpAddr& addr) const noexcept {
+    if (!enabled_ || !addr.valid()) return false;
+    return matches_cidr_list(addr.family, addr.bytes, allow_v4_, allow_v6_);
 }
 
-ShieldVerdict CompiledShieldPolicy::check_accept(const ClientNetKey& key) const noexcept {
-    if (!enabled_ || !key.valid()) {
+bool CompiledShieldPolicy::is_allowlisted(const ClientNetKey& key) const noexcept {
+    return is_allowlisted(ClientIpAddr{.family = key.family, .bytes = key.bytes});
+}
+
+ShieldVerdict CompiledShieldPolicy::check_accept(const ClientIpAddr& addr) const noexcept {
+    if (!enabled_ || !addr.valid()) {
         return ShieldVerdict{};
     }
-    if (matches_cidr_list(key, allow_v4_, allow_v6_)) {
+    if (matches_cidr_list(addr.family, addr.bytes, allow_v4_, allow_v6_)) {
         return ShieldVerdict{};
     }
-    if (matches_cidr_list(key, deny_v4_, deny_v6_)) {
+    if (matches_cidr_list(addr.family, addr.bytes, deny_v4_, deny_v6_)) {
         return ShieldVerdict{
             .action = (mode_ == config::ShieldMode::DetectOnly) ? Action::ShadowMatch
                                                                 : Action::Deny,
@@ -273,14 +322,25 @@ ShieldVerdict CompiledShieldPolicy::check_accept(const ClientNetKey& key) const 
     return ShieldVerdict{};
 }
 
-bool CompiledShieldPolicy::rule_matches(const CompiledRule& rule,
-                                        std::string_view method,
-                                        std::string_view canonical_path,
-                                        std::string_view query,
-                                        const http::ParsedHead& req,
-                                        std::string_view req_base) noexcept {
-    if (!rule.route_prefix.empty() && !canonical_path.starts_with(rule.route_prefix)) {
-        return false;
+ShieldVerdict CompiledShieldPolicy::check_accept(const ClientNetKey& key) const noexcept {
+    return check_accept(ClientIpAddr{.family = key.family, .bytes = key.bytes});
+}
+
+bool CompiledShieldPolicy::rule_matches_head_predicates(const CompiledRule& rule,
+                                                        std::string_view method,
+                                                        std::string_view canonical_path,
+                                                        std::string_view query,
+                                                        const http::ParsedHead& req,
+                                                        std::string_view req_base) noexcept {
+    if (!rule.route_prefix.empty()) {
+        const std::string_view pfx = rule.route_prefix;
+        if (!canonical_path.starts_with(pfx)) {
+            return false;
+        }
+        if (pfx != "/" && pfx.back() != '/' && canonical_path.size() > pfx.size() &&
+            canonical_path[pfx.size()] != '/') {
+            return false;
+        }
     }
 
     if (!rule.deny_methods.empty()) {
@@ -380,15 +440,10 @@ bool CompiledShieldPolicy::rule_matches(const CompiledRule& rule,
         return false;
     }
 
-    if (rule.max_content_length > 0u &&
-        (!req.has_content_length || req.content_length <= rule.max_content_length)) {
-        return false;
-    }
-
     return true;
 }
 
-ShieldVerdict CompiledShieldPolicy::check_request(const ClientNetKey& key,
+ShieldVerdict CompiledShieldPolicy::check_request(const ClientIpAddr& addr,
                                                   std::string_view method,
                                                   std::string_view canonical_path,
                                                   std::string_view query,
@@ -397,16 +452,32 @@ ShieldVerdict CompiledShieldPolicy::check_request(const ClientNetKey& key,
     if (!enabled_ || rules_.empty()) {
         return ShieldVerdict{};
     }
-    if (key.valid() && matches_cidr_list(key, allow_v4_, allow_v6_)) {
+    if (addr.valid() && matches_cidr_list(addr.family, addr.bytes, allow_v4_, allow_v6_)) {
         return ShieldVerdict{};
     }
 
     ShieldVerdict first_shadow{};
     bool has_shadow = false;
+    uint64_t tightest_max_cl = 0u;
+    uint16_t tightest_max_cl_status = 403u;
+    uint16_t tightest_max_cl_rule_id = 0u;
+    std::string_view tightest_max_cl_rule_name{};
 
     for (const auto& rule : rules_) {
-        if (!rule_matches(rule, method, canonical_path, query, req, req_base)) {
+        if (!rule_matches_head_predicates(rule, method, canonical_path, query, req, req_base)) {
             continue;
+        }
+        if (rule.max_content_length > 0u) {
+            if (rule.mode == config::ShieldMode::Enforce &&
+                (tightest_max_cl == 0u || rule.max_content_length < tightest_max_cl)) {
+                tightest_max_cl = rule.max_content_length;
+                tightest_max_cl_status = rule.status;
+                tightest_max_cl_rule_id = rule.id;
+                tightest_max_cl_rule_name = rule.name;
+            }
+            if (!req.has_content_length || req.content_length <= rule.max_content_length) {
+                continue;
+            }
         }
         const ShieldVerdict v{
             .action = (rule.mode == config::ShieldMode::DetectOnly) ? Action::ShadowMatch
@@ -415,6 +486,10 @@ ShieldVerdict CompiledShieldPolicy::check_request(const ClientNetKey& key,
             .rule_id = rule.id,
             .retry_after_s = (rule.status == 429u) ? 1u : 0u,
             .rule_name = rule.name,
+            .enforced_max_content_length = tightest_max_cl,
+            .enforced_max_content_length_status = tightest_max_cl_status,
+            .enforced_max_content_length_rule_id = tightest_max_cl_rule_id,
+            .enforced_max_content_length_rule_name = tightest_max_cl_rule_name,
         };
         if (v.action == Action::Deny) {
             return v;
@@ -425,7 +500,50 @@ ShieldVerdict CompiledShieldPolicy::check_request(const ClientNetKey& key,
         }
     }
 
-    return has_shadow ? first_shadow : ShieldVerdict{};
+    ShieldVerdict out = has_shadow ? first_shadow : ShieldVerdict{};
+    out.enforced_max_content_length = tightest_max_cl;
+    out.enforced_max_content_length_status = tightest_max_cl_status;
+    out.enforced_max_content_length_rule_id = tightest_max_cl_rule_id;
+    out.enforced_max_content_length_rule_name = tightest_max_cl_rule_name;
+    return out;
+}
+
+ShieldVerdict CompiledShieldPolicy::check_request(const ClientNetKey& key,
+                                                  std::string_view method,
+                                                  std::string_view canonical_path,
+                                                  std::string_view query,
+                                                  const http::ParsedHead& req,
+                                                  std::string_view req_base) const noexcept {
+    return check_request(ClientIpAddr{.family = key.family, .bytes = key.bytes}, method,
+                         canonical_path, query, req, req_base);
+}
+
+uint64_t CompiledShieldPolicy::effective_max_content_length(
+    const ClientIpAddr& addr,
+    std::string_view method,
+    std::string_view canonical_path,
+    std::string_view query,
+    const http::ParsedHead& req,
+    std::string_view req_base) const noexcept {
+    if (!enabled_ || rules_.empty()) {
+        return 0u;
+    }
+    if (addr.valid() && matches_cidr_list(addr.family, addr.bytes, allow_v4_, allow_v6_)) {
+        return 0u;
+    }
+    uint64_t tightest = 0u;
+    for (const auto& rule : rules_) {
+        if (rule.max_content_length == 0u || rule.mode != config::ShieldMode::Enforce) {
+            continue;
+        }
+        if (!rule_matches_head_predicates(rule, method, canonical_path, query, req, req_base)) {
+            continue;
+        }
+        if (tightest == 0u || rule.max_content_length < tightest) {
+            tightest = rule.max_content_length;
+        }
+    }
+    return tightest;
 }
 
 WorkerRateLimiter::BucketParams WorkerRateLimiter::make_bucket_params(uint32_t rate_per_sec,
@@ -527,13 +645,14 @@ WorkerRateLimiter::Slot& WorkerRateLimiter::find_or_insert_slot(const ClientNetK
         return s;
     }
 
-    // Bounded-probe Clock/LRU eviction within [home, home + kMaxProbe):
+    // Bounded-probe eviction within [home, home + kMaxProbe):
     // 1) Prefer an idle/expired slot whose TATs have all elapsed <= now_ns.
-    // 2) Otherwise run second-chance Clock sweep, breaking ties by oldest max-TAT.
+    // 2) Otherwise evict oldest_victim (smallest max_tat) so actively throttled abusers
+    //    with high future TATs are retained over quieter/nearly-expired slots.
     size_t victim = (home + (clock_hand_ & (kMaxProbe - 1u))) & mask_;
     bool found_idle = false;
-    size_t clock_victim = table_.size();
     size_t oldest_victim = victim;
+    size_t oldest_offset = clock_hand_ & (kMaxProbe - 1u);
     int64_t oldest_tat = std::numeric_limits<int64_t>::max();
 
     for (size_t step = 0; step < kMaxProbe; ++step) {
@@ -550,24 +669,13 @@ WorkerRateLimiter::Slot& WorkerRateLimiter::find_or_insert_slot(const ClientNetK
         if (max_tat < oldest_tat) {
             oldest_tat = max_tat;
             oldest_victim = idx;
-        }
-        if (s.ref_bit == 0u) {
-            if (clock_victim == table_.size()) {
-                clock_victim = idx;
-                clock_hand_ = static_cast<uint32_t>((offset + 1u) & (kMaxProbe - 1u));
-            }
-        } else {
-            s.ref_bit = 0u;
+            oldest_offset = offset;
         }
     }
 
     if (!found_idle) {
-        if (clock_victim < table_.size()) {
-            victim = clock_victim;
-        } else {
-            victim = oldest_victim;
-            clock_hand_ = static_cast<uint32_t>((clock_hand_ + 1u) & (kMaxProbe - 1u));
-        }
+        victim = oldest_victim;
+        clock_hand_ = static_cast<uint32_t>((oldest_offset + 1u) & (kMaxProbe - 1u));
     }
 
     Slot& dst = table_[victim];
@@ -591,15 +699,17 @@ ShieldVerdict WorkerRateLimiter::consume_gcra(int64_t& tat_ns,
     }
     const int64_t base = (tat_ns == kUnsetTat || tat_ns < now_ns) ? now_ns : tat_ns;
     // Clamp carried TAT on reload to stricter limits so old bursts don't linger indefinitely.
-    const int64_t max_carry = now_ns + static_cast<int64_t>(params.tau_ns + params.emission_ns);
+    const int64_t max_carry = sat_add_i64_u64(now_ns, params.tau_ns + params.emission_ns);
     const int64_t clamped_base = std::min(base, max_carry);
-    const int64_t new_tat = clamped_base + static_cast<int64_t>(params.emission_ns);
-    const int64_t limit_tat = now_ns + static_cast<int64_t>(params.tau_ns);
+    if (tat_ns != kUnsetTat && tat_ns > max_carry) {
+        tat_ns = max_carry;
+    }
+    const int64_t new_tat = sat_add_i64_u64(clamped_base, params.emission_ns);
+    const int64_t limit_tat = sat_add_i64_u64(now_ns, params.tau_ns);
 
     if (new_tat > limit_tat) {
-        const auto wait_ns = static_cast<uint64_t>(new_tat - limit_tat);
-        const auto retry_s = static_cast<uint32_t>(
-            std::max<uint64_t>(1ULL, (wait_ns + kNsPerSec - 1ULL) / kNsPerSec));
+        const uint64_t wait_ns = diff_pos_i64(new_tat, limit_tat);
+        const uint32_t retry_s = ns_to_retry_after_s(wait_ns);
         return ShieldVerdict{
             .action = (mode_ == config::ShieldMode::DetectOnly) ? Action::ShadowMatch
                                                                 : Action::RateLimit,
@@ -640,9 +750,9 @@ void WorkerRateLimiter::record_4xx(const ClientNetKey& key, int64_t now_ns) noex
     const int64_t base =
         (slot.err4xx_tat_ns == kUnsetTat || slot.err4xx_tat_ns < now_ns) ? now_ns
                                                                          : slot.err4xx_tat_ns;
-    const int64_t next_tat = base + static_cast<int64_t>(err4xx_params_.emission_ns);
+    const int64_t next_tat = sat_add_i64_u64(base, err4xx_params_.emission_ns);
     const int64_t cap_tat =
-        now_ns + static_cast<int64_t>(err4xx_params_.tau_ns + err4xx_params_.emission_ns);
+        sat_add_i64_u64(now_ns, err4xx_params_.tau_ns + err4xx_params_.emission_ns);
     slot.err4xx_tat_ns = std::min(next_tat, cap_tat);
 }
 
@@ -657,11 +767,16 @@ ShieldVerdict WorkerRateLimiter::check_4xx_throttle(const ClientNetKey& key,
     if (!slot || slot->err4xx_tat_ns == kUnsetTat) {
         return ShieldVerdict{};
     }
-    const int64_t limit_tat = now_ns + static_cast<int64_t>(err4xx_params_.tau_ns);
-    if (slot->err4xx_tat_ns > limit_tat) {
-        const auto wait_ns = static_cast<uint64_t>(slot->err4xx_tat_ns - limit_tat);
-        const auto retry_s = static_cast<uint32_t>(
-            std::max<uint64_t>(1ULL, (wait_ns + kNsPerSec - 1ULL) / kNsPerSec));
+    const int64_t max_carry =
+        sat_add_i64_u64(now_ns, err4xx_params_.tau_ns + err4xx_params_.emission_ns);
+    const int64_t eff_tat = std::min(slot->err4xx_tat_ns, max_carry);
+    if (slot->err4xx_tat_ns > max_carry) {
+        slot->err4xx_tat_ns = eff_tat;
+    }
+    const int64_t limit_tat = sat_add_i64_u64(now_ns, err4xx_params_.tau_ns);
+    if (eff_tat > limit_tat) {
+        const uint64_t wait_ns = diff_pos_i64(eff_tat, limit_tat);
+        const uint32_t retry_s = ns_to_retry_after_s(wait_ns);
         return ShieldVerdict{
             .action = (mode_ == config::ShieldMode::DetectOnly) ? Action::ShadowMatch
                                                                 : Action::RateLimit,

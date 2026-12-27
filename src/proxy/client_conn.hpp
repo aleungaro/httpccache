@@ -66,6 +66,7 @@ struct UpstreamTxn {
     net::FdToken upstream_tok;
     uint64_t h2_stream_handle{0};
     uint64_t h2_resp_body_bytes{0};
+    size_t h2_unconsumed_resp_bytes{0};
     size_t h2_pending_req_body_len{0};
 
     MonotonicNs upstream_start_mono_ns{0};
@@ -74,6 +75,8 @@ struct UpstreamTxn {
     uint64_t req_body_bytes_received{0};
     uint8_t interim_1xx_count{0};
     uint8_t retries{0};
+    std::array<size_t, 4> tried_backends{};
+    uint8_t tried_count{0};
     uint8_t coalesce_retries_{0};   // PERF5-H1: bounded post-invalidation RetryLookup loop
     uint8_t epollerr_zero_reads{0}; // V161-HIGH-03: bound 0-byte WouldBlock retries under EPOLLERR
     int failed_addr_family{0};      // RFC 8305 Happy Eyeballs fast alternate-family fallback
@@ -86,6 +89,7 @@ struct UpstreamTxn {
     bool is_flight_waiter{false};
     bool req_body_bytes_consumed{false};
     bool req_body_too_large{false};
+    bool req_body_shield_blocked{false};
     bool upstream_reused{false};
     bool upstream_retried{false};
     bool retry_prefer_alt_family{false};
@@ -106,12 +110,23 @@ struct UpstreamTxn {
     bool want_read_for_write{false};
     bool want_write_for_read{false};
     bool handshake_want_write{false};
+    bool upstream_hit_want_read{false};
     bool upstream_read_deferred{false};
     bool tunnel_upstream_eof{false};
+    bool tunnel_upstream_hup{false};
     bool tunnel_upstream_shutdown_wr{false};
     bool is_h2_upstream{false};
     bool h2_fallback_http1{false};
     bool h2_resp_end_stream{false};
+
+    void record_tried_backend(size_t idx) noexcept {
+        for (uint8_t i = 0; i < tried_count; ++i) {
+            if (tried_backends[i] == idx) return;
+        }
+        if (tried_count < tried_backends.size()) {
+            tried_backends[tried_count++] = idx;
+        }
+    }
 
     void reset_for_reuse() noexcept {
         stale_entry.reset();
@@ -133,6 +148,7 @@ struct UpstreamTxn {
         }
         h2_stream_handle = 0;
         h2_resp_body_bytes = 0;
+        h2_unconsumed_resp_bytes = 0;
         h2_pending_req_body_len = 0;
         upstream_start_mono_ns = 0;
         upstream_headers_mono_ns = 0;
@@ -140,6 +156,7 @@ struct UpstreamTxn {
         req_body_bytes_received = 0;
         interim_1xx_count = 0;
         retries = 0;
+        tried_count = 0;
         coalesce_retries_ = 0;
         epollerr_zero_reads = 0;
         failed_addr_family = 0;
@@ -151,6 +168,7 @@ struct UpstreamTxn {
         is_flight_waiter = false;
         req_body_bytes_consumed = false;
         req_body_too_large = false;
+        req_body_shield_blocked = false;
         upstream_reused = false;
         upstream_retried = false;
         retry_prefer_alt_family = false;
@@ -169,8 +187,10 @@ struct UpstreamTxn {
         want_read_for_write = false;
         want_write_for_read = false;
         handshake_want_write = false;
+        upstream_hit_want_read = false;
         upstream_read_deferred = false;
         tunnel_upstream_eof = false;
+        tunnel_upstream_hup = false;
         tunnel_upstream_shutdown_wr = false;
         is_h2_upstream = false;
         h2_fallback_http1 = false;
@@ -193,6 +213,7 @@ struct UpstreamTxn {
 
 struct BackgroundRevalParams {
     size_t cluster_idx{0};
+    std::string cluster_name;
     cache::PrimaryKey primary_key;
     cache::PrimaryKey get_key;
     bool head_revalidating_get{false};
@@ -246,25 +267,29 @@ class ClientConn final : public ClientSession, public ClientSink {
 public:
     static constexpr size_t kLowWater = 16 * 1024;
     static constexpr size_t kHighWater = 64 * 1024;
+    static constexpr size_t kMaxPendingBodyBytes = 2 * 1024 * 1024;
 
     // Zero-allocation PlainTcpTransport constructor (hot path for plain HTTP/1.1).
     ClientConn(Worker& worker,
                uint64_t conn_id,
                UniqueFd client_fd,
                std::string peer_ip,
-               shield::ClientNetKey client_net_key = {});
+               shield::ClientNetKey client_net_key = {},
+               shield::ClientIpAddr client_ip_addr = {});
     // Generic Transport constructor (Wave B TLS ingress, mock transports, etc.).
     ClientConn(Worker& worker,
                uint64_t conn_id,
                std::unique_ptr<net::Transport> transport,
                std::string peer_ip,
-               shield::ClientNetKey client_net_key = {});
+               shield::ClientNetKey client_net_key = {},
+               shield::ClientIpAddr client_ip_addr = {});
     // Native ClientSink constructor (HTTP/2 stream via H2StreamSink; zero HTTP/1.1 translation).
     ClientConn(Worker& worker,
                uint64_t conn_id,
                ClientSink* sink,
                std::string peer_ip,
-               shield::ClientNetKey client_net_key = {});
+               shield::ClientNetKey client_net_key = {},
+               shield::ClientIpAddr client_ip_addr = {});
     ~ClientConn() override;
 
     ClientConn(const ClientConn&) = delete;
@@ -416,6 +441,7 @@ private:
                                                            bool include_content_length);
     void drain_pending_body_into_write_buf();
     void drain_pending_body_to_sink();
+    void consume_h2_upstream_data(size_t bytes) noexcept;
     void abort_client_stall(uint16_t status_if_unsent);
     void pump_request_body_to_upstream();
 
@@ -559,6 +585,7 @@ private:
     uint64_t conn_id_{0};
     std::string peer_ip_;
     shield::ClientNetKey client_net_key_{};
+    shield::ClientIpAddr client_ip_addr_{};
 
     net::PlainTcpTransport plain_client_io_{UniqueFd{}};
     std::unique_ptr<net::Transport> custom_client_io_;
@@ -587,6 +614,7 @@ private:
     bool client_want_read_for_write_{false};
     bool client_want_write_for_read_{false};
     bool client_handshake_want_write_{false};
+    bool client_hit_want_read_{false};
     bool client_read_deferred_{false};
     bool has_route_{false};
     bool resp_is_cache_hit_{false};
@@ -634,6 +662,10 @@ private:
     cache::RouteTtlOverrides route_ttl_{};
     cache::QueryKeyPolicy route_query_policy_{};
     uint64_t route_max_stream_duration_ms_{0};
+    uint64_t shield_max_content_length_{0};
+    uint16_t shield_max_content_length_status_{403};
+    uint16_t shield_max_content_length_rule_id_{0};
+    std::string_view shield_max_content_length_rule_name_{};
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
     cache::PrimaryKey primary_key_;
     cache::PrimaryKey get_key_;

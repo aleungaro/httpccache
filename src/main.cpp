@@ -1,17 +1,25 @@
 #include "config/config.hpp"
 #include "net/signal_watcher.hpp"
 #include "net/socket.hpp"
+#ifdef HTTPCCACHE_ENABLE_TLS
+#include "net/tls_context.hpp"
+#include "net/tls_transport.hpp"
+#endif
 #include "proxy/server.hpp"
 #include "util/logger.hpp"
 
+#include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <memory>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <string>
 #include <string_view>
+#include <sys/uio.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
@@ -21,12 +29,13 @@ namespace {
 void print_usage() {
     std::fprintf(stderr,
                  "Usage: httpccache [options]\n"
-                 "  -c, --config <path>         Path to TOML configuration file\n"
-                 "      --check-config <path>   Validate configuration file and exit\n"
-                 "      --healthcheck <h:p>     TCP connect probe to <host:port> and exit (0=ok, 1=fail)\n"
-                 "      --log-level <level>     Override log level (debug|info|warn|error)\n"
-                 "      --version               Print version and exit\n"
-                 "  -h, --help                  Show this help\n");
+                 "  -c, --config <path>                Path to TOML configuration file\n"
+                 "      --check-config <path>          Validate configuration file and exit\n"
+                 "      --healthcheck <h:p>            TCP connect probe to <host:port> (0=ok, 1=fail)\n"
+                 "      --healthcheck-https <h:p> <p>  HTTPS/mTLS GET probe (optional --cert/--key/--ca)\n"
+                 "      --log-level <level>            Override log level (debug|info|warn|error)\n"
+                 "      --version                      Print version and exit\n"
+                 "  -h, --help                         Show this help\n");
 }
 
 int run_healthcheck(std::string_view target) {
@@ -75,6 +84,178 @@ int run_healthcheck(std::string_view target) {
     return 1;
 }
 
+int run_healthcheck_https(std::string_view target,
+                          std::string_view path,
+                          std::string_view cert_path,
+                          std::string_view key_path,
+                          std::string_view ca_path) {
+#ifndef HTTPCCACHE_ENABLE_TLS
+    (void)target;
+    (void)path;
+    (void)cert_path;
+    (void)key_path;
+    (void)ca_path;
+    std::fprintf(stderr,
+                 "Healthcheck HTTPS requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON\n");
+    return 1;
+#else
+    if (path.empty() || path.front() != '/' ||
+        path.find_first_of("\r\n \t") != std::string_view::npos) {
+        std::fprintf(stderr, "Healthcheck HTTPS invalid path '%.*s'\n",
+                     static_cast<int>(path.size()), path.data());
+        return 1;
+    }
+    auto ep = httpccache::config::parse_endpoint(target, /*allow_zero_port=*/false);
+    if (!ep) {
+        std::fprintf(stderr, "Healthcheck HTTPS invalid target '%.*s': %s\n",
+                     static_cast<int>(target.size()), target.data(), ep.error().message.c_str());
+        return 1;
+    }
+    auto resolved_all = httpccache::net::resolve_endpoint_all(*ep);
+    if (!resolved_all || resolved_all->empty()) {
+        std::fprintf(stderr, "Healthcheck HTTPS resolve failed: %s\n",
+                     resolved_all ? "no addresses returned" : resolved_all.error().message.c_str());
+        return 1;
+    }
+
+    httpccache::config::UpstreamConfig ucfg;
+    ucfg.name = "healthcheck-https";
+    ucfg.tls = true;
+    ucfg.tls_verify = true;
+    if (!ca_path.empty()) {
+        ucfg.tls_ca_file.assign(ca_path);
+    }
+    if (!cert_path.empty()) {
+        ucfg.tls_client_cert.assign(cert_path);
+        ucfg.tls_client_key.assign(key_path);
+    }
+    auto cli_ctx = httpccache::net::TlsClientContext::create(ucfg, {"http/1.1"});
+    if (!cli_ctx) {
+        std::fprintf(stderr, "Healthcheck HTTPS TLS context failed: %s\n",
+                     cli_ctx.error().message.c_str());
+        return 1;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    auto wait_fd = [&](int fd, short events) -> bool {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int timeout_ms = static_cast<int>(std::max<int64_t>(1, rem_ms));
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = events;
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1, timeout_ms);
+        } while (prc < 0 && errno == EINTR);
+        return prc > 0;
+    };
+
+    std::string req;
+    req.reserve(path.size() + 64);
+    req.append("GET ");
+    req.append(path);
+    req.append(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    for (const auto& addr : *resolved_all) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        bool connected = false;
+        auto fd = httpccache::net::connect_nonblocking(addr, connected);
+        if (!fd) {
+            continue;
+        }
+        if (!connected) {
+            if (!wait_fd(fd->get(), POLLOUT) ||
+                httpccache::net::check_connect_error(fd->get()) != 0) {
+                continue;
+            }
+        }
+        auto tls = httpccache::net::TlsTransport::create_client(std::move(*fd), *cli_ctx, ep->host);
+        if (!tls) {
+            continue;
+        }
+        bool hs_ok = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto io = (*tls)->handshake();
+            if (io.status == httpccache::net::IoStatus::Ok && (*tls)->handshake_done()) {
+                hs_ok = true;
+                break;
+            }
+            if (io.status == httpccache::net::IoStatus::WantRead ||
+                io.status == httpccache::net::IoStatus::WouldBlock) {
+                if (!wait_fd((*tls)->fd(), POLLIN)) break;
+            } else if (io.status == httpccache::net::IoStatus::WantWrite) {
+                if (!wait_fd((*tls)->fd(), POLLOUT)) break;
+            } else {
+                break;
+            }
+        }
+        if (!hs_ok) {
+            continue;
+        }
+
+        size_t sent = 0;
+        while (sent < req.size() && std::chrono::steady_clock::now() < deadline) {
+            struct iovec iov{};
+            iov.iov_base = const_cast<char*>(req.data() + sent);
+            iov.iov_len = req.size() - sent;
+            const auto io = (*tls)->writev(std::span<const struct iovec>{&iov, 1});
+            if (io.status == httpccache::net::IoStatus::Ok) {
+                sent += io.bytes;
+            } else if (io.status == httpccache::net::IoStatus::WantRead) {
+                if (!wait_fd((*tls)->fd(), POLLIN)) break;
+            } else if (io.status == httpccache::net::IoStatus::WantWrite ||
+                       io.status == httpccache::net::IoStatus::WouldBlock) {
+                if (!wait_fd((*tls)->fd(), POLLOUT)) break;
+            } else {
+                break;
+            }
+        }
+        if (sent < req.size()) {
+            continue;
+        }
+
+        std::string resp;
+        resp.reserve(256);
+        std::array<std::byte, 512> buf{};
+        while (resp.size() < 1024 && resp.find("\r\n") == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            const auto io = (*tls)->read(buf);
+            if (io.status == httpccache::net::IoStatus::Ok) {
+                if (io.bytes == 0) break;
+                resp.append(reinterpret_cast<const char*>(buf.data()), io.bytes);
+            } else if (io.status == httpccache::net::IoStatus::WantRead ||
+                       io.status == httpccache::net::IoStatus::WouldBlock) {
+                if (!wait_fd((*tls)->fd(), POLLIN)) break;
+            } else if (io.status == httpccache::net::IoStatus::WantWrite) {
+                if (!wait_fd((*tls)->fd(), POLLOUT)) break;
+            } else {
+                break;
+            }
+        }
+
+        const size_t eol = resp.find("\r\n");
+        const std::string_view status_line =
+            (eol == std::string::npos) ? std::string_view(resp)
+                                       : std::string_view(resp).substr(0, eol);
+        if ((status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) &&
+            status_line.size() >= 12) {
+            uint16_t code = 0;
+            const auto [p, ec] =
+                std::from_chars(status_line.data() + 9, status_line.data() + 12, code);
+            if (ec == std::errc{} && p == status_line.data() + 12 && code >= 200 && code <= 299) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -83,8 +264,14 @@ int main(int argc, char** argv) {
     try {
     std::string config_path;
     std::string healthcheck_target;
+    std::string healthcheck_https_target;
+    std::string healthcheck_https_path;
+    std::string healthcheck_cert;
+    std::string healthcheck_key;
+    std::string healthcheck_ca;
     bool has_config_flag = false;
     bool has_healthcheck_flag = false;
+    bool has_healthcheck_https_flag = false;
     bool check_only = false;
     std::optional<httpccache::LogLevel> log_level_override;
 
@@ -96,11 +283,11 @@ int main(int argc, char** argv) {
         }
         if (arg == "--version") {
 #if defined(HTTPCCACHE_ENABLE_TLS) && defined(HTTPCCACHE_ENABLE_H2)
-            std::printf("httpccache 3.0.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
+            std::printf("httpccache 3.0.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
 #elif defined(HTTPCCACHE_ENABLE_TLS)
-            std::printf("httpccache 3.0.0+tls (C++23, Linux epoll, OpenSSL TLS)\n");
+            std::printf("httpccache 3.0.1+tls (C++23, Linux epoll, OpenSSL TLS)\n");
 #else
-            std::printf("httpccache 3.0.0 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 3.0.1 (C++23, zero-dep Linux epoll)\n");
 #endif
             return 0;
         }
@@ -136,6 +323,36 @@ int main(int argc, char** argv) {
             }
             healthcheck_target = argv[++i];
             has_healthcheck_flag = true;
+        } else if (arg == "--healthcheck-https") {
+            if (i + 2 >= argc) {
+                std::fprintf(stderr, "Missing <host:port> <path> for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
+            healthcheck_https_target = argv[++i];
+            healthcheck_https_path = argv[++i];
+            has_healthcheck_https_flag = true;
+        } else if (arg == "--cert") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
+            healthcheck_cert = argv[++i];
+        } else if (arg == "--key") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
+            healthcheck_key = argv[++i];
+        } else if (arg == "--ca") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for %s\n", argv[i]);
+                print_usage();
+                return 2;
+            }
+            healthcheck_ca = argv[++i];
         } else if (arg == "--log-level") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for %s\n", argv[i]);
@@ -157,12 +374,37 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (has_healthcheck_flag && has_healthcheck_https_flag) {
+        std::fprintf(stderr, "Error: --healthcheck cannot be combined with --healthcheck-https\n");
+        return 2;
+    }
+    if (!has_healthcheck_https_flag &&
+        (!healthcheck_cert.empty() || !healthcheck_key.empty() || !healthcheck_ca.empty())) {
+        std::fprintf(stderr, "Error: --cert/--key/--ca require --healthcheck-https\n");
+        return 2;
+    }
+    if (healthcheck_cert.empty() != healthcheck_key.empty()) {
+        std::fprintf(stderr, "Error: --cert and --key must be specified together\n");
+        return 2;
+    }
+
     if (has_healthcheck_flag) {
         if (has_config_flag || check_only) {
             std::fprintf(stderr, "Error: --healthcheck cannot be combined with --config/--check-config\n");
             return 2;
         }
         return run_healthcheck(healthcheck_target);
+    }
+
+    if (has_healthcheck_https_flag) {
+        if (has_config_flag || check_only) {
+            std::fprintf(
+                stderr,
+                "Error: --healthcheck-https cannot be combined with --config/--check-config\n");
+            return 2;
+        }
+        return run_healthcheck_https(healthcheck_https_target, healthcheck_https_path,
+                                     healthcheck_cert, healthcheck_key, healthcheck_ca);
     }
 
     if (config_path.empty()) {

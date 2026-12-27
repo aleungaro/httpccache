@@ -746,16 +746,22 @@ TEST(HttpRange, EvaluateIfRangeStrongEtagWeakEtagAndHttpDate) {
     EXPECT_FALSE(evaluate_if_range("\"unterminated", kStrong, kLm));
     EXPECT_FALSE(evaluate_if_range("", kStrong, kLm));
 
-    // HTTP-date exact match (IMF-fixdate + equivalent RFC 850 / asctime)
-    EXPECT_TRUE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, kLm));
-    EXPECT_TRUE(evaluate_if_range("Sunday, 06-Nov-94 08:49:37 GMT", kStrong, kLm));
-    EXPECT_TRUE(evaluate_if_range("Sun Nov  6 08:49:37 1994", kStrong, kLm));
+    // HTTP-date comparison (RFC 9110 §8.8.2.2 / §13.1.5): requires Date - Last-Modified >= 1s!
+    constexpr int64_t kLmEpoch = 784111777LL; // Sun, 06 Nov 1994 08:49:37 GMT
+    // Exact match across all 3 RFC date formats when Date >= Last-Modified + 1s
+    EXPECT_TRUE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, kLm, kLmEpoch + 1));
+    EXPECT_TRUE(evaluate_if_range("Sunday, 06-Nov-94 08:49:37 GMT", kStrong, kLm, kLmEpoch + 60));
+    EXPECT_TRUE(evaluate_if_range("Sun Nov  6 08:49:37 1994", kStrong, kLm, kLmEpoch + 1));
+    // Weak Last-Modified (Date missing, Date == Last-Modified, or Date < Last-Modified) -> MUST be false!
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, kLm));
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, kLm, kLmEpoch));
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, kLm, kLmEpoch - 1));
     // HTTP-date mismatch (1 second later or earlier) -> must return false (full 200)
-    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:38 GMT", kStrong, kLm));
-    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:36 GMT", kStrong, kLm));
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:38 GMT", kStrong, kLm, kLmEpoch + 10));
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:36 GMT", kStrong, kLm, kLmEpoch + 10));
     // Missing cached Last-Modified or invalid date
-    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, ""));
-    EXPECT_FALSE(evaluate_if_range("not-a-date", kStrong, kLm));
+    EXPECT_FALSE(evaluate_if_range("Sun, 06 Nov 1994 08:49:37 GMT", kStrong, "", kLmEpoch + 10));
+    EXPECT_FALSE(evaluate_if_range("not-a-date", kStrong, kLm, kLmEpoch + 10));
 }
 
 TEST(WebSocket, ValidationAllow101AndUpstreamSerialization) {
@@ -904,4 +910,38 @@ TEST(WebSocket, ValidationAllow101AndUpstreamSerialization) {
     // 4. Reason phrases for 101 and 416
     EXPECT_EQ(default_reason_phrase(101), "Switching Protocols");
     EXPECT_EQ(default_reason_phrase(416), "Range Not Satisfiable");
+
+    // 5. #204 #3: Canonical 24-char Base64 Sec-WebSocket-Key validation + zero-dep SHA-1 Accept
+    EXPECT_TRUE(is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZQ=="));
+    EXPECT_TRUE(is_valid_websocket_key("AAAAAAAAAAAAAAAAAAAAAA=="));
+    EXPECT_TRUE(is_valid_websocket_key("/////////////////////w=="));
+    EXPECT_TRUE(is_valid_websocket_key("0123456789+/ABCDEFGHAg=="));
+    EXPECT_FALSE(is_valid_websocket_key(""));
+    EXPECT_FALSE(is_valid_websocket_key("shortkey"));
+    EXPECT_FALSE(is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZQ="));   // 23 chars
+    EXPECT_FALSE(is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZQ===")); // 25 chars
+    EXPECT_FALSE(is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZQAA"));  // missing "=="
+    EXPECT_FALSE(is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZR=="));  // non-zero padding bits ('R')
+    EXPECT_FALSE(is_valid_websocket_key("dGhlIHNhbXBsZSBub25j$Q=="));  // non-base64 char '$'
+
+    // Invalid non-Base64 Sec-WebSocket-Key rejected by is_valid_websocket_upgrade_request()
+    {
+        HttpParser p(HttpParser::Mode::Request);
+        constexpr std::string_view bad_key_req =
+            "GET /chat HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            "Sec-WebSocket-Key: not-base64-key-value!!\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        ASSERT_EQ(p.consume_head(as_bytes_sv(bad_key_req)).status,
+                  HttpParser::StepStatus::HeadComplete);
+        EXPECT_FALSE(is_valid_websocket_upgrade_request(p.head(), p.head_buf()));
+    }
+
+    // RFC 6455 §1.3 & multi-block SHA-1 test vectors
+    EXPECT_EQ(compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+              "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    EXPECT_EQ(compute_websocket_accept("AAAAAAAAAAAAAAAAAAAAAA=="),
+              "ICX+Yqv66kxgM0FcWaLWlFLwTAI=");
+    EXPECT_EQ(compute_websocket_accept("/////////////////////w=="),
+              "XXpj4jYzLM2yUE0C7TIgMwTQh2g=");
+    EXPECT_EQ(compute_websocket_accept("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+              "NxYEIl52w+su0lh863QC70fyRyc=");
 }

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cstring>
 
@@ -1260,6 +1261,26 @@ HttpParser::StepResult HttpParser::finish_close_delimited() noexcept {
     return StepResult::body_complete(0);
 }
 
+bool is_valid_websocket_key(std::string_view key) noexcept {
+    // RFC 6455 §4.1: Base64 encoding of a 16-byte nonce is strictly 24 chars:
+    // 22 Base64 data characters followed by "==", with the 4 trailing padding bits
+    // of char[21] equal to zero (i.e., char[21] in {'A', 'Q', 'g', 'w'}).
+    if (key.size() != 24u || key[22] != '=' || key[23] != '=') {
+        return false;
+    }
+    auto is_b64_data_char = [](char c) noexcept -> bool {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '+' || c == '/';
+    };
+    for (size_t i = 0; i < 21u; ++i) {
+        if (!is_b64_data_char(key[i])) {
+            return false;
+        }
+    }
+    const char last = key[21];
+    return last == 'A' || last == 'Q' || last == 'g' || last == 'w';
+}
+
 bool is_valid_websocket_upgrade_request(const ParsedHead& req, std::string_view base) noexcept {
     if (req.method != Method::Get || req.minor_version != 1) {
         return false;
@@ -1312,17 +1333,10 @@ bool is_valid_websocket_upgrade_request(const ParsedHead& req, std::string_view 
             case 17:
                 if (ascii_iequals(name, "Sec-WebSocket-Key")) {
                     ++ws_key_count;
-                    if (val.empty()) {
+                    ws_key_valid = is_valid_websocket_key(val);
+                    if (!ws_key_valid) {
                         return false;
                     }
-                    bool has_ws = false;
-                    for (char c : val) {
-                        if (is_ows(c)) {
-                            has_ws = true;
-                            break;
-                        }
-                    }
-                    ws_key_valid = !has_ws;
                 }
                 break;
             case 21:
@@ -1339,6 +1353,132 @@ bool is_valid_websocket_upgrade_request(const ParsedHead& req, std::string_view 
     return has_conn_upgrade && upgrade_count == 1 && upgrade_is_ws &&
            ws_key_count == 1 && ws_key_valid &&
            ws_ver_count == 1 && ws_ver_is_13;
+}
+
+std::string compute_websocket_accept(std::string_view key) {
+    // Pure zero-dep FIPS 180-4 SHA-1 + RFC 4648 Base64 for RFC 6455 §1.3 / §4.2.2.
+    static constexpr std::string_view kWsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    static constexpr char kBase64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    struct Sha1 {
+        uint32_t h[5]{
+            0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u,
+        };
+        std::array<uint8_t, 64> block{};
+        size_t block_len{0};
+        uint64_t total_bytes{0};
+
+        void process_block(const uint8_t blk[64]) noexcept {
+            uint32_t w[80];
+            for (size_t i = 0; i < 16u; ++i) {
+                w[i] = (static_cast<uint32_t>(blk[i * 4u]) << 24u) |
+                       (static_cast<uint32_t>(blk[i * 4u + 1u]) << 16u) |
+                       (static_cast<uint32_t>(blk[i * 4u + 2u]) << 8u) |
+                       static_cast<uint32_t>(blk[i * 4u + 3u]);
+            }
+            for (size_t i = 16u; i < 80u; ++i) {
+                w[i] = std::rotl(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1);
+            }
+            uint32_t a = h[0];
+            uint32_t b = h[1];
+            uint32_t c = h[2];
+            uint32_t d = h[3];
+            uint32_t e = h[4];
+            for (size_t i = 0; i < 80u; ++i) {
+                uint32_t f = 0;
+                uint32_t k = 0;
+                if (i < 20u) {
+                    f = (b & c) | ((~b) & d);
+                    k = 0x5A827999u;
+                } else if (i < 40u) {
+                    f = b ^ c ^ d;
+                    k = 0x6ED9EBA1u;
+                } else if (i < 60u) {
+                    f = (b & c) | (b & d) | (c & d);
+                    k = 0x8F1BBCDCu;
+                } else {
+                    f = b ^ c ^ d;
+                    k = 0xCA62C1D6u;
+                }
+                const uint32_t temp = std::rotl(a, 5) + f + e + k + w[i];
+                e = d;
+                d = c;
+                c = std::rotl(b, 30);
+                b = a;
+                a = temp;
+            }
+            h[0] += a;
+            h[1] += b;
+            h[2] += c;
+            h[3] += d;
+            h[4] += e;
+        }
+
+        void update(std::string_view sv) noexcept {
+            const auto* data = reinterpret_cast<const uint8_t*>(sv.data());
+            size_t len = sv.size();
+            total_bytes += static_cast<uint64_t>(len);
+            while (len > 0u) {
+                const size_t take = std::min(len, block.size() - block_len);
+                std::memcpy(block.data() + block_len, data, take);
+                block_len += take;
+                data += take;
+                len -= take;
+                if (block_len == block.size()) {
+                    process_block(block.data());
+                    block_len = 0u;
+                }
+            }
+        }
+
+        void finalize(std::array<uint8_t, 20>& digest) noexcept {
+            const uint64_t total_bits = total_bytes * 8ULL;
+            block[block_len++] = 0x80u;
+            if (block_len > 56u) {
+                std::memset(block.data() + block_len, 0, block.size() - block_len);
+                process_block(block.data());
+                block_len = 0u;
+            }
+            std::memset(block.data() + block_len, 0, 56u - block_len);
+            for (size_t i = 0; i < 8u; ++i) {
+                block[56u + i] = static_cast<uint8_t>((total_bits >> (56u - i * 8u)) & 0xFFu);
+            }
+            process_block(block.data());
+            for (size_t i = 0; i < 5u; ++i) {
+                digest[i * 4u] = static_cast<uint8_t>((h[i] >> 24u) & 0xFFu);
+                digest[i * 4u + 1u] = static_cast<uint8_t>((h[i] >> 16u) & 0xFFu);
+                digest[i * 4u + 2u] = static_cast<uint8_t>((h[i] >> 8u) & 0xFFu);
+                digest[i * 4u + 3u] = static_cast<uint8_t>(h[i] & 0xFFu);
+            }
+        }
+    };
+
+    Sha1 sha;
+    sha.update(key);
+    sha.update(kWsGuid);
+    std::array<uint8_t, 20> digest{};
+    sha.finalize(digest);
+
+    // Encode 20 bytes -> 28 Base64 chars (6 full 3-byte triplets + 1 final 2-byte pair + '=').
+    std::string out(28u, '=');
+    size_t dst = 0;
+    for (size_t i = 0; i < 18u; i += 3u) {
+        const uint32_t v = (static_cast<uint32_t>(digest[i]) << 16u) |
+                           (static_cast<uint32_t>(digest[i + 1u]) << 8u) |
+                           static_cast<uint32_t>(digest[i + 2u]);
+        out[dst++] = kBase64[(v >> 18u) & 0x3Fu];
+        out[dst++] = kBase64[(v >> 12u) & 0x3Fu];
+        out[dst++] = kBase64[(v >> 6u) & 0x3Fu];
+        out[dst++] = kBase64[v & 0x3Fu];
+    }
+    const uint32_t tail = (static_cast<uint32_t>(digest[18]) << 16u) |
+                          (static_cast<uint32_t>(digest[19]) << 8u);
+    out[dst++] = kBase64[(tail >> 18u) & 0x3Fu];
+    out[dst++] = kBase64[(tail >> 12u) & 0x3Fu];
+    out[dst++] = kBase64[(tail >> 6u) & 0x3Fu];
+    out[dst++] = '=';
+    return out;
 }
 
 } // namespace httpccache::http

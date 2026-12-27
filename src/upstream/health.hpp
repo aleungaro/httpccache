@@ -14,7 +14,9 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -205,6 +207,14 @@ public:
                               std::optional<size_t> exclude_idx,
                               uint64_t snap_generation,
                               bool* claimed_half_open_out = nullptr);
+    // Multi-exclude + Happy Eyeballs family-preference overload (enforces reset_snap_gen on
+    // half-open claims and avoids retry ping-pong across >1 failed backends).
+    [[nodiscard]] size_t pick(const ClusterInfo& cluster,
+                              MonotonicNs now_ns,
+                              std::span<const size_t> excluded_backends,
+                              uint64_t snap_generation = 0,
+                              bool* claimed_half_open_out = nullptr,
+                              sa_family_t prefer_family = AF_UNSPEC);
     void on_request_start(uint32_t backend_id,
                           const std::string& endpoint_key,
                           uint64_t req_snap_gen = 0);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace httpccache::http {
@@ -36,9 +37,13 @@ struct ByteRangeResult {
 // returns false iff the full 200 representation should be served instead.
 // - If trimmed if_range_val starts with '"' (strong ETag only — NEVER weak W/"..."),
 //   compares exact strong equality with cached_etag.
-// - Otherwise parses HTTP-date and compares exact equality with cached_last_modified.
-[[nodiscard]] bool evaluate_if_range(std::string_view if_range_val,
-                                     std::string_view cached_etag,
-                                     std::string_view cached_last_modified) noexcept;
+// - Otherwise parses HTTP-date, requires cached_date_s with (*cached_date_s - *cached_lm) >= 1
+//   (RFC 9110 §8.8.2.2 / §13.1.5 strong-validator rule), and compares exact equality with
+//   cached_last_modified.
+[[nodiscard]] bool evaluate_if_range(
+    std::string_view if_range_val,
+    std::string_view cached_etag,
+    std::string_view cached_last_modified,
+    std::optional<int64_t> cached_date_s = std::nullopt) noexcept;
 
 } // namespace httpccache::http

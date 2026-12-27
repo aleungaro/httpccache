@@ -192,10 +192,10 @@ data:
     user_agent_contains = [{{- range $i, $ua := .userAgentContains }}{{ if $i }}, {{ end }}{{ $ua | quote }}{{- end }}]
 {{- end }}
 {{- if .maxQueryBytes }}
-    max_query_bytes = {{ .maxQueryBytes }}
+    max_query_bytes = {{ if kindIs "string" .maxQueryBytes }}{{ .maxQueryBytes | quote }}{{ else }}{{ .maxQueryBytes | int64 }}{{ end }}
 {{- end }}
 {{- if .maxContentLength }}
-    max_content_length = {{ .maxContentLength }}
+    max_content_length = {{ if kindIs "string" .maxContentLength }}{{ .maxContentLength | quote }}{{ else }}{{ .maxContentLength | int64 }}{{ end }}
 {{- end }}
     status = {{ default 403 .status }}
 {{- end }}
@@ -218,7 +218,15 @@ data:
     health_rise = {{ default 2 .healthRise }}
     passive_fail_threshold = {{ default 5 .passiveFailThreshold }}
     passive_eject_duration = {{ default "10s" .passiveEjectDuration | quote }}
-    dns_refresh_interval = {{ default "30s" .dnsRefreshInterval | quote }}
+{{- if and (hasKey . "dnsRefreshInterval") (not (kindIs "invalid" .dnsRefreshInterval)) }}
+{{- if kindIs "string" .dnsRefreshInterval }}
+    dns_refresh_interval = {{ .dnsRefreshInterval | quote }}
+{{- else }}
+    dns_refresh_interval = {{ .dnsRefreshInterval | int64 }}
+{{- end }}
+{{- else }}
+    dns_refresh_interval = "30s"
+{{- end }}
     required_for_readyz = {{ if hasKey . "requiredForReadyz" }}{{ .requiredForReadyz }}{{ else }}true{{ end }}
     retry_on_5xx = {{ default false .retryOn5xx }}
     max_retries = {{ if hasKey . "maxRetries" }}{{ .maxRetries }}{{ else }}1{{ end }}

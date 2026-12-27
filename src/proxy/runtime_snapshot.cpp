@@ -107,6 +107,8 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     };
 
     std::unordered_map<std::string_view, PrevBackend> prev_backends;
+    std::unordered_map<std::string_view, std::shared_ptr<upstream::ClusterRetryBudget>>
+        prev_retry_budgets;
     upstream::DnsRefresher::ResolvedMap prev_resolved_by_base;
 #ifdef HTTPCCACHE_ENABLE_TLS
     std::unordered_map<std::string_view, std::shared_ptr<const net::TlsClientContext>>
@@ -119,6 +121,9 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     if (prev) {
         prev_resolved_by_base = extract_dns_baselines(*prev);
         for (const auto& cl : prev->clusters) {
+            if (cl.retry_budget) {
+                prev_retry_budgets.emplace(cl.name, cl.retry_budget);
+            }
             uint64_t fp = 0;
 #ifdef HTTPCCACHE_ENABLE_TLS
             if (cl.tls_ctx) {
@@ -330,6 +335,10 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         upstream::ClusterInfo ci;
         ci.name = u.name;
         ci.cfg = u;
+        if (const auto rbit = prev_retry_budgets.find(u.name);
+            rbit != prev_retry_budgets.end() && rbit->second) {
+            ci.retry_budget = rbit->second;
+        }
         ci.backends.reserve(u.servers.size());
 
         uint64_t cur_tls_fp = 0;
@@ -405,14 +414,28 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 ExpandedBackend eb;
                 if (const auto kit = dedup_by_key.find(key); kit != dedup_by_key.end()) {
                     eb = kit->second;
+                    if (const auto pit = prev_backends.find(eb.endpoint_key);
+                        pit != prev_backends.end() && pit->second.tls_params != cur_tp) {
+                        if (purged_keys.insert(eb.endpoint_key).second) {
+                            eb.health = std::make_shared<upstream::SharedBackendHealth>();
+                            kit->second.health = eb.health;
+                            snap->changed_ip_endpoints.push_back(eb.endpoint_key);
+                        }
+                    }
                 } else {
                     const uint32_t bid = next_backend_id++;
                     std::shared_ptr<upstream::SharedBackendHealth> health_ptr;
                     if (const auto pit = prev_backends.find(key); pit != prev_backends.end()) {
-                        if (net::resolved_addr_equal(pit->second.resolved, resolved_addr)) {
+                        const bool same_addr =
+                            net::resolved_addr_equal(pit->second.resolved, resolved_addr);
+                        const bool same_tls = (pit->second.tls_params == cur_tp);
+                        if (same_addr && same_tls) {
                             health_ptr = pit->second.health;
                         } else {
-                            // SEC2-MED-08: DNS IP changed -> fresh health + purge stale idle pool!
+                            // SEC2-MED-08 + V200-CRIT-02 + v3.0.1 (#206 #4): DNS IP or TLS
+                            // params/cert changed -> allocate fresh SharedBackendHealth + purge
+                            // stale idle pool so old-snapshot workers can never wedge
+                            // passive_half_open_inflight!
                             health_ptr = std::make_shared<upstream::SharedBackendHealth>();
                             if (purged_keys.insert(key).second) {
                                 snap->changed_ip_endpoints.push_back(key);
@@ -429,15 +452,6 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                         .health = std::move(health_ptr),
                     };
                     dedup_by_key.emplace(key, eb);
-                }
-
-                if (const auto pit = prev_backends.find(eb.endpoint_key);
-                    pit != prev_backends.end() && pit->second.tls_params != cur_tp) {
-                    // V200-CRIT-02 (#63 MED-02): Upstream TLS parameters or CA/client-cert file
-                    // contents changed on SIGHUP -> purge idle pool sockets!
-                    if (purged_keys.insert(eb.endpoint_key).second) {
-                        snap->changed_ip_endpoints.push_back(eb.endpoint_key);
-                    }
                 }
                 snap->active_endpoints.insert(eb.endpoint_key);
                 upstream::BackendInfo bi{

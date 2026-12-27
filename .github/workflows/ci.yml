@@ -370,8 +370,10 @@ jobs:
             --set admin.tls.secretName=admin-tls \
             --set admin.tls.clientCaSecretName=admin-ca \
             --set probes.mtls.clientCertSecretName=probe-mtls \
+            --set probes.mtls.serverCaSecretName=admin-server-ca \
             --set serviceMonitor.enabled=true \
-            --set networkPolicy.enabled=true > /tmp/helm-mtls.yaml
+            --set networkPolicy.enabled=true \
+            --set 'networkPolicy.ingress.proxyPeers=[]' > /tmp/helm-mtls.yaml
 
           python3 - <<'PY'
           import yaml
@@ -383,6 +385,18 @@ jobs:
               assert "ConfigMap" in kinds, f"missing ConfigMap in {path}"
               assert "Service" in kinds, f"missing Service in {path}"
               assert "NetworkPolicy" in kinds, f"missing NetworkPolicy in {path}"
+              if path == "/tmp/helm-mtls.yaml":
+                  dep = next(d for d in docs if d.get("kind") == "Deployment")
+                  c = dep["spec"]["template"]["spec"]["containers"][0]
+                  for probe_key in ("startupProbe", "livenessProbe", "readinessProbe"):
+                      cmd = c[probe_key]["exec"]["command"]
+                      assert cmd[0] == "/usr/local/bin/httpccache", f"unexpected probe cmd: {cmd}"
+                      assert "--healthcheck-https" in cmd, f"missing --healthcheck-https in {cmd}"
+                      assert "curl" not in cmd, f"curl must not appear in probe cmd: {cmd}"
+                  np = next(d for d in docs if d.get("kind") == "NetworkPolicy")
+                  assert np["spec"]["ingress"][0]["from"] == [], "empty proxyPeers must fail closed"
+                  dns_ports = {p["port"] for p in np["spec"]["egress"][0]["ports"]}
+                  assert {53, 5353}.issubset(dns_ports), f"expected 53 and 5353 in DNS egress: {dns_ports}"
               print(f"{path}: {len(docs)} valid manifests ({', '.join(kinds)})")
           PY
 
@@ -410,6 +424,10 @@ jobs:
             target: runtime-distroless
             enable_tls: "OFF"
             enable_h2: "OFF"
+          - variant: distroless-h2
+            target: runtime-distroless
+            enable_tls: "ON"
+            enable_h2: "ON"
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

@@ -1,4 +1,4 @@
-# Default values for httpccache (v3.0.0).
+# Default values for httpccache (v3.0.1).
 # Declare variables to be passed into your templates.
 
 # Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).
@@ -88,6 +88,10 @@ networkPolicy:
     allowSelfAdminPurge: true
   egress:
     allowDns: true
+    # DNS egress ports (53 for standard kube-dns/CoreDNS, 5353 for non-root CoreDNS targetPort).
+    dnsPorts:
+      - 53
+      - 5353
     dnsNamespaceLabels:
       kubernetes.io/metadata.name: kube-system
     # Optional NetworkPolicyPeer list restricting upstream origin egress destinations.
@@ -126,14 +130,17 @@ probes:
     failureThreshold: 2
     custom: {}
   # Admin mTLS probe configuration (kubelet httpGet cannot present a client certificate):
-  # - Set clientCertSecretName to mount a probe client cert at /etc/httpccache/probe-mtls (mode 0440)
-  #   and probe https://127.0.0.1:<adminPort>/healthz & /readyz with full draining semantics.
+  # - Set clientCertSecretName to mount a probe client cert at /etc/httpccache/probe-tls (mode 0440)
+  #   and probe https://127.0.0.1:<adminPort>/healthz & /readyz using native
+  #   `/usr/local/bin/httpccache --healthcheck-https` (zero external binaries; works in distroless).
+  # - Optionally set serverCaSecretName to verify the admin server certificate against a distinct CA
+  #   mounted at /etc/httpccache/probe-tls-ca (defaults to admin.tls.clientCaSecretName when unset).
   # - Or supply probes.{startup,liveness,readiness}.custom to use a custom local probe handler.
   # - If neither is set while admin mTLS is active, falling back to TCP --healthcheck loses /readyz
   #   drain & upstream-health semantics; set allowTcpReadinessFallback=false to fail fast instead.
   mtls:
     clientCertSecretName: ""
-    execBinary: "curl"
+    serverCaSecretName: ""
     allowTcpReadinessFallback: true
 
 resources:

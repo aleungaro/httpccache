@@ -1,6 +1,6 @@
 # httpccache
 
-An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux (`v3.0.0`), with native **O(1) L7 edge shield**, **zero-copy `206` Range serving**, opt-in **WebSocket `101` tunneling**, **OpenSSL TLS 1.3 / SNI / OCSP / CRL / mTLS**, and native **HTTP/2** ingress & multiplexed upstream pooling.
+An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux (`v3.0.1`), with native **O(1) L7 edge shield**, **zero-copy `206` Range serving**, opt-in **WebSocket `101` tunneling**, **OpenSSL TLS 1.3 / SNI / OCSP / CRL / mTLS**, and native **HTTP/2** ingress & multiplexed upstream pooling.
 
 `httpccache` is built for teams that want predictable, single-digit-to-low-tens-of-MiB RAM footprints (`~7–17 MiB` RSS under load), lock-free hot-key serving, and strict RFC 9111 caching & smuggling defenses without dragging in a heavy runtime. The default build is **100% zero-dependency** (C++23 standard library + Linux/POSIX syscalls only); optional compile flags enable native TLS 1.3/mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`) and HTTP/2 multiplexing (`-DHTTPCCACHE_ENABLE_H2=ON`).
 
@@ -128,7 +128,7 @@ Measured with `python3 bench/run_bench.py --build-dir build/release --duration-s
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Full `v2.2.1` 7-scenario benchmark report, hardware/compiler details, methodology, and reproduction commands |
 | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Production SRE incident response: L2 recovery, emergency URI/soft/prefix/tag/batch purge, zero-downtime `SIGHUP` & auto TLS rotation, H2/overload triage |
 | [`config/httpccache.example.toml`](config/httpccache.example.toml) | Complete annotated TOML configuration reference (all live-reloadable and restart-only keys) |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release history through `v3.0.0` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history through `v3.0.1` |
 
 ---
 

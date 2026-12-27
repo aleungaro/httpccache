@@ -137,6 +137,28 @@ constexpr uint32_t kMaxRemoteConcurrentStreamsCap = 10'000;
     return nv;
 }
 
+[[nodiscard]] bool matches_profile_key(std::string_view pool_key,
+                                       std::string_view profile_key) noexcept {
+    if (profile_key.empty()) {
+        return false;
+    }
+    if (pool_key == profile_key) {
+        return true;
+    }
+    auto is_delim = [](char c) noexcept { return c == '|' || c == '@'; };
+    size_t pos = 0;
+    while ((pos = pool_key.find(profile_key, pos)) != std::string_view::npos) {
+        const bool left_ok = (pos == 0) || is_delim(pool_key[pos - 1]);
+        const size_t end = pos + profile_key.size();
+        const bool right_ok = (end == pool_key.size()) || is_delim(pool_key[end]);
+        if (left_ok && right_ok) {
+            return true;
+        }
+        ++pos;
+    }
+    return false;
+}
+
 } // namespace
 
 struct H2UpstreamPool::StreamEntry {
@@ -154,6 +176,8 @@ struct H2UpstreamPool::StreamEntry {
     bool has_body{false};
     bool req_body_eof{true};
     bool body_deferred{false};
+    bool manual_flow_control{false};
+    bool request_submitted{false};
     std::function<ssize_t(std::span<std::byte> dst, bool& eof)> body_reader;
 
     H2UpstreamCallbacks cbs;
@@ -162,8 +186,11 @@ struct H2UpstreamPool::StreamEntry {
     uint16_t pending_status{0};
     bool has_pending_status{false};
     bool resp_header_invalid{false};
+    uint32_t interim_1xx_count{0};
     size_t resp_header_count{0};
     size_t resp_header_bytes{0};
+    size_t trailer_header_count{0};
+    size_t trailer_header_bytes{0};
     std::vector<std::pair<std::string, std::string>> pending_resp_headers;
     bool headers_delivered{false};
     bool end_stream_queued{false};
@@ -176,8 +203,20 @@ struct H2UpstreamPool::StreamEntry {
         cbs.on_data = nullptr;
         cbs.on_reset = nullptr;
         cbs.on_error = nullptr;
+        cbs.on_error_detail = nullptr;
         cbs.on_fallback_http1 = nullptr;
         body_reader = nullptr;
+    }
+
+    void invoke_error(Error err, bool before_request_sent) {
+        auto on_err_detail = std::move(cbs.on_error_detail);
+        auto on_err = std::move(cbs.on_error);
+        clear_callbacks();
+        if (on_err_detail) {
+            on_err_detail(std::move(err), before_request_sent);
+        } else if (on_err) {
+            on_err(std::move(err));
+        }
     }
 };
 
@@ -259,9 +298,14 @@ public:
     [[nodiscard]] MonotonicNs last_activity_ns() const noexcept { return last_activity_ns_; }
 
     [[nodiscard]] bool can_accept_new_streams() const noexcept {
-        return (state_ == State::Connecting || state_ == State::TlsHandshaking ||
-                state_ == State::Active) &&
-               !goaway_received_ && !retiring_;
+        if (goaway_received_ || retiring_) {
+            return false;
+        }
+        if (state_ == State::Active) {
+            return session_ != nullptr &&
+                   nghttp2_session_get_next_stream_id(session_.get()) < (1u << 31);
+        }
+        return state_ == State::Connecting || state_ == State::TlsHandshaking;
     }
 
     [[nodiscard]] size_t in_flight_count() const noexcept {
@@ -291,13 +335,36 @@ public:
         touch_activity();
         if (state_ == State::Active && !goaway_received_ && !retiring_ &&
             streams_.size() < static_cast<size_t>(remote_max_concurrent_streams_)) {
-            if (submit_stream_to_nghttp2(std::move(st))) {
+            if (submit_stream_to_nghttp2(std::move(st), /*defer_errors=*/from_start_stream)) {
                 pump_writes(/*defer_errors=*/from_start_stream);
                 update_interest();
             }
             return;
         }
         queued_streams_.push_back(std::move(st));
+    }
+
+    void consume_data(const std::shared_ptr<StreamEntry>& st, size_t bytes) {
+        if (!st || bytes == 0 || st->cancelled || state_ == State::Closed || !session_) {
+            return;
+        }
+        const size_t n = std::min(bytes, st->unconsumed_bytes);
+        if (n == 0) {
+            return;
+        }
+        st->unconsumed_bytes -= n;
+        if (st->stream_id > 0 && streams_.contains(st->stream_id)) {
+            (void)nghttp2_session_consume(session_.get(), st->stream_id, n);
+        } else {
+            (void)nghttp2_session_consume_connection(session_.get(), n);
+        }
+        touch_activity();
+        if (in_nghttp2_cb_ || in_pump_writes_ || in_dispatch_) {
+            schedule_deferred_work();
+        } else {
+            pump_writes(/*defer_errors=*/false);
+            update_interest();
+        }
     }
 
     [[nodiscard]] bool send_body_chunk(const std::shared_ptr<StreamEntry>& st,
@@ -368,7 +435,8 @@ public:
 
     // Begin graceful retirement (used on purge_profile() or received GOAWAY).
     // Returns any unsent queued streams so the pool can re-dispatch or fail them.
-    std::vector<std::shared_ptr<StreamEntry>> begin_retire(bool send_client_goaway) {
+    std::vector<std::shared_ptr<StreamEntry>> begin_retire(bool send_client_goaway,
+                                                           bool defer_errors = false) {
         retiring_ = true;
         std::vector<std::shared_ptr<StreamEntry>> unsent;
         if (!queued_streams_.empty()) {
@@ -400,7 +468,7 @@ public:
 
         if (streams_.empty() && pending_events_.empty()) {
             if (!in_nghttp2_cb_ && !in_pump_writes_) {
-                pump_writes(/*defer_errors=*/false);
+                pump_writes(defer_errors);
             }
             if (state_ != State::Closed && streams_.empty() && pending_events_.empty() &&
                 out_off_ == out_buf_.size() &&
@@ -410,7 +478,7 @@ public:
                 update_interest();
             }
         } else if (!in_nghttp2_cb_ && !in_pump_writes_) {
-            pump_writes(/*defer_errors=*/false);
+            pump_writes(defer_errors);
             update_interest();
         }
         return unsent;
@@ -487,6 +555,7 @@ private:
         std::vector<std::pair<std::string, std::string>> headers;
         std::vector<std::byte> data;
         bool end_stream{false};
+        bool before_request_sent{false};
         uint32_t reset_error_code{0};
         Error err{};
     };
@@ -593,7 +662,7 @@ private:
                 return;
             }
             state_ = State::Active;
-            submit_queued_streams();
+            submit_queued_streams(defer_errors);
             pump_writes(defer_errors);
             if (state_ == State::Closed) {
                 return;
@@ -648,6 +717,9 @@ private:
         nghttp2_option_set_no_auto_window_update(opt.get(), 1);
         nghttp2_option_set_max_outbound_ack(opt.get(), 1000);
         nghttp2_option_set_max_settings(opt.get(), 32);
+#if defined(NGHTTP2_VERSION_NUM) && NGHTTP2_VERSION_NUM >= 0x013d00
+        nghttp2_option_set_max_continuations(opt.get(), 8);
+#endif
 
         nghttp2_session* raw_sess = nullptr;
         if (nghttp2_session_client_new2(&raw_sess, cbs.get(), this, opt.get()) != 0 ||
@@ -656,10 +728,12 @@ private:
         }
         session_.reset(raw_sess);
 
-        const std::array<nghttp2_settings_entry, 3> settings{{
+        const std::array<nghttp2_settings_entry, 4> settings{{
             {NGHTTP2_SETTINGS_ENABLE_PUSH, 0u},
             {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, kStreamInitialWindowBytes},
             {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 0u},
+            {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE,
+             static_cast<uint32_t>(kMaxResponseHeaderBytes)},
         }};
         if (nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, settings.data(),
                                     settings.size()) != 0) {
@@ -671,7 +745,8 @@ private:
         return true;
     }
 
-    [[nodiscard]] bool submit_stream_to_nghttp2(std::shared_ptr<StreamEntry> st) {
+    [[nodiscard]] bool submit_stream_to_nghttp2(std::shared_ptr<StreamEntry> st,
+                                                bool defer_errors = false) {
         if (!st || st->cancelled || !session_) {
             return false;
         }
@@ -698,18 +773,32 @@ private:
             session_.get(), nullptr, nvs.data(), nvs.size(), prd_ptr, nullptr);
         if (sid < 0) {
             if (sid == NGHTTP2_ERR_STREAM_ID_NOT_AVAILABLE) {
-                // Exhausted 2^31-1 stream IDs; retire this connection and spill onto a fresh one.
-                if (pool_ != nullptr) {
-                    auto unsent = begin_retire(/*send_client_goaway=*/true);
-                    unsent.insert(unsent.begin(), std::move(st));
-                    pool_->on_conn_retiring(bucket_key_, shared_from_this());
-                    pool_->redispatch_queued_streams(bucket_key_, std::move(unsent));
+                // Exhausted 2^31-1 stream IDs; detach & redispatch onto a fresh connection BEFORE
+                // retiring/closing so pool_ remains valid and the bucket survives spillover.
+                H2UpstreamPool* pool = pool_;
+                const BucketKey bkey = bucket_key_;
+                auto self = shared_from_this();
+                retiring_ = true;
+                std::vector<std::shared_ptr<StreamEntry>> unsent;
+                unsent.reserve(queued_streams_.size() + 1);
+                unsent.push_back(std::move(st));
+                for (auto& q : queued_streams_) {
+                    if (q && !q->cancelled) {
+                        unsent.push_back(std::move(q));
+                    }
                 }
+                queued_streams_.clear();
+                if (pool != nullptr) {
+                    pool->on_conn_retiring(bkey, self);
+                    pool->redispatch_queued_streams(bkey, std::move(unsent), defer_errors);
+                }
+                (void)begin_retire(/*send_client_goaway=*/true, defer_errors);
                 return false;
             }
             PendingEvent ev;
             ev.kind = PendingEvent::Kind::Error;
             ev.stream = std::move(st);
+            ev.before_request_sent = true;
             ev.err = Error::make(
                 ErrorCode::ProtocolError,
                 std::format("nghttp2_submit_request failed: {}", nghttp2_strerror(sid)));
@@ -719,12 +808,13 @@ private:
         }
 
         st->stream_id = sid;
+        st->request_submitted = true;
         streams_.emplace(sid, std::move(st));
         touch_activity();
         return true;
     }
 
-    void submit_queued_streams() {
+    void submit_queued_streams(bool defer_errors = false) {
         if (state_ != State::Active || goaway_received_ || retiring_) {
             return;
         }
@@ -735,7 +825,7 @@ private:
             if (!st || st->cancelled) {
                 continue;
             }
-            (void)submit_stream_to_nghttp2(std::move(st));
+            (void)submit_stream_to_nghttp2(std::move(st), defer_errors);
             if (state_ != State::Active || goaway_received_ || retiring_) {
                 break;
             }
@@ -756,7 +846,7 @@ private:
                 }
             }
             if (!spillover.empty()) {
-                pool_->redispatch_queued_streams(bucket_key_, std::move(spillover));
+                pool_->redispatch_queued_streams(bucket_key_, std::move(spillover), defer_errors);
             }
         }
     }
@@ -856,6 +946,7 @@ private:
         [[gnu::uninitialized]] std::array<std::byte, 16384> buf;
         size_t read_this_tick = 0;
         bool hit_eof = false;
+        bool hit_want_read = false;
 
         while (state_ != State::Closed && read_this_tick < kMaxReadBytesPerTick) {
             const auto io = transport_->read(buf);
@@ -885,6 +976,7 @@ private:
             } else if (io.status == net::IoStatus::WouldBlock ||
                        io.status == net::IoStatus::WantRead) {
                 want_write_for_read_ = false;
+                hit_want_read = true;
                 break;
             } else if (io.status == net::IoStatus::WantWrite) {
                 want_write_for_read_ = true;
@@ -910,9 +1002,9 @@ private:
             return;
         }
 
-        // If we hit kMaxReadBytesPerTick while OpenSSL still holds decrypted bytes in
-        // SSL_pending() / SSL_has_pending(), schedule a deferred drain so epoll never stalls.
-        if (state_ != State::Closed && !want_write_for_read_ && transport_ &&
+        // Only schedule a deferred read drain if we exited on tick cap (NOT after WantRead /
+        // WouldBlock, where SSL_has_pending() may still report a partial TLS record!).
+        if (state_ != State::Closed && !hit_want_read && !want_write_for_read_ && transport_ &&
             transport_->has_pending_read_bytes()) {
             schedule_deferred_work();
         }
@@ -1028,17 +1120,30 @@ private:
                                ev.end_stream);
                 }
 
-                if (chunk_len > 0 && st->unconsumed_bytes > 0 && state_ != State::Closed) {
-                    const size_t consume_n = std::min(chunk_len, st->unconsumed_bytes);
-                    st->unconsumed_bytes -= consume_n;
-                    if (session_) {
-                        if (streams_.contains(ev.stream_id)) {
-                            (void)nghttp2_session_consume(session_.get(), ev.stream_id, consume_n);
-                        } else {
-                            (void)nghttp2_session_consume_connection(session_.get(), consume_n);
+                if (!st->manual_flow_control) {
+                    if (chunk_len > 0 && st->unconsumed_bytes > 0 && state_ != State::Closed) {
+                        const size_t consume_n = std::min(chunk_len, st->unconsumed_bytes);
+                        st->unconsumed_bytes -= consume_n;
+                        if (session_) {
+                            if (streams_.contains(ev.stream_id)) {
+                                (void)nghttp2_session_consume(session_.get(), ev.stream_id,
+                                                              consume_n);
+                            } else {
+                                (void)nghttp2_session_consume_connection(session_.get(), consume_n);
+                            }
+                            consumed_any = true;
                         }
+                    }
+                } else if ((ev.end_stream || st->cancelled) && st->unconsumed_bytes > 0 &&
+                           state_ != State::Closed) {
+                    // Stream is finished/cancelled and unregistered; reclaim any remaining
+                    // connection window so sibling streams are never starved.
+                    if (session_) {
+                        (void)nghttp2_session_consume_connection(session_.get(),
+                                                                 st->unconsumed_bytes);
                         consumed_any = true;
                     }
+                    st->unconsumed_bytes = 0;
                 }
                 continue;
             }
@@ -1071,18 +1176,19 @@ private:
                         consumed_any = true;
                     }
                     auto on_reset_cb = std::move(st->cbs.on_reset);
-                    auto on_error_cb = std::move(st->cbs.on_error);
                     if (pool_ != nullptr) {
                         pool_->unregister_handle(st->handle_id);
                     }
-                    st->clear_callbacks();
                     if (on_reset_cb) {
+                        st->clear_callbacks();
                         on_reset_cb(ev.reset_error_code);
-                    } else if (on_error_cb) {
-                        on_error_cb(Error::make(
-                            ErrorCode::ProtocolError,
-                            std::format("upstream HTTP/2 stream reset (code={})",
-                                        ev.reset_error_code)));
+                    } else {
+                        const bool before_sent = (ev.reset_error_code == NGHTTP2_REFUSED_STREAM);
+                        st->invoke_error(
+                            Error::make(ErrorCode::ProtocolError,
+                                        std::format("upstream HTTP/2 stream reset (code={})",
+                                                    ev.reset_error_code)),
+                            before_sent);
                     }
                     break;
                 }
@@ -1094,14 +1200,10 @@ private:
                         st->unconsumed_bytes = 0;
                         consumed_any = true;
                     }
-                    auto on_error_cb = std::move(st->cbs.on_error);
                     if (pool_ != nullptr) {
                         pool_->unregister_handle(st->handle_id);
                     }
-                    st->clear_callbacks();
-                    if (on_error_cb) {
-                        on_error_cb(std::move(ev.err));
-                    }
+                    st->invoke_error(std::move(ev.err), ev.before_request_sent);
                     break;
                 }
                 case PendingEvent::Kind::Data:
@@ -1115,7 +1217,7 @@ private:
         }
     }
 
-    void flush_outbound_buffer(size_t& written_this_tick, bool defer_errors) {
+    [[nodiscard]] bool flush_outbound_buffer(size_t& written_this_tick, bool defer_errors) {
         while (state_ != State::Closed && out_off_ < out_buf_.size() &&
                written_this_tick < kMaxWriteBytesPerTick && transport_) {
             struct iovec iov{};
@@ -1151,9 +1253,10 @@ private:
                 } else {
                     fail_connection(std::move(err));
                 }
-                return;
+                return false;
             }
         }
+        return state_ != State::Closed;
     }
 
     void pump_writes(bool defer_errors) {
@@ -1168,7 +1271,77 @@ private:
         in_pump_writes_ = true;
         size_t written_this_tick = 0;
 
-        flush_outbound_buffer(written_this_tick, defer_errors);
+        if (!flush_outbound_buffer(written_this_tick, defer_errors)) {
+            in_pump_writes_ = false;
+            return;
+        }
+
+        // Coalesce consecutive small nghttp2_session_mem_send() slices (SETTINGS ACK,
+        // WINDOW_UPDATE, HEADERS, small DATA) into a 16 KiB staging buffer before calling
+        // SSL_write() so we avoid one TLS record + syscall per control frame.
+        [[gnu::uninitialized]] std::array<std::byte, 16384> stage;
+        size_t stage_len = 0;
+        bool write_failed = false;
+
+        auto fail_write = [&](const net::IoResult& io) {
+            stage_len = 0;
+            write_failed = true;
+            in_pump_writes_ = false;
+            Error err = io.status == net::IoStatus::Eof
+                            ? Error::make(ErrorCode::Closed, "upstream h2 write EOF")
+                            : Error::from_errno(io.err != 0 ? io.err : EPIPE,
+                                                "upstream h2 TLS write failed");
+            if (defer_errors) {
+                schedule_deferred_failure(std::move(err));
+            } else {
+                fail_connection(std::move(err));
+            }
+        };
+
+        auto flush_stage = [&]() -> bool {
+            if (stage_len == 0) {
+                return true;
+            }
+            struct iovec iov{};
+            iov.iov_base = stage.data();
+            iov.iov_len = stage_len;
+            const auto io = transport_->writev(std::span<const struct iovec>{&iov, 1});
+            if (io.status == net::IoStatus::Ok) {
+                want_read_for_write_ = false;
+                written_this_tick += io.bytes;
+                if (io.bytes > 0) {
+                    touch_activity();
+                }
+                if (io.bytes < stage_len) {
+                    const size_t rem = stage_len - io.bytes;
+                    out_buf_.resize(rem);
+                    std::memcpy(out_buf_.data(), stage.data() + io.bytes, rem);
+                    out_off_ = 0;
+                    stage_len = 0;
+                    return false;
+                }
+                stage_len = 0;
+                return true;
+            }
+            if (io.status == net::IoStatus::WouldBlock || io.status == net::IoStatus::WantWrite) {
+                want_read_for_write_ = false;
+                out_buf_.resize(stage_len);
+                std::memcpy(out_buf_.data(), stage.data(), stage_len);
+                out_off_ = 0;
+                stage_len = 0;
+                return false;
+            }
+            if (io.status == net::IoStatus::WantRead) {
+                want_read_for_write_ = true;
+                out_buf_.resize(stage_len);
+                std::memcpy(out_buf_.data(), stage.data(), stage_len);
+                out_off_ = 0;
+                stage_len = 0;
+                return false;
+            }
+            fail_write(io);
+            return false;
+        };
 
         while (state_ != State::Closed && out_off_ == out_buf_.size() && !want_read_for_write_ &&
                written_this_tick < kMaxWriteBytesPerTick && session_) {
@@ -1178,6 +1351,7 @@ private:
             in_nghttp2_cb_ = false;
 
             if (n < 0) {
+                stage_len = 0;
                 in_pump_writes_ = false;
                 Error err = Error::make(
                     ErrorCode::ProtocolError,
@@ -1191,21 +1365,105 @@ private:
                 return;
             }
             if (n == 0) {
+                (void)flush_stage();
+                if (write_failed) {
+                    return;
+                }
                 break;
             }
 
             const size_t len = static_cast<size_t>(n);
-            out_buf_.resize(len);
-            std::memcpy(out_buf_.data(), data_ptr, len);
-            out_off_ = 0;
+            if (stage_len + len <= stage.size()) {
+                std::memcpy(stage.data() + stage_len, data_ptr, len);
+                stage_len += len;
+                if (stage_len == stage.size()) {
+                    if (!flush_stage()) {
+                        if (write_failed) {
+                            return;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
 
-            flush_outbound_buffer(written_this_tick, defer_errors);
-            if (out_off_ < out_buf_.size()) {
+            if (stage_len > 0) {
+                if (!flush_stage()) {
+                    if (write_failed) {
+                        return;
+                    }
+                    if (state_ != State::Closed) {
+                        const size_t old_sz = out_buf_.size();
+                        out_buf_.resize(old_sz + len);
+                        std::memcpy(out_buf_.data() + old_sz, data_ptr, len);
+                    }
+                    break;
+                }
+            }
+
+            if (len < stage.size()) {
+                std::memcpy(stage.data(), data_ptr, len);
+                stage_len = len;
+                continue;
+            }
+
+            struct iovec iov{};
+            iov.iov_base = const_cast<uint8_t*>(data_ptr);
+            iov.iov_len = len;
+            const auto io = transport_->writev(std::span<const struct iovec>{&iov, 1});
+            if (io.status == net::IoStatus::Ok) {
+                want_read_for_write_ = false;
+                written_this_tick += io.bytes;
+                if (io.bytes > 0) {
+                    touch_activity();
+                }
+                if (io.bytes < len) {
+                    const size_t rem = len - io.bytes;
+                    out_buf_.resize(rem);
+                    std::memcpy(out_buf_.data(), data_ptr + io.bytes, rem);
+                    out_off_ = 0;
+                    break;
+                }
+            } else if (io.status == net::IoStatus::WouldBlock ||
+                       io.status == net::IoStatus::WantWrite) {
+                want_read_for_write_ = false;
+                out_buf_.resize(len);
+                std::memcpy(out_buf_.data(), data_ptr, len);
+                out_off_ = 0;
                 break;
+            } else if (io.status == net::IoStatus::WantRead) {
+                want_read_for_write_ = true;
+                out_buf_.resize(len);
+                std::memcpy(out_buf_.data(), data_ptr, len);
+                out_off_ = 0;
+                break;
+            } else {
+                fail_write(io);
+                return;
+            }
+        }
+
+        if (state_ != State::Closed && stage_len > 0) {
+            (void)flush_stage();
+            if (write_failed) {
+                return;
             }
         }
 
         in_pump_writes_ = false;
+
+        // Drain any stream-close / reset events queued by nghttp2_session_mem_send() (e.g.
+        // when sending RST_STREAM after a callback returned NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE).
+        if (!pending_events_.empty() && state_ != State::Closed) {
+            if (defer_errors || in_dispatch_) {
+                schedule_deferred_work();
+            } else {
+                dispatch_pending_events();
+                if (state_ == State::Closed) {
+                    return;
+                }
+            }
+        }
 
         if (state_ == State::Draining && streams_.empty() && queued_streams_.empty() &&
             pending_events_.empty() && out_off_ == out_buf_.size() &&
@@ -1303,6 +1561,10 @@ private:
             return;
         }
         H2UpstreamPool* pool = pool_;
+        const BucketKey bkey = bucket_key_;
+        if (pool != nullptr) {
+            pool->record_negative_alpn(bkey);
+        }
         std::vector<std::shared_ptr<StreamEntry>> pending;
         pending.reserve(queued_streams_.size());
         for (auto& st : queued_streams_) {
@@ -1320,13 +1582,14 @@ private:
 
         for (auto& st : pending) {
             auto fb = std::move(st->cbs.on_fallback_http1);
-            auto on_err = std::move(st->cbs.on_error);
-            st->clear_callbacks();
             if (fb) {
+                st->clear_callbacks();
                 fb();
-            } else if (on_err) {
-                on_err(Error::make(ErrorCode::ProtocolError,
-                                   "upstream TLS ALPN negotiated non-h2 protocol"));
+            } else {
+                st->invoke_error(
+                    Error::make(ErrorCode::ProtocolError,
+                                "upstream TLS ALPN negotiated non-h2 protocol"),
+                    /*before_request_sent=*/true);
             }
         }
     }
@@ -1379,14 +1642,15 @@ private:
         streams_.clear();
         pending_events_.clear();
 
+        const bool had_goaway = goaway_received_;
+        const int32_t goaway_last_sid = last_goaway_stream_id_;
+
         close_and_notify_pool();
 
         for (auto& st : failed) {
-            auto on_err = std::move(st->cbs.on_error);
-            st->clear_callbacks();
-            if (on_err) {
-                on_err(err);
-            }
+            const bool before_sent =
+                !st->request_submitted || (had_goaway && st->stream_id > goaway_last_sid);
+            st->invoke_error(err, before_sent);
         }
     }
 
@@ -1441,8 +1705,18 @@ private:
             return 0;
         }
         StreamEntry& st = *it->second;
-        if (st.cancelled || st.headers_delivered) {
-            // Trailers after response headers are ignored cleanly.
+        if (st.cancelled) {
+            return 0;
+        }
+        if (st.headers_delivered) {
+            // Trailers after response headers are ignored, but still enforce count & byte caps
+            // to prevent unbounded HPACK/CONTINUATION CPU work from a malicious origin.
+            st.trailer_header_count += 1;
+            st.trailer_header_bytes += namelen + valuelen;
+            if (st.trailer_header_count > kMaxResponseHeaders ||
+                st.trailer_header_bytes > kMaxResponseHeaderBytes) {
+                return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+            }
             return 0;
         }
 
@@ -1543,7 +1817,12 @@ private:
                         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
                     }
                     if (st->pending_status >= 100u && st->pending_status <= 199u) {
-                        // Interim 1xx response: discard and wait for final response HEADERS.
+                        // Interim 1xx response: cap consecutive 1xx frames per stream to prevent
+                        // infinite 1xx loops from a malicious or misbehaving origin.
+                        st->interim_1xx_count += 1;
+                        if (st->interim_1xx_count > kMaxInterim1xxResponses) {
+                            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                        }
                         st->pending_status = 0;
                         st->has_pending_status = false;
                         st->pending_resp_headers.clear();
@@ -1838,12 +2117,30 @@ uint64_t H2UpstreamPool::start_stream(std::string_view pool_key,
         st->req_body_eof = true;
     }
 
+    st->manual_flow_control = req.manual_flow_control;
     st->cbs = std::move(cbs);
 
     BucketKey bkey{
         .pool_key = std::string(pool_key),
         .tls_fingerprint = tls_ctx->content_fingerprint(),
+        .sni = std::string(sni),
     };
+
+    // Negative H2 ALPN cache: if this (pool_key, tls_fingerprint, sni) recently negotiated a
+    // non-h2 protocol (e.g. http/1.1), skip the redundant TCP+TLS handshake and defer fallback.
+    if (auto nit = negative_alpn_until_.find(bkey); nit != negative_alpn_until_.end()) {
+        if (now_mono_ns() < nit->second) {
+            uint64_t hid = next_handle_id_++;
+            if (hid == 0) {
+                hid = next_handle_id_++;
+            }
+            st->handle_id = hid;
+            handle_index_.emplace(hid, HandleLocation{.conn = {}, .stream = st});
+            defer_alpn_fallback(std::move(st));
+            return hid;
+        }
+        negative_alpn_until_.erase(nit);
+    }
 
     auto [it, inserted] = buckets_.try_emplace(bkey);
     Bucket& bucket = it->second;
@@ -1892,6 +2189,38 @@ bool H2UpstreamPool::send_body_chunk(uint64_t handle_id,
     return conn->send_body_chunk(st, data, end_stream);
 }
 
+void H2UpstreamPool::consume_data(uint64_t handle_id, size_t bytes) {
+    if (handle_id == 0 || bytes == 0 || closing_all_) {
+        return;
+    }
+    auto it = handle_index_.find(handle_id);
+    if (it == handle_index_.end()) {
+        return;
+    }
+    auto conn = it->second.conn.lock();
+    auto st = it->second.stream;
+    if (!conn || !st) {
+        return;
+    }
+    conn->consume_data(st, bytes);
+}
+
+bool H2UpstreamPool::is_alpn_negatively_cached(
+    std::string_view pool_key,
+    const std::shared_ptr<const net::TlsClientContext>& tls_ctx,
+    std::string_view sni) const noexcept {
+    if (closing_all_ || pool_key.empty() || !tls_ctx) {
+        return false;
+    }
+    const BucketKey bkey{
+        .pool_key = std::string(pool_key),
+        .tls_fingerprint = tls_ctx->content_fingerprint(),
+        .sni = std::string(sni),
+    };
+    const auto it = negative_alpn_until_.find(bkey);
+    return it != negative_alpn_until_.end() && now_mono_ns() < it->second;
+}
+
 void H2UpstreamPool::cancel_stream(uint64_t handle_id) {
     if (handle_id == 0) {
         return;
@@ -1918,11 +2247,14 @@ void H2UpstreamPool::purge_profile(std::string_view tls_profile_key) {
         return;
     }
 
+    std::erase_if(negative_alpn_until_, [&](const auto& kv) {
+        return matches_profile_key(kv.first.pool_key, tls_profile_key);
+    });
+
     std::vector<BucketKey> matching_keys;
     for (const auto& [k, b] : buckets_) {
         (void)b;
-        if (k.pool_key == tls_profile_key ||
-            k.pool_key.find(tls_profile_key) != std::string::npos) {
+        if (matches_profile_key(k.pool_key, tls_profile_key)) {
             matching_keys.push_back(k);
         }
     }
@@ -1941,17 +2273,10 @@ void H2UpstreamPool::purge_profile(std::string_view tls_profile_key) {
             }
             auto unsent = conn->begin_retire(/*send_client_goaway=*/true);
             for (auto& st : unsent) {
-                if (st && !st->cancelled && !st->terminal_notified) {
-                    st->terminal_notified = true;
-                    unregister_handle(st->handle_id);
-                    auto on_err = std::move(st->cbs.on_error);
-                    st->clear_callbacks();
-                    if (on_err) {
-                        reactor_.defer([cb = std::move(on_err)]() mutable {
-                            cb(Error::make(ErrorCode::Closed, "upstream TLS profile purged"));
-                        });
-                    }
-                }
+                defer_stream_error(
+                    std::move(st),
+                    Error::make(ErrorCode::Closed, "upstream TLS profile purged"),
+                    /*before_request_sent=*/true);
             }
             if (conn->state() != H2UpstreamConn::State::Closed) {
                 draining_conns_.push_back(std::move(conn));
@@ -1992,6 +2317,7 @@ void H2UpstreamPool::close_all() {
         }
     }
     handle_index_.clear();
+    negative_alpn_until_.clear();
 
     for (auto& c : all_conns) {
         c->force_close_silent();
@@ -2004,6 +2330,9 @@ void H2UpstreamPool::sweep_idle(int64_t now_ns, int64_t idle_timeout_ns) {
     if (closing_all_ || idle_timeout_ns < 0) {
         return;
     }
+
+    std::erase_if(negative_alpn_until_,
+                  [now_ns](const auto& kv) { return kv.second <= now_ns; });
 
     std::vector<std::shared_ptr<H2UpstreamConn>> to_close;
     for (auto& [k, b] : buckets_) {
@@ -2137,7 +2466,8 @@ void H2UpstreamPool::on_conn_retiring(const BucketKey& key,
 }
 
 void H2UpstreamPool::redispatch_queued_streams(const BucketKey& key,
-                                               std::vector<std::shared_ptr<StreamEntry>> streams) {
+                                               std::vector<std::shared_ptr<StreamEntry>> streams,
+                                               bool defer_errors) {
     if (closing_all_ || streams.empty()) {
         return;
     }
@@ -2154,23 +2484,86 @@ void H2UpstreamPool::redispatch_queued_streams(const BucketKey& key,
             if (auto hit = handle_index_.find(st->handle_id); hit != handle_index_.end()) {
                 hit->second.conn = target;
             }
-            target->enqueue_stream(std::move(st), /*from_start_stream=*/false);
+            target->enqueue_stream(std::move(st), /*from_start_stream=*/defer_errors);
         } else {
-            st->terminal_notified = true;
-            unregister_handle(st->handle_id);
-            auto on_err = std::move(st->cbs.on_error);
-            st->clear_callbacks();
-            if (on_err) {
-                reactor_.defer([cb = std::move(on_err)]() mutable {
-                    cb(Error::make(ErrorCode::IoError,
-                                   "failed to open replacement HTTP/2 upstream connection"));
-                });
-            }
+            defer_stream_error(
+                std::move(st),
+                Error::make(ErrorCode::IoError,
+                            "failed to open replacement HTTP/2 upstream connection"),
+                /*before_request_sent=*/true);
         }
     }
     if (it != buckets_.end() && it->second.conns.empty()) {
         buckets_.erase(it);
     }
+}
+
+void H2UpstreamPool::defer_stream_error(std::shared_ptr<StreamEntry> st,
+                                        Error err,
+                                        bool before_request_sent) {
+    if (!st || st->cancelled || st->terminal_notified) {
+        return;
+    }
+    // Keep handle_id registered (with cleared conn weak_ptr) until the deferred callback runs so
+    // cancel_stream(handle_id) or close_all() cleanly suppresses the callback without UAF.
+    if (auto hit = handle_index_.find(st->handle_id); hit != handle_index_.end()) {
+        hit->second.conn.reset();
+    }
+    std::weak_ptr<bool> alive = alive_guard_;
+    reactor_.defer([this, alive = std::move(alive), st = std::move(st), err = std::move(err),
+                    before_request_sent]() mutable {
+        if (st->cancelled || st->terminal_notified) {
+            return;
+        }
+        st->terminal_notified = true;
+        if (!alive.expired()) {
+            unregister_handle(st->handle_id);
+        }
+        st->invoke_error(std::move(err), before_request_sent);
+    });
+}
+
+void H2UpstreamPool::defer_alpn_fallback(std::shared_ptr<StreamEntry> st) {
+    if (!st || st->cancelled || st->terminal_notified) {
+        return;
+    }
+    std::weak_ptr<bool> alive = alive_guard_;
+    reactor_.defer([this, alive = std::move(alive), st = std::move(st)]() mutable {
+        if (st->cancelled || st->terminal_notified) {
+            return;
+        }
+        st->terminal_notified = true;
+        if (!alive.expired()) {
+            unregister_handle(st->handle_id);
+        }
+        auto fb = std::move(st->cbs.on_fallback_http1);
+        if (fb) {
+            st->clear_callbacks();
+            fb();
+        } else {
+            st->invoke_error(
+                Error::make(ErrorCode::ProtocolError,
+                            "upstream TLS ALPN negotiated non-h2 protocol"),
+                /*before_request_sent=*/true);
+        }
+    });
+}
+
+void H2UpstreamPool::record_negative_alpn(const BucketKey& key) {
+    if (closing_all_) {
+        return;
+    }
+    const MonotonicNs now = now_mono_ns();
+    const MonotonicNs until = now + kNegativeAlpnTtlNs;
+    if (negative_alpn_until_.size() >= kMaxNegativeAlpnEntries &&
+        !negative_alpn_until_.contains(key)) {
+        std::erase_if(negative_alpn_until_,
+                      [now](const auto& kv) { return kv.second <= now; });
+        if (negative_alpn_until_.size() >= kMaxNegativeAlpnEntries) {
+            negative_alpn_until_.erase(negative_alpn_until_.begin());
+        }
+    }
+    negative_alpn_until_[key] = until;
 }
 
 void H2UpstreamPool::unregister_handle(uint64_t handle_id) noexcept {

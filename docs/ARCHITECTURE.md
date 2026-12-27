@@ -1,4 +1,4 @@
-# httpccache Architecture & Engineering Internals (`v3.0.0`)
+# httpccache Architecture & Engineering Internals (`v3.0.1`)
 
 Deep technical reference for `httpccache`'s thread-per-core runtime, 3-tier cache engine, singleflight coalescing, RFC compliance, security hardening, build/verification matrix, and repository layout.
 
@@ -210,7 +210,7 @@ setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/ts
 │   ├── ci.yml            # SHA-pinned GCC 6-preset + gcov, Clang+clang-tidy, TLS+H2, Helm, Docker, 100-case conformance
 │   ├── fuzz.yml          # PR & nightly 5-target libFuzzer + corpus caching
 │   └── release.yml       # Multi-arch GHCR, Trivy, Syft SBOM, Cosign, SLSA, CPack & Helm OCI
-├── CHANGELOG.md          # Release history through v3.0.0
+├── CHANGELOG.md          # Release history through v3.0.1
 ├── CMakeLists.txt        # CMake 3.25+ build, libFuzzer targets, GNUInstallDirs install & CPack (TGZ/DEB/RPM)
 ├── CMakePresets.json     # 14 presets (core, TLS, H2, ASan/UBSan, TSan, analyzer, coverage)
 ├── Dockerfile            # Multi-stage Debian Trixie & optional Distroless hardened images (opt-in ENABLE_TLS/ENABLE_H2)

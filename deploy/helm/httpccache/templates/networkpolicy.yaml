@@ -16,9 +16,11 @@ spec:
     - ports:
         - protocol: TCP
           port: {{ include "httpccache.containerPort" . }}
-      {{- with .Values.networkPolicy.ingress.proxyPeers }}
+      {{- if .Values.networkPolicy.ingress.proxyPeers }}
       from:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.networkPolicy.ingress.proxyPeers | nindent 8 }}
+      {{- else }}
+      from: []
       {{- end }}
     {{- if .Values.admin.enabled }}
     - ports:
@@ -40,11 +42,14 @@ spec:
     {{- end }}
   egress:
     {{- if .Values.networkPolicy.egress.allowDns }}
+    {{- $dnsPorts := .Values.networkPolicy.egress.dnsPorts | default (list 53 5353) }}
     - ports:
+        {{- range $dnsPorts }}
         - protocol: UDP
-          port: 53
+          port: {{ . }}
         - protocol: TCP
-          port: 53
+          port: {{ . }}
+        {{- end }}
       {{- with .Values.networkPolicy.egress.dnsNamespaceLabels }}
       to:
         - namespaceSelector:

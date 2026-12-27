@@ -303,7 +303,10 @@ void TlsTransport::close() noexcept {
 }
 
 bool TlsTransport::has_pending_read_bytes() const noexcept {
-    return ssl_ != nullptr && (SSL_pending(ssl_) > 0 || SSL_has_pending(ssl_) != 0);
+    // Only report already-decrypted application bytes ready for immediate SSL_read().
+    // SSL_has_pending() remains 1 on incomplete TLS records even after SSL_ERROR_WANT_READ,
+    // which would cause callers that reschedule deferred reads to livelock at 100% CPU.
+    return ssl_ != nullptr && SSL_pending(ssl_) > 0;
 }
 
 bool TlsTransport::is_idle_clean() const noexcept {
@@ -330,7 +333,8 @@ bool TlsTransport::is_idle_clean() const noexcept {
     ERR_clear_error();
     char tls_byte = 0;
     const int src = SSL_peek(ssl_, &tls_byte, 1);
-    if (src <= 0 && SSL_get_error(ssl_, src) == SSL_ERROR_WANT_READ && !has_pending_read_bytes()) {
+    if (src <= 0 && SSL_get_error(ssl_, src) == SSL_ERROR_WANT_READ &&
+        SSL_pending(ssl_) == 0 && SSL_has_pending(ssl_) == 0) {
         const ssize_t prc2 = ::recv(fd_.get(), &peek_byte, 1, MSG_PEEK | MSG_DONTWAIT);
         return prc2 < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
     }

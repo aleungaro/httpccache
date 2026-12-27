@@ -159,9 +159,13 @@ public:
                                               std::unique_ptr<net::Transport> transport,
                                               std::string peer_ip,
                                               uint64_t from_conn_id = 0,
-                                              shield::ClientNetKey net_key = {});
+                                              shield::ClientNetKey net_key = {},
+                                              shield::ClientIpAddr ip_addr = {});
     [[nodiscard]] std::optional<shield::ClientNetKey> active_alpn_handoff_net_key() const noexcept {
         return active_alpn_handoff_ip_;
+    }
+    [[nodiscard]] std::optional<shield::ClientIpAddr> active_alpn_handoff_ip_addr() const noexcept {
+        return active_alpn_handoff_ip_addr_;
     }
 
     // v2.1.0: Liveness heartbeat timestamp (monotonic ms, updated on every epoll tick).
@@ -356,12 +360,14 @@ private:
     std::array<WheelList, kWheelTotalBuckets> wheel_buckets_{};
     int64_t wheel_tick_{0};
     size_t wheel_count_{0};
+    bool in_wheel_sweep_{false};
 
     size_t active_h2_streams_{0};
     std::unordered_map<shield::ClientNetKey, uint32_t, ClientNetKeyHash> ip_conn_counts_;
     std::unordered_map<uint64_t, shield::ClientNetKey> conn_ip_keys_;
     std::optional<uint64_t> active_alpn_handoff_from_cid_;
     std::optional<shield::ClientNetKey> active_alpn_handoff_ip_;
+    std::optional<shield::ClientIpAddr> active_alpn_handoff_ip_addr_;
     uint64_t last_alpn_handoff_from_cid_{0};
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 

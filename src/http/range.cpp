@@ -100,7 +100,8 @@ ByteRangeResult parse_single_byte_range(std::string_view range_header,
 
 bool evaluate_if_range(std::string_view if_range_val,
                        std::string_view cached_etag,
-                       std::string_view cached_last_modified) noexcept {
+                       std::string_view cached_last_modified,
+                       std::optional<int64_t> cached_date_s) noexcept {
     const std::string_view val = trim_ows(if_range_val);
     if (val.empty()) {
         return false;
@@ -109,16 +110,20 @@ bool evaluate_if_range(std::string_view if_range_val,
     if (val.front() == '"') {
         return etag_strong_match(val, cached_etag);
     }
-    // Otherwise HTTP-date: must parse cleanly and exactly match cached Last-Modified.
+    // Otherwise HTTP-date: must parse cleanly, satisfy RFC 9110 §8.8.2.2 / §13.1.5 strong
+    // Last-Modified requirement (Date - Last-Modified >= 1s), and exactly match Last-Modified.
     const auto req_date = parse_http_date(val);
     if (!req_date) {
         return false;
     }
-    const auto cached_date = parse_http_date(cached_last_modified);
-    if (!cached_date) {
+    const auto cached_lm = parse_http_date(cached_last_modified);
+    if (!cached_lm) {
         return false;
     }
-    return *req_date == *cached_date;
+    if (!cached_date_s || *cached_date_s <= *cached_lm) {
+        return false;
+    }
+    return *req_date == *cached_lm;
 }
 
 } // namespace httpccache::http

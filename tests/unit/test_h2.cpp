@@ -604,6 +604,10 @@ public:
 
     [[nodiscard]] const std::string& negotiated_alpn() const noexcept { return negotiated_alpn_; }
     [[nodiscard]] SSL* raw_ssl() const noexcept { return ssl_.get(); }
+    [[nodiscard]] int raw_fd() const noexcept { return fd_; }
+    bool submit_rst(int32_t sid, uint32_t err) {
+        return sess_ && nghttp2_submit_rst_stream(sess_.get(), NGHTTP2_FLAG_NONE, sid, err) == 0;
+    }
 
     int32_t submit_request(std::string_view method,
                            std::string_view path,
@@ -1785,6 +1789,8 @@ public:
     std::atomic<uint32_t> h2_conns{0};
     std::atomic<uint32_t> h2_requests{0};
     std::atomic<uint32_t> h1_requests{0};
+    bool drop_after_post_received{false};
+    size_t large_stream_bytes{0};
 
     ~MockTlsH2Origin() { stop(); }
 
@@ -1935,6 +1941,23 @@ private:
             if (it == ctx->streams.end()) return 0;
             ctx->self->h2_requests.fetch_add(1, std::memory_order_relaxed);
             auto& st = *it->second;
+            if (ctx->self->drop_after_post_received && st.method == "POST") {
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+            }
+            if (ctx->self->large_stream_bytes > 0 && st.path.starts_with("/stream")) {
+                st.body.assign(ctx->self->large_stream_bytes, 'B');
+                const std::string cl = std::to_string(st.body.size());
+                std::array<nghttp2_nv, 4> hdrs{
+                    nv(":status", "200"),
+                    nv("content-type", "application/octet-stream"),
+                    nv("cache-control", "no-store"),
+                    nv("content-length", cl),
+                };
+                nghttp2_data_provider prd{};
+                prd.read_callback = &MockTlsH2Origin::read_cb;
+                (void)nghttp2_submit_response(sess, f->hd.stream_id, hdrs.data(), hdrs.size(), &prd);
+                return 0;
+            }
             st.body = std::format("h2-origin conn={} path={}", ctx->conn_seq, st.path);
             const std::string cl = std::to_string(st.body.size());
             std::array<nghttp2_nv, 4> hdrs{
@@ -2222,6 +2245,167 @@ TEST(Http2, V30UpstreamH2MultiplexingCachingAndAlpnFallback) {
     EXPECT_TRUE(client.response(s_fb2).header_value("cache-status").find("hit") !=
                 std::string::npos);
     EXPECT_EQ(h1_origin.h1_requests.load(), h1_before + 1u);
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, V301PartialTlsRecordNoLivelockAndForceAbortPendingClosedStreams) {
+    // v3.0.1 (#205 #1, #2):
+    // 1. A TLS+H2 client sending a partial TLS application record MUST NOT livelock the single
+    //    worker thread at 100% CPU; a second client on the same worker still receives 200 OK.
+    // 2. Sending HEADERS + RST_STREAM followed immediately by TCP RST (exercising
+    //    pending_closed_streams_ inside force_abort_now()) MUST NOT trigger UAF under ASan.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockTlsH2Origin origin;
+    origin.alpn_protocols = {"h2", "http/1.1"};
+    ASSERT_TRUE(origin.start(pki.server.cert_path, pki.server.key_path));
+
+    auto cfg = make_tls_h2_config(origin.port(), pki);
+    cfg.server.workers = 1;
+    cfg.upstreams[0].tls = true;
+    cfg.upstreams[0].http2 = true;
+    cfg.upstreams[0].tls_verify = true;
+    cfg.upstreams[0].tls_ca_file = pki.ca.cert_path;
+    cfg.upstreams[0].tls_sni = "localhost";
+    cfg.upstreams[0].health_check_interval = std::chrono::milliseconds(60000);
+
+    proxy::Server server(std::make_shared<const config::Config>(std::move(cfg)));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    // 1. Partial TLS record client on single-worker server.
+    {
+        H2TestClient bad_client;
+        ASSERT_TRUE(bad_client.connect(port, pki.ca.cert_path, {"h2"}));
+        ASSERT_EQ(bad_client.negotiated_alpn(), "h2");
+        // Inject raw incomplete TLS application_data record header claiming 200 bytes.
+        const uint8_t partial_rec[8] = {0x17, 0x03, 0x03, 0x00, 0xC8, 0xAA, 0xBB, 0xCC};
+        ASSERT_EQ(::send(bad_client.raw_fd(), partial_rec, sizeof(partial_rec), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(sizeof(partial_rec)));
+
+        // Healthy second H2 client on the SAME single worker must succeed promptly!
+        H2TestClient good_client;
+        ASSERT_TRUE(good_client.connect(port, pki.ca.cert_path, {"h2"}));
+        const int32_t sid = good_client.submit_request("GET", "/no-livelock");
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(good_client.pump_until([&]() { return good_client.response(sid).closed; }, 3000));
+        EXPECT_EQ(good_client.response(sid).status, 200);
+        good_client.close();
+        bad_client.close();
+    }
+
+    // 2. Rapid HEADERS + RST_STREAM + hard TCP RST (SO_LINGER=0) to exercise pending_closed_streams_
+    //    inside Http2ClientSession::force_abort_now() across multiple rounds under ASan.
+    for (int round = 0; round < 5; ++round) {
+        H2TestClient rst_client;
+        ASSERT_TRUE(rst_client.connect(port, pki.ca.cert_path, {"h2"}));
+        const int32_t sid = rst_client.submit_request("GET", std::format("/rst-abort-{}", round));
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(rst_client.submit_rst(sid, NGHTTP2_CANCEL));
+        ASSERT_TRUE(rst_client.flush_send());
+        struct linger lg{.l_onoff = 1, .l_linger = 0};
+        (void)::setsockopt(rst_client.raw_fd(), SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        rst_client.close();
+    }
+
+    // Verify server stays completely healthy after hard RST storms.
+    {
+        H2TestClient check;
+        ASSERT_TRUE(check.connect(port, pki.ca.cert_path, {"h2"}));
+        const int32_t sid = check.submit_request("GET", "/post-rst-ok");
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(check.pump_until([&]() { return check.response(sid).closed; }, 3000));
+        EXPECT_EQ(check.response(sid).status, 200);
+        check.close();
+    }
+
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, V301H2UpstreamBackpressureAndPostNonRetry) {
+    // v3.0.1 (#205 #4, #6; #204 #1):
+    // 1. Non-idempotent POST sent to an H2 origin that drops the connection after receiving the
+    //    request MUST NOT be retried on a second backend (even when max_retries = 2).
+    // 2. Large (512 KiB) uncacheable H2 upstream stream completes cleanly with manual flow control
+    //    backpressure when the downstream H2 client pauses reading.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockTlsH2Origin origin_drop;
+    origin_drop.alpn_protocols = {"h2"};
+    origin_drop.drop_after_post_received = true;
+    ASSERT_TRUE(origin_drop.start(pki.server.cert_path, pki.server.key_path));
+
+    MockTlsH2Origin origin_backup;
+    origin_backup.alpn_protocols = {"h2"};
+    ASSERT_TRUE(origin_backup.start(pki.server.cert_path, pki.server.key_path));
+
+    MockTlsH2Origin origin_stream;
+    origin_stream.alpn_protocols = {"h2"};
+    origin_stream.large_stream_bytes = 512u * 1024u;
+    ASSERT_TRUE(origin_stream.start(pki.server.cert_path, pki.server.key_path));
+
+    auto cfg = make_tls_h2_config(origin_drop.port(), pki);
+    cfg.server.workers = 1;
+    cfg.upstreams[0].name = "post_cluster";
+    cfg.upstreams[0].balancer = config::BalancerPolicy::RoundRobin;
+    cfg.upstreams[0].max_retries = 2;
+    cfg.upstreams[0].tls = true;
+    cfg.upstreams[0].http2 = true;
+    cfg.upstreams[0].tls_verify = true;
+    cfg.upstreams[0].tls_ca_file = pki.ca.cert_path;
+    cfg.upstreams[0].tls_sni = "localhost";
+    cfg.upstreams[0].health_check_interval = std::chrono::milliseconds(60000);
+    cfg.upstreams[0].servers = {
+        config::EndpointAddr{.host = "127.0.0.1", .port = origin_drop.port()},
+        config::EndpointAddr{.host = "127.0.0.1", .port = origin_backup.port()},
+    };
+
+    config::UpstreamConfig u_stream = cfg.upstreams[0];
+    u_stream.name = "stream_cluster";
+    u_stream.max_retries = 0;
+    u_stream.servers = {config::EndpointAddr{.host = "127.0.0.1", .port = origin_stream.port()}};
+    cfg.upstreams.push_back(std::move(u_stream));
+
+    cfg.routes[0].upstream = "post_cluster";
+    cfg.routes.insert(cfg.routes.begin(), config::RouteConfig{
+        .host = "*",
+        .prefix = "/stream",
+        .upstream = "stream_cluster",
+        .cache_enabled = false,
+    });
+
+    proxy::Server server(std::make_shared<const config::Config>(std::move(cfg)));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(port, pki.ca.cert_path, {"h2"}));
+
+    // 1. Send POST to /mutate (first RR backend is origin_drop). Origin receives POST and drops;
+    //    proxy MUST return 502 and MUST NOT replay POST to origin_backup!
+    {
+        const int32_t sid = client.submit_request("POST", "/mutate");
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(client.pump_until([&]() { return client.response(sid).closed; }, 5000));
+        EXPECT_EQ(client.response(sid).status, 502);
+        EXPECT_EQ(origin_drop.h2_requests.load(), 1u);
+        EXPECT_EQ(origin_backup.h2_requests.load(), 0u);
+    }
+
+    // 2. Stream 512 KiB uncacheable response from H2 origin with brief client read pause.
+    {
+        const int32_t sid = client.submit_request("GET", "/stream/big");
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(client.flush_send());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ASSERT_TRUE(client.pump_until([&]() { return client.response(sid).closed; }, 5000));
+        EXPECT_EQ(client.response(sid).status, 200);
+        EXPECT_EQ(client.response(sid).body.size(), 512u * 1024u);
+    }
 
     client.close();
     server.shutdown_gracefully();

@@ -43,6 +43,10 @@ struct H2UpstreamRequest {
     // Returns >0 bytes written into `dst`, 0 with `eof=true` on clean EOF, 0 with `eof=false` to
     // defer until resumed via send_body_chunk() / resume, or <0 to abort the stream.
     std::function<ssize_t(std::span<std::byte> dst, bool& eof)> body_reader{};
+    // When false (default), the pool automatically replenishes HTTP/2 flow-control windows as
+    // chunks are delivered to on_data. When true, callers drive backpressure by calling
+    // H2UpstreamPool::consume_data(handle_id, bytes) once downstream bytes are actually flushed.
+    bool manual_flow_control{false};
 };
 
 // Per-stream asynchronous callbacks invoked on the Reactor thread (never re-entrantly inside
@@ -55,6 +59,10 @@ struct H2UpstreamCallbacks {
     std::function<void(std::span<const std::byte> chunk, bool end_stream)> on_data;
     std::function<void(uint32_t error_code)> on_reset;
     std::function<void(Error err)> on_error;
+    // Preferred over `on_error` when set: passes `before_request_sent == true` only if the
+    // request was never submitted/transmitted to the origin (or rejected via REFUSED_STREAM /
+    // unprocessed GOAWAY), so callers can safely gate non-idempotent retries per RFC 9110 §9.2.2.
+    std::function<void(Error err, bool before_request_sent)> on_error_detail;
     // Invoked if TLS ALPN negotiated a non-"h2" protocol (e.g. "http/1.1") instead of "h2".
     std::function<void()> on_fallback_http1;
 };
@@ -72,6 +80,9 @@ public:
     static constexpr size_t kDefaultMaxConnsPerKey = 64;
     static constexpr size_t kMaxResponseHeaders = 256;
     static constexpr size_t kMaxResponseHeaderBytes = 64 * 1024;
+    static constexpr uint32_t kMaxInterim1xxResponses = 8;
+    static constexpr MonotonicNs kNegativeAlpnTtlNs = 60'000'000'000LL;
+    static constexpr size_t kMaxNegativeAlpnEntries = 1024;
 
     explicit H2UpstreamPool(net::Reactor& reactor,
                             const IClock& clock = SystemClock::instance()) noexcept;
@@ -107,6 +118,16 @@ public:
                                        std::span<const std::byte> data,
                                        bool end_stream);
 
+    // Replenish HTTP/2 stream and connection flow-control windows for a stream started with
+    // `manual_flow_control = true`. Safe no-op for unknown/completed/cancelled handle_ids.
+    void consume_data(uint64_t handle_id, size_t bytes);
+
+    // Check whether (pool_key, tls_ctx, sni) recently negotiated non-h2 ALPN (cached for 60s).
+    [[nodiscard]] bool is_alpn_negatively_cached(
+        std::string_view pool_key,
+        const std::shared_ptr<const net::TlsClientContext>& tls_ctx,
+        std::string_view sni) const noexcept;
+
     // Cancel a single stream (submits RST_STREAM NGHTTP2_CANCEL if active) without disturbing
     // sibling streams sharing the same HTTP/2 connection. Guarantees no further callbacks fire
     // for `handle_id`.
@@ -136,15 +157,18 @@ private:
     struct BucketKey {
         std::string pool_key;
         uint64_t tls_fingerprint{0};
+        std::string sni;
 
         [[nodiscard]] bool operator==(const BucketKey& other) const noexcept {
-            return tls_fingerprint == other.tls_fingerprint && pool_key == other.pool_key;
+            return tls_fingerprint == other.tls_fingerprint && pool_key == other.pool_key &&
+                   sni == other.sni;
         }
     };
 
     struct BucketKeyHash {
         [[nodiscard]] size_t operator()(const BucketKey& k) const noexcept {
-            return static_cast<size_t>(mix64(hash64(k.pool_key), k.tls_fingerprint));
+            return static_cast<size_t>(
+                mix64(mix64(hash64(k.pool_key), k.tls_fingerprint), hash64(k.sni)));
         }
     };
 
@@ -172,7 +196,13 @@ private:
     void on_conn_retiring(const BucketKey& key, std::shared_ptr<H2UpstreamConn> conn);
     void update_bucket_max_streams(const BucketKey& key, uint32_t max_streams) noexcept;
     void redispatch_queued_streams(const BucketKey& key,
-                                   std::vector<std::shared_ptr<StreamEntry>> streams);
+                                   std::vector<std::shared_ptr<StreamEntry>> streams,
+                                   bool defer_errors = false);
+    void defer_stream_error(std::shared_ptr<StreamEntry> st,
+                            Error err,
+                            bool before_request_sent);
+    void defer_alpn_fallback(std::shared_ptr<StreamEntry> st);
+    void record_negative_alpn(const BucketKey& key);
     void unregister_handle(uint64_t handle_id) noexcept;
     [[nodiscard]] MonotonicNs now_mono_ns() const noexcept;
 
@@ -181,10 +211,12 @@ private:
     uint64_t next_handle_id_{1};
     size_t max_conns_per_key_{kDefaultMaxConnsPerKey};
     bool closing_all_{false};
+    std::shared_ptr<bool> alive_guard_{std::make_shared<bool>(true)};
 
     std::unordered_map<BucketKey, Bucket, BucketKeyHash> buckets_;
     std::vector<std::shared_ptr<H2UpstreamConn>> draining_conns_;
     std::unordered_map<uint64_t, HandleLocation> handle_index_;
+    std::unordered_map<BucketKey, MonotonicNs, BucketKeyHash> negative_alpn_until_;
 };
 
 } // namespace httpccache::upstream

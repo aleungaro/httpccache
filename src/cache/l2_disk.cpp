@@ -107,6 +107,18 @@ bool pread_all(int fd, void* buf, size_t len, off_t off) noexcept {
     return true;
 }
 
+bool fsync_fd(int fd) noexcept {
+    while (true) {
+        if (::fsync(fd) == 0) {
+            return true;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+}
+
 void append_u32(std::vector<std::byte>& dst, uint32_t v) {
     const auto* p = reinterpret_cast<const std::byte*>(&v);
     dst.insert(dst.end(), p, p + sizeof(v));
@@ -456,6 +468,7 @@ VoidResult L2DiskCache::open(std::optional<config::L2SyncMode> sync_mode_overrid
         uint64_t gen;
     };
     std::vector<FoundSeg> valid_segs;
+    bool created_or_resized_any = false;
 
     for (uint32_t i = 0; i < num_segments_; ++i) {
         const std::string seg_name = std::format("seg_{:04d}.dat", i);
@@ -509,6 +522,7 @@ VoidResult L2DiskCache::open(std::optional<config::L2SyncMode> sync_mode_overrid
 
         const auto seg_bytes = static_cast<off_t>(cfg_.segment_size);
         if (st.st_size != seg_bytes) {
+            created_or_resized_any = true;
             // SEC2-MED-09: Prefer posix_fallocate() to reserve real disk blocks and avoid ENOSPC.
             if (st.st_size > seg_bytes) {
                 if (::ftruncate(fd, seg_bytes) != 0) {
@@ -530,6 +544,14 @@ VoidResult L2DiskCache::open(std::optional<config::L2SyncMode> sync_mode_overrid
                     }
                 }
             }
+            if (cfg_.sync_mode != config::L2SyncMode::None && !fsync_fd(fd)) {
+                const int saved_errno = errno;
+                record_io_error("fsync_open_segment", i, 0, static_cast<uint64_t>(seg_bytes),
+                                saved_errno);
+                rollback();
+                return std::unexpected(
+                    Error::from_errno(saved_errno, std::format("fsync L2 segment '{}'", seg_name)));
+            }
         } else {
             SegmentHeader hdr{};
             if (pread_all(fd, &hdr, sizeof(hdr), 0)) {
@@ -544,6 +566,15 @@ VoidResult L2DiskCache::open(std::optional<config::L2SyncMode> sync_mode_overrid
             }
         }
         segments_.push_back(std::move(seg));
+    }
+
+    if (created_or_resized_any && cfg_.sync_mode != config::L2SyncMode::None &&
+        !fsync_fd(dir_fd.get())) {
+        const int saved_errno = errno;
+        record_io_error("fsync_open_dir", 0, 0, 0, saved_errno);
+        rollback();
+        return std::unexpected(
+            Error::from_errno(saved_errno, std::format("fsync L2 dir '{}'", cfg_.dir)));
     }
 
     // Recover valid segments in ascending generation order so newer entries & tombstones win.
@@ -584,7 +615,12 @@ VoidResult L2DiskCache::open(std::optional<config::L2SyncMode> sync_mode_overrid
         return std::unexpected(Error::from_errno(saved_errno, "write initial L2 SegmentHeader"));
     }
     if (cfg_.sync_mode != config::L2SyncMode::None) {
-        (void)sync_segment_fd(active_seg.fd.get(), active_seg_idx_, "fdatasync_open_init");
+        if (!sync_segment_fd(active_seg.fd.get(), active_seg_idx_, "fdatasync_open_init")) {
+            const int saved_errno = errno;
+            rollback();
+            return std::unexpected(
+                Error::from_errno(saved_errno, "fdatasync initial L2 SegmentHeader"));
+        }
     }
     active_seg.generation.store(active_generation_, std::memory_order_release);
     // SEC2-LOW-03: Prune any recovered slots that pointed into the newly overwritten active segment.
@@ -902,7 +938,9 @@ bool L2DiskCache::sync_segment_fd(int fd, uint32_t seg_id, std::string_view op) 
         if (errno == EINTR) {
             continue;
         }
-        record_io_error(op, seg_id, 0, 0, errno);
+        const int saved_errno = errno;
+        record_io_error(op, seg_id, 0, 0, saved_errno);
+        errno = saved_errno;
         return false;
     }
 }
@@ -1080,10 +1118,13 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
                                std::optional<uint64_t> expected_epoch,
                                std::string_view primary_key_raw,
                                std::span<const std::string> tags) {
-    // Pre-reserve per-segment reverse tracking before taking shard.mu so recording primary_hash
-    // after a successful index insert/update is guaranteed noexcept.
+    // Pre-reserve per-segment reverse tracking geometrically before taking shard.mu so recording
+    // primary_hash after a successful index insert/update is guaranteed noexcept and O(1) amortized.
     if (slot.seg_id < seg_keys_.size()) {
-        seg_keys_[slot.seg_id].reserve(seg_keys_[slot.seg_id].size() + 1);
+        auto& sk = seg_keys_[slot.seg_id];
+        if (sk.size() == sk.capacity()) {
+            sk.reserve(std::max<size_t>(256u, sk.capacity() * 2u));
+        }
     }
 
     auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
@@ -1140,9 +1181,8 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         b.push(slot);
         shard.map.emplace(primary_hash, std::move(b));
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
-        index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
-        lk.unlock();
         record_seg_key();
+        index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
         return true;
     }
 
@@ -1180,15 +1220,10 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
 
     for (uint8_t i = 0; i < bucket.count; ++i) {
         if (bucket.at(i).vary_sig_hash == slot.vary_sig_hash) {
-            bool replaced = false;
             if (slot_newer_or_eq(slot, bucket.at(i))) {
                 bucket.at(i) = slot;
-                index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
-                replaced = true;
-            }
-            lk.unlock();
-            if (replaced) {
                 record_seg_key();
+                index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
             }
             return true;
         }
@@ -1203,6 +1238,7 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         }
         bucket.push(slot);
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
+        record_seg_key();
         index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
     } else {
         uint8_t victim = 0;
@@ -1213,10 +1249,9 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         }
         unlink_slot_tags(shard, primary_hash, bucket.at(victim).vary_sig_hash);
         bucket.at(victim) = slot;
+        record_seg_key();
         index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
     }
-    lk.unlock();
-    record_seg_key();
     return true;
 }
 
@@ -1453,6 +1488,20 @@ bool L2DiskCache::has_newer_variant_in_index(uint64_t primary_hash,
         const auto& sl = it->second.at(i);
         if (sl.put_seq >= min_put_seq &&
             (sl.vary_sig_hash == vary_sig_hash || sl.vary_names_hash != vary_names_hash)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool L2DiskCache::has_newer_key_in_index(uint64_t primary_hash,
+                                         uint64_t min_write_seq) const noexcept {
+    const auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
+    std::shared_lock lk(shard.mu);
+    const auto it = shard.map.find(primary_hash);
+    if (it == shard.map.end()) return false;
+    for (uint8_t i = 0; i < it->second.count; ++i) {
+        if (it->second.at(i).write_seq >= min_write_seq) {
             return true;
         }
     }
@@ -1808,7 +1857,12 @@ uint64_t L2DiskCache::enqueue_soft_tombstone(const PrimaryKey& key,
                 if (it->counted_in_pending_bytes) {
                     pending_write_bytes_ -= it->est_bytes;
                 }
-                if (has_stale) {
+                // Reserve capacity for the trailing soft tombstone FIRST (tombstone_queue_.size()
+                // + hoisted + 1 <= kMaxTombstoneJobs) so excess SWR/SIE writes are dropped rather
+                // than hoisted without a guaranteed trailing soft tombstone.
+                const bool can_hoist =
+                    has_stale && (tombstone_queue_.size() + 2 <= kMaxTombstoneJobs);
+                if (can_hoist) {
                     WriteJob hoisted = std::move(*it);
                     hoisted.counted_in_pending_bytes = false;
                     it = write_queue_.erase(it);
@@ -2382,7 +2436,12 @@ size_t L2DiskCache::invalidate_prefix(std::string_view scheme,
                 if (it->counted_in_pending_bytes) {
                     pending_write_bytes_ -= it->est_bytes;
                 }
-                if (has_stale) {
+                // Reserve capacity for the trailing prefix soft tombstone FIRST so hoisting
+                // SWR/SIE writes can never overflow kMaxTombstoneJobs and drop the tombstone.
+                const bool can_hoist =
+                    has_stale && persist_prefix_tombstone && !oversized &&
+                    (tombstone_queue_.size() + 2 <= kMaxTombstoneJobs);
+                if (can_hoist) {
                     WriteJob hoisted = std::move(*it);
                     hoisted.counted_in_pending_bytes = false;
                     it = write_queue_.erase(it);
@@ -3216,31 +3275,46 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
             }
 
             if (job.is_soft_tombstone) {
+                bool has_newer_staged = false;
                 for (auto it = pending_idx.begin(); it != pending_idx.end();) {
-                    if (it->primary_hash == job.key.hash && it->slot.write_seq < job.write_seq) {
-                        const int64_t soft_t =
-                            it->slot.is_soft_purged
-                                ? std::min(it->slot.soft_purged_at_wall_s, job.soft_purge_wall_s)
-                                : job.soft_purge_wall_s;
-                        it->slot.soft_purged_at_wall_s = soft_t;
-                        it->slot.is_soft_purged = true;
-                        it->slot.expires_at_wall_s = std::min(it->slot.expires_at_wall_s,
-                                                              saturating_add_i64(soft_t, -1));
-                        const int64_t new_stale_until =
-                            (it->slot.stale_window_s > 0)
-                                ? saturating_add_i64(soft_t, it->slot.stale_window_s)
-                                : saturating_add_i64(soft_t, -1);
-                        it->slot.stale_until_wall_s =
-                            std::min(it->slot.stale_until_wall_s, new_stale_until);
-                        if (it->slot.stale_until_wall_s <= job.soft_purge_wall_s) {
-                            it = pending_idx.erase(it);
+                    if (it->primary_hash == job.key.hash) {
+                        if (job.write_seq > 0 && it->slot.write_seq >= job.write_seq) {
+                            has_newer_staged = true;
+                            ++it;
                             continue;
+                        }
+                        if (it->slot.write_seq < job.write_seq) {
+                            const int64_t soft_t =
+                                it->slot.is_soft_purged
+                                    ? std::min(it->slot.soft_purged_at_wall_s,
+                                               job.soft_purge_wall_s)
+                                    : job.soft_purge_wall_s;
+                            it->slot.soft_purged_at_wall_s = soft_t;
+                            it->slot.is_soft_purged = true;
+                            it->slot.expires_at_wall_s = std::min(
+                                it->slot.expires_at_wall_s, saturating_add_i64(soft_t, -1));
+                            const int64_t new_stale_until =
+                                (it->slot.stale_window_s > 0)
+                                    ? saturating_add_i64(soft_t, it->slot.stale_window_s)
+                                    : saturating_add_i64(soft_t, -1);
+                            it->slot.stale_until_wall_s =
+                                std::min(it->slot.stale_until_wall_s, new_stale_until);
+                            if (it->slot.stale_until_wall_s <= job.soft_purge_wall_s) {
+                                it = pending_idx.erase(it);
+                                continue;
+                            }
                         }
                     }
                     ++it;
                 }
                 (void)soft_invalidate_index(job.key.hash, job.soft_purge_wall_s,
                                             job.soft_purge_wall_s, std::nullopt, job.write_seq);
+                // Do not append an older soft tombstone to disk after a fresher post-purge write
+                // (write_seq >= job.write_seq), otherwise restart replay would soft-clamp it.
+                if (job.write_seq > 0 &&
+                    (has_newer_staged || has_newer_key_in_index(job.key.hash, job.write_seq))) {
+                    continue;
+                }
 
                 const uint64_t key_len_u64 = job.key.raw.size();
                 const uint64_t total_len_u64 = align8_u64(sizeof(RecordHeader) + key_len_u64);
@@ -3287,10 +3361,24 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
 
             // SEC3-LOW-04 + SEC4-LOW-03: Cancel any earlier Write staged in this batch AND
             // evict any already-committed index slots for this primary hash.
+            bool has_newer_staged = false;
+            for (const auto& pe : pending_idx) {
+                if (pe.primary_hash == job.key.hash && job.write_seq > 0 &&
+                    pe.slot.write_seq >= job.write_seq) {
+                    has_newer_staged = true;
+                    break;
+                }
+            }
             std::erase_if(pending_idx, [&](const PendingIndexEntry& pe) {
                 return pe.primary_hash == job.key.hash && pe.slot.write_seq < job.write_seq;
             });
             erase_from_index(job.key.hash, std::nullopt, job.write_seq);
+            // Do not append an older whole-key tombstone to disk after a fresher post-purge write
+            // (write_seq >= job.write_seq), otherwise restart replay would permanently wipe it.
+            if (job.write_seq > 0 &&
+                (has_newer_staged || has_newer_key_in_index(job.key.hash, job.write_seq))) {
+                continue;
+            }
             const uint64_t key_len_u64 = job.key.raw.size();
             const uint64_t total_len_u64 = align8_u64(sizeof(RecordHeader) + key_len_u64);
             if (key_len_u64 > UINT32_MAX || total_len_u64 > UINT32_MAX ||

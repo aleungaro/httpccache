@@ -14,11 +14,13 @@
 #include "util/string_util.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <format>
 #include <iterator>
+#include <netinet/in.h>
 #include <optional>
 #include <sys/epoll.h>
 #include <sys/uio.h>
@@ -42,17 +44,58 @@ constexpr size_t kAdminMaxTotalHeadBytes = kAdminMaxRequestLineBytes + AdminServ
     return http::default_reason_phrase(status);
 }
 
-[[nodiscard]] std::string_view canonicalize_rate_limit_ip(std::string_view peer_ip) noexcept {
+// Canonicalize peer IP via inet_pton for admin per-IP rate limiting:
+// - IPv4 and IPv4-mapped IPv6 (both dotted "::ffff:10.0.0.1" and hex "::ffff:a00:1")
+//   normalize to canonical IPv4 "/32" text (e.g. "10.0.0.1").
+// - Native IPv6 addresses are masked to /64 and formatted canonically ("2001:db8:a:b::/64")
+//   so rotating host bits inside one /64 cannot bypass auth-failure or purge rate limits.
+// - Non-IP fallback strings (e.g. "-") are returned as-is.
+[[nodiscard]] std::string_view canonicalize_rate_limit_ip(
+    std::string_view peer_ip,
+    char (&out_buf)[INET6_ADDRSTRLEN + 4]) noexcept {
     if (peer_ip.empty()) {
         return "-";
     }
-    constexpr std::string_view kV4Mapped = "::ffff:";
-    if (peer_ip.size() > kV4Mapped.size() && ascii_istarts_with(peer_ip, kV4Mapped)) {
-        const std::string_view tail = peer_ip.substr(kV4Mapped.size());
-        if (tail.find('.') != std::string_view::npos) {
-            return tail;
+    if (peer_ip.size() >= 2 && peer_ip.front() == '[' && peer_ip.back() == ']') {
+        peer_ip = peer_ip.substr(1, peer_ip.size() - 2);
+    }
+    if (peer_ip.empty() || peer_ip.size() >= INET6_ADDRSTRLEN ||
+        peer_ip.find('\0') != std::string_view::npos) {
+        return peer_ip.empty() ? std::string_view{"-"} : peer_ip;
+    }
+
+    char in_buf[INET6_ADDRSTRLEN]{};
+    std::memcpy(in_buf, peer_ip.data(), peer_ip.size());
+
+    struct in_addr addr4{};
+    if (::inet_pton(AF_INET, in_buf, &addr4) == 1) {
+        if (::inet_ntop(AF_INET, &addr4, out_buf, sizeof(out_buf)) != nullptr) {
+            return std::string_view{out_buf};
+        }
+        return peer_ip;
+    }
+
+    struct in6_addr addr6{};
+    if (::inet_pton(AF_INET6, in_buf, &addr6) == 1) {
+        static constexpr std::array<uint8_t, 12> kV4MappedPrefix = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF,
+        };
+        if (std::memcmp(addr6.s6_addr, kV4MappedPrefix.data(), kV4MappedPrefix.size()) == 0) {
+            std::memcpy(&addr4, addr6.s6_addr + 12, 4);
+            if (::inet_ntop(AF_INET, &addr4, out_buf, sizeof(out_buf)) != nullptr) {
+                return std::string_view{out_buf};
+            }
+            return peer_ip;
+        }
+        // Mask native IPv6 to /64 (zero lower 64 interface-identifier bits).
+        std::memset(addr6.s6_addr + 8, 0, 8);
+        if (::inet_ntop(AF_INET6, &addr6, out_buf, INET6_ADDRSTRLEN) != nullptr) {
+            const size_t len = std::strlen(out_buf);
+            std::memcpy(out_buf + len, "/64", 4);
+            return std::string_view{out_buf, len + 3};
         }
     }
+
     return peer_ip;
 }
 
@@ -750,7 +793,8 @@ bool PerIpRateLimiter::try_consume(std::string_view peer_ip,
     if (rate_per_sec == 0) {
         return true;
     }
-    const std::string_view key = canonicalize_rate_limit_ip(peer_ip);
+    char key_buf[INET6_ADDRSTRLEN + 4]{};
+    const std::string_view key = canonicalize_rate_limit_ip(peer_ip, key_buf);
     const double cap = static_cast<double>(rate_per_sec);
 
     if (auto it = map_.find(key); it != map_.end()) {
@@ -1648,16 +1692,9 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
         return;
     }
 
-    if (hooks_.all_clusters_healthy) {
+    if (policy == config::ReadinessPolicy::AllClusters && hooks_.all_clusters_healthy) {
         if (!hooks_.all_clusters_healthy()) {
             send_response(conn, 503, "text/plain; charset=utf-8", "unhealthy upstream cluster\n",
-                          head_only);
-            return;
-        }
-    } else if (hooks_.has_healthy_backend) {
-        // #61 PERF-02: Zero-alloc fallback fast path when all_clusters_healthy is unset.
-        if (!hooks_.has_healthy_backend()) {
-            send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
                           head_only);
             return;
         }
@@ -1684,6 +1721,12 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
                     return;
                 }
             }
+        }
+    } else if (hooks_.has_healthy_backend) {
+        if (!hooks_.has_healthy_backend()) {
+            send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
+                          head_only);
+            return;
         }
     }
 
@@ -2151,13 +2194,18 @@ std::string AdminServer::format_prometheus_metrics() const {
     } else {
         cert_not_after = (ingress_exp > 0) ? ingress_exp : admin_exp;
     }
-    emit("# HELP httpccache_tls_cert_not_after_seconds Leaf TLS certificate expiration Unix timestamp.\n"
+    emit("# HELP httpccache_tls_cert_not_after_seconds Earliest leaf TLS certificate expiration Unix timestamp across all planes.\n"
          "# TYPE httpccache_tls_cert_not_after_seconds gauge\n");
     std::format_to(std::back_inserter(out),
-                   "httpccache_tls_cert_not_after_seconds {}\n"
-                   "httpccache_tls_cert_not_after_seconds{{plane=\"ingress\"}} {}\n"
-                   "httpccache_tls_cert_not_after_seconds{{plane=\"admin\"}} {}\n",
-                   cert_not_after, ingress_exp, admin_exp);
+                   "httpccache_tls_cert_not_after_seconds {}\n",
+                   cert_not_after);
+
+    emit("# HELP httpccache_tls_plane_cert_not_after_seconds Leaf TLS certificate expiration Unix timestamp per TLS plane.\n"
+         "# TYPE httpccache_tls_plane_cert_not_after_seconds gauge\n");
+    std::format_to(std::back_inserter(out),
+                   "httpccache_tls_plane_cert_not_after_seconds{{plane=\"ingress\"}} {}\n"
+                   "httpccache_tls_plane_cert_not_after_seconds{{plane=\"admin\"}} {}\n",
+                   ingress_exp, admin_exp);
 
     const bool reload_ok =
         hooks_.config_reload_success ? hooks_.config_reload_success() : true;

@@ -685,6 +685,35 @@ struct H2FuzzRuntime {
     }
 };
 
+// Lifetime-tracking ClientSession wrapper so the fuzz harness holds only a std::weak_ptr
+// (eliminating any raw sess_raw heap-UAF if Worker's 250ms sweep timer reaps pending closes
+// and destroys the Http2ClientSession before reactor().run() returns).
+class FuzzH2SessionAdapter final : public proxy::ClientSession {
+public:
+    explicit FuzzH2SessionAdapter(std::shared_ptr<proxy::Http2ClientSession> inner) noexcept
+        : inner_(std::move(inner)) {}
+    ~FuzzH2SessionAdapter() override = default;
+
+    [[nodiscard]] VoidResult start() override { return inner_->start(); }
+    [[nodiscard]] bool is_idle() const noexcept override { return inner_->is_idle(); }
+    void mark_force_close() noexcept override { inner_->mark_force_close(); }
+    void force_abort_now() noexcept override { inner_->force_abort_now(); }
+    void on_coalesce_done(cache::CoalesceNotification notif) noexcept override {
+        inner_->on_coalesce_done(std::move(notif));
+    }
+    void on_disk_read_done(uint64_t flight_id, cache::L2ReadResult result) noexcept override {
+        inner_->on_disk_read_done(flight_id, std::move(result));
+    }
+    void on_pipelined_resume() noexcept override { inner_->on_pipelined_resume(); }
+    void on_timeout() noexcept override { inner_->on_timeout(); }
+    [[nodiscard]] MonotonicNs deadline_ns() const noexcept override {
+        return inner_->deadline_ns();
+    }
+
+private:
+    std::shared_ptr<proxy::Http2ClientSession> inner_;
+};
+
 H2FuzzRuntime& get_h2_fuzz_runtime() {
     static H2FuzzRuntime rt;
     return rt;
@@ -747,11 +776,11 @@ bool run_h2_session_once(std::span<const uint8_t> wire,
     }
 
     const uint64_t cid = worker.next_conn_id();
-    auto sess = std::make_unique<proxy::Http2ClientSession>(
+    auto sess = std::make_shared<proxy::Http2ClientSession>(
         worker, cid, std::move(transport), std::move(peer_ip));
-    proxy::Http2ClientSession* sess_raw = sess.get();
+    std::weak_ptr<proxy::Http2ClientSession> sess_weak = sess;
 
-    if (!worker.adopt_client_session(cid, std::move(sess))) {
+    if (!worker.adopt_client_session(cid, std::make_unique<FuzzH2SessionAdapter>(std::move(sess)))) {
         return false;
     }
 
@@ -772,20 +801,21 @@ bool run_h2_session_once(std::span<const uint8_t> wire,
             last_tx_bytes = state->tx_bytes;
             idle_ticks = progressed ? 0u : (idle_ticks + 1u);
 
-            if (state->closed) {
+            auto live = sess_weak.lock();
+            if (state->closed || !live) {
                 worker.reactor().stop();
                 return;
             }
             if (trigger_drain && !drain_triggered &&
                 (state->rx_off >= (state->rx.size() / 2u) || idle_ticks >= 1u)) {
                 drain_triggered = true;
-                sess_raw->mark_force_close();
+                live->mark_force_close();
                 return;
             }
             if (state->rx_off >= state->rx.size() && state->hold_eof && idle_ticks >= 1u) {
                 if (trigger_timeout && !timeout_triggered) {
                     timeout_triggered = true;
-                    sess_raw->on_timeout();
+                    live->on_timeout();
                 }
                 state->hold_eof = false;
                 return;
@@ -795,7 +825,9 @@ bool run_h2_session_once(std::span<const uint8_t> wire,
             }
         });
     if (!stepper_tok) {
-        sess_raw->force_abort_now();
+        if (auto live = sess_weak.lock()) {
+            live->force_abort_now();
+        }
         return false;
     }
 
@@ -803,7 +835,9 @@ bool run_h2_session_once(std::span<const uint8_t> wire,
     worker.reactor().remove_fd(*stepper_tok);
 
     // Deterministic clean teardown before Worker destroys virtual_conns_ and conns_.
-    sess_raw->force_abort_now();
+    if (auto live = sess_weak.lock()) {
+        live->force_abort_now();
+    }
 
     // Production invariants:
     // 1. Every admitted H2 stream MUST release its worker-wide active_h2_streams slot.

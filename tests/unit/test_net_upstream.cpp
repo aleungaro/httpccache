@@ -1593,3 +1593,271 @@ TEST(DnsRefresher, ParallelResolutionPreventsHeadOfLineBlocking) {
     EXPECT_TRUE(refresher.stop(std::chrono::milliseconds(1000)));
     EXPECT_FALSE(refresher.detached_on_stop());
 }
+
+TEST(UpstreamBalancer, V301HappyEyeballsMultiExcludePreferFamilyAndHalfOpenRelease) {
+    auto make_addr = [](const std::string& ip, uint16_t port) -> ResolvedAddr {
+        auto r = resolve_endpoint(config::EndpointAddr{ip, port});
+        return r ? *r : ResolvedAddr{};
+    };
+
+    ClusterInfo cl;
+    cl.name = "he_dual";
+    cl.cfg.name = "he_dual";
+    cl.cfg.balancer = config::BalancerPolicy::RoundRobin;
+    cl.cfg.passive_fail_threshold = 2;
+    cl.cfg.passive_eject_duration = std::chrono::milliseconds(1000);
+
+    auto h0 = std::make_shared<SharedBackendHealth>();
+    auto h1 = std::make_shared<SharedBackendHealth>();
+    auto h2 = std::make_shared<SharedBackendHealth>();
+    cl.backends.push_back(BackendInfo{
+        .backend_id = 0,
+        .endpoint = {"::1", 9201},
+        .resolved = make_addr("::1", 9201),
+        .endpoint_key = "[::1]:9201",
+        .health = h0,
+    });
+    cl.backends.push_back(BackendInfo{
+        .backend_id = 1,
+        .endpoint = {"127.0.0.1", 9202},
+        .resolved = make_addr("127.0.0.1", 9202),
+        .endpoint_key = "127.0.0.1:9202",
+        .health = h1,
+    });
+    cl.backends.push_back(BackendInfo{
+        .backend_id = 2,
+        .endpoint = {"::1", 9203},
+        .resolved = make_addr("::1", 9203),
+        .endpoint_key = "[::1]:9203",
+        .health = h2,
+    });
+
+    WorkerBalancer bal;
+    bal.sync_backends({cl}, {}, 1);
+
+    constexpr MonotonicNs t0 = 10'000'000'000LL;
+    // 1. Multi-exclude + prefer_family avoids A_v6 -> B_v4 -> A_v6 ping-pong and reaches C_v6!
+    {
+        const std::array<size_t, 1> ex1{0u};
+        EXPECT_EQ(bal.pick(cl, t0, ex1, 1, nullptr, AF_INET), 1u);
+
+        const std::array<size_t, 2> ex2{0u, 1u};
+        EXPECT_EQ(bal.pick(cl, t0, ex2, 1, nullptr, AF_INET6), 2u);
+
+        // Even when all 3 backends are excluded, panic fallback returns a valid index.
+        const std::array<size_t, 3> ex3{0u, 1u, 2u};
+        EXPECT_LT(bal.pick(cl, t0, ex3, 1, nullptr, AF_INET), cl.backends.size());
+    }
+
+    // 2. prefer_family enforces snap_generation >= reset_snap_gen before claiming half-open.
+    bal.sync_backends({cl}, {"127.0.0.1:9202"}, 2);
+    bal.on_request_start(1, "127.0.0.1:9202", 2);
+    bal.on_request_done(1, "127.0.0.1:9202", true, 100.0, cl.cfg, t0, 2);
+    bal.on_request_start(1, "127.0.0.1:9202", 2);
+    bal.on_request_done(1, "127.0.0.1:9202", true, 100.0, cl.cfg, t0, 2);
+    EXPECT_GT(h1->passive_ejected_until_ns.load(std::memory_order_acquire), t0);
+
+    const MonotonicNs t_probe = t0 + 5'000'000'000LL;
+    {
+        const std::array<size_t, 1> ex{0u};
+        bool claimed_stale = false;
+        (void)bal.pick(cl, t_probe, ex, /*snap_generation=*/1, &claimed_stale, AF_INET);
+        EXPECT_FALSE(claimed_stale);
+        EXPECT_FALSE(h1->passive_half_open_inflight.load(std::memory_order_acquire));
+
+        bool claimed_live = false;
+        const size_t picked = bal.pick(cl, t_probe, ex, /*snap_generation=*/2, &claimed_live, AF_INET);
+        EXPECT_EQ(picked, 1u);
+        EXPECT_TRUE(claimed_live);
+        EXPECT_TRUE(h1->passive_half_open_inflight.load(std::memory_order_acquire));
+    }
+
+    // 3. on_request_cancelled() & on_request_done() release passive_half_open_inflight across
+    //    req_snap_gen < reset_snap_gen ONLY when was_half_open_probe == true (never wedges!).
+    bal.on_request_cancelled(1, "127.0.0.1:9202", /*req_snap_gen=*/1, /*was_half_open_probe=*/false);
+    EXPECT_TRUE(h1->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    bal.on_request_cancelled(1, "127.0.0.1:9202", /*req_snap_gen=*/1, /*was_half_open_probe=*/true);
+    EXPECT_FALSE(h1->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    // Re-claim under gen 2, then test stale-gen on_request_done(was_half_open_probe=true).
+    {
+        const std::array<size_t, 1> ex{0u};
+        bool claimed = false;
+        EXPECT_EQ(bal.pick(cl, t_probe, ex, 2, &claimed, AF_INET), 1u);
+        EXPECT_TRUE(claimed);
+        const uint32_t fails_before = h1->passive_consec_failures.load(std::memory_order_acquire);
+        bal.on_request_done(1, "127.0.0.1:9202", /*failure=*/true, 50.0, cl.cfg, t_probe,
+                            /*req_snap_gen=*/1, /*was_half_open_probe=*/true);
+        EXPECT_FALSE(h1->passive_half_open_inflight.load(std::memory_order_acquire));
+        // Stale-gen completion must NOT mutate gen-2 failure count!
+        EXPECT_EQ(h1->passive_consec_failures.load(std::memory_order_acquire), fails_before);
+    }
+}
+
+TEST(UpstreamBalancer, V301ClusterRetryBudgetRejectsBackwardsEpochSkew) {
+    ClusterRetryBudget budget(2);
+    constexpr MonotonicNs t_now = 20'000'000'000LL;
+    constexpr MonotonicNs t_stale = 10'000'000'000LL; // Same ep % 10 slot, 10s older!
+
+    for (int i = 0; i < 100; ++i) {
+        budget.record_request(t_now);
+    }
+    // Consume 5 retries out of 20 allowed (20% of 100).
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_TRUE(budget.try_consume_retry(20, t_now));
+    }
+
+    // Stalled worker with 10s older timestamp must NOT wipe bucket or roll epoch backwards.
+    budget.record_request(t_stale);
+    EXPECT_FALSE(budget.try_consume_retry(20, t_stale));
+
+    // Remaining 15 retries at t_now must still be exact (16th rejected).
+    int remaining = 0;
+    for (int i = 0; i < 25; ++i) {
+        if (budget.try_consume_retry(20, t_now)) {
+            ++remaining;
+        }
+    }
+    EXPECT_EQ(remaining, 15);
+}
+
+TEST(DnsRefresher, V301ResolverExceptionSafetyAndSighupRemoveReaddSingleInflight) {
+    auto make_addr = [](const std::string& ip, uint16_t port) -> ResolvedAddr {
+        auto r = resolve_endpoint(config::EndpointAddr{ip, port});
+        return r ? *r : ResolvedAddr{};
+    };
+
+    // 1. Throwing resolver does NOT call std::terminate() and recovers on subsequent tick.
+    {
+        const ResolvedAddr ip1 = make_addr("10.5.0.1", 8080);
+        const ResolvedAddr ip2 = make_addr("10.5.0.2", 8080);
+        std::atomic<int> calls{0};
+        std::atomic<bool> published_ip2{false};
+
+        DnsRefresher refresher(
+            [&](const DnsRefresher::ResolvedMap& m) -> bool {
+                if (auto it = m.find("throw.local:8080");
+                    it != m.end() && !it->second.empty() &&
+                    format_resolved_ip(it->second[0]) == "10.5.0.2") {
+                    published_ip2.store(true, std::memory_order_release);
+                }
+                return true;
+            },
+            [&](const config::EndpointAddr&) -> Result<std::vector<ResolvedAddr>> {
+                const int n = calls.fetch_add(1, std::memory_order_acq_rel);
+                if (n == 0) {
+                    throw std::runtime_error("simulated resolver failure");
+                }
+                return std::vector<ResolvedAddr>{ip2};
+            });
+
+        auto cfg = std::make_shared<config::Config>();
+        config::UpstreamConfig u;
+        u.name = "throw_up";
+        u.servers.push_back(config::EndpointAddr{"throw.local", 8080});
+        u.dns_refresh_interval = std::chrono::milliseconds(15);
+        cfg->upstreams.push_back(std::move(u));
+
+        DnsRefresher::ResolvedMap seed;
+        seed.emplace("throw.local:8080", std::vector<ResolvedAddr>{ip1});
+        ASSERT_OK(refresher.start(cfg, seed));
+
+        for (int i = 0; i < 150 && !published_ip2.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(published_ip2.load(std::memory_order_acquire));
+        EXPECT_GE(calls.load(std::memory_order_acquire), 2);
+        EXPECT_TRUE(refresher.stop(std::chrono::milliseconds(1000)));
+    }
+
+    // 2. SIGHUP remove + re-add while a resolve is in-flight must NOT spawn a duplicate resolve.
+    {
+        const ResolvedAddr ip1 = make_addr("10.6.0.1", 8080);
+        const ResolvedAddr ip2 = make_addr("10.6.0.2", 8080);
+
+        struct Gate {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool entered{false};
+            bool release{false};
+            int cur_inflight{0};
+            int max_inflight{0};
+            int total_calls{0};
+        };
+        auto gate = std::make_shared<Gate>();
+        std::atomic<bool> published_ip2{false};
+
+        DnsRefresher refresher(
+            [&](const DnsRefresher::ResolvedMap& m) -> bool {
+                if (auto it = m.find("readd.local:8080");
+                    it != m.end() && !it->second.empty() &&
+                    format_resolved_ip(it->second[0]) == "10.6.0.2") {
+                    published_ip2.store(true, std::memory_order_release);
+                }
+                return true;
+            },
+            [gate, ip2](const config::EndpointAddr&) -> Result<std::vector<ResolvedAddr>> {
+                int call_num = 0;
+                {
+                    std::unique_lock lk(gate->mu);
+                    ++gate->cur_inflight;
+                    gate->max_inflight = std::max(gate->max_inflight, gate->cur_inflight);
+                    call_num = ++gate->total_calls;
+                    if (call_num == 1) {
+                        gate->entered = true;
+                        gate->cv.notify_all();
+                        gate->cv.wait(lk, [&]() { return gate->release; });
+                    }
+                    --gate->cur_inflight;
+                }
+                return std::vector<ResolvedAddr>{ip2};
+            });
+
+        auto make_cfg = [](bool include) {
+            auto c = std::make_shared<config::Config>();
+            if (include) {
+                config::UpstreamConfig u;
+                u.name = "readd_up";
+                u.servers.push_back(config::EndpointAddr{"readd.local", 8080});
+                u.dns_refresh_interval = std::chrono::milliseconds(10);
+                c->upstreams.push_back(std::move(u));
+            }
+            return c;
+        };
+
+        DnsRefresher::ResolvedMap seed;
+        seed.emplace("readd.local:8080", std::vector<ResolvedAddr>{ip1});
+        ASSERT_OK(refresher.start(make_cfg(true), seed));
+
+        {
+            std::unique_lock lk(gate->mu);
+            ASSERT_TRUE(gate->cv.wait_for(
+                lk, std::chrono::seconds(2), [&]() { return gate->entered; }));
+        }
+
+        // SIGHUP remove, then SIGHUP re-add while Worker 1 is STILL blocked!
+        refresher.update_config(make_cfg(false));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        refresher.update_config(make_cfg(true), seed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+        {
+            std::scoped_lock lk(gate->mu);
+            EXPECT_EQ(gate->max_inflight, 1);
+            EXPECT_EQ(gate->total_calls, 1);
+            gate->release = true;
+        }
+        gate->cv.notify_all();
+
+        for (int i = 0; i < 150 && !published_ip2.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_TRUE(published_ip2.load(std::memory_order_acquire));
+        {
+            std::scoped_lock lk(gate->mu);
+            EXPECT_EQ(gate->max_inflight, 1);
+        }
+        EXPECT_TRUE(refresher.stop(std::chrono::milliseconds(1000)));
+    }
+}

@@ -1176,6 +1176,7 @@ VoidResult validate_config(const Config& cfg) {
     if (cfg.server.tls.certificates.size() > 128u) {
         return err("server.tls.certificates exceeds max 128 entries");
     }
+    std::set<std::string> seen_sni_domains;
     for (size_t i = 0; i < cfg.server.tls.certificates.size(); ++i) {
         const auto& sc = cfg.server.tls.certificates[i];
         if (sc.domains.empty()) {
@@ -1186,6 +1187,11 @@ VoidResult validate_config(const Config& cfg) {
                 return err(std::format(
                     "server.tls.certificates[{}] invalid domain '{}' (expected hostname or '*.domain')",
                     i, d));
+            }
+            const std::string lower_dom = ascii_to_lower(d);
+            if (!seen_sni_domains.insert(lower_dom).second) {
+                return err(std::format(
+                    "server.tls.certificates[{}] duplicate SNI domain '{}'", i, d));
             }
         }
         if (sc.cert_file.empty() || sc.key_file.empty()) {
@@ -1200,6 +1206,9 @@ VoidResult validate_config(const Config& cfg) {
     }
     if (cfg.server.tls.require_client_cert && cfg.server.tls.client_ca_file.empty()) {
         return err("server.tls.require_client_cert requires non-empty server.tls.client_ca_file");
+    }
+    if (!cfg.server.tls.crl_file.empty() && cfg.server.tls.client_ca_file.empty()) {
+        return err("server.tls.crl_file requires non-empty server.tls.client_ca_file");
     }
     if (cfg.server.tls.enabled) {
         if (cfg.server.tls.cert_file.empty() || cfg.server.tls.key_file.empty()) {
@@ -1251,6 +1260,9 @@ VoidResult validate_config(const Config& cfg) {
         has_ctl_or_nul(cfg.admin.tls_client_ca_file) || has_ctl_or_nul(cfg.admin.tls_crl_file)) {
         return err("admin TLS file paths cannot contain control characters");
     }
+    if (!cfg.admin.tls_crl_file.empty() && cfg.admin.tls_client_ca_file.empty()) {
+        return err("admin.tls_crl_file requires non-empty admin.tls_client_ca_file");
+    }
     if (cfg.server.strict_edge && cfg.admin.enabled &&
         !is_loopback_host(cfg.admin.listen.host)) {
         const bool has_admin_auth = !cfg.admin.auth_token.empty() ||
@@ -1260,6 +1272,11 @@ VoidResult validate_config(const Config& cfg) {
             return err(
                 "server.strict_edge requires admin.tls_enabled=true and one of "
                 "auth_token/auth_token_file/tls_client_ca_file when admin.listen is off-loopback");
+        }
+        if (cfg.admin.tls_client_ca_file.empty() && !cfg.admin.require_metrics_auth) {
+            return err(
+                "server.strict_edge requires admin.tls_client_ca_file or "
+                "admin.require_metrics_auth=true when admin.listen is off-loopback");
         }
     }
     if (cfg.admin.tls_enabled) {
@@ -1454,6 +1471,10 @@ VoidResult validate_config(const Config& cfg) {
             return err(std::format("upstream '{}' TLS fields cannot contain control characters",
                                    u.name));
         }
+        if (!u.tls_crl_file.empty() && !u.tls_verify) {
+            return err(std::format(
+                "upstream '{}' tls_crl_file requires tls_verify=true", u.name));
+        }
         if (u.tls_client_cert.empty() != u.tls_client_key.empty()) {
             return err(std::format(
                 "upstream '{}' tls_client_cert and tls_client_key must be set together", u.name));
@@ -1542,10 +1563,9 @@ VoidResult validate_config(const Config& cfg) {
         if (auto r = validate_query_params(rt.query_allow_params, "query_allow_params"); !r) {
             return r;
         }
-        constexpr uint64_t kMaxStreamDurationMs =
-            static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1'000'000LL);
+        constexpr uint64_t kMaxStreamDurationMs = 31'536'000'000ULL; // 1 year (365d)
         if (rt.max_stream_duration_ms > kMaxStreamDurationMs) {
-            return err("route.max_stream_duration_ms out of range");
+            return err("route.max_stream_duration_ms must be <= 31536000000 (1 year)");
         }
     }
 

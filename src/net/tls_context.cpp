@@ -390,15 +390,74 @@ int no_passphrase_cb(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userda
             std::format("failed to allocate BIO for {} '{}': {}",
                         label, path_str, format_openssl_errors())));
     }
-    std::unique_ptr<X509_CRL, X509CrlDeleter> parsed_crl(
-        PEM_read_bio_X509_CRL(bio.get(), nullptr, &no_passphrase_cb, nullptr));
-    if (!parsed_crl) {
+
+    // Parse every PEM block directly from the already-validated memory BIO (zero TOCTOU,
+    // zero re-open by path, and strictly rejects any non-CRL PEM block such as CERTIFICATE
+    // that X509_STORE_load_file() would silently trust as a root CA).
+    struct OpenSslFreeDeleter {
+        void operator()(void* p) const noexcept {
+            if (p != nullptr) {
+                OPENSSL_free(p);
+            }
+        }
+    };
+    std::vector<std::unique_ptr<X509_CRL, X509CrlDeleter>> parsed_crls;
+    while (true) {
+        char* raw_name = nullptr;
+        char* raw_header = nullptr;
+        unsigned char* raw_data = nullptr;
+        long raw_len = 0;
+        const int rc = PEM_read_bio(bio.get(), &raw_name, &raw_header, &raw_data, &raw_len);
+        std::unique_ptr<char, OpenSslFreeDeleter> pem_name(raw_name);
+        std::unique_ptr<char, OpenSslFreeDeleter> pem_header(raw_header);
+        std::unique_ptr<unsigned char, OpenSslFreeDeleter> pem_data(raw_data);
+        if (rc != 1) {
+            const unsigned long err_code = ERR_peek_last_error();
+            if (ERR_GET_LIB(err_code) == ERR_LIB_PEM &&
+                ERR_GET_REASON(err_code) == PEM_R_NO_START_LINE) {
+                ERR_clear_error();
+                break;
+            }
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to parse PEM CRL from {} '{}': {}",
+                            label, path_str, format_openssl_errors())));
+        }
+        if (!pem_name || std::strcmp(pem_name.get(), PEM_STRING_X509_CRL) != 0) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("{} '{}' contains non-CRL PEM block '{}' (only '{}' allowed)",
+                            label, path_str, pem_name ? pem_name.get() : "<null>",
+                            PEM_STRING_X509_CRL)));
+        }
+        if (!pem_data || raw_len <= 0) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("{} '{}' contains empty X509 CRL PEM block", label, path_str)));
+        }
+        const unsigned char* p = pem_data.get();
+        std::unique_ptr<X509_CRL, X509CrlDeleter> crl(d2i_X509_CRL(nullptr, &p, raw_len));
+        if (!crl) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to decode X509 CRL DER from {} '{}': {}",
+                            label, path_str, format_openssl_errors())));
+        }
+        if (static_cast<long>(p - pem_data.get()) != raw_len) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("{} '{}' contains trailing bytes inside X509 CRL PEM block",
+                            label, path_str)));
+        }
+        parsed_crls.push_back(std::move(crl));
+    }
+
+    if (parsed_crls.empty()) {
         return std::unexpected(Error::make(
             ErrorCode::ConfigError,
-            std::format("failed to parse PEM CRL from {} '{}': {}",
-                        label, path_str, format_openssl_errors())));
+            std::format("failed to parse PEM CRL from {} '{}': no '{}' block found",
+                        label, path_str, PEM_STRING_X509_CRL)));
     }
-    ERR_clear_error();
 
     X509_STORE* store = SSL_CTX_get_cert_store(ctx);
     if (!store) {
@@ -407,10 +466,13 @@ int no_passphrase_cb(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userda
             std::format("SSL_CTX_get_cert_store returned null while loading {} '{}'",
                         label, path_str)));
     }
-    if (X509_STORE_load_file(store, path_str.c_str()) != 1) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("failed to load {} '{}': {}", label, path_str, format_openssl_errors())));
+    for (const auto& crl : parsed_crls) {
+        if (X509_STORE_add_crl(store, crl.get()) != 1) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to add CRL from {} '{}': {}",
+                            label, path_str, format_openssl_errors())));
+        }
     }
     if (X509_STORE_set_flags(
             store, static_cast<unsigned long>(X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL)) !=
@@ -627,10 +689,10 @@ void hash_file_contents(EVP_MD_CTX* md,
     const uint64_t size_u64 = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0u;
     hash_bytes(md, &size_u64, sizeof(size_u64));
 
-    // Stream file bytes (up to 4 MiB safety cap) so in-place cert/CA rotation changes fingerprint
-    // even within the same inode or filesystem mtime granularity. Cleanse the stack buffer on
-    // every exit path so private-key PEM bytes never linger on the stack.
-    constexpr size_t kMaxHashedFileBytes = 4 * 1024 * 1024;
+    // Stream file bytes (up to 16 MiB safety cap, matching kMaxCrlFileBytes) so in-place
+    // cert/CA/CRL rotation changes fingerprint even within the same inode or mtime granularity.
+    // Cleanse the stack buffer on every exit path so private-key PEM bytes never linger on stack.
+    constexpr size_t kMaxHashedFileBytes = kMaxCrlFileBytes;
     std::array<unsigned char, 4096> buf{};
     BufferCleanseGuard cleanse_guard{buf.data(), buf.size()};
     size_t total = 0;
@@ -809,7 +871,9 @@ int TlsServerContext::sni_select_cb(SSL* ssl, int* /*al*/, void* arg) noexcept {
     }
 
     if (matched != nullptr) {
-        (void)SSL_set_SSL_CTX(ssl, matched);
+        if (SSL_set_SSL_CTX(ssl, matched) == nullptr) {
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
         return SSL_TLSEXT_ERR_OK;
     }
     return SSL_TLSEXT_ERR_NOACK;
@@ -972,7 +1036,12 @@ Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
                             std::format("server.tls.certificates[{}] invalid wildcard domain '{}'",
                                         i, raw_domain)));
                     }
-                    obj->sni_wildcard_map_.try_emplace(suffix, entry->ctx);
+                    if (!obj->sni_wildcard_map_.try_emplace(suffix, entry->ctx).second) {
+                        return std::unexpected(Error::make(
+                            ErrorCode::ConfigError,
+                            std::format("server.tls.certificates[{}] duplicate wildcard domain '{}'",
+                                        i, raw_domain)));
+                    }
                 } else {
                     if (domain.find('*') != std::string::npos) {
                         return std::unexpected(Error::make(
@@ -980,7 +1049,12 @@ Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
                             std::format("server.tls.certificates[{}] invalid domain '{}'",
                                         i, raw_domain)));
                     }
-                    obj->sni_exact_map_.try_emplace(domain, entry->ctx);
+                    if (!obj->sni_exact_map_.try_emplace(domain, entry->ctx).second) {
+                        return std::unexpected(Error::make(
+                            ErrorCode::ConfigError,
+                            std::format("server.tls.certificates[{}] duplicate domain '{}'",
+                                        i, raw_domain)));
+                    }
                 }
             }
 

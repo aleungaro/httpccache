@@ -13,7 +13,7 @@
 
 namespace httpccache::shield {
 
-// Canonical network identity key for O(1) ACL matching and per-prefix rate limiting.
+// Canonical network identity key for per-prefix rate limiting and connection bucketing.
 // IPv4 (and IPv4-mapped IPv6 ::ffff:a.b.c.d) normalize to family=AF_INET, prefix_len=32,
 // bytes[0..3]=IPv4 octets, bytes[4..15]=0.
 // Native IPv6 normalizes to family=AF_INET6, prefix_len=ipv6_prefix_len (default /64),
@@ -30,11 +30,33 @@ struct ClientNetKey {
     [[nodiscard]] bool operator==(const ClientNetKey&) const noexcept = default;
 };
 
-// Build a canonical ClientNetKey from a sockaddr_storage (zero heap allocations).
+// Canonical unmasked client IP address for exact CIDR ACL matching (/0../32 IPv4, /0../128 IPv6).
+// IPv4 (and IPv4-mapped IPv6 ::ffff:a.b.c.d) normalize to family=AF_INET,
+// bytes[0..3]=IPv4 octets, bytes[4..15]=0.
+// Native IPv6 keeps all 128 host bits intact (family=AF_INET6).
+struct ClientIpAddr {
+    uint8_t family{0};
+    std::array<uint8_t, 16> bytes{};
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return family == AF_INET || family == AF_INET6;
+    }
+
+    // Derive the prefix-masked rate-limit/connection-bucketing key without re-parsing IP text.
+    [[nodiscard]] ClientNetKey mask_for_rate_limit(uint8_t ipv6_prefix_len = 64) const noexcept;
+
+    [[nodiscard]] bool operator==(const ClientIpAddr&) const noexcept = default;
+};
+
+// Build a canonical unmasked ClientIpAddr from sockaddr_storage or IP string (zero heap allocs).
+[[nodiscard]] ClientIpAddr make_client_ip_addr(const sockaddr_storage& sa) noexcept;
+[[nodiscard]] ClientIpAddr make_client_ip_addr(std::string_view peer_ip) noexcept;
+
+// Build a canonical masked ClientNetKey from a sockaddr_storage (zero heap allocations).
 [[nodiscard]] ClientNetKey make_client_net_key(const sockaddr_storage& sa,
                                                uint8_t ipv6_prefix_len = 64) noexcept;
 
-// Build a canonical ClientNetKey from a literal IPv4/IPv6 string (zero heap allocations).
+// Build a canonical masked ClientNetKey from a literal IPv4/IPv6 string (zero heap allocations).
 [[nodiscard]] ClientNetKey make_client_net_key(std::string_view peer_ip,
                                                uint8_t ipv6_prefix_len = 64) noexcept;
 
@@ -54,6 +76,12 @@ struct ShieldVerdict {
     uint16_t rule_id{0};
     uint32_t retry_after_s{0};
     std::string_view rule_name{};
+    // Tightest matching Enforce rule's max_content_length (> 0 when a matching Enforce rule
+    // constrains body size, including lengthless chunked/H2 streams where !req.has_content_length).
+    uint64_t enforced_max_content_length{0};
+    uint16_t enforced_max_content_length_status{403};
+    uint16_t enforced_max_content_length_rule_id{0};
+    std::string_view enforced_max_content_length_rule_name{};
 
     [[nodiscard]] constexpr bool is_blocked() const noexcept {
         return action == Action::Deny || action == Action::RateLimit;
@@ -96,20 +124,39 @@ public:
     [[nodiscard]] uint8_t ipv6_prefix_len() const noexcept { return ipv6_prefix_len_; }
     [[nodiscard]] size_t rule_count() const noexcept { return rules_.size(); }
 
-    // True if `key` matches any configured ip_allowlist CIDR (overrides denylist & rules).
+    // True if `addr` matches any configured ip_allowlist CIDR (overrides denylist & rules).
+    // Prefer ClientIpAddr overloads so IPv6 /65../128 CIDRs match against all 128 host bits.
+    [[nodiscard]] bool is_allowlisted(const ClientIpAddr& addr) const noexcept;
     [[nodiscard]] bool is_allowlisted(const ClientNetKey& key) const noexcept;
 
     // Evaluate accept-time IP ACL (allowlist overrides denylist; honors DetectOnly).
+    [[nodiscard]] ShieldVerdict check_accept(const ClientIpAddr& addr) const noexcept;
     [[nodiscard]] ShieldVerdict check_accept(const ClientNetKey& key) const noexcept;
 
     // Evaluate declarative L7 request rules (zero heap allocations; allowlist bypasses rules;
     // case-insensitive header-name/header-value/UA matching; honors per-rule or global DetectOnly).
+    // Populates verdict.enforced_max_content_length for streaming enforcement when !req.has_content_length.
+    [[nodiscard]] ShieldVerdict check_request(const ClientIpAddr& addr,
+                                              std::string_view method,
+                                              std::string_view canonical_path,
+                                              std::string_view query,
+                                              const http::ParsedHead& req,
+                                              std::string_view req_base) const noexcept;
     [[nodiscard]] ShieldVerdict check_request(const ClientNetKey& key,
                                               std::string_view method,
                                               std::string_view canonical_path,
                                               std::string_view query,
                                               const http::ParsedHead& req,
                                               std::string_view req_base) const noexcept;
+
+    // Return the tightest matching Enforce rule's max_content_length (0 if none or allowlisted),
+    // even when !req.has_content_length (for chunked/H2 streaming body enforcement).
+    [[nodiscard]] uint64_t effective_max_content_length(const ClientIpAddr& addr,
+                                                        std::string_view method,
+                                                        std::string_view canonical_path,
+                                                        std::string_view query,
+                                                        const http::ParsedHead& req,
+                                                        std::string_view req_base) const noexcept;
 
 private:
     struct CompiledCidrV4 {
@@ -142,15 +189,16 @@ private:
         std::vector<std::string> user_agent_contains_lower{};
     };
 
-    [[nodiscard]] static bool matches_cidr_list(const ClientNetKey& key,
+    [[nodiscard]] static bool matches_cidr_list(uint8_t family,
+                                                const std::array<uint8_t, 16>& bytes,
                                                 const std::vector<CompiledCidrV4>& v4,
                                                 const std::vector<CompiledCidrV6>& v6) noexcept;
-    [[nodiscard]] static bool rule_matches(const CompiledRule& rule,
-                                           std::string_view method,
-                                           std::string_view canonical_path,
-                                           std::string_view query,
-                                           const http::ParsedHead& req,
-                                           std::string_view req_base) noexcept;
+    [[nodiscard]] static bool rule_matches_head_predicates(const CompiledRule& rule,
+                                                           std::string_view method,
+                                                           std::string_view canonical_path,
+                                                           std::string_view query,
+                                                           const http::ParsedHead& req,
+                                                           std::string_view req_base) noexcept;
 
     bool enabled_{false};
     config::ShieldMode mode_{config::ShieldMode::Enforce};
@@ -200,7 +248,7 @@ private:
     struct Slot {
         int64_t tls_tat_ns{0};
         int64_t req_tat_ns{0};
-        int64_t err4xx_tat_ns{0};
+        mutable int64_t err4xx_tat_ns{0};
         uint32_t hash_tag{0};
         ClientNetKey key{};
         uint8_t occupied{0};

@@ -579,6 +579,7 @@ TEST(AdminServer, V201PurgeHardeningMetricsDedupFastReadyzAnd100Continue) {
     cfg.enabled = true;
     cfg.listen = {.host = "127.0.0.1", .port = 0};
     cfg.auth_token = "secret-v201";
+    cfg.readiness_policy = config::ReadinessPolicy::AnyCluster;
 
     std::atomic<bool> fast_healthy{true};
     std::atomic<uint64_t> backend_health_calls{0};
@@ -1255,6 +1256,7 @@ TEST(AdminServer, V210HealthzWorkersAndReadyzPartialClusterOutage) {
     config::AdminConfig cfg;
     cfg.enabled = true;
     cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.readiness_policy = config::ReadinessPolicy::AllClusters;
 
     proxy::AdminHooks hooks;
     hooks.workers_healthy = [&]() { return workers_ok.load(std::memory_order_acquire); };
@@ -2659,12 +2661,112 @@ TEST(AdminServer, V230ReadinessPolicyWorkersHealthyAndSplitCertExpiryMetrics) {
     EXPECT_EQ(readyz(), 503);
     draining.store(false, std::memory_order_release);
 
-    // 7. Split plane="ingress" and plane="admin" TLS cert expiry metrics + unlabelled min.
+    // 7. Split plane="ingress" and plane="admin" TLS cert expiry metrics in their own clean
+    //    metric family + unlabelled min in httpccache_tls_cert_not_after_seconds (zero mixed labels).
     const auto m = send_raw_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
     ASSERT_EQ(m.status, 200);
     EXPECT_TRUE(has_line(m.body, "httpccache_tls_cert_not_after_seconds 1900000100"));
-    EXPECT_TRUE(has_line(m.body, "httpccache_tls_cert_not_after_seconds{plane=\"ingress\"} 1900000100"));
-    EXPECT_TRUE(has_line(m.body, "httpccache_tls_cert_not_after_seconds{plane=\"admin\"} 1900000500"));
+    EXPECT_EQ(m.body.find("httpccache_tls_cert_not_after_seconds{"), std::string::npos);
+    EXPECT_TRUE(has_line(m.body,
+                         "httpccache_tls_plane_cert_not_after_seconds{plane=\"ingress\"} 1900000100"));
+    EXPECT_TRUE(has_line(m.body,
+                         "httpccache_tls_plane_cert_not_after_seconds{plane=\"admin\"} 1900000500"));
 
     srv.stop();
+}
+
+TEST(AdminServer, V301PerIpRateLimiterIpv6CanonicalizationAndReadyzFallbackPolicy) {
+    // 1. #203 #7: PerIpRateLimiter canonicalizes hex & dotted v4-mapped IPv6 and masks IPv6 to /64
+    {
+        admin::PerIpRateLimiter rl(4);
+        const auto t0 = std::chrono::steady_clock::now();
+
+        // IPv4, dotted v4-mapped IPv6, hex v4-mapped IPv6, and expanded v4-mapped IPv6 share one bucket!
+        EXPECT_TRUE(rl.try_consume("10.0.0.1", 3, t0));
+        EXPECT_TRUE(rl.try_consume("::ffff:10.0.0.1", 3, t0));
+        EXPECT_TRUE(rl.try_consume("::ffff:0a00:0001", 3, t0));
+        EXPECT_FALSE(rl.try_consume("0:0:0:0:0:FFFF:a00:1", 3, t0));
+        EXPECT_EQ(rl.size(), 1u);
+
+        // Native IPv6 addresses in the same /64 share one bucket (host-bit rotation blocked!)
+        EXPECT_TRUE(rl.try_consume("2001:db8:abcd:1234::1", 2, t0));
+        EXPECT_TRUE(rl.try_consume("2001:0DB8:abcd:1234:dead:beef::99", 2, t0));
+        EXPECT_FALSE(rl.try_consume("2001:db8:abcd:1234:ffff:ffff:ffff:ffff", 2, t0));
+        EXPECT_EQ(rl.size(), 2u);
+
+        // Different /64 gets an independent bucket
+        EXPECT_TRUE(rl.try_consume("2001:db8:abcd:1235::1", 2, t0));
+        EXPECT_EQ(rl.size(), 3u);
+    }
+
+    // 2. #203 #11: handle_readyz() fallback honors RequiredClusters vs AllClusters even when
+    //    all_clusters_healthy and has_healthy_backend are also populated.
+    {
+        std::mutex mu;
+        std::vector<proxy::BackendHealthMetric> backends = {
+            {.cluster = "primary", .backend = "10.0.0.1:80", .up = true, .required = true},
+            {.cluster = "optional", .backend = "10.0.0.2:80", .up = false, .required = false},
+        };
+
+        config::AdminConfig cfg;
+        cfg.enabled = true;
+        cfg.listen = {.host = "127.0.0.1", .port = 0};
+        cfg.readiness_policy = config::ReadinessPolicy::RequiredClusters;
+
+        proxy::AdminHooks hooks;
+        hooks.all_clusters_healthy = []() { return false; }; // optional is down
+        hooks.has_healthy_backend = []() { return true; };   // at least one backend is up
+        hooks.backend_health = [&]() {
+            std::scoped_lock lk(mu);
+            return backends;
+        };
+
+        admin::AdminServer srv(cfg, std::move(hooks));
+        ASSERT_OK(srv.start());
+        const uint16_t port = srv.bound_port();
+        auto readyz = [&]() {
+            return send_raw_request(port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status;
+        };
+
+        // RequiredClusters: must NOT use all_clusters_healthy (false) — primary is up -> 200 OK!
+        EXPECT_EQ(readyz(), 200);
+
+        // RequiredClusters with primary DOWN and optional UP: must prefer backend_health over
+        // has_healthy_backend (true) -> 503!
+        {
+            std::scoped_lock lk(mu);
+            backends[0].up = false;
+            backends[1].up = true;
+        }
+        EXPECT_EQ(readyz(), 503);
+
+        // AllClusters: uses all_clusters_healthy (false) -> 503.
+        srv.update_readiness_policy(config::ReadinessPolicy::AllClusters);
+        EXPECT_EQ(readyz(), 503);
+        srv.stop();
+    }
+
+    // 3. AllClusters with all_clusters_healthy unset prefers backend_health over has_healthy_backend.
+    {
+        config::AdminConfig cfg;
+        cfg.enabled = true;
+        cfg.listen = {.host = "127.0.0.1", .port = 0};
+        cfg.readiness_policy = config::ReadinessPolicy::AllClusters;
+
+        proxy::AdminHooks hooks;
+        hooks.has_healthy_backend = []() { return true; };
+        hooks.backend_health = []() {
+            return std::vector<proxy::BackendHealthMetric>{
+                {.cluster = "c1", .backend = "10.0.0.1:80", .up = true, .required = true},
+                {.cluster = "c2", .backend = "10.0.0.2:80", .up = false, .required = false},
+            };
+        };
+
+        admin::AdminServer srv(cfg, std::move(hooks));
+        ASSERT_OK(srv.start());
+        const auto r = send_raw_request(
+            srv.bound_port(), "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        EXPECT_EQ(r.status, 503);
+        srv.stop();
+    }
 }

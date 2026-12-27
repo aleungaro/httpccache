@@ -552,6 +552,9 @@ void ClusterRetryBudget::record_request(MonotonicNs now_ns) noexcept {
     uint64_t cur = cell.load(std::memory_order_relaxed);
     while (true) {
         const uint32_t cur_ep = static_cast<uint32_t>(cur >> 32);
+        if (cur_ep > ep) {
+            return;
+        }
         const uint32_t cur_cnt = (cur_ep == ep) ? static_cast<uint32_t>(cur) : 0u;
         const uint32_t next_cnt = (cur_cnt == UINT32_MAX) ? UINT32_MAX : (cur_cnt + 1u);
         const uint64_t next = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(next_cnt);
@@ -599,6 +602,9 @@ bool ClusterRetryBudget::try_consume_retry(uint32_t budget_pct, MonotonicNs now_
     uint64_t cur = cur_cell.load(std::memory_order_relaxed);
     while (true) {
         const uint32_t cur_ep = static_cast<uint32_t>(cur >> 32);
+        if (cur_ep > ep) {
+            return false;
+        }
         const uint32_t cur_retries = (cur_ep == ep) ? static_cast<uint32_t>(cur) : 0u;
         const uint64_t total_retries = other_retries + static_cast<uint64_t>(cur_retries);
         const bool allowed =
@@ -791,6 +797,21 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
                             std::optional<size_t> exclude_idx,
                             uint64_t snap_generation,
                             bool* claimed_half_open_out) {
+    if (exclude_idx) {
+        const size_t ex = *exclude_idx;
+        return pick(cluster, now_ns, std::span<const size_t>{&ex, 1}, snap_generation,
+                    claimed_half_open_out, AF_UNSPEC);
+    }
+    return pick(cluster, now_ns, std::span<const size_t>{}, snap_generation, claimed_half_open_out,
+                AF_UNSPEC);
+}
+
+size_t WorkerBalancer::pick(const ClusterInfo& cluster,
+                            MonotonicNs now_ns,
+                            std::span<const size_t> excluded_backends,
+                            uint64_t snap_generation,
+                            bool* claimed_half_open_out,
+                            sa_family_t prefer_family) {
     if (claimed_half_open_out) *claimed_half_open_out = false;
     const size_t n = cluster.backends.size();
     if (n == 0) return 0;
@@ -821,125 +842,168 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
         return 0;
     }
 
-    // PERF-09: avoid heap-allocating std::vector<size_t> for up to 64 backends.
-    size_t stack_healthy[64];
-    std::vector<size_t> heap_healthy;
-    size_t healthy_count = 0;
-    auto push_healthy = [&](size_t idx) {
-        if (healthy_count < 64 && heap_healthy.empty()) {
-            stack_healthy[healthy_count++] = idx;
-        } else {
-            if (heap_healthy.empty()) {
-                heap_healthy.assign(stack_healthy, stack_healthy + healthy_count);
-            }
-            heap_healthy.push_back(idx);
-            ++healthy_count;
+    auto is_excluded = [&](size_t idx) noexcept -> bool {
+        for (const size_t ex : excluded_backends) {
+            if (ex == idx) return true;
         }
+        return false;
     };
-    auto get_healthy = [&](size_t pos) noexcept -> size_t {
-        return heap_healthy.empty() ? stack_healthy[pos] : heap_healthy[pos];
-    };
-    auto erase_healthy_value = [&](size_t val) noexcept {
-        for (size_t pos = 0; pos < healthy_count; ++pos) {
-            if (get_healthy(pos) == val) {
-                const size_t last = healthy_count - 1;
-                if (pos != last) {
-                    if (heap_healthy.empty()) {
-                        stack_healthy[pos] = stack_healthy[last];
-                    } else {
-                        heap_healthy[pos] = heap_healthy[last];
+
+    auto try_pick_healthy = [&](bool filter_family) -> std::optional<size_t> {
+        // PERF-09: avoid heap-allocating std::vector<size_t> for up to 64 backends.
+        size_t stack_healthy[64];
+        std::vector<size_t> heap_healthy;
+        size_t healthy_count = 0;
+        auto push_healthy = [&](size_t idx) {
+            if (healthy_count < 64 && heap_healthy.empty()) {
+                stack_healthy[healthy_count++] = idx;
+            } else {
+                if (heap_healthy.empty()) {
+                    heap_healthy.assign(stack_healthy, stack_healthy + healthy_count);
+                }
+                heap_healthy.push_back(idx);
+                ++healthy_count;
+            }
+        };
+        auto get_healthy = [&](size_t pos) noexcept -> size_t {
+            return heap_healthy.empty() ? stack_healthy[pos] : heap_healthy[pos];
+        };
+        auto erase_healthy_value = [&](size_t val) noexcept {
+            for (size_t pos = 0; pos < healthy_count; ++pos) {
+                if (get_healthy(pos) == val) {
+                    const size_t last = healthy_count - 1;
+                    if (pos != last) {
+                        if (heap_healthy.empty()) {
+                            stack_healthy[pos] = stack_healthy[last];
+                        } else {
+                            heap_healthy[pos] = heap_healthy[last];
+                        }
+                    }
+                    if (!heap_healthy.empty()) {
+                        heap_healthy.pop_back();
+                    }
+                    --healthy_count;
+                    return;
+                }
+            }
+        };
+
+        for (size_t i = 0; i < n; ++i) {
+            if (is_excluded(i)) continue;
+            if (filter_family && cluster.backends[i].resolved.addr.ss_family != prefer_family) {
+                continue;
+            }
+            auto& ps = state_for(cluster.backends[i], snap_generation);
+            if (cluster.backends[i].health && ps.shared_health != cluster.backends[i].health) {
+                ps.shared_health = cluster.backends[i].health;
+            }
+            bool half_open = false;
+            if (is_healthy(cluster.backends[i], ps, now_ns, half_open)) {
+                push_healthy(i);
+            }
+        }
+
+        while (healthy_count > 0) {
+            size_t chosen = get_healthy(0);
+            if (healthy_count == 1) {
+                chosen = get_healthy(0);
+            } else if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin) {
+                // V1611-LOW-01: Per-cluster RR counter avoids cross-cluster parity starvation.
+                uint64_t& rr = cluster_rr_counters_[cluster.cfg.name];
+                chosen = get_healthy(static_cast<size_t>(rr++ % healthy_count));
+            } else {
+                // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
+                const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy_count);
+                size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy_count - 1));
+                if (idx_b >= idx_a) ++idx_b;
+
+                const size_t a = get_healthy(idx_a);
+                const size_t b = get_healthy(idx_b);
+                const auto& sa = state_for(cluster.backends[a], snap_generation);
+                const auto& sb = state_for(cluster.backends[b], snap_generation);
+                const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
+                const double score_b = static_cast<double>(sb.inflight + 1u) * sb.ewma_rtt_us;
+                chosen = (score_a <= score_b) ? a : b;
+            }
+
+            auto& ps = state_for(cluster.backends[chosen], snap_generation);
+            SharedBackendHealth* h = cluster.backends[chosen].health
+                                         ? cluster.backends[chosen].health.get()
+                                         : ps.shared_health.get();
+            // GAP-HIGH-04: Never claim half_open_in_flight for a pre-reset snapshot whose
+            // completions will be dropped by on_request_done() — otherwise half_open_in_flight
+            // would wedge forever!
+            if (h != nullptr) {
+                const MonotonicNs ejected_until =
+                    h->passive_ejected_until_ns.load(std::memory_order_acquire);
+                if (ejected_until > 0 && now_ns >= ejected_until) {
+                    if (snap_generation == 0 || snap_generation >= ps.reset_snap_gen) {
+                        bool expected = false;
+                        if (h->passive_half_open_inflight.compare_exchange_strong(
+                                expected, true, std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            if (claimed_half_open_out) *claimed_half_open_out = true;
+                            return chosen;
+                        }
+                        // Another worker already claimed the single process-wide half-open probe:
+                        // exclude this backend and select from remaining healthy candidates.
+                        erase_healthy_value(chosen);
+                        continue;
                     }
                 }
-                if (!heap_healthy.empty()) {
-                    heap_healthy.pop_back();
-                }
-                --healthy_count;
-                return;
+                return chosen;
             }
-        }
-    };
-
-    for (size_t i = 0; i < n; ++i) {
-        if (exclude_idx && *exclude_idx == i) continue;
-        auto& ps = state_for(cluster.backends[i], snap_generation);
-        if (cluster.backends[i].health && ps.shared_health != cluster.backends[i].health) {
-            ps.shared_health = cluster.backends[i].health;
-        }
-        bool half_open = false;
-        if (is_healthy(cluster.backends[i], ps, now_ns, half_open)) {
-            push_healthy(i);
-        }
-    }
-
-    while (healthy_count > 0) {
-        size_t chosen = get_healthy(0);
-        if (healthy_count == 1) {
-            chosen = get_healthy(0);
-        } else if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin) {
-            // V1611-LOW-01: Per-cluster RR counter avoids cross-cluster parity starvation.
-            uint64_t& rr = cluster_rr_counters_[cluster.cfg.name];
-            chosen = get_healthy(static_cast<size_t>(rr++ % healthy_count));
-        } else {
-            // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
-            const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy_count);
-            size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy_count - 1));
-            if (idx_b >= idx_a) ++idx_b;
-
-            const size_t a = get_healthy(idx_a);
-            const size_t b = get_healthy(idx_b);
-            const auto& sa = state_for(cluster.backends[a], snap_generation);
-            const auto& sb = state_for(cluster.backends[b], snap_generation);
-            const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
-            const double score_b = static_cast<double>(sb.inflight + 1u) * sb.ewma_rtt_us;
-            chosen = (score_a <= score_b) ? a : b;
-        }
-
-        auto& ps = state_for(cluster.backends[chosen], snap_generation);
-        SharedBackendHealth* h = cluster.backends[chosen].health
-                                     ? cluster.backends[chosen].health.get()
-                                     : ps.shared_health.get();
-        // GAP-HIGH-04: Never claim half_open_in_flight for a pre-reset snapshot whose completions
-        // will be dropped by on_request_done() — otherwise half_open_in_flight would wedge forever!
-        if (h != nullptr) {
-            const MonotonicNs ejected_until =
-                h->passive_ejected_until_ns.load(std::memory_order_acquire);
-            if (ejected_until > 0 && now_ns >= ejected_until) {
-                if (snap_generation == 0 || snap_generation >= ps.reset_snap_gen) {
-                    bool expected = false;
-                    if (h->passive_half_open_inflight.compare_exchange_strong(
-                            expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        if (claimed_half_open_out) *claimed_half_open_out = true;
-                        return chosen;
-                    }
-                    // Another worker already claimed the single process-wide half-open probe:
-                    // exclude this backend and select from remaining healthy candidates.
-                    erase_healthy_value(chosen);
-                    continue;
-                }
+            if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns &&
+                !ps.half_open_in_flight &&
+                (snap_generation == 0 || snap_generation >= ps.reset_snap_gen)) {
+                ps.half_open_in_flight = true;
+                if (claimed_half_open_out) *claimed_half_open_out = true;
             }
             return chosen;
         }
-        if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns && !ps.half_open_in_flight &&
-            (snap_generation == 0 || snap_generation >= ps.reset_snap_gen)) {
-            ps.half_open_in_flight = true;
-            if (claimed_half_open_out) *claimed_half_open_out = true;
+        return std::nullopt;
+    };
+
+    if (prefer_family != AF_UNSPEC) {
+        if (auto chosen = try_pick_healthy(/*filter_family=*/true); chosen.has_value()) {
+            return *chosen;
         }
-        return chosen;
+    }
+    if (auto chosen = try_pick_healthy(/*filter_family=*/false); chosen.has_value()) {
+        return *chosen;
     }
 
     // Panic fail-open fallback: if zero backends report healthy, choose least-inflight
-    // (avoiding exclude_idx if possible).
-    size_t best = (exclude_idx && *exclude_idx == 0) ? 1 : 0;
-    uint32_t best_inflight = state_for(cluster.backends[best], snap_generation).inflight;
-    for (size_t i = 0; i < n; ++i) {
-        if (exclude_idx && *exclude_idx == i) continue;
-        const uint32_t inf = state_for(cluster.backends[i], snap_generation).inflight;
-        if (inf < best_inflight) {
-            best = i;
-            best_inflight = inf;
+    // (preferring non-excluded preferred family, then non-excluded, then all backends).
+    auto pick_least_inflight = [&](bool respect_exclude,
+                                   bool filter_family) -> std::optional<size_t> {
+        std::optional<size_t> best;
+        uint32_t best_inflight = std::numeric_limits<uint32_t>::max();
+        for (size_t i = 0; i < n; ++i) {
+            if (respect_exclude && is_excluded(i)) continue;
+            if (filter_family && cluster.backends[i].resolved.addr.ss_family != prefer_family) {
+                continue;
+            }
+            const uint32_t inf = state_for(cluster.backends[i], snap_generation).inflight;
+            if (!best.has_value() || inf < best_inflight) {
+                best = i;
+                best_inflight = inf;
+            }
+        }
+        return best;
+    };
+
+    if (prefer_family != AF_UNSPEC) {
+        if (auto best = pick_least_inflight(/*respect_exclude=*/true, /*filter_family=*/true);
+            best.has_value()) {
+            return *best;
         }
     }
-    return best;
+    if (auto best = pick_least_inflight(/*respect_exclude=*/true, /*filter_family=*/false);
+        best.has_value()) {
+        return *best;
+    }
+    return pick_least_inflight(/*respect_exclude=*/false, /*filter_family=*/false).value_or(0);
 }
 
 void WorkerBalancer::on_request_start(uint32_t backend_id,
@@ -967,7 +1031,16 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
     auto& ps = state_for(backend_id, endpoint_key);
     // SEC4-MED-02: Drop completions from pre-DNS-reset snapshots so old-IP failures never
     // corrupt the newly resolved endpoint's inflight count or passive circuit breaker.
+    // Still release half-open ownership if this completion WAS a half-open probe so a reused
+    // SharedBackendHealth can never remain permanently wedged across a reload race.
     if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
+        if (was_half_open_probe) {
+            if (SharedBackendHealth* h = ps.shared_health.get(); h != nullptr) {
+                h->passive_half_open_inflight.store(false, std::memory_order_release);
+            } else {
+                ps.half_open_in_flight = false;
+            }
+        }
         return;
     }
     if (ps.inflight > 0) --ps.inflight;
@@ -1052,6 +1125,13 @@ void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
         return;
     }
     if (req_snap_gen != 0 && req_snap_gen < ps->reset_snap_gen) {
+        if (was_half_open_probe) {
+            if (SharedBackendHealth* h = ps->shared_health.get(); h != nullptr) {
+                h->passive_half_open_inflight.store(false, std::memory_order_release);
+            } else {
+                ps->half_open_in_flight = false;
+            }
+        }
         return;
     }
     if (ps->inflight > 0) --ps->inflight;

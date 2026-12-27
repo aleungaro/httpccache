@@ -184,28 +184,28 @@ spec:
       rules:
         - alert: HttpccacheTlsCertExpiringSoon
           expr: |
-            (httpccache_tls_cert_not_after_seconds - time()) < 14 * 86400
+            (httpccache_tls_plane_cert_not_after_seconds - time()) < 14 * 86400
             and
-            httpccache_tls_cert_not_after_seconds > 0
+            httpccache_tls_plane_cert_not_after_seconds > 0
           for: 15m
           labels:
             severity: warning
           annotations:
-            summary: "httpccache TLS certificate expires in < 14 days on {{ $labels.instance }}"
-            description: "Leaf TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Rotate cert and send SIGHUP."
+            summary: "httpccache {{ $labels.plane }} TLS certificate expires in < 14 days on {{ $labels.instance }}"
+            description: "Leaf {{ $labels.plane }} TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Rotate cert and send SIGHUP."
             runbook_url: "docs/RUNBOOK.md#3-zero-downtime-sighup-config--tls-certificate-rotation"
 
         - alert: HttpccacheTlsCertExpiringCritical
           expr: |
-            (httpccache_tls_cert_not_after_seconds - time()) < 3 * 86400
+            (httpccache_tls_plane_cert_not_after_seconds - time()) < 3 * 86400
             and
-            httpccache_tls_cert_not_after_seconds > 0
+            httpccache_tls_plane_cert_not_after_seconds > 0
           for: 5m
           labels:
             severity: critical
           annotations:
-            summary: "httpccache TLS certificate expires in < 3 days on {{ $labels.instance }}"
-            description: "Leaf TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Immediate rotation + SIGHUP required."
+            summary: "httpccache {{ $labels.plane }} TLS certificate expires in < 3 days on {{ $labels.instance }}"
+            description: "Leaf {{ $labels.plane }} TLS certificate on {{ $labels.instance }} expires in {{ $value | humanizeDuration }}. Immediate rotation + SIGHUP required."
             runbook_url: "docs/RUNBOOK.md#3-zero-downtime-sighup-config--tls-certificate-rotation"
 
         - alert: HttpccacheConfigReloadFailed

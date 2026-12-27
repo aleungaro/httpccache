@@ -141,6 +141,54 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
+      - name: Build local linux/amd64 image for Trivy gate (${{ matrix.variant }})
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: httpccache:scan-${{ matrix.variant }}-amd64
+          build-args: |
+            ENABLE_TLS=${{ matrix.enable_tls }}
+            ENABLE_H2=${{ matrix.enable_h2 }}
+          cache-from: type=gha,scope=release-docker-${{ matrix.variant }}-amd64
+          cache-to: type=gha,mode=max,scope=release-docker-${{ matrix.variant }}-amd64
+
+      - name: Trivy vulnerability fail-gate linux/amd64 (HIGH,CRITICAL)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          image-ref: httpccache:scan-${{ matrix.variant }}-amd64
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Build local linux/arm64 image for Trivy gate (${{ matrix.variant }})
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: httpccache:scan-${{ matrix.variant }}-arm64
+          build-args: |
+            ENABLE_TLS=${{ matrix.enable_tls }}
+            ENABLE_H2=${{ matrix.enable_h2 }}
+          cache-from: type=gha,scope=release-docker-${{ matrix.variant }}-arm64
+          cache-to: type=gha,mode=max,scope=release-docker-${{ matrix.variant }}-arm64
+
+      - name: Trivy vulnerability fail-gate linux/arm64 (HIGH,CRITICAL)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          image-ref: httpccache:scan-${{ matrix.variant }}-arm64
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
       - name: Build and push multi-arch image (${{ matrix.variant }})
         id: build
         uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
@@ -156,17 +204,10 @@ jobs:
           build-args: |
             ENABLE_TLS=${{ matrix.enable_tls }}
             ENABLE_H2=${{ matrix.enable_h2 }}
-          cache-from: type=gha,scope=release-docker-${{ matrix.variant }}
+          cache-from: |
+            type=gha,scope=release-docker-${{ matrix.variant }}-amd64
+            type=gha,scope=release-docker-${{ matrix.variant }}-arm64
           cache-to: type=gha,mode=max,scope=release-docker-${{ matrix.variant }}
-
-      - name: Trivy vulnerability fail-gate (HIGH,CRITICAL)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
-        with:
-          image-ref: ${{ steps.img.outputs.ref }}@${{ steps.build.outputs.digest }}
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: HIGH,CRITICAL
 
       - name: Generate Syft SPDX SBOM for container image
         uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
@@ -218,6 +259,13 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
+      - name: Log in to GHCR (for Cosign)
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Lint, package, push & sign Helm chart to GHCR OCI
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -237,10 +285,15 @@ jobs:
           printf '%s' "${GHCR_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           push_out="$(helm push dist/helm/httpccache-"${chart_version}".tgz "oci://ghcr.io/${owner_lower}/charts" 2>&1)"
           echo "${push_out}"
-          digest="$(printf '%s\n' "${push_out}" | awk '/^Digest:/ { print $2 }')"
-          if [ -n "${digest}" ]; then
-            cosign sign --yes "ghcr.io/${owner_lower}/charts/httpccache@${digest}"
-          fi
+          digest="$(printf '%s\n' "${push_out}" | awk '/^Digest:/ { print $2; exit }')"
+          case "${digest}" in
+            sha256:*) ;;
+            *)
+              echo "ERROR: Missing or invalid OCI digest '${digest}' from helm push output; refusing unsigned chart push." >&2
+              exit 1
+              ;;
+          esac
+          cosign sign --yes "ghcr.io/${owner_lower}/charts/httpccache@${digest}"
 
       - name: Upload Helm chart archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

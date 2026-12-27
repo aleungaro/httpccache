@@ -42,17 +42,18 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 3.0.0 (C++23, zero-dep Linux epoll)
+httpccache 3.0.1 (C++23, zero-dep Linux epoll)
 # Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
-# httpccache 3.0.0+tls (C++23, Linux epoll, OpenSSL TLS)
-# httpccache 3.0.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 3.0.1+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 3.0.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
-  -c, --config <path>         Path to TOML configuration file
-      --check-config <path>   Validate configuration file and exit
-      --healthcheck <h:p>     TCP connect probe to <host:port> and exit (0=ok, 1=fail)
-      --log-level <level>     Override log level (debug|info|warn|error)
-      --version               Print version and exit
-  -h, --help                  Show this help
+  -c, --config <path>                Path to TOML configuration file
+      --check-config <path>          Validate configuration file and exit
+      --healthcheck <h:p>            TCP connect probe to <host:port> (0=ok, 1=fail)
+      --healthcheck-https <h:p> <p>  HTTPS/mTLS GET probe (optional --cert/--key/--ca)
+      --log-level <level>            Override log level (debug|info|warn|error)
+      --version                      Print version and exit
+  -h, --help                         Show this help
 ```
 
 Always validate a config file before starting or reloading:

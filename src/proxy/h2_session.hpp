@@ -49,7 +49,8 @@ public:
                        uint64_t conn_id,
                        std::unique_ptr<net::Transport> transport,
                        std::string peer_ip,
-                       shield::ClientNetKey client_net_key = {});
+                       shield::ClientNetKey client_net_key = {},
+                       shield::ClientIpAddr client_ip_addr = {});
     ~Http2ClientSession() override;
 
     Http2ClientSession(const Http2ClientSession&) = delete;
@@ -160,6 +161,7 @@ private:
     std::unique_ptr<net::Transport> transport_;
     std::string peer_ip_;
     shield::ClientNetKey client_net_key_{};
+    shield::ClientIpAddr client_ip_addr_{};
     net::FdToken fd_tok_{};
 
     UniqueNghttp2Session session_;

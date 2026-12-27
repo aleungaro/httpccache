@@ -1,5 +1,6 @@
 #include "proxy/client_conn.hpp"
 
+#include "http/date.hpp"
 #include "http/range.hpp"
 #include "http/serializer.hpp"
 #include "proxy/client_conn_internal.hpp"
@@ -138,10 +139,11 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
                                    int64_t ttl_s) {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
-    if (client_sent_req_id_ || cfg.server.emit_request_id_header) [[unlikely]] {
-        serve_cached_hit(std::move(l0_hit), false, false, {}, std::nullopt, false, age_s, ttl_s);
-        return;
+    const bool emit_rid = (client_sent_req_id_ || cfg.server.emit_request_id_header);
+    if (emit_rid && req_id_len_ == 0) {
+        ensure_req_id_generated();
     }
+    const bool have_rid = emit_rid && req_id_len_ > 0;
     const bool is_head = (req_head().method == http::Method::Head);
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     const auto& lr = *l0_hit;
@@ -194,7 +196,7 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
         }
     }
 
-    if (valid_inline) [[likely]] {
+    if (valid_inline && !have_rid) [[likely]] {
         const auto wire = lr.inline_wire_span(is_head);
         struct iovec iov{};
         iov.iov_base = const_cast<std::byte*>(wire.data());
@@ -250,7 +252,97 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
         return;
     }
 
+    // v3.0.1 (#204 #11): Preserve L0 inline headroom fast path with X-Request-Id via 3-iovec writev!
+    if (valid_inline && have_rid) {
+        char rid_line[96];
+        std::memcpy(rid_line, "X-Request-Id: ", 14);
+        std::memcpy(rid_line + 14, req_id_buf_.data(), req_id_len_);
+        rid_line[14 + req_id_len_] = '\r';
+        rid_line[15 + req_id_len_] = '\n';
+        const size_t rid_line_len = 16u + req_id_len_;
+
+        const std::string_view pfx = lr.inline_prefix_view();
+        const auto static_and_body = lr.static_headers_and_body();
+        const size_t body_limit = is_head ? lr.static_hdr_len : (lr.static_hdr_len + lr.body_len);
+        const size_t total_len = pfx.size() + rid_line_len + body_limit;
+
+        std::array<struct iovec, 3> iovs{};
+        iovs[0].iov_base = const_cast<char*>(pfx.data());
+        iovs[0].iov_len = pfx.size();
+        iovs[1].iov_base = rid_line;
+        iovs[1].iov_len = rid_line_len;
+        iovs[2].iov_base = const_cast<std::byte*>(static_and_body.data());
+        iovs[2].iov_len = body_limit;
+
+        auto io = client_writev(std::span<const struct iovec>{iovs.data(), 3});
+        size_t sent = (io.status == net::IoStatus::Ok) ? io.bytes : 0u;
+        if (io.status == net::IoStatus::Ok && sent > 0 && sent < total_len) {
+            std::array<struct iovec, 3> rem_iovs{};
+            size_t rem_cnt = 0;
+            size_t skip = sent;
+            for (size_t idx = 0; idx < 3; ++idx) {
+                if (skip >= iovs[idx].iov_len) {
+                    skip -= iovs[idx].iov_len;
+                    continue;
+                }
+                rem_iovs[rem_cnt].iov_base = static_cast<char*>(iovs[idx].iov_base) + skip;
+                rem_iovs[rem_cnt].iov_len = iovs[idx].iov_len - skip;
+                skip = 0;
+                ++rem_cnt;
+            }
+            if (rem_cnt > 0) {
+                io = client_writev(std::span<const struct iovec>{rem_iovs.data(), rem_cnt});
+                if (io.status == net::IoStatus::Ok) {
+                    sent += io.bytes;
+                }
+            }
+        }
+        if (io.status == net::IoStatus::Ok && sent == total_len) [[likely]] {
+            client_want_read_for_write_ = false;
+            finish_transaction();
+            return;
+        }
+        if (io.status == net::IoStatus::Error || io.status == net::IoStatus::Eof) {
+            destroy_self();
+            return;
+        }
+        client_want_read_for_write_ = (io.status == net::IoStatus::WantRead);
+        const size_t pfx_and_rid = pfx.size() + rid_line_len;
+        if (sent < pfx_and_rid) {
+            dynamic_prefix_.clear();
+            if (sent < pfx.size()) {
+                dynamic_prefix_.append(pfx.data() + sent, pfx.size() - sent);
+                dynamic_prefix_.append(rid_line, rid_line_len);
+            } else {
+                const size_t roff = sent - pfx.size();
+                dynamic_prefix_.append(rid_line + roff, rid_line_len - roff);
+            }
+            active_prefix_view_ = dynamic_prefix_;
+            prefix_off_ = 0;
+            storage_off_ = 0;
+            storage_end_ = body_limit;
+        } else {
+            active_prefix_view_ = {};
+            prefix_off_ = 0;
+            storage_off_ = sent - pfx_and_rid;
+            storage_end_ = body_limit;
+        }
+        using_inline_l0_wire_ = false;
+        inline_wire_ptr_ = nullptr;
+        inline_prefix_len_ = 0;
+        cached_handle_ = std::move(l0_hit);
+        state_ = State::FlushingClient;
+        arm_timer(TimerKind::ClientWrite, cfg.limits.client_write_timeout);
+        update_client_interest();
+        return;
+    }
+
     // Fallback when prefix > 256B: per-connection dynamic_prefix_ + Path A1
+    if (have_rid) {
+        dynamic_prefix_.append("X-Request-Id: ");
+        dynamic_prefix_.append(req_id_view());
+        dynamic_prefix_.append("\r\n");
+    }
     const size_t body_limit = is_head ? lr.static_hdr_len : (lr.static_hdr_len + lr.body_len);
     cached_handle_ = std::move(l0_hit);
     active_prefix_view_ = dynamic_prefix_;
@@ -736,9 +828,15 @@ bool ClientConn::try_serve_range_from_cached(CachedPayloadHandle handle,
     if (req.has_flag(http::kHdrIfRange)) {
         const auto if_range_vals = req.all_headers(req_base, "If-Range");
         if (!if_range_vals.empty()) {
+            std::optional<int64_t> cached_date_s;
+            const std::string_view date_hdr =
+                extract_header_from_static_wire(stored_hdrs_wire, "Date");
+            if (!date_hdr.empty()) {
+                cached_date_s = http::parse_http_date(date_hdr);
+            }
             const bool if_range_ok =
                 (if_range_vals.size() == 1) &&
-                http::evaluate_if_range(if_range_vals[0], etag, lm_str);
+                http::evaluate_if_range(if_range_vals[0], etag, lm_str, cached_date_s);
             if (!if_range_ok) {
                 serve_cached_hit(std::move(handle), is_l2_hit, false, {}, std::nullopt, false,
                                  age_s, ttl_s);
@@ -968,9 +1066,28 @@ bool ClientConn::send_response_headers(const StreamResponseHeaders& hdrs) {
     return state_ != State::Closed;
 }
 
+void ClientConn::consume_h2_upstream_data(size_t bytes) noexcept {
+#ifdef HTTPCCACHE_ENABLE_H2
+    if (!up_ || !up_->is_h2_upstream || up_->h2_stream_handle == 0 || bytes == 0) {
+        return;
+    }
+    const size_t take = std::min(bytes, up_->h2_unconsumed_resp_bytes);
+    if (take > 0) {
+        up_->h2_unconsumed_resp_bytes -= take;
+        try {
+            worker_.h2_upstream_pool().consume_data(up_->h2_stream_handle, take);
+        } catch (...) {
+        }
+    }
+#else
+    (void)bytes;
+#endif
+}
+
 void ClientConn::drain_pending_body_to_sink() {
     if (!up_ || !sink_ || orphaned_ || state_ == State::Closed) return;
     auto& up = *up_;
+    size_t drained = 0;
     while (up.pending_body_off < up.pending_body_buf.size() && !sink_->is_stream_backpressured()) {
         const size_t rem = up.pending_body_buf.size() - up.pending_body_off;
         const size_t take = std::min<size_t>(rem, 16 * 1024);
@@ -981,9 +1098,17 @@ void ClientConn::drain_pending_body_to_sink() {
             return;
         }
         up.pending_body_off += take;
+        drained += take;
     }
     if (up.pending_body_off >= up.pending_body_buf.size() && !up.pending_body_buf.empty()) {
         free_pending_body_buf();
+    }
+    if (drained > 0) {
+        if (timer_kind_ == TimerKind::ClientWrite) {
+            refresh_idle_progress_timer(TimerKind::ClientWrite,
+                                        active_snap().cfg->limits.client_write_timeout);
+        }
+        consume_h2_upstream_data(drained);
     }
 }
 
@@ -991,9 +1116,32 @@ bool ClientConn::send_response_body_chunk(std::span<const std::byte> data) {
     if (orphaned_ || state_ == State::Closed) return false;
     if (data.empty()) return true;
     resp_bytes_sent_ += data.size();
+
+    auto append_pending_bounded = [&](std::span<const std::byte> chunk) -> bool {
+        if (!up_) return false;
+        if (up_->pending_body_off > 0 && up_->pending_body_off >= 64 * 1024) {
+            up_->pending_body_buf.erase(
+                up_->pending_body_buf.begin(),
+                up_->pending_body_buf.begin() + static_cast<ptrdiff_t>(up_->pending_body_off));
+            up_->pending_body_off = 0;
+        }
+        const size_t live_pending = up_->pending_body_buf.size() - up_->pending_body_off;
+        const size_t max_cap = kMaxPendingBodyBytes + up_->reserved_inflight_bytes;
+        if (chunk.size() > max_cap || live_pending > max_cap - chunk.size()) {
+            WorkerStats::inc(worker_.stats().client_errors);
+            teardown_upstream(/*recycle_to_pool=*/false);
+            destroy_self();
+            return false;
+        }
+        up_->pending_body_buf.insert(up_->pending_body_buf.end(), chunk.begin(), chunk.end());
+        return true;
+    };
+
     if (sink_ != nullptr) {
         if (up_ && (!up_->pending_body_buf.empty() || sink_->is_stream_backpressured())) {
-            up_->pending_body_buf.insert(up_->pending_body_buf.end(), data.begin(), data.end());
+            if (!append_pending_bounded(data)) {
+                return false;
+            }
             drain_pending_body_to_sink();
             return state_ != State::Closed && !orphaned_;
         }
@@ -1001,22 +1149,29 @@ bool ClientConn::send_response_body_chunk(std::span<const std::byte> data) {
             destroy_self();
             return false;
         }
+        if (timer_kind_ == TimerKind::ClientWrite) {
+            refresh_idle_progress_timer(TimerKind::ClientWrite,
+                                        active_snap().cfg->limits.client_write_timeout);
+        }
+        if (!sink_->is_stream_backpressured()) {
+            consume_h2_upstream_data(data.size());
+        }
         return state_ != State::Closed && !orphaned_;
     }
     const bool chunked = up_ && up_->stream_chunked_to_client;
     const size_t needed = chunked ? (data.size() + 26) : data.size();
     if (up_ && (!up_->pending_body_buf.empty() || client_write_buf_.remaining_capacity() < needed)) {
-        up_->pending_body_buf.insert(up_->pending_body_buf.end(), data.begin(), data.end());
+        if (!append_pending_bounded(data)) {
+            return false;
+        }
         drain_pending_body_into_write_buf();
     } else if (chunked) {
         if (!append_chunk_to_iobuf(client_write_buf_, data)) {
-            if (!up_) return false;
-            up_->pending_body_buf.insert(up_->pending_body_buf.end(), data.begin(), data.end());
+            if (!append_pending_bounded(data)) return false;
             drain_pending_body_into_write_buf();
         }
     } else if (!client_write_buf_.append(data)) {
-        if (!up_) return false;
-        up_->pending_body_buf.insert(up_->pending_body_buf.end(), data.begin(), data.end());
+        if (!append_pending_bounded(data)) return false;
         drain_pending_body_into_write_buf();
     }
     // #62 PERF-02: Batch passthrough chunk writes into client_write_buf_ and only flush eagerly
@@ -1039,7 +1194,7 @@ void ClientConn::finish_response() {
                 const auto write_to = active_snap().cfg->limits.client_write_timeout;
                 if (up_->stream_deadline_ns > 0) {
                     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
-                    const MonotonicNs cand = now_ns + write_to.count() * 1'000'000LL;
+                    const MonotonicNs cand = sat_add_ms(now_ns, write_to);
                     last_progress_refresh_ns_ = now_ns;
                     arm_timer_deadline(TimerKind::ClientWrite,
                                        std::min(cand, up_->stream_deadline_ns));
@@ -1065,7 +1220,7 @@ void ClientConn::finish_response() {
         const auto write_to = active_snap().cfg->limits.client_write_timeout;
         if (up_ && up_->stream_deadline_ns > 0) {
             const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
-            const MonotonicNs cand = now_ns + write_to.count() * 1'000'000LL;
+            const MonotonicNs cand = sat_add_ms(now_ns, write_to);
             last_progress_refresh_ns_ = now_ns;
             arm_timer_deadline(TimerKind::ClientWrite, std::min(cand, up_->stream_deadline_ns));
         } else {
@@ -1385,6 +1540,24 @@ void ClientConn::flush_to_client() {
     if (written_this_tick_b > 0 && timer_kind_ == TimerKind::ClientWrite) {
         refresh_idle_progress_timer(TimerKind::ClientWrite,
                                     active_snap().cfg->limits.client_write_timeout);
+    }
+
+    // v3.0.1 (#205 #4): Replenish H2 upstream manual flow-control window only as bytes actually
+    // drain out of pending_body_buf / client_write_buf_ toward the client socket.
+    if (up_ && up_->is_h2_upstream && up_->h2_stream_handle != 0 &&
+        up_->h2_unconsumed_resp_bytes > 0) {
+        const size_t pending_rem =
+            (up_->pending_body_buf.size() > up_->pending_body_off)
+                ? (up_->pending_body_buf.size() - up_->pending_body_off)
+                : 0u;
+        if (pending_rem == 0 && client_write_buf_.size() < kHighWater) {
+            consume_h2_upstream_data(up_->h2_unconsumed_resp_bytes);
+        } else {
+            const size_t buffered_now = pending_rem + client_write_buf_.size();
+            if (up_->h2_unconsumed_resp_bytes > buffered_now) {
+                consume_h2_upstream_data(up_->h2_unconsumed_resp_bytes - buffered_now);
+            }
+        }
     }
 
     if ((state_ == State::StreamingUpstreamBody || state_ == State::ReadingUpstreamHeaders) &&

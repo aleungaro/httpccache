@@ -9,12 +9,36 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace httpccache::proxy::detail {
+
+[[nodiscard]] inline int64_t sat_add_ns(int64_t base, int64_t delta_ns) noexcept {
+    if (delta_ns <= 0) return base;
+    if (base > std::numeric_limits<int64_t>::max() - delta_ns) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return base + delta_ns;
+}
+
+[[nodiscard]] inline int64_t sat_add_ms_u64(int64_t base, uint64_t ms) noexcept {
+    constexpr uint64_t kMaxMs =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / 1'000'000ULL;
+    if (ms >= kMaxMs) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return sat_add_ns(base, static_cast<int64_t>(ms * 1'000'000ULL));
+}
+
+[[nodiscard]] inline int64_t sat_add_ms(int64_t base, std::chrono::milliseconds dur) noexcept {
+    const int64_t ms = dur.count();
+    if (ms <= 0) return base;
+    return sat_add_ms_u64(base, static_cast<uint64_t>(ms));
+}
 
 inline void build_via_header_into(std::string& out,
                                   std::string_view upstream_via,

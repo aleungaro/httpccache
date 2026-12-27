@@ -262,10 +262,15 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
         return true;
     }
     const bool is_wheeled = (last_wheeled_conn_id_ == conn_id);
-    if (!is_wheeled) {
-        unwheeled_conns_.insert(conn_id);
-    }
     conns_.emplace(conn_id, std::move(session));
+    if (!is_wheeled) {
+        try {
+            unwheeled_conns_.insert(conn_id);
+        } catch (...) {
+            conns_.erase(conn_id);
+            throw;
+        }
+    }
     if (handoff_from_cid.has_value()) {
         handoff_ip_guard.armed = false;
         if (inserted_handoff_ip) {
@@ -273,6 +278,7 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
         }
         active_alpn_handoff_from_cid_.reset();
         active_alpn_handoff_ip_.reset();
+        active_alpn_handoff_ip_addr_.reset();
         last_alpn_handoff_from_cid_ = *handoff_from_cid;
     }
     sync_connection_gauges();
@@ -359,10 +365,16 @@ bool Worker::adopt_virtual_session(uint64_t conn_id,
     if (auto started = session->start(); !started) {
         return false;
     }
-    if (last_wheeled_conn_id_ != conn_id) {
-        unwheeled_conns_.insert(conn_id);
-    }
+    const bool is_wheeled = (last_wheeled_conn_id_ == conn_id);
     virtual_conns_.emplace(conn_id, std::move(session));
+    if (!is_wheeled) {
+        try {
+            unwheeled_conns_.insert(conn_id);
+        } catch (...) {
+            virtual_conns_.erase(conn_id);
+            throw;
+        }
+    }
     sync_connection_gauges();
     if (!sweep_timer_.valid()) {
         try {
@@ -388,8 +400,9 @@ bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
         return false;
     }
     const uint64_t cid = next_conn_id_++;
+    const shield::ClientIpAddr ip_addr = shield::make_client_ip_addr(peer_ip);
     const shield::ClientNetKey net_key =
-        shield::make_client_net_key(peer_ip, snapshot_->shield.ipv6_prefix_len());
+        ip_addr.mask_for_rate_limit(snapshot_->shield.ipv6_prefix_len());
     if (!try_acquire_ip_slot(cid, net_key)) {
         return false;
     }
@@ -402,7 +415,7 @@ bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
         }
     } ip_guard{*this, cid};
     auto conn = std::make_unique<ClientConn>(
-        *this, cid, std::move(transport), std::move(peer_ip), net_key);
+        *this, cid, std::move(transport), std::move(peer_ip), net_key, ip_addr);
     if (!adopt_client_session(cid, std::move(conn))) {
         return false;
     }
@@ -414,7 +427,8 @@ bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
                                     std::unique_ptr<net::Transport> transport,
                                     std::string peer_ip,
                                     uint64_t from_conn_id,
-                                    shield::ClientNetKey net_key) {
+                                    shield::ClientNetKey net_key,
+                                    shield::ClientIpAddr ip_addr) {
     if (!alpn_handoff_ || !transport || draining_) {
         return false;
     }
@@ -423,6 +437,7 @@ bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
         ~HandoffGuard() noexcept {
             w.active_alpn_handoff_from_cid_.reset();
             w.active_alpn_handoff_ip_.reset();
+            w.active_alpn_handoff_ip_addr_.reset();
         }
     } guard{*this};
     if (from_conn_id != 0) {
@@ -434,6 +449,14 @@ bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
         }
     } else if (net_key.valid()) {
         active_alpn_handoff_ip_ = net_key;
+    }
+    if (ip_addr.valid()) {
+        active_alpn_handoff_ip_addr_ = ip_addr;
+    } else {
+        const shield::ClientIpAddr parsed = shield::make_client_ip_addr(peer_ip);
+        if (parsed.valid()) {
+            active_alpn_handoff_ip_addr_ = parsed;
+        }
     }
     return alpn_handoff_(*this, alpn_protocol, std::move(transport), std::move(peer_ip));
 }
@@ -759,11 +782,12 @@ void Worker::on_accept_ready() {
                 break; // EAGAIN: no more pending connections
             }
 
+            const shield::ClientIpAddr ip_addr = shield::make_client_ip_addr(peer_ip);
             const shield::ClientNetKey net_key =
-                shield::make_client_net_key(peer_ip, snapshot_->shield.ipv6_prefix_len());
+                ip_addr.mask_for_rate_limit(snapshot_->shield.ipv6_prefix_len());
 
             if (snapshot_->shield.has_ip_acl()) [[unlikely]] {
-                const auto verdict = snapshot_->shield.check_accept(net_key);
+                const auto verdict = snapshot_->shield.check_accept(ip_addr);
                 if (verdict.is_blocked()) {
                     WorkerStats::inc(stats_.shield_ip_denied);
                     try {
@@ -784,7 +808,7 @@ void Worker::on_accept_ready() {
             }
 
             if (snapshot_->shield.has_tls_rate_limit() && snapshot_->cfg->server.tls.enabled &&
-                !snapshot_->shield.is_allowlisted(net_key)) [[unlikely]] {
+                !snapshot_->shield.is_allowlisted(ip_addr)) [[unlikely]] {
                 const auto verdict =
                     rate_limiter_.consume_tls_handshake(net_key, reactor_.cached_mono_ns());
                 if (verdict.is_blocked()) {
@@ -835,11 +859,11 @@ void Worker::on_accept_ready() {
                     continue;
                 }
                 conn = std::make_unique<ClientConn>(
-                    *this, cid, std::move(transport), std::move(peer_ip), net_key);
+                    *this, cid, std::move(transport), std::move(peer_ip), net_key, ip_addr);
             } else {
                 // Zero-allocation PlainTcpTransport hot path!
                 conn = std::make_unique<ClientConn>(
-                    *this, cid, std::move(*res), std::move(peer_ip), net_key);
+                    *this, cid, std::move(*res), std::move(peer_ip), net_key, ip_addr);
             }
             if (adopt_client_session(cid, std::move(conn))) {
                 ip_guard.armed = false;
@@ -959,11 +983,14 @@ void Worker::wheel_arm_or_update(TimerWheelNode& node,
         wheel_unlink(node);
         return;
     }
-    if (wheel_count_ == 0) {
+    if (wheel_count_ == 0 && !in_wheel_sweep_) {
         const MonotonicNs now_ns = reactor_.cached_mono_ns();
         wheel_tick_ = (now_ns > 0) ? (now_ns / kWheelTickNs) : 0;
     }
-    const int64_t target_tick = (deadline_ns + kWheelTickNs - 1) / kWheelTickNs;
+    int64_t target_tick = ((deadline_ns - 1) / kWheelTickNs) + 1;
+    if (in_wheel_sweep_ && target_tick <= wheel_tick_) {
+        target_tick = wheel_tick_ + 1;
+    }
     const uint8_t target_bucket = wheel_bucket_for_tick(target_tick);
     node.conn_id = conn_id;
     node.deadline_ns = deadline_ns;
@@ -986,7 +1013,7 @@ void Worker::wheel_cascade_bucket(uint8_t src_bucket) noexcept {
         if (n->deadline_ns <= 0) {
             continue;
         }
-        const int64_t target_tick = (n->deadline_ns + kWheelTickNs - 1) / kWheelTickNs;
+        const int64_t target_tick = ((n->deadline_ns - 1) / kWheelTickNs) + 1;
         const uint8_t dst = wheel_bucket_for_tick(target_tick);
         wheel_push_back(dst, *n);
     }
@@ -1014,7 +1041,7 @@ void Worker::process_wheel_firing_slot(MonotonicNs now_ns, int64_t now_tick) {
             }
         } else {
             const int64_t next_tick = std::max<int64_t>(
-                now_tick + 1, (dl + kWheelTickNs - 1) / kWheelTickNs);
+                now_tick + 1, ((dl - 1) / kWheelTickNs) + 1);
             const uint8_t dst = wheel_bucket_for_tick(next_tick);
             wheel_push_back(dst, *n);
         }
@@ -1069,44 +1096,53 @@ void Worker::run_timeout_sweep() {
         }
     }
 
-    // v2.3.0: O(1)-per-tick / O(expired) 2-level hierarchical timing wheel sweep.
-    const int64_t now_tick = (now_ns > 0) ? (now_ns / kWheelTickNs) : 0;
-    if (wheel_count_ == 0) {
-        wheel_tick_ = now_tick + 1;
-    } else {
-        if (wheel_tick_ == 0) {
-            wheel_tick_ = now_tick;
-        }
-        if (now_tick - wheel_tick_ > static_cast<int64_t>(kWheelL0Slots * kWheelL1Slots)) {
-            for (uint8_t b = 0; b <= kWheelOverflowSlot; ++b) {
-                while (TimerWheelNode* n = wheel_buckets_[b].head) {
-                    wheel_unlink(*n);
-                    wheel_push_back(kWheelFiringSlot, *n);
-                }
-            }
+    // v2.3.0 + v3.0.1 (#204 #5): O(1)-per-tick / O(expired) 2-level hierarchical timing wheel sweep
+    // with re-entrancy guard so on_timeout() re-arms never reset wheel_tick_ or wrap 16s in L0.
+    {
+        struct WheelSweepGuard {
+            bool& flag;
+            explicit WheelSweepGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~WheelSweepGuard() noexcept { flag = false; }
+        } wheel_sweep_guard(in_wheel_sweep_);
+
+        const int64_t now_tick = (now_ns > 0) ? (now_ns / kWheelTickNs) : 0;
+        if (wheel_count_ == 0) {
             wheel_tick_ = now_tick + 1;
-            process_wheel_firing_slot(now_ns, now_tick);
         } else {
-            while (wheel_tick_ <= now_tick) {
-                if ((wheel_tick_ & 63) == 0) {
-                    const uint8_t l1_bucket =
-                        static_cast<uint8_t>(kWheelL0Slots + ((wheel_tick_ >> 6) & 63));
-                    if (wheel_buckets_[l1_bucket].head != nullptr) {
-                        wheel_cascade_bucket(l1_bucket);
-                    }
-                    if (wheel_buckets_[kWheelOverflowSlot].head != nullptr) {
-                        wheel_cascade_bucket(kWheelOverflowSlot);
-                    }
-                }
-                const uint8_t l0_bucket = static_cast<uint8_t>(wheel_tick_ & 63);
-                if (wheel_buckets_[l0_bucket].head != nullptr) {
-                    while (TimerWheelNode* n = wheel_buckets_[l0_bucket].head) {
+            if (wheel_tick_ == 0) {
+                wheel_tick_ = now_tick;
+            }
+            if (now_tick - wheel_tick_ > static_cast<int64_t>(kWheelL0Slots * kWheelL1Slots)) {
+                for (uint8_t b = 0; b <= kWheelOverflowSlot; ++b) {
+                    while (TimerWheelNode* n = wheel_buckets_[b].head) {
                         wheel_unlink(*n);
                         wheel_push_back(kWheelFiringSlot, *n);
                     }
-                    process_wheel_firing_slot(now_ns, now_tick);
                 }
-                ++wheel_tick_;
+                wheel_tick_ = now_tick + 1;
+                process_wheel_firing_slot(now_ns, now_tick);
+            } else {
+                while (wheel_tick_ <= now_tick) {
+                    if ((wheel_tick_ & 63) == 0) {
+                        const uint8_t l1_bucket =
+                            static_cast<uint8_t>(kWheelL0Slots + ((wheel_tick_ >> 6) & 63));
+                        if (wheel_buckets_[l1_bucket].head != nullptr) {
+                            wheel_cascade_bucket(l1_bucket);
+                        }
+                        if (wheel_buckets_[kWheelOverflowSlot].head != nullptr) {
+                            wheel_cascade_bucket(kWheelOverflowSlot);
+                        }
+                    }
+                    const uint8_t l0_bucket = static_cast<uint8_t>(wheel_tick_ & 63);
+                    if (wheel_buckets_[l0_bucket].head != nullptr) {
+                        while (TimerWheelNode* n = wheel_buckets_[l0_bucket].head) {
+                            wheel_unlink(*n);
+                            wheel_push_back(kWheelFiringSlot, *n);
+                        }
+                        process_wheel_firing_slot(now_ns, now_tick);
+                    }
+                    ++wheel_tick_;
+                }
             }
         }
     }
@@ -1285,10 +1321,11 @@ void Worker::check_drain_complete() noexcept {
 bool Worker::inject_client_fd_for_test(UniqueFd client_fd, std::string peer_ip) {
     if (!client_fd.valid() || draining_) return false;
     const uint64_t cid = next_conn_id_++;
+    const shield::ClientIpAddr ip_addr = shield::make_client_ip_addr(peer_ip);
     const shield::ClientNetKey net_key =
-        shield::make_client_net_key(peer_ip, snapshot_->shield.ipv6_prefix_len());
+        ip_addr.mask_for_rate_limit(snapshot_->shield.ipv6_prefix_len());
     auto conn = std::make_unique<ClientConn>(
-        *this, cid, std::move(client_fd), std::move(peer_ip), net_key);
+        *this, cid, std::move(client_fd), std::move(peer_ip), net_key, ip_addr);
     return adopt_client_session(cid, std::move(conn));
 }
 

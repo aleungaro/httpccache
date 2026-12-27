@@ -6,6 +6,7 @@
 #include "net/reactor.hpp"
 #ifdef HTTPCCACHE_ENABLE_TLS
 #include "net/tls_transport.hpp"
+#include "util/secret_file.hpp"
 #include "util/unique_fd.hpp"
 #include <cerrno>
 #include <cstring>
@@ -294,9 +295,12 @@ bool validate_tls_stat(const struct stat& st, bool is_private_key) noexcept {
     if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
         return false;
     }
-    constexpr mode_t kForbiddenPrivateKeyModeBits = S_IRWXO | S_IWGRP;
-    if (is_private_key && ((st.st_mode & kForbiddenPrivateKeyModeBits) != 0)) {
-        return false;
+    if (is_private_key) {
+        try {
+            return util::validate_secret_file_stat(st, "tls private key").has_value();
+        } catch (...) {
+            return false;
+        }
     }
     return true;
 }
@@ -375,7 +379,7 @@ bool hash_single_tls_file(const std::string& path,
         return false;
     }
 
-    constexpr size_t kMaxHashedFileBytes = 4 * 1024 * 1024;
+    constexpr size_t kMaxHashedFileBytes = 16 * 1024 * 1024;
     std::array<unsigned char, 4096> buf{};
     BufferCleanseGuard cleanse{buf.data(), buf.size()};
     size_t total = 0;
@@ -774,8 +778,10 @@ VoidResult Server::start() {
                     const uint64_t cid = worker.next_conn_id();
                     const shield::ClientNetKey net_key =
                         worker.active_alpn_handoff_net_key().value_or(shield::ClientNetKey{});
+                    const shield::ClientIpAddr ip_addr =
+                        worker.active_alpn_handoff_ip_addr().value_or(shield::ClientIpAddr{});
                     auto h2 = std::make_unique<Http2ClientSession>(
-                        worker, cid, std::move(transport), std::move(peer_ip), net_key);
+                        worker, cid, std::move(transport), std::move(peer_ip), net_key, ip_addr);
                     return worker.adopt_client_session(cid, std::move(h2));
                 });
         }

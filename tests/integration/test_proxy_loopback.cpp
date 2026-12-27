@@ -1,6 +1,7 @@
 #include "test_framework.hpp"
 
 #include "config/config.hpp"
+#include "http/date.hpp"
 #include "http/parser.hpp"
 #include "net/socket.hpp"
 #include "proxy/server.hpp"
@@ -2658,15 +2659,29 @@ TEST(ProxyLoopback, V30ZeroCopyRange206And416AndIfRangeAndMultiRangeFallback) {
                     "Connection: keep-alive\r\n\r\n{}",
                     body.size(), body);
             }
+            const std::string now_date = http::format_http_date(static_cast<int64_t>(std::time(nullptr)));
             return std::format(
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: application/octet-stream\r\n"
                 "Cache-Control: public, max-age=60\r\n"
+                "Date: {}\r\n"
                 "ETag: \"blob-v1\"\r\n"
                 "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
                 "Content-Length: {}\r\n"
                 "Connection: keep-alive\r\n\r\n{}",
-                full_body.size(), full_body);
+                now_date, full_body.size(), full_body);
+        }
+        if (target == "/weak-lm") {
+            const std::string now_date = http::format_http_date(static_cast<int64_t>(std::time(nullptr)));
+            return std::format(
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Cache-Control: public, max-age=60\r\n"
+                "Date: {}\r\n"
+                "Last-Modified: {}\r\n"
+                "Content-Length: {}\r\n"
+                "Connection: keep-alive\r\n\r\n{}",
+                now_date, now_date, full_body.size(), full_body);
         }
         if (target == "/miss-range") {
             miss_range_hits.fetch_add(1, std::memory_order_relaxed);
@@ -2790,6 +2805,18 @@ TEST(ProxyLoopback, V30ZeroCopyRange206And416AndIfRangeAndMultiRangeFallback) {
         EXPECT_EQ(r_miss.status, 200u);
         EXPECT_EQ(r_miss.body, full_body);
         EXPECT_EQ(blob_hits.load(), 1);
+
+        // RFC 9110 §8.8.2.2 / §13.1.5: Last-Modified with Date - Last-Modified < 1s is a WEAK
+        // validator and MUST serve full 200 rather than 206 on If-Range HTTP-date!
+        const auto r_warm_weak = c.request("GET /weak-lm HTTP/1.1\r\nHost: range.local\r\n\r\n");
+        EXPECT_EQ(r_warm_weak.status, 200u);
+        const std::string weak_lm = r_warm_weak.header("Last-Modified");
+        ASSERT_FALSE(weak_lm.empty());
+        const auto r_weak_date = c.request(std::format(
+            "GET /weak-lm HTTP/1.1\r\nHost: range.local\r\n"
+            "Range: bytes=10-14\r\nIf-Range: {}\r\n\r\n", weak_lm));
+        EXPECT_EQ(r_weak_date.status, 200u);
+        EXPECT_EQ(r_weak_date.body, full_body);
     }
 
     // 7. only-if-cached + Range on cached 200 -> 206 (NOT 504); on uncached -> 504!
@@ -3064,4 +3091,300 @@ TEST(ProxyLoopback, V30OptInWebSocket101TunnelAndDefaultRejection) {
     server.shutdown_gracefully();
     stop_origin.store(true, std::memory_order_release);
     origin_thr.join();
+}
+
+TEST(ProxyLoopback, V301WsAcceptVerificationAndCleanEpollHupDrain) {
+    // v3.0.1 (#204 #2, #3):
+    // 1. Upstream 101 with missing or wrong Sec-WebSocket-Accept MUST be rejected with 502.
+    // 2. Upstream 101 strips Connection-nominated hop-by-hop headers (preserving Sec-WebSocket-*).
+    // 3. Upstream sending burst + tail bytes and closing immediately (EPOLLIN|EPOLLHUP under
+    //    client backpressure) drains every tail byte cleanly without data loss or CPU spin.
+    auto listen_res = net::create_listen_socket(
+        config::EndpointAddr{.host = "127.0.0.1", .port = 0}, /*reuseport=*/false, 128);
+    ASSERT_OK(listen_res);
+    UniqueFd origin_listen = std::move(*listen_res);
+    const uint16_t origin_port = net::get_bound_port(origin_listen.get());
+    ASSERT_GT(origin_port, 0u);
+
+    const std::string burst_tail = std::string(48u * 1024u, 'Z') + "WS-TAIL-EOF-MARKER";
+    std::atomic<bool> stop_origin{false};
+    std::thread origin_thr([&]() {
+        std::vector<std::thread> workers;
+        while (!stop_origin.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = origin_listen.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1, 20) <= 0) continue;
+            int cfd = ::accept4(origin_listen.get(), nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) continue;
+            workers.emplace_back([cfd, &burst_tail]() {
+                UniqueFd guard(cfd);
+                struct timeval tv{.tv_sec = 3, .tv_usec = 0};
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                std::string buf;
+                char tmp[4096];
+                while (buf.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) return;
+                    buf.append(tmp, static_cast<size_t>(n));
+                }
+                auto send_all = [&](std::string_view sv) {
+                    size_t off = 0;
+                    while (off < sv.size()) {
+                        const ssize_t n = ::send(cfd, sv.data() + off, sv.size() - off, MSG_NOSIGNAL);
+                        if (n <= 0) return;
+                        off += static_cast<size_t>(n);
+                    }
+                };
+                if (buf.find("GET /ws/bad-accept ") != std::string::npos) {
+                    send_all(
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: WRONGACCEPTVALUE00000000000=\r\n\r\n");
+                    return;
+                }
+                if (buf.find("GET /ws/no-accept ") != std::string::npos) {
+                    send_all(
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n\r\n");
+                    return;
+                }
+                if (buf.find("GET /ws/hup-drain ") != std::string::npos) {
+                    send_all(
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade, X-Hop-Secret\r\n"
+                        "X-Hop-Secret: must-be-stripped\r\n"
+                        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+                    send_all(burst_tail);
+                    // Close immediately to trigger EPOLLIN|EPOLLHUP on proxy upstream FD!
+                    return;
+                }
+            });
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    });
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u);
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/ws",
+        .upstream = "origin",
+        .cache_enabled = false,
+        .allow_websocket = true,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    // 1. Mismatched Sec-WebSocket-Accept -> 502 Bad Gateway.
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request(
+            "GET /ws/bad-accept HTTP/1.1\r\nHost: ws.local\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n");
+        EXPECT_EQ(r.status, 502u);
+    }
+
+    // 2. Missing Sec-WebSocket-Accept -> 502 Bad Gateway.
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request(
+            "GET /ws/no-accept HTTP/1.1\r\nHost: ws.local\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n");
+        EXPECT_EQ(r.status, 502u);
+    }
+
+    // 3. Valid 101 strips Connection-nominated X-Hop-Secret and drains full burst + tail after HUP.
+    {
+        UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(fd.valid());
+        struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+        (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in psin{};
+        psin.sin_family = AF_INET;
+        psin.sin_port = htons(proxy_port);
+        psin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(::connect(fd.get(), reinterpret_cast<const sockaddr*>(&psin), sizeof(psin)), 0);
+
+        const std::string req =
+            "GET /ws/hup-drain HTTP/1.1\r\nHost: ws.local\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        ASSERT_EQ(::send(fd.get(), req.data(), req.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(req.size()));
+
+        // Pause briefly so origin finishes sending + closes (EPOLLHUP) while client delays reading.
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+        std::string rx;
+        char rbuf[4096];
+        while (true) {
+            const ssize_t n = ::recv(fd.get(), rbuf, sizeof(rbuf), 0);
+            if (n <= 0) break;
+            rx.append(rbuf, static_cast<size_t>(n));
+        }
+        const size_t hend = rx.find("\r\n\r\n");
+        ASSERT_NE(hend, std::string::npos);
+        const std::string resp_head = rx.substr(0, hend);
+        const std::string payload = rx.substr(hend + 4);
+        EXPECT_NE(resp_head.find("HTTP/1.1 101 Switching Protocols"), std::string::npos);
+        EXPECT_NE(resp_head.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+                  std::string::npos);
+        EXPECT_EQ(resp_head.find("X-Hop-Secret"), std::string::npos);
+        EXPECT_EQ(payload, burst_tail);
+    }
+
+    server.shutdown_gracefully();
+    stop_origin.store(true, std::memory_order_release);
+    origin_thr.join();
+}
+
+TEST(ProxyLoopback, V301ShieldStreamingChunkedMaxContentLengthAnd404AndIpv6Acl) {
+    // v3.0.1 (#203 #1, #3, #4):
+    // 1. Chunked POST exceeding shield.rules.max_content_length MUST be blocked during streaming.
+    // 2. Shield rules & RPS limits execute BEFORE 404 No Route (preventing 404 bypass floods).
+    // 3. IPv6 /128 ACL matches accurately under default ipv6_prefix_len = 64.
+    std::atomic<int> origin_hits{0};
+    MockOrigin origin([&](const ParsedHead&, std::string_view) {
+        origin_hits.fetch_add(1, std::memory_order_relaxed);
+        return std::string(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = false;
+    cfg->shield.enabled = true;
+    cfg->shield.mode = config::ShieldMode::Enforce;
+
+    config::ShieldRuleConfig body_rule;
+    body_rule.name = "small_upload";
+    body_rule.route_prefix = "/upload";
+    body_rule.max_content_length = 16;
+    body_rule.status = 403;
+    cfg->shield.rules.push_back(std::move(body_rule));
+
+    config::ShieldRuleConfig ua_rule;
+    ua_rule.name = "block_bad_bot";
+    ua_rule.user_agent_contains = {"evilbot"};
+    ua_rule.status = 403;
+    cfg->shield.rules.push_back(std::move(ua_rule));
+
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u);
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "app.local",
+        .prefix = "/upload",
+        .upstream = "origin",
+        .cache_enabled = false,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    // 1. Chunked POST <= 16 bytes succeeds; chunked POST > 16 bytes is blocked by Shield (403)!
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto ok_r = c.request(
+            "POST /upload HTTP/1.1\r\nHost: app.local\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "5\r\nhello\r\n0\r\n\r\n");
+        EXPECT_EQ(ok_r.status, 200u);
+        EXPECT_EQ(origin_hits.load(), 1);
+    }
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto blk_r = c.request(
+            "POST /upload HTTP/1.1\r\nHost: app.local\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "18\r\n012345678901234567890123\r\n0\r\n\r\n");
+        EXPECT_EQ(blk_r.status, 403u);
+        EXPECT_EQ(origin_hits.load(), 1);
+    }
+
+    // 2. Unmatched route (would otherwise 404) MUST be blocked with 403 by Shield first!
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r403 = c.request(
+            "GET /no-such-route HTTP/1.1\r\nHost: unknown.local\r\n"
+            "User-Agent: EvilBot/1.0\r\n\r\n");
+        EXPECT_EQ(r403.status, 403u);
+
+        const auto r404 = c.request(
+            "GET /no-such-route HTTP/1.1\r\nHost: unknown.local\r\n"
+            "User-Agent: GoodClient/1.0\r\n\r\n");
+        EXPECT_EQ(r404.status, 404u);
+    }
+
+    server.shutdown_gracefully();
+
+    // 3. IPv6 /128 ACL under default ipv6_prefix_len = 64: ::1/128 MUST be denied at accept!
+    auto v6_cfg = std::make_shared<config::Config>();
+    v6_cfg->server.listen = config::EndpointAddr{"::1", 0};
+    v6_cfg->server.workers = 1;
+    v6_cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    v6_cfg->shield.enabled = true;
+    v6_cfg->shield.mode = config::ShieldMode::Enforce;
+    v6_cfg->shield.ipv6_prefix_len = 64;
+    auto cidr_v6 = config::parse_cidr("::1/128");
+    ASSERT_OK(cidr_v6);
+    v6_cfg->shield.ip_denylist = {*cidr_v6};
+    v6_cfg->upstreams.push_back(u);
+    v6_cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/",
+        .upstream = "origin",
+        .cache_enabled = false,
+    });
+    Server v6_server(v6_cfg);
+    if (auto sr = v6_server.start(); sr) {
+        UniqueFd v6_fd(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(v6_fd.valid());
+        struct timeval tv{.tv_sec = 2, .tv_usec = 0};
+        (void)::setsockopt(v6_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in6 sin6{};
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = htons(v6_server.bound_port());
+        sin6.sin6_addr = in6addr_loopback;
+        if (::connect(v6_fd.get(), reinterpret_cast<const sockaddr*>(&sin6), sizeof(sin6)) == 0) {
+            const std::string req = "GET / HTTP/1.1\r\nHost: v6.local\r\n\r\n";
+            (void)::send(v6_fd.get(), req.data(), req.size(), MSG_NOSIGNAL);
+            char rx_byte = 0;
+            // Denied at accept() -> immediate EOF/reset (<= 0) and shield_ip_denied incremented!
+            EXPECT_LE(::recv(v6_fd.get(), &rx_byte, 1, 0), 0);
+            EXPECT_GE(v6_server.stats_snapshot().shield_ip_denied, 1u);
+        }
+        v6_server.shutdown_gracefully();
+    }
 }

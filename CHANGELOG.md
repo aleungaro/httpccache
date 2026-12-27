@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.0.1] - 2026-12-27
+
+### Security & Hardening Fixes
+- **TLS Partial-Record Livelock & HTTP/2 Lifecycle Hardening (`tls_transport`, `h2_session`, `h2_upstream`, `client_conn`, `upstream_exchange`)**:
+  - Eliminated a 100% CPU worker livelock on incomplete TLS records by checking `SSL_pending() > 0` in `TlsTransport::has_pending_read_bytes()` and tracking `hit_want_read` across `Http2ClientSession`, `H2UpstreamConn`, and `ClientConn` read loops so deferred reads are never scheduled after `WantRead`/`WouldBlock`.
+  - Fixed heap use-after-free in `Http2ClientSession::force_abort_now()` when `pending_closed_streams_` held unnotified virtual `ClientConn` pointers, and replaced uncancellable raw deferred `on_error` lambdas in `H2UpstreamPool` (`purge_profile` / `redispatch_queued_streams`) with cancellable weak-guarded tasks.
+  - Enforced manual HTTP/2 upstream flow-control backpressure (`H2UpstreamRequest::manual_flow_control = true` + `H2UpstreamPool::consume_data()` driven on client write drains) plus a 2 MiB defense-in-depth cap on `pending_body_buf`.
+  - Fixed `H2UpstreamConn` stream-ID exhaustion (`2^31 - 1`) null-deref/spillover, added `NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE`, `max_continuations = 8`, 1xx cap (`8`), trailer header limits, `sni` inclusion in `BucketKey`, delimiter-bounded `purge_profile()`, padded empty `DATA` flood detection (`frame->hd.length <= frame->data.padlen`), and non-`END_STREAM` `CL:0`/`HEAD` handling without spurious `RST_STREAM(CANCEL)`.
+  - Wired explicit `before_request_sent` error reporting (`H2UpstreamCallbacks::on_error_detail`) so already-transmitted non-idempotent `POST`/`PATCH` requests on H2 upstreams are never replayed (RFC 9110 §9.2.2).
+- **L7 Shield, CRL / PKI & Admin Plane Hardening (`shield`, `tls_context`, `admin_server`, `config`, `server`, `worker`, `client_conn`, `main`)**:
+  - Introduced unmasked `shield::ClientIpAddr` for exact IPv6 `/0`–`/128` `ip_allowlist`/`ip_denylist` matching while keeping prefix-masked `ClientNetKey` for `WorkerRateLimiter` and `ip_conn_counts_` bucketing.
+  - Hardened `load_crl_into_ctx()` to parse every PEM block directly from the bounded memory `BIO` via `PEM_read_bio()` + `d2i_X509_CRL()` + `X509_STORE_add_crl()`, rejecting non-CRL `CERTIFICATE` blocks and eliminating the TOCTOU `X509_STORE_load_file()` re-open.
+  - Enforced `shield.rules.max_content_length` on lengthless chunked HTTP/1.1 and HTTP/2 streaming bodies, added segment-boundary checking to `route_prefix`, ran Shield before `404 No Route`, added saturating GCRA reload clamps and oldest-TAT eviction in `WorkerRateLimiter`, and guarded `strict_edge` off-loopback `/metrics` auth + CRL-without-CA / duplicate-SNI config validation.
+  - Canonicalized `AdminServer::PerIpRateLimiter` IPs to IPv4 `/32` and IPv6 `/64`, fixed `handle_readyz()` fallback policy gating, split per-plane cert expiry into `httpccache_tls_plane_cert_not_after_seconds{plane=...}` (fixing duplicate Prometheus alerts), unified TLS watcher private-key validation onto `util::validate_secret_file_stat()`, raised watcher/fingerprint hash caps to `16 MiB`, and added native `--healthcheck-https <host:port> <path> [--cert --key] [--ca]` for curl-free mTLS Kubernetes probes.
+- **WebSocket `101`, `206 Range`, Timing Wheel, Balancer & L2 Durability (`parser`, `range`, `l2_disk`, `health`, `dns_refresher`, `runtime_snapshot`, `worker`, `client_conn`, `upstream_response`, `response_delivery`, `cache_handler`)**:
+  - Added strict RFC 6455 `Sec-WebSocket-Key` / `Sec-WebSocket-Accept` verification (pure zero-dep SHA-1 + Base64) and `Connection`-nominated header stripping on `101`, and drained unread upstream bytes before detaching hung-up FDs on `EPOLLHUP` in `State::Tunneling` (eliminating tail data loss and 100% CPU spin).
+  - Enforced RFC 9110 §13.1.5 strong `Date - Last-Modified >= 1s` validation on `If-Range` HTTP-dates and `only-if-cached` `504` on `DiskRead` timeout; refreshed `TimerKind::ClientWrite` on H2 passthrough drains; saturated `max_stream_duration_ms` arithmetic without penalizing healthy backends on intentional cap hits.
+  - Fixed O(1) timing wheel re-entrancy (`in_wheel_sweep_`) and overflow-safe ceil division, `unwheeled_conns_` OOM ordering, `BackgroundReval` cluster lookup by name + RAII singleflight abort guard, Happy Eyeballs multi-exclude retry & `passive_half_open_inflight` reload isolation, `ClusterRetryBudget` reload preservation & backwards-epoch protection, and `DnsRefresher` OOM/re-add safety.
+  - Fixed L2 `seg_keys_` geometric growth (eliminating O(N²) reallocations), post-purge stale tombstone fencing, soft/prefix tombstone queue reservation, `record_seg_key()` ordering before `index_slot_tags()`, and `fsync(dir_fd)` on segment creation; hardened Helm `NetworkPolicy`, `ConfigMap`, distroless `DT_RPATH`, CI/Release supply-chain gates, and H2 fuzzer lifetime safety.
+
+### Performance Improvements
+- Added 16 KiB write coalescing in `H2UpstreamConn::pump_writes()`, 60s negative H2 ALPN fallback caching (`is_alpn_negatively_cached()`), stack-backed zero-allocation header assembly in `H2StreamSink::send_cached_response()`, 3-iovec L0 inline fast path with `X-Request-Id` in `serve_l0_fast_hit()`, and skipped duplicate allowlist scans in `ClientConn::handle_parsed_request()`.
+
+---
+
 ## [3.0.0] - 2026-12-27
 
 ### Added

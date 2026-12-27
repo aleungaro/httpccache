@@ -123,12 +123,6 @@ std::string u64_to_string(uint64_t v) {
     return ec == std::errc{} ? std::string(buf, static_cast<size_t>(p - buf)) : std::string("0");
 }
 
-std::string i64_to_string(int64_t v) {
-    char buf[24];
-    auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    return ec == std::errc{} ? std::string(buf, static_cast<size_t>(p - buf)) : std::string("0");
-}
-
 } // namespace
 
 // Native HTTP/2 ClientSink adapter directly driving nghttp2 frames from ClientConn
@@ -260,21 +254,69 @@ void Http2ClientSession::H2StreamSink::send_cached_response(CachedPayloadHandle 
         },
         handle);
 
-    std::vector<std::pair<std::string, std::string>> lowered;
-    lowered.reserve(24);
-    lowered.emplace_back(":status", u64_to_string(meta.status_code));
-    lowered.emplace_back("age", i64_to_string(meta.age_s));
+    // Stack-backed zero-allocation header assembly for H2 cache hits (spillover for >64 hdrs / >2KiB names).
+    char status_buf[16];
+    std::string_view status_sv = "200";
+    if (const auto [p, ec] = std::to_chars(status_buf, status_buf + sizeof(status_buf), meta.status_code);
+        ec == std::errc{}) {
+        status_sv = std::string_view(status_buf, static_cast<size_t>(p - status_buf));
+    }
+    char age_buf[24];
+    std::string_view age_sv = "0";
+    if (const auto [p, ec] = std::to_chars(age_buf, age_buf + sizeof(age_buf), meta.age_s);
+        ec == std::errc{}) {
+        age_sv = std::string_view(age_buf, static_cast<size_t>(p - age_buf));
+    }
+    char cl_buf[24];
+    std::string_view cl_sv;
+
+    std::array<char, 2048> name_arena{};
+    size_t arena_used = 0;
+    std::deque<std::string> spill_names;
+    auto lower_name = [&](std::string_view raw) -> std::string_view {
+        if (arena_used + raw.size() <= name_arena.size()) {
+            char* dst = name_arena.data() + arena_used;
+            for (size_t i = 0; i < raw.size(); ++i) {
+                const unsigned char c = static_cast<unsigned char>(raw[i]);
+                dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                                : static_cast<char>(c);
+            }
+            arena_used += raw.size();
+            return std::string_view(dst, raw.size());
+        }
+        spill_names.push_back(ascii_to_lower(raw));
+        return spill_names.back();
+    };
+
+    std::array<nghttp2_nv, 64> nva_stack{};
+    size_t nva_count = 0;
+    std::vector<nghttp2_nv> nva_spill;
+    auto push_nv = [&](std::string_view k, std::string_view v) {
+        const nghttp2_nv nv = make_nv(k, v);
+        if (nva_spill.empty()) {
+            if (nva_count < nva_stack.size()) {
+                nva_stack[nva_count++] = nv;
+                return;
+            }
+            nva_spill.reserve(nva_stack.size() * 2);
+            nva_spill.insert(nva_spill.end(), nva_stack.begin(), nva_stack.end());
+        }
+        nva_spill.push_back(nv);
+    };
+
+    push_nv(":status", status_sv);
+    push_nv("age", age_sv);
     if (!meta.via_value.empty()) {
-        lowered.emplace_back("via", std::string(meta.via_value));
+        push_nv("via", meta.via_value);
     }
     if (!meta.cache_status_value.empty()) {
-        lowered.emplace_back("cache-status", std::string(meta.cache_status_value));
+        push_nv("cache-status", meta.cache_status_value);
     }
     if (!meta.server_timing_value.empty()) {
-        lowered.emplace_back("server-timing", std::string(meta.server_timing_value));
+        push_nv("server-timing", meta.server_timing_value);
     }
     if (!meta.request_id_value.empty()) {
-        lowered.emplace_back("x-request-id", std::string(meta.request_id_value));
+        push_nv("x-request-id", meta.request_id_value);
     }
 
     const bool is_range_206 = !meta.content_range_value.empty();
@@ -288,10 +330,11 @@ void Http2ClientSession::H2StreamSink::send_cached_response(CachedPayloadHandle 
         pos = eol + 2;
         const size_t colon = line.find(':');
         if (colon == std::string_view::npos || colon == 0) continue;
-        std::string lname = ascii_to_lower(line.substr(0, colon));
-        if (lname.empty() || lname[0] == ':' || is_forbidden_h2_response_header(lname) ||
-            lname == "age" || lname == "via" || lname == "cache-status" ||
-            lname == "server-timing" ||
+        const std::string_view raw_name = line.substr(0, colon);
+        if (raw_name.empty() || raw_name[0] == ':') continue;
+        const std::string_view lname = lower_name(raw_name);
+        if (is_forbidden_h2_response_header(lname) || lname == "age" || lname == "via" ||
+            lname == "cache-status" || lname == "server-timing" ||
             (!meta.request_id_value.empty() && lname == "x-request-id")) {
             continue;
         }
@@ -303,22 +346,26 @@ void Http2ClientSession::H2StreamSink::send_cached_response(CachedPayloadHandle 
             continue;
         }
         const std::string_view val = trim_ows(line.substr(colon + 1));
-        lowered.emplace_back(std::move(lname), std::string(val));
+        push_nv(lname, val);
     }
 
     if (is_range_206) {
         if (meta.emit_accept_ranges_bytes) {
-            lowered.emplace_back("accept-ranges", "bytes");
+            push_nv("accept-ranges", "bytes");
         }
-        lowered.emplace_back("content-range", std::string(meta.content_range_value));
-        lowered.emplace_back("content-length", u64_to_string(meta.body_length));
+        push_nv("content-range", meta.content_range_value);
+        if (const auto [p, ec] =
+                std::to_chars(cl_buf, cl_buf + sizeof(cl_buf), meta.body_length);
+            ec == std::errc{}) {
+            cl_sv = std::string_view(cl_buf, static_cast<size_t>(p - cl_buf));
+        } else {
+            cl_sv = "0";
+        }
+        push_nv("content-length", cl_sv);
     }
 
-    std::vector<nghttp2_nv> nva;
-    nva.reserve(lowered.size());
-    for (const auto& [k, v] : lowered) {
-        nva.push_back(make_nv(k, v));
-    }
+    const nghttp2_nv* nva_ptr = nva_spill.empty() ? nva_stack.data() : nva_spill.data();
+    const size_t nva_len = nva_spill.empty() ? nva_count : nva_spill.size();
 
     const bool no_body = meta.is_head || meta.is_304 || st_.request_was_head ||
                          meta.status_code == 204 || meta.status_code == 304 ||
@@ -328,8 +375,8 @@ void Http2ClientSession::H2StreamSink::send_cached_response(CachedPayloadHandle 
     int rv = 0;
     if (no_body) {
         st_.resp_eof = true;
-        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva.data(),
-                                     nva.size(), nullptr);
+        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva_ptr,
+                                     nva_len, nullptr);
     } else {
         st_.pinned_cached_payload = std::move(handle);
         st_.pinned_body_ptr = body_base + meta.body_offset;
@@ -339,8 +386,8 @@ void Http2ClientSession::H2StreamSink::send_cached_response(CachedPayloadHandle 
         nghttp2_data_provider prd{};
         prd.source.ptr = nullptr;
         prd.read_callback = Http2ClientSession::data_source_read_cb;
-        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva.data(),
-                                     nva.size(), &prd);
+        rv = nghttp2_submit_response(st_.session->session_.get(), st_.stream_id, nva_ptr,
+                                     nva_len, &prd);
     }
     if (rv != 0) {
         st_.pinned_body_ptr = nullptr;
@@ -519,15 +566,19 @@ Http2ClientSession::Http2ClientSession(Worker& worker,
                                        uint64_t conn_id,
                                        std::unique_ptr<net::Transport> transport,
                                        std::string peer_ip,
-                                       shield::ClientNetKey client_net_key)
+                                       shield::ClientNetKey client_net_key,
+                                       shield::ClientIpAddr client_ip_addr)
     : worker_(worker),
       conn_id_(conn_id),
       transport_(std::move(transport)),
       peer_ip_(std::move(peer_ip)),
-      client_net_key_(client_net_key.valid()
+      client_ip_addr_(client_ip_addr.valid() ? client_ip_addr
+                                             : shield::make_client_ip_addr(peer_ip_)) {
+    client_net_key_ = client_net_key.valid()
                           ? client_net_key
-                          : shield::make_client_net_key(
-                                peer_ip_, worker.snapshot()->shield.ipv6_prefix_len())) {}
+                          : client_ip_addr_.mask_for_rate_limit(
+                                worker.snapshot()->shield.ipv6_prefix_len());
+}
 
 Http2ClientSession::~Http2ClientSession() {
     force_abort_now();
@@ -815,21 +866,26 @@ void Http2ClientSession::force_abort_now() noexcept {
     drain_phase_ = DrainPhase::None;
 
     std::vector<ClientConn*> to_abort;
-    to_abort.reserve(streams_.size());
+    to_abort.reserve(streams_.size() + pending_closed_streams_.size());
+    auto detach_stream = [&](const std::shared_ptr<StreamState>& st) {
+        if (!st) return;
+        if (std::exchange(st->h2_slot_acquired, false)) {
+            worker_.release_h2_stream();
+        }
+        st->session = nullptr;
+        st->pinned_body_ptr = nullptr;
+        st->pinned_body_len = 0;
+        st->pinned_cached_payload = std::monostate{};
+        if (st->virtual_conn) {
+            to_abort.push_back(std::exchange(st->virtual_conn, nullptr));
+        }
+    };
     for (auto& [sid, st] : streams_) {
         (void)sid;
-        if (st) {
-            if (std::exchange(st->h2_slot_acquired, false)) {
-                worker_.release_h2_stream();
-            }
-            st->session = nullptr;
-            st->pinned_body_ptr = nullptr;
-            st->pinned_body_len = 0;
-            st->pinned_cached_payload = std::monostate{};
-            if (st->virtual_conn) {
-                to_abort.push_back(std::exchange(st->virtual_conn, nullptr));
-            }
-        }
+        detach_stream(st);
+    }
+    for (auto& st : pending_closed_streams_) {
+        detach_stream(st);
     }
     for (ClientConn* vc : to_abort) {
         vc->on_sink_closed();
@@ -1041,6 +1097,7 @@ void Http2ClientSession::read_from_client() {
     [[gnu::uninitialized]] std::array<std::byte, 16384> buf;
     constexpr size_t kMaxReadTick = 256 * 1024;
     size_t read_this_tick = 0;
+    bool hit_want_read = false;
 
     while (!client_eof_ && !closing_after_flush_ && read_this_tick < kMaxReadTick) {
         const auto io = transport_->read(buf);
@@ -1085,6 +1142,7 @@ void Http2ClientSession::read_from_client() {
         } else if (io.status == net::IoStatus::WouldBlock ||
                    io.status == net::IoStatus::WantRead) {
             want_write_for_read_ = false;
+            hit_want_read = true;
             break;
         } else if (io.status == net::IoStatus::WantWrite) {
             want_write_for_read_ = true;
@@ -1114,10 +1172,10 @@ void Http2ClientSession::read_from_client() {
         return;
     }
 
-    // V200-HIGH-01: If read_from_client() stopped at kMaxReadTick while OpenSSL still holds
-    // decrypted TLS record bytes in SSL_pending(), schedule a deferred resume so epoll never stalls.
-    if (!client_eof_ && !closing_after_flush_ && !want_write_for_read_ && transport_ &&
-        transport_->has_pending_read_bytes()) {
+    // V200-HIGH-01 + v3.0.1 (#205 #1): Only schedule a deferred resume when exiting on a tick cap
+    // with decrypted SSL_pending() bytes; NEVER schedule deferred reads after WantRead/WouldBlock.
+    if (!hit_want_read && !client_eof_ && !closing_after_flush_ && !want_write_for_read_ &&
+        transport_ && transport_->has_pending_read_bytes()) {
         schedule_flush();
     }
     refresh_deadline();
@@ -1155,7 +1213,7 @@ void Http2ClientSession::dispatch_pending_streams() {
 
             const uint64_t vcid = worker_.next_conn_id();
             auto vconn = std::make_unique<ClientConn>(
-                worker_, vcid, &st->sink, peer_ip_, client_net_key_);
+                worker_, vcid, &st->sink, peer_ip_, client_net_key_, client_ip_addr_);
             ClientConn* vraw = vconn.get();
             st->virtual_conn_id = vcid;
             st->virtual_conn = vraw;
@@ -1987,7 +2045,7 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         return 0;
     }
 
-    if (frame->hd.type == NGHTTP2_DATA && frame->hd.length == 0 &&
+    if (frame->hd.type == NGHTTP2_DATA && frame->hd.length <= frame->data.padlen &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) == 0u) {
         if (self->record_control_frame(session, "empty data flood")) {
             return NGHTTP2_ERR_CALLBACK_FAILURE;

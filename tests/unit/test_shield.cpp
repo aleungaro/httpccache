@@ -559,3 +559,249 @@ TEST(Shield, BoundedTableEvictionAndZeroSteadyStateAllocsUnderIpFlood) {
     EXPECT_LE(rl.size(), 256u);
     EXPECT_GT(rl.evictions(), 0u);
 }
+
+TEST(Shield, V301Ipv6ExactAclRoutePrefixBoundaryAndStreamingMaxContentLength) {
+    // 1. IPv6 /128 & /96 ACLs match full 128-bit ClientIpAddr even under default ipv6_prefix_len=64
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        cfg.ipv6_prefix_len = 64;
+        cfg.ip_denylist.push_back(*parse_cidr("2001:db8::42/128"));
+        cfg.ip_denylist.push_back(*parse_cidr("2001:db8:1::/128"));
+        cfg.ip_denylist.push_back(*parse_cidr("2001:db8:2::/96"));
+        cfg.ip_denylist.push_back(*parse_cidr("::/64"));
+        cfg.ip_allowlist.push_back(*parse_cidr("::1/128"));
+
+        const CompiledShieldPolicy policy(cfg);
+
+        const ClientIpAddr denied_42 = make_client_ip_addr("2001:db8::42");
+        const ClientIpAddr allowed_43 = make_client_ip_addr("2001:db8::43");
+        const ClientIpAddr denied_zero = make_client_ip_addr("2001:db8:1::");
+        const ClientIpAddr allowed_one = make_client_ip_addr("2001:db8:1::1");
+        const ClientIpAddr denied_96 = make_client_ip_addr("2001:db8:2::dead:beef");
+        const ClientIpAddr allowed_96 = make_client_ip_addr("2001:db8:2::1:0:0");
+        const ClientIpAddr allow_loopback = make_client_ip_addr("::1");
+        const ClientIpAddr deny_sibling = make_client_ip_addr("::2");
+
+        // Rate-limit keys still collapse to /64 without re-parsing IP strings
+        EXPECT_EQ(denied_42.mask_for_rate_limit(64), allowed_43.mask_for_rate_limit(64));
+        EXPECT_EQ(allow_loopback.mask_for_rate_limit(64), deny_sibling.mask_for_rate_limit(64));
+        EXPECT_EQ(make_client_ip_addr("::ffff:192.0.2.55").mask_for_rate_limit(64),
+                  make_client_net_key("192.0.2.55"));
+        EXPECT_EQ(make_client_ip_addr(make_sa_v6("2001:db8::42")), denied_42);
+
+        ScopedAllocCounter allocs;
+        EXPECT_EQ(policy.check_accept(denied_42).action, Action::Deny);
+        EXPECT_EQ(policy.check_accept(allowed_43).action, Action::Allow);
+        EXPECT_EQ(policy.check_accept(denied_zero).action, Action::Deny);
+        EXPECT_EQ(policy.check_accept(allowed_one).action, Action::Allow);
+        EXPECT_EQ(policy.check_accept(denied_96).action, Action::Deny);
+        EXPECT_EQ(policy.check_accept(allowed_96).action, Action::Allow);
+        EXPECT_TRUE(policy.is_allowlisted(allow_loopback));
+        EXPECT_FALSE(policy.is_allowlisted(deny_sibling));
+        EXPECT_EQ(policy.check_accept(allow_loopback).action, Action::Allow);
+        EXPECT_EQ(policy.check_accept(deny_sibling).action, Action::Deny);
+        EXPECT_EQ(allocs.count(), 0u);
+    }
+
+    // 2. route_prefix enforces path segment boundaries (/api does NOT match /apiv2 or /api-public)
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        {
+            ShieldRuleConfig r;
+            r.name = "api-post-block";
+            r.route_prefix = "/api";
+            r.deny_methods = {"POST"};
+            r.status = 403;
+            cfg.rules.push_back(std::move(r));
+        }
+        const CompiledShieldPolicy policy(cfg);
+        const ClientIpAddr client = make_client_ip_addr("203.0.113.5");
+        const std::string raw = "POST /api HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        const auto head = parse_req_head(raw);
+
+        EXPECT_EQ(policy.check_request(client, "POST", "/api", "", head, raw).action, Action::Deny);
+        EXPECT_EQ(policy.check_request(client, "POST", "/api/", "", head, raw).action, Action::Deny);
+        EXPECT_EQ(policy.check_request(client, "POST", "/api/v1", "", head, raw).action,
+                  Action::Deny);
+        EXPECT_EQ(policy.check_request(client, "POST", "/apiv2", "", head, raw).action,
+                  Action::Allow);
+        EXPECT_EQ(policy.check_request(client, "POST", "/api-public", "", head, raw).action,
+                  Action::Allow);
+    }
+
+    // 3. max_content_length exposed on ShieldVerdict & effective_max_content_length() for
+    //    lengthless chunked / H2 streams (tightest Enforce rule only, ignoring DetectOnly).
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        cfg.ip_allowlist.push_back(*parse_cidr("198.51.100.1/32"));
+        {
+            ShieldRuleConfig r;
+            r.name = "detect-tight";
+            r.mode = ShieldMode::DetectOnly;
+            r.route_prefix = "/upload";
+            r.max_content_length = 64;
+            r.status = 403;
+            cfg.rules.push_back(std::move(r));
+        }
+        {
+            ShieldRuleConfig r;
+            r.name = "global-body";
+            r.route_prefix = "/";
+            r.max_content_length = 4096;
+            r.status = 403;
+            cfg.rules.push_back(std::move(r));
+        }
+        {
+            ShieldRuleConfig r;
+            r.name = "upload-body";
+            r.route_prefix = "/upload";
+            r.max_content_length = 512;
+            r.status = 429;
+            cfg.rules.push_back(std::move(r));
+        }
+
+        const CompiledShieldPolicy policy(cfg);
+        const ClientIpAddr client = make_client_ip_addr("203.0.113.9");
+        const ClientIpAddr allowed = make_client_ip_addr("198.51.100.1");
+
+        const std::string raw_chunked =
+            "POST /upload/file HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        const auto head_chunked = parse_req_head(raw_chunked);
+        ASSERT_FALSE(head_chunked.has_content_length);
+
+        ScopedAllocCounter allocs;
+        const auto v =
+            policy.check_request(client, "POST", "/upload/file", "", head_chunked, raw_chunked);
+        EXPECT_EQ(v.action, Action::Allow);
+        EXPECT_EQ(v.enforced_max_content_length, 512u);
+        EXPECT_EQ(v.enforced_max_content_length_status, 429u);
+        EXPECT_EQ(v.enforced_max_content_length_rule_id, 3u);
+        EXPECT_EQ(v.enforced_max_content_length_rule_name, "upload-body");
+        EXPECT_EQ(policy.effective_max_content_length(
+                      client, "POST", "/upload/file", "", head_chunked, raw_chunked),
+                  512u);
+
+        // Non-upload path gets only global-body (4096), NOT /upload (512)
+        const auto v_other =
+            policy.check_request(client, "POST", "/upload2/file", "", head_chunked, raw_chunked);
+        EXPECT_EQ(v_other.action, Action::Allow);
+        EXPECT_EQ(v_other.enforced_max_content_length, 4096u);
+        EXPECT_EQ(v_other.enforced_max_content_length_rule_name, "global-body");
+
+        // Allowlisted IP gets 0 (unrestricted)
+        const auto v_allow =
+            policy.check_request(allowed, "POST", "/upload/file", "", head_chunked, raw_chunked);
+        EXPECT_EQ(v_allow.enforced_max_content_length, 0u);
+        EXPECT_EQ(policy.effective_max_content_length(
+                      allowed, "POST", "/upload/file", "", head_chunked, raw_chunked),
+                  0u);
+        EXPECT_EQ(allocs.count(), 0u);
+    }
+}
+
+TEST(Shield, V301GcraReloadClampOverflowSafetyAndAbuserRetentionEviction) {
+    constexpr int64_t kSec = 1'000'000'000LL;
+    constexpr int64_t kMs = 1'000'000LL;
+
+    // 1. Tightening 4xx & request limits across SIGHUP clamps old high TATs instead of blocking
+    //    clients for hours, and handles extreme/backward timestamps without signed overflow UB.
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        cfg.max_4xx_per_sec = 1;       // emission = 1s
+        cfg.error_4xx_burst = 3600;    // tau = 3600s
+        cfg.max_requests_per_sec = 1;
+        cfg.request_burst = 3600;
+        cfg.rate_limit_table_size = 256;
+
+        WorkerRateLimiter rl;
+        rl.configure(cfg);
+
+        const ClientNetKey ip = make_client_net_key("198.51.100.77");
+        const int64_t t0 = 1000 * kSec;
+        for (int i = 0; i < 3602; ++i) {
+            rl.record_4xx(ip, t0);
+        }
+        ASSERT_EQ(rl.check_4xx_throttle(ip, t0).action, Action::RateLimit);
+
+        // Reload to stricter limits (same table_size -> table_ preserved):
+        // 10/s (emission = 100ms), burst = 2 (tau = 200ms).
+        cfg.max_4xx_per_sec = 10;
+        cfg.error_4xx_burst = 2;
+        rl.configure(cfg);
+
+        // First check clamps stored TAT to now + tau + emission (t0 + 300ms):
+        // retry_after_s must be 1 (NOT 3600!) and throttle must lift after 100ms!
+        const auto v_clamped = rl.check_4xx_throttle(ip, t0);
+        EXPECT_EQ(v_clamped.action, Action::RateLimit);
+        EXPECT_EQ(v_clamped.retry_after_s, 1u);
+        EXPECT_EQ(rl.check_4xx_throttle(ip, t0 + 150 * kMs).action, Action::Allow);
+
+        // Extreme near-INT64_MAX timestamps and backward timestamps must not trigger UBSan overflow.
+        const ClientNetKey ip2 = make_client_net_key("198.51.100.78");
+        const int64_t near_max = std::numeric_limits<int64_t>::max() - 500;
+        (void)rl.consume_request(ip2, near_max);
+        (void)rl.consume_request(ip2, near_max);
+        rl.record_4xx(ip2, near_max);
+        (void)rl.check_4xx_throttle(ip2, near_max);
+        (void)rl.check_4xx_throttle(ip2, 0);
+        (void)rl.check_4xx_throttle(ip2, -1000 * kSec);
+    }
+
+    // 2. Under full-window pressure with no idle slots, eviction drops oldest max_tat instead of
+    //    prematurely evicting a heavily throttled abuser slot.
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        cfg.max_requests_per_sec = 1; // emission = 1s
+        cfg.request_burst = 5;        // tau = 5s
+        cfg.rate_limit_table_size = 256;
+
+        WorkerRateLimiter rl;
+        rl.configure(cfg);
+
+        const int64_t t0 = 100 * kSec;
+        const ClientNetKey abuser = make_client_net_key("192.0.2.1");
+        const size_t abuser_home = static_cast<size_t>(hash_client_net_key(abuser)) & 255u;
+
+        // Push abuser to full burst (max_tat = t0 + 5s), so it is actively rate-limited.
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_EQ(rl.consume_request(abuser, t0).action, Action::Allow);
+        }
+        ASSERT_EQ(rl.consume_request(abuser, t0).action, Action::RateLimit);
+
+        // Find 32 distinct IPs that hash to the exact same home bucket as `abuser`.
+        std::vector<ClientNetKey> colliders;
+        colliders.reserve(32);
+        for (uint32_t i = 2; colliders.size() < 32 && i < 200000u; ++i) {
+            ClientNetKey k{};
+            k.family = static_cast<uint8_t>(AF_INET);
+            k.prefix_len = 32u;
+            k.bytes[0] = 10u;
+            k.bytes[1] = static_cast<uint8_t>((i >> 16u) & 0xFFu);
+            k.bytes[2] = static_cast<uint8_t>((i >> 8u) & 0xFFu);
+            k.bytes[3] = static_cast<uint8_t>(i & 0xFFu);
+            if ((static_cast<size_t>(hash_client_net_key(k)) & 255u) == abuser_home) {
+                colliders.push_back(k);
+            }
+        }
+        ASSERT_EQ(colliders.size(), 32u);
+
+        // Each collider consumes only 1 token (max_tat = t0 + 1s < abuser's t0 + 5s).
+        // Even across 32 colliding insertions (> 2x kMaxProbe), evicting oldest max_tat must
+        // retain the heavily throttled abuser!
+        for (const auto& k : colliders) {
+            EXPECT_EQ(rl.consume_request(k, t0).action, Action::Allow);
+        }
+        EXPECT_GT(rl.evictions(), 0u);
+        EXPECT_EQ(rl.consume_request(abuser, t0).action, Action::RateLimit);
+    }
+}

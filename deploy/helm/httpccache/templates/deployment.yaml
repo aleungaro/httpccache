@@ -99,18 +99,16 @@ spec:
             {{- else if $hasMtlsProbeCert }}
             exec:
               command:
-                - {{ .Values.probes.mtls.execBinary | quote }}
-                - "--fail"
-                - "--silent"
-                - "--max-time"
-                - {{ .Values.probes.startup.timeoutSeconds | quote }}
-                - "--cacert"
-                - "/etc/httpccache/admin-tls-ca/ca.crt"
+                - "/usr/local/bin/httpccache"
+                - "--healthcheck-https"
+                - "127.0.0.1:{{ include "httpccache.adminContainerPort" . }}"
+                - {{ .Values.probes.startup.path | quote }}
                 - "--cert"
-                - "/etc/httpccache/probe-mtls/tls.crt"
+                - "/etc/httpccache/probe-tls/tls.crt"
                 - "--key"
-                - "/etc/httpccache/probe-mtls/tls.key"
-                - "https://127.0.0.1:{{ include "httpccache.adminContainerPort" . }}{{ .Values.probes.startup.path }}"
+                - "/etc/httpccache/probe-tls/tls.key"
+                - "--ca"
+                - "/etc/httpccache/probe-tls-ca/ca.crt"
             {{- else }}
             exec:
               command:
@@ -134,18 +132,16 @@ spec:
             {{- else if $hasMtlsProbeCert }}
             exec:
               command:
-                - {{ .Values.probes.mtls.execBinary | quote }}
-                - "--fail"
-                - "--silent"
-                - "--max-time"
-                - {{ .Values.probes.liveness.timeoutSeconds | quote }}
-                - "--cacert"
-                - "/etc/httpccache/admin-tls-ca/ca.crt"
+                - "/usr/local/bin/httpccache"
+                - "--healthcheck-https"
+                - "127.0.0.1:{{ include "httpccache.adminContainerPort" . }}"
+                - {{ .Values.probes.liveness.path | quote }}
                 - "--cert"
-                - "/etc/httpccache/probe-mtls/tls.crt"
+                - "/etc/httpccache/probe-tls/tls.crt"
                 - "--key"
-                - "/etc/httpccache/probe-mtls/tls.key"
-                - "https://127.0.0.1:{{ include "httpccache.adminContainerPort" . }}{{ .Values.probes.liveness.path }}"
+                - "/etc/httpccache/probe-tls/tls.key"
+                - "--ca"
+                - "/etc/httpccache/probe-tls-ca/ca.crt"
             {{- else }}
             exec:
               command:
@@ -168,18 +164,16 @@ spec:
             {{- else if $hasMtlsProbeCert }}
             exec:
               command:
-                - {{ .Values.probes.mtls.execBinary | quote }}
-                - "--fail"
-                - "--silent"
-                - "--max-time"
-                - {{ .Values.probes.readiness.timeoutSeconds | quote }}
-                - "--cacert"
-                - "/etc/httpccache/admin-tls-ca/ca.crt"
+                - "/usr/local/bin/httpccache"
+                - "--healthcheck-https"
+                - "127.0.0.1:{{ include "httpccache.adminContainerPort" . }}"
+                - {{ .Values.probes.readiness.path | quote }}
                 - "--cert"
-                - "/etc/httpccache/probe-mtls/tls.crt"
+                - "/etc/httpccache/probe-tls/tls.crt"
                 - "--key"
-                - "/etc/httpccache/probe-mtls/tls.key"
-                - "https://127.0.0.1:{{ include "httpccache.adminContainerPort" . }}{{ .Values.probes.readiness.path }}"
+                - "/etc/httpccache/probe-tls/tls.key"
+                - "--ca"
+                - "/etc/httpccache/probe-tls-ca/ca.crt"
             {{- else }}
             # NOTE: Admin mTLS without probes.mtls.clientCertSecretName falls back to TCP --healthcheck,
             # which does not reflect /readyz SIGTERM drain or upstream health. Set probes.mtls.clientCertSecretName
@@ -240,8 +234,11 @@ spec:
             {{- end }}
             {{- end }}
             {{- if $hasMtlsProbeCert }}
-            - name: probe-mtls
-              mountPath: /etc/httpccache/probe-mtls
+            - name: probe-tls
+              mountPath: /etc/httpccache/probe-tls
+              readOnly: true
+            - name: probe-tls-ca
+              mountPath: /etc/httpccache/probe-tls-ca
               readOnly: true
             {{- end }}
             {{- with .Values.extraVolumeMounts }}
@@ -305,9 +302,13 @@ spec:
         {{- end }}
         {{- end }}
         {{- if $hasMtlsProbeCert }}
-        - name: probe-mtls
+        - name: probe-tls
           secret:
             secretName: {{ .Values.probes.mtls.clientCertSecretName }}
+            defaultMode: 288
+        - name: probe-tls-ca
+          secret:
+            secretName: {{ default .Values.admin.tls.clientCaSecretName .Values.probes.mtls.serverCaSecretName }}
             defaultMode: 288
         {{- end }}
         {{- with .Values.extraVolumes }}

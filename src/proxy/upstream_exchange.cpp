@@ -10,6 +10,9 @@
 
 #include <algorithm>
 #include <charconv>
+#ifdef HTTPCCACHE_ENABLE_H2
+#include <nghttp2/nghttp2.h>
+#endif
 #include <sys/epoll.h>
 #include <sys/uio.h>
 
@@ -50,7 +53,7 @@ void ClientConn::update_upstream_interest() {
         const auto& snap = active_snap();
         const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
         auto clamped_dl = [&](std::chrono::milliseconds dur) noexcept -> MonotonicNs {
-            const MonotonicNs cand = now_ns + dur.count() * 1'000'000LL;
+            const MonotonicNs cand = sat_add_ms(now_ns, dur);
             return (up_->stream_deadline_ns > 0) ? std::min(cand, up_->stream_deadline_ns) : cand;
         };
         if (backpressured && timer_kind_ != TimerKind::ClientWrite) {
@@ -91,9 +94,10 @@ void ClientConn::update_upstream_interest() {
 
     worker_.reactor().mod_fd(up_->upstream_tok, mask);
 
-    // V200-HIGH-01: Level-triggered epoll never wakes for userspace OpenSSL SSL_pending() bytes.
-    if (!backpressured && !up_->want_write_for_read && up_->upstream_io &&
-        up_->upstream_io->has_pending_read_bytes() &&
+    // V200-HIGH-01 + v3.0.1 (#205 #1): Level-triggered epoll never wakes for userspace OpenSSL
+    // SSL_pending() bytes, but NEVER schedule a deferred read after WantRead/WouldBlock.
+    if (!backpressured && !up_->want_write_for_read && !up_->upstream_hit_want_read &&
+        up_->upstream_io && up_->upstream_io->has_pending_read_bytes() &&
         (state_ == State::StreamingToUpstream || state_ == State::ReadingUpstreamHeaders ||
          state_ == State::StreamingUpstreamBody)) {
         schedule_deferred_upstream_read();
@@ -113,13 +117,19 @@ void ClientConn::pump_request_body_to_upstream() {
     const size_t max_in = std::min(client_read_buf_.size(), avail_write - 48);
     const auto slice = client_read_buf_.readable().subspan(0, max_in);
     const uint64_t max_req_body = cfg.limits.max_request_body_bytes;
+    const uint64_t shield_cap = shield_max_content_length_;
     const bool chunked = (req_parser_.head().framing == http::BodyFraming::Chunked);
 
     const auto res = req_parser_.consume_body(
         slice,
-        [this, max_req_body, chunked](std::span<const std::byte> chunk) -> bool {
+        [this, max_req_body, shield_cap, chunked](std::span<const std::byte> chunk) -> bool {
             up_->req_body_bytes_consumed = true;
             up_->req_body_bytes_received += chunk.size();
+            if (shield_cap > 0 && up_->req_body_bytes_received > shield_cap &&
+                shield_cap <= max_req_body) {
+                up_->req_body_shield_blocked = true;
+                return false;
+            }
             if (up_->req_body_bytes_received > max_req_body) {
                 up_->req_body_too_large = true;
                 return false;
@@ -131,6 +141,26 @@ void ClientConn::pump_request_body_to_upstream() {
         });
     client_read_buf_.consume(res.consumed);
 
+    if (up_->req_body_shield_blocked) {
+        const uint16_t st = shield_max_content_length_status_;
+        if (st == 429u) {
+            WorkerStats::inc(worker_.stats().shield_rate_limited);
+            shield_rate_limited_ = true;
+        } else {
+            WorkerStats::inc(worker_.stats().shield_rule_blocked);
+        }
+        try {
+            log_info("shield",
+                     "action=block stage=rule_body peer={} rule={} rule_id={} status={} bytes={}",
+                     peer_ip_, shield_max_content_length_rule_name_,
+                     shield_max_content_length_rule_id_, st, up_->req_body_bytes_received);
+        } catch (...) {
+        }
+        teardown_upstream(false);
+        release_singleflight_pass_if_leader();
+        send_shield_block(st, st == 429u ? 1u : 0u, false);
+        return;
+    }
     if (up_->req_body_too_large) {
         WorkerStats::inc(worker_.stats().client_errors);
         teardown_upstream(false);
@@ -187,13 +217,20 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     up.want_read_for_write = false;
     up.want_write_for_read = false;
     up.handshake_want_write = false;
+    up.upstream_hit_want_read = false;
     up.upstream_read_deferred = false;
     up.tunnel_upstream_eof = false;
+    up.tunnel_upstream_hup = false;
     up.tunnel_upstream_shutdown_wr = false;
+    up.req_body_shield_blocked = false;
     up.is_h2_upstream = false;
     up.h2_resp_end_stream = false;
     up.h2_resp_body_bytes = 0;
+    up.h2_unconsumed_resp_bytes = 0;
     up.h2_pending_req_body_len = 0;
+    if (!is_retry && !up.h2_fallback_http1) {
+        up.tried_count = 0;
+    }
     up.upstream_write_buf.clear();
     up.upstream_read_buf.clear();
     free_cache_body_buf();
@@ -295,12 +332,18 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
                 const size_t max_in = std::min(client_read_buf_.size(), avail_write - 48);
                 const auto slice = client_read_buf_.readable().subspan(0, max_in);
                 const uint64_t max_req_body = cfg.limits.max_request_body_bytes;
+                const uint64_t shield_cap = shield_max_content_length_;
                 const bool chunked = (req.framing == http::BodyFraming::Chunked);
                 const auto br = req_parser_.consume_body(
                     slice,
-                    [this, max_req_body, chunked](std::span<const std::byte> chunk) -> bool {
+                    [this, max_req_body, shield_cap, chunked](std::span<const std::byte> chunk) -> bool {
                         up_->req_body_bytes_consumed = true;
                         up_->req_body_bytes_received += chunk.size();
+                        if (shield_cap > 0 && up_->req_body_bytes_received > shield_cap &&
+                            shield_cap <= max_req_body) {
+                            up_->req_body_shield_blocked = true;
+                            return false;
+                        }
                         if (up_->req_body_bytes_received > max_req_body) {
                             up_->req_body_too_large = true;
                             return false;
@@ -311,6 +354,25 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
                         return up_->upstream_write_buf.append(chunk);
                     });
                 client_read_buf_.consume(br.consumed);
+                if (up.req_body_shield_blocked) {
+                    const uint16_t st = shield_max_content_length_status_;
+                    if (st == 429u) {
+                        WorkerStats::inc(worker_.stats().shield_rate_limited);
+                        shield_rate_limited_ = true;
+                    } else {
+                        WorkerStats::inc(worker_.stats().shield_rule_blocked);
+                    }
+                    try {
+                        log_info("shield",
+                                 "action=block stage=rule_body peer={} rule={} rule_id={} status={} bytes={}",
+                                 peer_ip_, shield_max_content_length_rule_name_,
+                                 shield_max_content_length_rule_id_, st, up.req_body_bytes_received);
+                    } catch (...) {
+                    }
+                    release_singleflight_pass_if_leader();
+                    send_shield_block(st, st == 429u ? 1u : 0u, false);
+                    return;
+                }
                 if (up.req_body_too_large) {
                     WorkerStats::inc(worker_.stats().client_errors);
                     release_singleflight_pass_if_leader();
@@ -344,41 +406,23 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     }
     up.backend_endpoint_key.reserve(max_ep_len);
 
-    const std::optional<size_t> exclude = is_retry ? up.backend_idx : std::nullopt;
-    bool claimed_half_open = false;
-    std::optional<size_t> he_alt_idx;
+    sa_family_t prefer_family = AF_UNSPEC;
     if (is_retry && up.retry_prefer_alt_family && cluster.cfg.happy_eyeballs &&
         up.failed_addr_family != 0 && cluster.backends.size() > 1) {
-        const int failed_fam = up.failed_addr_family;
-        for (size_t i = 0; i < cluster.backends.size(); ++i) {
-            if (exclude && *exclude == i) continue;
-            const auto& cand = cluster.backends[i];
-            if (cand.resolved.addr.ss_family == failed_fam) continue;
-            if (cand.health) {
-                if (!cand.health->active_healthy.load(std::memory_order_acquire)) continue;
-                const MonotonicNs ejected_until =
-                    cand.health->passive_ejected_until_ns.load(std::memory_order_acquire);
-                if (ejected_until > 0) {
-                    if (now_ns < ejected_until) continue;
-                    bool expected = false;
-                    if (!cand.health->passive_half_open_inflight.compare_exchange_strong(
-                            expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                        continue;
-                    }
-                    claimed_half_open = true;
-                }
-            }
-            he_alt_idx = i;
-            break;
+        if (up.failed_addr_family == AF_INET6) {
+            prefer_family = AF_INET;
+        } else if (up.failed_addr_family == AF_INET) {
+            prefer_family = AF_INET6;
         }
     }
     up.retry_prefer_alt_family = false;
     up.failed_addr_family = 0;
 
-    const size_t bidx = he_alt_idx
-                            ? *he_alt_idx
-                            : worker_.balancer().pick(
-                                  cluster, now_ns, exclude, snap.generation, &claimed_half_open);
+    const std::span<const size_t> tried_span{
+        up.tried_backends.data(), is_retry ? static_cast<size_t>(up.tried_count) : 0u};
+    bool claimed_half_open = false;
+    const size_t bidx = worker_.balancer().pick(
+        cluster, now_ns, tried_span, snap.generation, &claimed_half_open, prefer_family);
     const auto& backend = cluster.backends[bidx];
     up.backend_idx = bidx;
     up.backend_id = backend.backend_id;
@@ -387,7 +431,17 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     if (!is_retry && bg_reval_id_ == 0 && !up.h2_fallback_http1) {
         worker_.balancer().record_request(cluster, now_ns);
     }
-    worker_.balancer().on_request_start(up.backend_id, up.backend_endpoint_key, snap.generation);
+    try {
+        worker_.balancer().on_request_start(up.backend_id, up.backend_endpoint_key, snap.generation);
+    } catch (...) {
+        if (claimed_half_open) {
+            worker_.balancer().on_request_cancelled(
+                up.backend_id, up.backend_endpoint_key, snap.generation,
+                /*was_half_open_probe=*/true);
+            up.is_half_open_probe = false;
+        }
+        throw;
+    }
     up.upstream_started_in_balancer = true;
 
 #ifdef HTTPCCACHE_ENABLE_H2
@@ -682,6 +736,7 @@ void ClientConn::on_upstream_event_impl(uint32_t events) {
     // SEC2-HIGH-02: Never read from upstream while client_backpressured is active!
     if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u && !up_->want_read_for_write &&
         !is_client_backpressured()) {
+        up_->upstream_hit_want_read = false;
         read_from_upstream();
         if (state_ == State::Closed || !up_ || up_->upstream_tok.pack() != orig_tok_packed) return;
     }
@@ -825,6 +880,7 @@ ClientConn::UpstreamReadOutcome ClientConn::read_from_upstream() {
         const auto io = up_->upstream_io->read(dst);
         if (io.status == net::IoStatus::Ok) {
             up_->want_write_for_read = false;
+            up_->upstream_hit_want_read = false;
             up_->upstream_resp_bytes_received = true;
             up_->upstream_read_buf.commit(io.bytes);
             read_total += io.bytes;
@@ -832,6 +888,7 @@ ClientConn::UpstreamReadOutcome ClientConn::read_from_upstream() {
         } else if (io.status == net::IoStatus::WouldBlock ||
                    io.status == net::IoStatus::WantRead) {
             up_->want_write_for_read = false;
+            up_->upstream_hit_want_read = true;
             hit_would_block = true;
             break;
         } else if (io.status == net::IoStatus::WantWrite) {
@@ -840,6 +897,7 @@ ClientConn::UpstreamReadOutcome ClientConn::read_from_upstream() {
             break;
         } else if (io.status == net::IoStatus::Eof) {
             up_->want_write_for_read = false;
+            up_->upstream_hit_want_read = false;
             upstream_eof = true;
             up_->upstream_no_recycle = true; // V161-MED-02: Never recycle EOF'd FD
             break;
@@ -985,6 +1043,9 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
                 up.retry_prefer_alt_family = true;
             }
         }
+        if (up.backend_idx) {
+            up.record_tried_backend(*up.backend_idx);
+        }
         start_upstream_fetch(/*is_retry=*/true);
         return;
     }
@@ -1053,6 +1114,7 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
     up.is_h2_upstream = false;
     up.h2_resp_end_stream = false;
     up.h2_resp_body_bytes = 0;
+    up.h2_unconsumed_resp_bytes = 0;
     up.h2_pending_req_body_len = 0;
 #endif
 
@@ -1067,7 +1129,9 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
     up.want_read_for_write = false;
     up.want_write_for_read = false;
     up.handshake_want_write = false;
+    up.upstream_hit_want_read = false;
     up.upstream_read_deferred = false;
+    up.tunnel_upstream_hup = false;
 
     bool can_recycle = recycle_to_pool && up.upstream_io && up.upstream_io->fd() >= 0 &&
                        up.upstream_io->handshake_done() && txn_snap_ != nullptr;
@@ -1123,6 +1187,13 @@ bool ClientConn::try_start_h2_upstream_fetch(const upstream::ClusterInfo& cluste
     auto& up = *up_;
     const auto tls_ctx = backend.h2_tls_ctx ? backend.h2_tls_ctx : cluster.h2_tls_ctx;
     if (!tls_ctx) {
+        return false;
+    }
+    const std::string_view sni =
+        !cluster.cfg.tls_sni.empty() ? std::string_view(cluster.cfg.tls_sni)
+                                     : std::string_view(backend.endpoint.host);
+    // v3.0.1 (#205 #14): Skip H2 directly to HTTP/1.1 when ALPN fallback is negatively cached.
+    if (worker_.h2_upstream_pool().is_alpn_negatively_cached(backend.endpoint_key, tls_ctx, sni)) {
         return false;
     }
 
@@ -1219,6 +1290,7 @@ bool ClientConn::try_start_h2_upstream_fetch(const upstream::ClusterInfo& cluste
     h2_req.headers = hdr_views;
     h2_req.body = body_span;
     h2_req.has_body = !body_span.empty();
+    h2_req.manual_flow_control = true;
 
     upstream::H2UpstreamCallbacks cbs;
     cbs.on_headers = [this](uint16_t status,
@@ -1229,20 +1301,23 @@ bool ClientConn::try_start_h2_upstream_fetch(const upstream::ClusterInfo& cluste
     cbs.on_data = [this](std::span<const std::byte> data, bool end_stream) {
         on_h2_upstream_data(data, end_stream);
     };
-    cbs.on_reset = [this](uint32_t /*error_code*/) {
-        on_h2_upstream_error(/*during_connect=*/false);
+    cbs.on_reset = [this](uint32_t error_code) {
+        const bool before_request_sent = (error_code == NGHTTP2_REFUSED_STREAM);
+        if (up_ != nullptr) {
+            up_->upstream_req_bytes_written = !before_request_sent;
+        }
+        on_h2_upstream_error(/*during_connect=*/before_request_sent);
     };
-    cbs.on_error = [this](Error /*err*/) {
-        const bool during_connect = (up_ != nullptr && !up_->upstream_resp_bytes_received);
-        on_h2_upstream_error(during_connect);
+    cbs.on_error_detail = [this](Error /*err*/, bool before_request_sent) {
+        if (up_ != nullptr) {
+            up_->upstream_req_bytes_written = !before_request_sent;
+        }
+        on_h2_upstream_error(/*during_connect=*/before_request_sent);
     };
     cbs.on_fallback_http1 = [this]() {
         on_h2_upstream_fallback_http1();
     };
 
-    const std::string_view sni =
-        !cluster.cfg.tls_sni.empty() ? std::string_view(cluster.cfg.tls_sni)
-                                     : std::string_view(backend.endpoint.host);
     const uint64_t hid = worker_.h2_upstream_pool().start_stream(
         backend.endpoint_key, backend.resolved, sni, tls_ctx, h2_req, std::move(cbs),
         cluster.cfg.connect_timeout.count());
@@ -1371,16 +1446,26 @@ void ClientConn::on_h2_upstream_data(std::span<const std::byte> data, bool end_s
             return;
         }
         if (end_stream) {
+            up_->h2_resp_end_stream = true;
             up_->h2_stream_handle = 0;
+            up_->h2_unconsumed_resp_bytes = 0;
         }
         if (!data.empty()) {
             const auto& resp = up_->resp_parser.head();
+            if (req_head().method == http::Method::Head || resp.status_code == 204 ||
+                resp.status_code == 304) {
+                handle_upstream_io_error(/*during_connect=*/false);
+                return;
+            }
             if (resp.has_content_length &&
                 up_->h2_resp_body_bytes + data.size() > resp.content_length) {
                 handle_upstream_io_error(/*during_connect=*/false);
                 return;
             }
             up_->h2_resp_body_bytes += data.size();
+            if (!end_stream && up_->h2_stream_handle != 0) {
+                up_->h2_unconsumed_resp_bytes += data.size();
+            }
             if (timer_kind_ == TimerKind::UpstreamBody) {
                 refresh_idle_progress_timer(TimerKind::UpstreamBody,
                                             active_snap().clusters[cluster_idx_].cfg.body_timeout);
