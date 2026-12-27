@@ -2440,3 +2440,221 @@ TEST(AdminServer, V221UnauthFloodDoesNotStarveAuthenticatedPurges) {
 
     srv.stop();
 }
+
+namespace {
+[[nodiscard]] RawHttpResponse send_raw_request_from_ip(std::string_view src_ip,
+                                                       uint16_t port,
+                                                       std::string_view req) {
+    RawHttpResponse resp;
+    UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) {
+        return resp;
+    }
+
+    struct timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_port = 0;
+    std::string src_str(src_ip);
+    if (::inet_pton(AF_INET, src_str.c_str(), &local.sin_addr) != 1) {
+        return resp;
+    }
+    if (::bind(fd.get(), reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
+        return resp;
+    }
+
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(port);
+    if (::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr) != 1) {
+        return resp;
+    }
+    if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0) {
+        return resp;
+    }
+
+    size_t sent = 0;
+    while (sent < req.size()) {
+        const ssize_t n =
+            ::send(fd.get(), req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(fd.get(), buf, sizeof(buf), 0);
+        if (n > 0) {
+            resp.raw.append(buf, static_cast<size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+
+    const size_t sep = resp.raw.find("\r\n\r\n");
+    if (sep != std::string::npos) {
+        resp.headers = resp.raw.substr(0, sep);
+        resp.body = resp.raw.substr(sep + 4);
+    } else {
+        resp.headers = resp.raw;
+    }
+
+    const size_t sp1 = resp.headers.find(' ');
+    if (sp1 != std::string::npos && sp1 + 4 <= resp.headers.size()) {
+        const std::string_view code_sv = std::string_view(resp.headers).substr(sp1 + 1, 3);
+        if (code_sv[0] >= '0' && code_sv[0] <= '9' &&
+            code_sv[1] >= '0' && code_sv[1] <= '9' &&
+            code_sv[2] >= '0' && code_sv[2] <= '9') {
+            resp.status = (code_sv[0] - '0') * 100 + (code_sv[1] - '0') * 10 + (code_sv[2] - '0');
+        }
+    }
+    return resp;
+}
+} // namespace
+
+TEST(AdminServer, V230PerIpRateLimiterIsolationAndBoundedEviction) {
+    // 1. Direct PerIpRateLimiter unit test: isolation, ::ffff: normalization, and LRU eviction cap.
+    {
+        admin::PerIpRateLimiter default_rl;
+        EXPECT_EQ(default_rl.capacity(), 1024u);
+
+        admin::PerIpRateLimiter rl(3);
+        const auto t0 = std::chrono::steady_clock::now();
+
+        // IP A consumes burst=2, 3rd rejected; ::ffff:10.0.0.1 shares IP A's bucket.
+        EXPECT_TRUE(rl.try_consume("10.0.0.1", 2, t0));
+        EXPECT_TRUE(rl.try_consume("::ffff:10.0.0.1", 2, t0));
+        EXPECT_FALSE(rl.try_consume("10.0.0.1", 2, t0));
+
+        // IP B has an independent full burst.
+        EXPECT_TRUE(rl.try_consume("10.0.0.2", 2, t0));
+        EXPECT_TRUE(rl.try_consume("10.0.0.2", 2, t0));
+        EXPECT_FALSE(rl.try_consume("10.0.0.2", 2, t0));
+
+        // IP C fills capacity to 3.
+        EXPECT_TRUE(rl.try_consume("10.0.0.3", 2, t0));
+        EXPECT_EQ(rl.size(), 3u);
+
+        // Touch IP A so IP B becomes oldest, then insert IP D -> evicts IP B, keeps size == 3.
+        EXPECT_FALSE(rl.try_consume("10.0.0.1", 2, t0));
+        EXPECT_TRUE(rl.try_consume("10.0.0.4", 2, t0));
+        EXPECT_EQ(rl.size(), 3u);
+        // IP A is still rate-limited (not evicted), while evicted IP B gets fresh tokens.
+        EXPECT_FALSE(rl.try_consume("10.0.0.1", 2, t0));
+        EXPECT_TRUE(rl.try_consume("10.0.0.2", 2, t0));
+    }
+
+    // 2. End-to-end AdminServer per-IP isolation across distinct loopback source IPs.
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.auth_token = "v230-per-ip-tok";
+    cfg.purge_rate_limit_per_sec = 2;
+
+    proxy::AdminHooks hooks;
+    hooks.purge_tag = [](std::string_view) -> uint64_t { return 1; };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    const std::string valid_req =
+        "POST /purge?tag=t1 HTTP/1.1\r\nHost: localhost\r\n"
+        "Authorization: Bearer v230-per-ip-tok\r\n\r\n";
+
+    // Noisy operator at 127.0.0.1 exhausts its burst=2 -> 3rd gets 429.
+    EXPECT_EQ(send_raw_request_from_ip("127.0.0.1", port, valid_req).status, 200);
+    EXPECT_EQ(send_raw_request_from_ip("127.0.0.1", port, valid_req).status, 200);
+    EXPECT_EQ(send_raw_request_from_ip("127.0.0.1", port, valid_req).status, 429);
+
+    // Legitimate operator at 127.0.0.2 is completely unaffected -> full burst=2 succeeds!
+    EXPECT_EQ(send_raw_request_from_ip("127.0.0.2", port, valid_req).status, 200);
+    EXPECT_EQ(send_raw_request_from_ip("127.0.0.2", port, valid_req).status, 200);
+    EXPECT_EQ(send_raw_request_from_ip("127.0.0.2", port, valid_req).status, 429);
+
+    srv.stop();
+}
+
+TEST(AdminServer, V230ReadinessPolicyWorkersHealthyAndSplitCertExpiryMetrics) {
+    std::atomic<bool> draining{false};
+    std::atomic<bool> workers_ok{true};
+    std::mutex mu;
+    std::vector<proxy::BackendHealthMetric> backends = {
+        {.cluster = "primary", .backend = "10.0.0.1:80", .up = true, .required = true},
+        {.cluster = "optional", .backend = "10.0.0.2:80", .up = false, .required = false},
+    };
+
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.readiness_policy = config::ReadinessPolicy::RequiredClusters;
+
+    proxy::AdminHooks hooks;
+    hooks.is_draining = [&]() { return draining.load(std::memory_order_acquire); };
+    hooks.workers_healthy = [&]() { return workers_ok.load(std::memory_order_acquire); };
+    hooks.backend_health = [&]() {
+        std::scoped_lock lk(mu);
+        return backends;
+    };
+    hooks.ingress_tls_cert_not_after_epoch = []() { return int64_t{1900000100}; };
+    hooks.admin_tls_cert_not_after_epoch = []() { return int64_t{1900000500}; };
+
+    admin::AdminServer srv(cfg, std::move(hooks));
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    auto readyz = [&]() {
+        return send_raw_request(port, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n").status;
+    };
+
+    // 1. RequiredClusters: primary up, optional down -> 200 OK.
+    EXPECT_EQ(readyz(), 200);
+
+    // 2. AllClusters: optional down -> 503.
+    srv.update_readiness_policy(config::ReadinessPolicy::AllClusters);
+    EXPECT_EQ(readyz(), 503);
+
+    // 3. AnyCluster: primary up -> 200 OK; both down -> 503.
+    srv.update_readiness_policy(config::ReadinessPolicy::AnyCluster);
+    EXPECT_EQ(readyz(), 200);
+    {
+        std::scoped_lock lk(mu);
+        backends[0].up = false;
+    }
+    EXPECT_EQ(readyz(), 503);
+
+    // 4. DrainOnly: both clusters down -> STILL 200 OK (allows SIE stale serving).
+    srv.update_readiness_policy(config::ReadinessPolicy::DrainOnly);
+    EXPECT_EQ(readyz(), 200);
+
+    // 5. workers_healthy=false ALWAYS flips /readyz to 503 even under DrainOnly!
+    workers_ok.store(false, std::memory_order_release);
+    EXPECT_EQ(readyz(), 503);
+    workers_ok.store(true, std::memory_order_release);
+    EXPECT_EQ(readyz(), 200);
+
+    // 6. draining=true ALWAYS flips /readyz to 503 under DrainOnly!
+    draining.store(true, std::memory_order_release);
+    EXPECT_EQ(readyz(), 503);
+    draining.store(false, std::memory_order_release);
+
+    // 7. Split plane="ingress" and plane="admin" TLS cert expiry metrics + unlabelled min.
+    const auto m = send_raw_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ASSERT_EQ(m.status, 200);
+    EXPECT_TRUE(has_line(m.body, "httpccache_tls_cert_not_after_seconds 1900000100"));
+    EXPECT_TRUE(has_line(m.body, "httpccache_tls_cert_not_after_seconds{plane=\"ingress\"} 1900000100"));
+    EXPECT_TRUE(has_line(m.body, "httpccache_tls_cert_not_after_seconds{plane=\"admin\"} 1900000500"));
+
+    srv.stop();
+}

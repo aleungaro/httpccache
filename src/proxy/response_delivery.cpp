@@ -69,7 +69,7 @@ void ClientConn::serve_l0_fast_hit(cache::LocalResponsePtr l0_hit,
                                    int64_t ttl_s) {
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
-    if (client_sent_req_id_ || cfg.server.access_log) [[unlikely]] {
+    if (client_sent_req_id_ || cfg.server.emit_request_id_header) [[unlikely]] {
         serve_cached_hit(std::move(l0_hit), false, false, {}, std::nullopt, false, age_s, ttl_s);
         return;
     }
@@ -299,7 +299,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     }
 
     const bool emit_st = cfg.cache.cache_status_header;
-    const bool emit_rid = client_sent_req_id_ || cfg.server.access_log;
+    const bool emit_rid = client_sent_req_id_ || cfg.server.emit_request_id_header;
     const std::string_view st_desc =
         (pure_hit || detail_override == "stale-if-error") ? "HIT" : "MISS";
 
@@ -350,7 +350,7 @@ void ClientConn::serve_cached_hit(CachedPayloadHandle handle,
     // PERF2-01 + SEC2-CRIT-01 + PERF2-10: Inline 256B prefix headroom in LocalResponse::storage!
     if (auto* l0_ptr = std::get_if<cache::LocalResponsePtr>(&handle);
         l0_ptr && *l0_ptr && pure_hit && keep_alive_client_ && req.minor_version == 1 && !is_l2_hit &&
-        detail_override.empty() && !emit_rid && !cfg.server.access_log) {
+        detail_override.empty() && !emit_rid) {
         const auto& lr = **l0_ptr;
         const bool valid_inline =
             lr.cached_prefix_len > 0 &&
@@ -587,7 +587,15 @@ void ClientConn::finish_response() {
     state_ = State::FlushingClient;
     flush_to_client();
     if (state_ == State::FlushingClient) {
-        arm_timer(TimerKind::ClientWrite, active_snap().cfg->limits.client_write_timeout);
+        const auto write_to = active_snap().cfg->limits.client_write_timeout;
+        if (up_ && up_->stream_deadline_ns > 0) {
+            const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+            const MonotonicNs cand = now_ns + write_to.count() * 1'000'000LL;
+            last_progress_refresh_ns_ = now_ns;
+            arm_timer_deadline(TimerKind::ClientWrite, std::min(cand, up_->stream_deadline_ns));
+        } else {
+            arm_timer(TimerKind::ClientWrite, write_to);
+        }
     }
 }
 
@@ -606,7 +614,7 @@ void ClientConn::send_local_error(uint16_t status,
     resp_is_cache_hit_ = false;
     access_cache_label_ = "local_error";
     resp_bytes_sent_ = head_only ? 0u : body.size();
-    if (cfg.server.access_log && req_id_len_ == 0) {
+    if ((cfg.server.access_log || cfg.server.emit_request_id_header) && req_id_len_ == 0) {
         ensure_req_id_generated();
     }
     if (debug_log_enabled() && !cfg.server.access_log) [[unlikely]] {
@@ -629,7 +637,7 @@ void ClientConn::send_local_error(uint16_t status,
         http::format_local_response(status, body, keep_alive, cache_status, head_only);
     insert_observability_headers_before_body(
         raw, cfg.cache.cache_status_header, "MISS",
-        client_sent_req_id_ || cfg.server.access_log);
+        client_sent_req_id_ || cfg.server.emit_request_id_header);
     // SEC3-HIGH-02: Never discard buffered partial 100 Continue bytes; append cleanly or close.
     if (!client_write_buf_.append(raw)) {
         destroy_self();
@@ -650,6 +658,7 @@ void ClientConn::flush_to_client() {
     const bool has_cached_payload =
         using_inline_l0_wire_ || !std::holds_alternative<std::monostate>(cached_handle_);
     if (has_cached_payload && !client_write_buf_.empty()) [[unlikely]] {
+        size_t interim_written = 0;
         while (!client_write_buf_.empty()) {
             const auto span = client_write_buf_.readable();
             struct iovec iov{};
@@ -659,6 +668,7 @@ void ClientConn::flush_to_client() {
             if (io.status == net::IoStatus::Ok) {
                 client_want_read_for_write_ = false;
                 client_write_buf_.consume(io.bytes);
+                interim_written += io.bytes;
                 if (io.bytes < span.size()) break;
             } else if (io.status == net::IoStatus::WouldBlock ||
                        io.status == net::IoStatus::WantWrite) {
@@ -671,6 +681,10 @@ void ClientConn::flush_to_client() {
                 destroy_self();
                 return;
             }
+        }
+        if (interim_written > 0 && timer_kind_ == TimerKind::ClientWrite) {
+            refresh_idle_progress_timer(TimerKind::ClientWrite,
+                                        active_snap().cfg->limits.client_write_timeout);
         }
         if (!client_write_buf_.empty()) {
             update_client_interest();
@@ -728,6 +742,10 @@ void ClientConn::flush_to_client() {
             cached_handle_ = std::monostate{};
             finish_transaction();
             return;
+        }
+        if (written_this_tick > 0 && timer_kind_ == TimerKind::ClientWrite) {
+            refresh_idle_progress_timer(TimerKind::ClientWrite,
+                                        active_snap().cfg->limits.client_write_timeout);
         }
         update_client_interest();
         return;
@@ -816,6 +834,10 @@ void ClientConn::flush_to_client() {
             finish_transaction();
             return;
         }
+        if (written_this_tick > 0 && timer_kind_ == TimerKind::ClientWrite) {
+            refresh_idle_progress_timer(TimerKind::ClientWrite,
+                                        active_snap().cfg->limits.client_write_timeout);
+        }
         update_client_interest();
         return;
     }
@@ -853,6 +875,11 @@ void ClientConn::flush_to_client() {
             close_client_side_or_orphan();
             return;
         }
+    }
+
+    if (written_this_tick_b > 0 && timer_kind_ == TimerKind::ClientWrite) {
+        refresh_idle_progress_timer(TimerKind::ClientWrite,
+                                    active_snap().cfg->limits.client_write_timeout);
     }
 
     if ((state_ == State::StreamingUpstreamBody || state_ == State::ReadingUpstreamHeaders) &&

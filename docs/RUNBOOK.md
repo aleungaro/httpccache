@@ -1,4 +1,4 @@
-# httpccache Production Operations Runbook (`v2.2.1`)
+# httpccache Production Operations Runbook (`v2.3.0`)
 
 Concise on-call procedures for operating `httpccache` in Kubernetes, Docker, and `systemd` environments.
 
@@ -7,7 +7,7 @@ Concise on-call procedures for operating `httpccache` in Kubernetes, Docker, and
 | Surface | Command / Endpoint | Expected Healthy State |
 | :--- | :--- | :--- |
 | Liveness | `GET http://<admin>/healthz` | `200 ok` |
-| Readiness | `GET http://<admin>/readyz` | `200 ready` (`503 draining` or `503 no healthy backends`) |
+| Readiness | `GET http://<admin>/readyz` | `200 ready` (`503 draining`, `503 unhealthy workers`, or policy-governed upstream failure per `admin.readiness_policy`) |
 | Metrics | `GET http://<admin>/metrics` | `200` Prometheus text `0.0.4` |
 | Live stats dump | `kill -USR1 <pid>` | Single `comp=stats` logfmt summary line |
 | Config / TLS reload | `kill -HUP <pid>` | `httpccache_config_reload_success 1` |
@@ -62,7 +62,7 @@ Key structured log components (`comp=`): `access`, `cache`, `l2`, `tls`, `h2`, `
 
 ## 2. Emergency Cache Invalidation (URI & Surrogate-Key Purge)
 
-`POST /purge` on the `[admin]` listener is **fail-closed** (`403 Forbidden`) until `admin.auth_token_file` (recommended, mode `0600`/`0440`) or `admin.auth_token` is configured. Requests are rate-limited by `admin.purge_rate_limit_per_sec` (default `100/s`, returning `429 Too Many Requests` when exceeded; unauthenticated auth failures use a separate rate-limit bucket).
+`POST /purge` on the `[admin]` listener is **fail-closed** (`403 Forbidden`) until `admin.auth_token_file` (recommended, mode `0600`/`0440`) or `admin.auth_token` is configured. Requests are rate-limited per client IP (SipHash-keyed, bounded at 1024 IPs with LRU eviction) by `admin.purge_rate_limit_per_sec` (default `100/s`, returning `429 Too Many Requests` when exceeded; unauthenticated auth failures use a separate per-IP bucket so noisy clients cannot starve operators).
 
 ### Exact URI Purge (All Vary Variants, L0 + L1 + L2)
 Omitting `X-Purge-Scheme` / `scheme=` purges **both** `http` and `https` cache keys atomically. Target URIs are canonicalized and normalized against the matching route's `query_key_mode` automatically:
@@ -131,11 +131,11 @@ curl -fsS -X POST http://127.0.0.1:9090/purge \
 **Triggering Alerts:** `HttpccacheTlsCertExpiringSoon`, `HttpccacheTlsCertExpiringCritical`, `HttpccacheConfigReloadFailed`
 
 ### Live-Reloadable vs Restart-Required Fields
-- **Reloaded live via `SIGHUP` (zero dropped connections):** `[[routes]]` (including `query_key_mode`/`query_*`), `[[upstreams]]`, `server.tls.cert_file`, `server.tls.key_file`, `server.tls.client_ca_file`, `server.tls.min_version`, `server.tls.session_tickets`, `server.tls.auto_reload_interval_ms`, `admin.tls_*` (cert/key/CA hot-reloaded on `SIGHUP` and watcher ticks), `server.max_total_h2_streams`, `server.max_connections_per_ip`, `server.access_log`, `server.allowed_hosts`, `server.trusted_proxies`, `server.log_level`, `upstream.tls_*`, `cache.*` live policies (`reject_dot_segments`, `max_object_bytes`, etc.).
-- **Requires process restart:** `server.listen`, `server.workers`, `server.reuseport`, `server.tls.enabled`, `server.disable_core_dumps`, `[admin].listen`/`enabled`/`tls_enabled`/`require_metrics_auth`/`purge_rate_limit_per_sec`, `[cache.l0].*`, `[cache.l2].*`.
+- **Reloaded live via `SIGHUP` (zero dropped connections):** `[[routes]]` (including `query_key_mode`/`query_*` and `max_stream_duration_ms`), `[[upstreams]]` (including `required_for_readyz`, `retry_on_5xx`, `max_retries`, `retry_budget_percent`, `happy_eyeballs`), `admin.readiness_policy`, `server.tls.cert_file`, `server.tls.key_file`, `server.tls.client_ca_file`, `server.tls.min_version`, `server.tls.session_tickets`, `server.tls.auto_reload_interval_ms`, `admin.tls_*` (cert/key/CA hot-reloaded on `SIGHUP` and watcher ticks), `server.max_total_h2_streams`, `server.max_connections_per_ip`, `server.access_log`, `server.emit_request_id_header`, `server.allowed_hosts`, `server.trusted_proxies`, `server.log_level`, `upstream.tls_*`, `cache.*` live policies (`reject_dot_segments`, `max_object_bytes`, etc.).
+- **Requires process restart:** `server.listen`, `server.workers`, `server.reuseport`, `server.tls.enabled`, `server.disable_core_dumps`, `[admin].listen`/`enabled`/`tls_enabled`/`require_metrics_auth`/`purge_rate_limit_per_sec`, `[cache.l0].*`, `[cache.l2].*` (including `sync_mode`).
 
 ### Automatic TLS File Watcher (`v2.2+`)
-Set `[server.tls].auto_reload_interval_ms` (e.g., `30000` for 30 s; `0` disables automatic polling in favor of manual `SIGHUP`) to periodically fingerprint configured server, upstream, and admin TLS cert/key/CA files and trigger zero-downtime reloads automatically on Kubernetes Secret or ACME rotations. Transiently mismatched cert/key pairs during swaps log `Warn`, set `httpccache_config_reload_success 0`, preserve the active snapshot, and retry on the next tick. `httpccache_tls_cert_not_after_seconds` reports `min(server, admin)` leaf expiry.
+Set `[server.tls].auto_reload_interval_ms` (e.g., `30000` for 30 s; `0` disables automatic polling in favor of manual `SIGHUP`) to periodically fingerprint configured server, upstream, and admin TLS cert/key/CA files and trigger zero-downtime reloads automatically on Kubernetes Secret or ACME rotations. Transiently mismatched cert/key pairs during swaps log `Warn`, set `httpccache_config_reload_success 0`, preserve the active snapshot, and retry on the next tick. `httpccache_tls_cert_not_after_seconds` reports both the aggregate `min(ingress, admin)` expiry and split `{plane="ingress"}` / `{plane="admin"}` gauges.
 
 ### Rotation Procedure
 1. Atomically replace certificate/key files (or wait for Kubernetes Secret projection symlink update) and verify strict private-key permissions (must be regular file, no world bits `0007`, no group-write `0020`, i.e., `0600`, `0640`, or K8s `0440`):

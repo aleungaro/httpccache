@@ -1,6 +1,6 @@
 # httpccache
 
-An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux (`v2.2.1`), with opt-in **OpenSSL TLS 1.3 / mTLS** and **HTTP/2** ingress.
+An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux (`v2.3.0`), with opt-in **OpenSSL TLS 1.3 / mTLS** and **HTTP/2** ingress.
 
 `httpccache` is built for teams that want predictable, single-digit-to-low-tens-of-MiB RAM footprints (`~7–17 MiB` RSS under load), lock-free hot-key serving, and strict RFC 9111 caching & smuggling defenses without dragging in a heavy runtime. The default build is **100% zero-dependency** (C++23 standard library + Linux/POSIX syscalls only); optional compile flags enable native TLS 1.3/mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`) and HTTP/2 multiplexing (`-DHTTPCCACHE_ENABLE_H2=ON`).
 
@@ -19,8 +19,8 @@ An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux
 - **Hardened Binary & Memory Hygiene**: Full RELRO, PIE, Intel CET / ARM BTI, `_FORTIFY_SOURCE=3`, `-fstack-protector-strong`, keyed SipHash-1-3, `PR_SET_DUMPABLE=0`, and `explicit_bzero` / `OPENSSL_cleanse` secret zeroization.
 
 ### Operations
-- **Multi-Upstream Resilience**: Exact `Host`, `*.domain` wildcard, and segment-boundary prefix routing, per-worker keep-alive pools, active HTTP/HTTPS health probes, periodic multi-IP DNS refresh, passive circuit breaker, and P2C EWMA / Round-Robin load balancing.
-- **Zero-Downtime Control Plane**: Dedicated `[admin]` HTTP/HTTPS/mTLS server (`/healthz`, `/readyz`, Prometheus `/metrics`, rate-limited `/purge`), non-blocking async structured logs, `SIGHUP` live config/TLS reload, `SIGUSR1` stats dump, `SIGTERM` graceful drain, plus Dockerfile, Helm chart, `systemd` unit, and Prometheus alert rules (`deploy/`).
+- **Multi-Upstream Resilience**: Exact `Host`, `*.domain` wildcard, and segment-boundary prefix routing, per-worker keep-alive pools, active HTTP/HTTPS health probes, parallel non-blocking multi-IP DNS refresh, cross-worker shared passive circuit breaker, idempotent 5xx retries with sliding-window retry budgets, RFC 8305 Happy Eyeballs family interleaving & fast connect fallback, idle-progress SSE/streaming timeouts, and P2C EWMA / Round-Robin load balancing.
+- **Zero-Downtime Control Plane**: Dedicated `[admin]` HTTP/HTTPS/mTLS server (`/healthz`, policy-aware `/readyz`, Prometheus `/metrics` with split ingress/admin cert expiry, per-IP rate-limited `/purge`), non-blocking async structured logs (decoupled from L0 inline fast path), `SIGHUP` live config/TLS reload, `SIGUSR1` stats dump, `SIGTERM` graceful drain, plus distroless/slim Dockerfiles, hardened Helm chart (`NetworkPolicy`, headless admin Service, `startupProbe`, `preStop`), `systemd` unit, and Prometheus alert rules (`deploy/`).
 
 ---
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ## Quick Start
 
-Requires Linux `>= 5.10`, a C++23 compiler (`g++ >= 13` or `clang++ >= 17`), and `cmake >= 3.30`.
+Requires Linux `>= 5.10`, a C++23 compiler (`g++ >= 13` or `clang++ >= 17`), and `cmake >= 3.25`.
 
 ### Build or Run with Docker
 
@@ -127,12 +127,12 @@ Measured with `python3 bench/run_bench.py --build-dir build/release --duration-s
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Full `v2.2.1` 7-scenario benchmark report, hardware/compiler details, methodology, and reproduction commands |
 | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Production SRE incident response: L2 recovery, emergency URI/soft/prefix/tag/batch purge, zero-downtime `SIGHUP` & auto TLS rotation, H2/overload triage |
 | [`config/httpccache.example.toml`](config/httpccache.example.toml) | Complete annotated TOML configuration reference (all live-reloadable and restart-only keys) |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release history through `v2.2.1` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history through `v2.3.0` |
 
 ---
 
 ## Verification & License
 
-Verified across **14 CMake presets** (`release`, `debug`, `asan-ubsan`, `tsan`, `gcc-analyzer`, `coverage`, plus `-tls` and `-h2` variants), **Clang C++23 + `clang-tidy`**, **151 CTest matrix executions** (unit, property, differential fuzzers, fault-injecting `ClientConn` FSM, loopback/TLS/H2 integration), and an **89-case black-box RFC 9111 & security conformance suite (`T01`–`T89`)** — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#build-presets--verification-matrix).
+Verified across **14 CMake presets** (`release`, `debug`, `asan-ubsan`, `tsan`, `gcc-analyzer`, `coverage`, plus `-tls` and `-h2` variants), **Clang C++23 + `clang-tidy` + libFuzzer** (`5` continuous fuzz targets including production `Http2ClientSession`), **CTest matrix executions** (unit, property, differential fuzzers, fault-injecting `ClientConn` FSM, loopback/TLS/H2 integration), and a **93-case black-box RFC 9111 & security conformance suite (`T01`–`T93`)** — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#build-presets--verification-matrix).
 
 Licensed under the [Apache License 2.0](LICENSE).

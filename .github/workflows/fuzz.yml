@@ -1,0 +1,169 @@
+name: Fuzz
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: "Per-target libFuzzer duration in seconds"
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz-smoke:
+    name: Fuzz Smoke (PR / Push)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Clang, OpenSSL & nghttp2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libssl-dev libnghttp2-dev pkg-config
+          clang++ --version | head -n 1
+
+      - name: Configure Clang libFuzzer + ASan/UBSan build
+        run: |
+          cmake -S . -B build/clang-fuzz \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DHTTPCCACHE_ENABLE_TLS=ON \
+            -DHTTPCCACHE_ENABLE_H2=ON \
+            -DHTTPCCACHE_ENABLE_FUZZER=ON \
+            -DHTTPCCACHE_BUILD_TESTS=ON \
+            -DHTTPCCACHE_BUILD_TOOLS=OFF
+
+      - name: Build test_fuzz_smoke and all 5 standalone fuzzers
+        run: |
+          cmake --build build/clang-fuzz -j "$(nproc)" --target \
+            test_fuzz_smoke \
+            fuzz_http_parser \
+            fuzz_toml_config \
+            fuzz_cache_policy_key \
+            fuzz_l2_recovery \
+            fuzz_admin_h2
+
+      - name: Run deterministic fuzz smoke test (CTest)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build/clang-fuzz -R "^test_fuzz_smoke$" --output-on-failure
+
+      - name: Run 15s libFuzzer smoke across all 5 targets
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          mkdir -p fuzz-artifacts
+          for target in fuzz_http_parser fuzz_toml_config fuzz_cache_policy_key fuzz_l2_recovery fuzz_admin_h2; do
+            mkdir -p "fuzz-corpus/${target}" "fuzz-artifacts/${target}"
+            echo "=== Smoke fuzzing ${target} (15s) ==="
+            "./build/clang-fuzz/${target}" "fuzz-corpus/${target}" \
+              -artifact_prefix="fuzz-artifacts/${target}/" \
+              -max_total_time=15 \
+              -timeout=10 \
+              -rss_limit_mb=2048 \
+              -print_final_stats=1
+          done
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-smoke-crashes
+          path: fuzz-artifacts/
+          if-no-files-found: ignore
+
+  fuzz-nightly:
+    name: Nightly libFuzzer (${{ matrix.target }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_http_parser
+          - fuzz_toml_config
+          - fuzz_cache_policy_key
+          - fuzz_l2_recovery
+          - fuzz_admin_h2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Restore & cache minimized fuzz corpus
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: fuzz-corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Install Clang, OpenSSL & nghttp2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libssl-dev libnghttp2-dev pkg-config
+          clang++ --version | head -n 1
+
+      - name: Configure & build ${{ matrix.target }}
+        run: |
+          cmake -S . -B build/clang-fuzz \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DHTTPCCACHE_ENABLE_TLS=ON \
+            -DHTTPCCACHE_ENABLE_H2=ON \
+            -DHTTPCCACHE_ENABLE_FUZZER=ON \
+            -DHTTPCCACHE_BUILD_TESTS=OFF \
+            -DHTTPCCACHE_BUILD_TOOLS=OFF
+          cmake --build build/clang-fuzz -j "$(nproc)" --target "${{ matrix.target }}"
+
+      - name: Run libFuzzer (${{ matrix.target }}) & minimize corpus
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          DURATION: ${{ inputs.duration_seconds || '300' }}
+        run: |
+          set -euo pipefail
+          corpus_dir="fuzz-corpus/${{ matrix.target }}"
+          merged_dir="fuzz-corpus-merged/${{ matrix.target }}"
+          artifact_dir="fuzz-artifacts/${{ matrix.target }}"
+          mkdir -p "${corpus_dir}" "${merged_dir}" "${artifact_dir}"
+
+          "./build/clang-fuzz/${{ matrix.target }}" "${corpus_dir}" \
+            -artifact_prefix="${artifact_dir}/" \
+            -max_total_time="${DURATION}" \
+            -timeout=10 \
+            -rss_limit_mb=2048 \
+            -print_final_stats=1
+
+          # Compact corpus so the cached directory stays small and high-coverage.
+          "./build/clang-fuzz/${{ matrix.target }}" -merge=1 "${merged_dir}" "${corpus_dir}"
+          rm -rf "${corpus_dir}"
+          mv "${merged_dir}" "${corpus_dir}"
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz-artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

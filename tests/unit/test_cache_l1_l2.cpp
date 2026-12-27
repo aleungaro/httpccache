@@ -2561,3 +2561,280 @@ TEST(CacheL1L2, V221ZeroCopySoftPurgeClockSkewDemoteFenceWriteSeqAndPrefixTrunca
 
     std::filesystem::remove_all(dir);
 }
+
+TEST(CacheL1L2, V230L2SyncModesWrapPruneAndTombstonePriorityQueue) {
+    auto read_l2_sync = [](L2DiskCache& l2, const PrimaryKey& key,
+                           std::vector<OwnedHeader> hdrs = {}) {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (!l2.try_enqueue_read(key, std::move(hdrs),
+                                 [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            return L2ReadResult{.hit = false, .response = nullptr};
+        }
+        return fut.get();
+    };
+
+    // 1. sync_mode = None vs Tombstones vs Batch fdatasync behavior.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir_none = temp_l2_dir("v230_sync_none");
+        const std::string dir_tomb = temp_l2_dir("v230_sync_tomb");
+        const std::string dir_batch = temp_l2_dir("v230_sync_batch");
+        std::filesystem::remove_all(dir_none);
+        std::filesystem::remove_all(dir_tomb);
+        std::filesystem::remove_all(dir_batch);
+
+        config::CacheL2Config base_cfg;
+        base_cfg.enabled = true;
+        base_cfg.segment_size = 64 * 1024;
+        base_cfg.max_bytes = 128 * 1024; // 2 segments
+        base_cfg.reader_threads = 1;
+
+        // None: 0 fdatasyncs across open, writes, tombstones, and segment wraps.
+        {
+            auto cfg = base_cfg;
+            cfg.dir = dir_none;
+            cfg.sync_mode = config::L2SyncMode::None;
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            EXPECT_EQ(l2.sync_mode(), config::L2SyncMode::None);
+            const std::string big(12 * 1024, 'N');
+            for (int i = 0; i < 8; ++i) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/n/{}", i)),
+                    make_stored(big, 300, clk)));
+            }
+            l2.invalidate(build_primary_key(Method::Get, "http", "a.com", "/n/0"));
+            l2.flush_writes_for_test();
+            EXPECT_EQ(l2.fdatasyncs_completed(), 0ULL);
+            EXPECT_EQ(l2.io_errors(), 0ULL);
+            l2.shutdown();
+        }
+
+        // Tombstones: fdatasync on open init, on tombstone batch, and on segment wrap (seal + new),
+        // but NOT on normal non-wrapping write batches.
+        {
+            auto cfg = base_cfg;
+            cfg.dir = dir_tomb;
+            cfg.sync_mode = config::L2SyncMode::Tombstones;
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            EXPECT_EQ(l2.fdatasyncs_completed(), 1ULL); // initial segment header
+
+            const PrimaryKey k1 = build_primary_key(Method::Get, "http", "a.com", "/t/1");
+            ASSERT_TRUE(l2.try_enqueue_write(k1, make_stored("hello", 300, clk)));
+            l2.flush_writes_for_test();
+            EXPECT_EQ(l2.fdatasyncs_completed(), 1ULL); // normal write batch: no fdatasync!
+
+            l2.invalidate(k1);
+            l2.flush_writes_for_test();
+            EXPECT_EQ(l2.fdatasyncs_completed(), 2ULL); // tombstone batch synced!
+
+            // Force at least one segment wrap -> +2 fdatasyncs (seal old + init new).
+            const uint64_t before_wrap = l2.fdatasyncs_completed();
+            const std::string big(20 * 1024, 'T');
+            for (int i = 0; i < 4; ++i) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/tw/{}", i)),
+                    make_stored(big, 300, clk)));
+            }
+            l2.flush_writes_for_test();
+            EXPECT_GE(l2.fdatasyncs_completed(), before_wrap + 2ULL);
+            EXPECT_EQ(l2.io_errors(), 0ULL);
+            l2.shutdown();
+        }
+
+        // Batch: fdatasync on EVERY flushed write batch.
+        {
+            auto cfg = base_cfg;
+            cfg.dir = dir_batch;
+            cfg.sync_mode = config::L2SyncMode::None; // overridden via open(Batch)
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open(config::L2SyncMode::Batch));
+            EXPECT_EQ(l2.sync_mode(), config::L2SyncMode::Batch);
+            const uint64_t after_open = l2.fdatasyncs_completed();
+            EXPECT_EQ(after_open, 1ULL);
+            for (int i = 0; i < 3; ++i) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/b/{}", i)),
+                    make_stored("small", 300, clk)));
+                l2.flush_writes_for_test();
+            }
+            EXPECT_EQ(l2.fdatasyncs_completed(), after_open + 3ULL);
+            EXPECT_EQ(l2.io_errors(), 0ULL);
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir_none);
+        std::filesystem::remove_all(dir_tomb);
+        std::filesystem::remove_all(dir_batch);
+    }
+
+    // 2. O(wrapped_seg) wrap pruning correctness across wraps, overwrites, Vary siblings & restarts.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v230_wrap_prune");
+        std::filesystem::remove_all(dir);
+
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.segment_size = 64 * 1024; // ~60 KiB usable per segment
+        cfg.max_bytes = 128 * 1024;   // 2 segments (seg 0, seg 1)
+        cfg.reader_threads = 2;
+        cfg.sync_mode = config::L2SyncMode::Tombstones;
+
+        const PrimaryKey k_seg0_only = build_primary_key(Method::Get, "http", "a.com", "/seg0-only");
+        const PrimaryKey k_rewritten = build_primary_key(Method::Get, "http", "a.com", "/rewritten");
+        const PrimaryKey k_vary = build_primary_key(Method::Get, "http", "a.com", "/vary-wrap");
+
+        VaryRule vr_a;
+        vr_a.header_names = {"accept-encoding"};
+        vr_a.header_values = {std::string("gzip")};
+        vr_a.recompute_hash();
+
+        VaryRule vr_b;
+        vr_b.header_names = {"accept-encoding"};
+        vr_b.header_values = {std::string("br")};
+        vr_b.recompute_hash();
+
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+
+            // Fill seg 0 with k_seg0_only, k_rewritten (v1), k_vary (gzip), and padding (~50 KiB).
+            const std::string pad15k(15 * 1024, 'P');
+            ASSERT_TRUE(l2.try_enqueue_write(k_seg0_only, make_stored("old-seg0", 600, clk)));
+            ASSERT_TRUE(l2.try_enqueue_write(k_rewritten, make_stored("v1-seg0", 600, clk)));
+            ASSERT_TRUE(l2.try_enqueue_write(k_vary, make_stored("gzip-seg0", 600, clk, vr_a)));
+            for (int i = 0; i < 3; ++i) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/pad0/{}", i)),
+                    make_stored(pad15k, 600, clk)));
+            }
+            l2.flush_writes_for_test();
+
+            // Wrap into seg 1: rewrite k_rewritten (v2) and add k_vary (br) in seg 1, then pad seg 1
+            // WITHOUT wrapping seg 0 yet.
+            ASSERT_TRUE(l2.try_enqueue_write(
+                build_primary_key(Method::Get, "http", "a.com", "/wrap-trigger-1"),
+                make_stored(pad15k, 600, clk)));
+            ASSERT_TRUE(l2.try_enqueue_write(k_rewritten, make_stored("v2-seg1", 600, clk)));
+            ASSERT_TRUE(l2.try_enqueue_write(k_vary, make_stored("br-seg1", 600, clk, vr_b)));
+            for (int i = 0; i < 2; ++i) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/pad1/{}", i)),
+                    make_stored(pad15k, 600, clk)));
+            }
+            l2.flush_writes_for_test();
+
+            // Now trigger wrap back onto seg 0 (gen 3): seg 0 slots MUST be pruned while seg 1
+            // slots (k_rewritten v2 and k_vary br) MUST survive!
+            ASSERT_TRUE(l2.try_enqueue_write(
+                build_primary_key(Method::Get, "http", "a.com", "/wrap-trigger-2"),
+                make_stored(pad15k, 600, clk)));
+            l2.flush_writes_for_test();
+
+            EXPECT_FALSE(l2.may_contain(k_seg0_only.hash, clk.now_wall_epoch_s()));
+            EXPECT_TRUE(l2.may_contain(k_rewritten.hash, clk.now_wall_epoch_s()));
+            {
+                const auto r = read_l2_sync(l2, k_rewritten);
+                ASSERT_TRUE(r.hit && r.response != nullptr);
+                const auto body_bytes = r.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body_bytes.data()),
+                                           body_bytes.size()),
+                          "v2-seg1");
+            }
+            {
+                const auto r_gz =
+                    read_l2_sync(l2, k_vary, {OwnedHeader{.name = "Accept-Encoding", .value = "gzip"}});
+                EXPECT_FALSE(r_gz.hit);
+                const auto r_br =
+                    read_l2_sync(l2, k_vary, {OwnedHeader{.name = "Accept-Encoding", .value = "br"}});
+                ASSERT_TRUE(r_br.hit && r_br.response != nullptr);
+                const auto body_bytes = r_br.response->body_bytes();
+                EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body_bytes.data()),
+                                           body_bytes.size()),
+                          "br-seg1");
+            }
+            l2.shutdown();
+        }
+
+        // Restart recovery: active segment advances onto seg 1 (gen 4), pruning recovered seg 1
+        // keys via seg_keys_ populated by scan_segment(), while seg 0's /wrap-trigger-2 survives!
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            EXPECT_FALSE(l2.may_contain(k_rewritten.hash, clk.now_wall_epoch_s()));
+            EXPECT_FALSE(l2.may_contain(k_vary.hash, clk.now_wall_epoch_s()));
+            const PrimaryKey k_surv =
+                build_primary_key(Method::Get, "http", "a.com", "/wrap-trigger-2");
+            EXPECT_TRUE(l2.may_contain(k_surv.hash, clk.now_wall_epoch_s()));
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+
+    // 3. Dedicated tombstone priority queue never drops tombstones under full demotion storm.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v230_tombstone_prio");
+        std::filesystem::remove_all(dir);
+
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.segment_size = 512 * 1024;
+        cfg.max_bytes = 2 * 1024 * 1024;
+        cfg.reader_threads = 1;
+        // Tight pending-write byte budget so heavy demotions saturate write_queue_ immediately.
+        cfg.max_pending_write_bytes = 64 * 1024;
+        cfg.sync_mode = config::L2SyncMode::Tombstones;
+
+        std::vector<PrimaryKey> victim_keys;
+        victim_keys.reserve(40);
+        for (int i = 0; i < 40; ++i) {
+            victim_keys.push_back(
+                build_primary_key(Method::Get, "http", "a.com", std::format("/victim/{}", i)));
+        }
+
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& vk : victim_keys) {
+                ASSERT_TRUE(l2.try_enqueue_write(vk, make_stored("secret-data", 600, clk)));
+            }
+            l2.flush_writes_for_test();
+
+            // Blast 800 heavy demotions (16 KiB each >> 64 KiB max_pending_write_bytes) while
+            // concurrently invalidating all 40 victim keys!
+            const std::string heavy(16 * 1024, 'H');
+            for (int i = 0; i < 800; ++i) {
+                (void)l2.try_enqueue_write(
+                    build_primary_key(Method::Get, "http", "a.com", std::format("/storm/{}", i)),
+                    make_stored(heavy, 600, clk));
+                if (i < static_cast<int>(victim_keys.size())) {
+                    l2.invalidate(victim_keys[static_cast<size_t>(i)]);
+                }
+            }
+            l2.flush_writes_for_test();
+            // Heavy demotion storm dropped normal writes, yet ZERO tombstones were dropped!
+            EXPECT_GT(l2.write_drops(), 0ULL);
+            EXPECT_EQ(l2.tombstone_drops(), 0ULL);
+            l2.shutdown();
+        }
+
+        // Restart and verify NONE of the 40 invalidated victim keys resurrected!
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& vk : victim_keys) {
+                EXPECT_FALSE(l2.may_contain(vk.hash, clk.now_wall_epoch_s()));
+            }
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+}

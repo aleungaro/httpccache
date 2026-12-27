@@ -1552,3 +1552,62 @@ TEST(TlsReload, V221AutoWatcherRotatesAdminTlsCertAndReportsExpiry) {
 
     server.shutdown_gracefully();
 }
+
+TEST(TlsContext, V230SecretFileParityMask07137AndEcdheOnlyTls12Ciphers) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    // 1. Secret-file parity (07137): group-exec (0650), owner-exec (0700), and sticky/special
+    //    (01600) must now be rejected identically to admin auth_token_file!
+    const fs::path key_copy = pki.dir / "parity_server.key";
+    fs::copy_file(pki.server1.key_path, key_copy, fs::copy_options::overwrite_existing);
+
+    config::ServerTlsConfig scfg;
+    scfg.enabled = true;
+    scfg.cert_file = pki.server1.cert_path;
+    scfg.key_file = key_copy.string();
+    scfg.min_version = "1.2";
+
+    config::UpstreamConfig ucfg;
+    ucfg.name = "parity_up";
+    ucfg.tls = true;
+    ucfg.tls_verify = true;
+    ucfg.tls_ca_file = pki.ca1.cert_path;
+    ucfg.tls_client_cert = pki.server1.cert_path;
+    ucfg.tls_client_key = key_copy.string();
+
+    for (mode_t bad_mode : {mode_t{0650}, mode_t{0700}, mode_t{01600}, mode_t{0660}, mode_t{0644}}) {
+        ASSERT_EQ(::chmod(key_copy.c_str(), bad_mode), 0);
+        EXPECT_ERR(net::validate_private_key_file(key_copy.string()));
+        EXPECT_ERR(net::TlsServerContext::create(scfg));
+        EXPECT_ERR(net::TlsClientContext::create(ucfg));
+    }
+
+    ASSERT_EQ(::chmod(key_copy.c_str(), 0640), 0);
+    auto sctx = net::TlsServerContext::create(scfg);
+    ASSERT_OK(sctx);
+    auto cctx = net::TlsClientContext::create(ucfg);
+    ASSERT_OK(cctx);
+
+    // 2. TLS 1.2 cipher list must be ECDHE AEAD-only (zero DHE+* ciphers).
+    auto check_ecdhe_only = [&](SSL_CTX* ctx) {
+        STACK_OF(SSL_CIPHER)* ciphers = SSL_CTX_get_ciphers(ctx);
+        ASSERT_TRUE(ciphers != nullptr);
+        int tls12_count = 0;
+        const int n = sk_SSL_CIPHER_num(ciphers);
+        for (int i = 0; i < n; ++i) {
+            const SSL_CIPHER* c = sk_SSL_CIPHER_value(ciphers, i);
+            ASSERT_TRUE(c != nullptr);
+            const std::string_view ver = SSL_CIPHER_get_version(c);
+            const std::string_view name = SSL_CIPHER_get_name(c);
+            if (ver == "TLSv1.2") {
+                ++tls12_count;
+                EXPECT_TRUE(name.starts_with("ECDHE-"));
+                EXPECT_FALSE(name.starts_with("DHE-"));
+            }
+        }
+        EXPECT_GT(tls12_count, 0);
+    };
+    check_ecdhe_only((*sctx)->native_handle());
+    check_ecdhe_only((*cctx)->native_handle());
+}

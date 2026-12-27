@@ -834,6 +834,7 @@ VoidResult Server::start() {
                         .cluster = cluster.cfg.name,
                         .backend = b.endpoint_key,
                         .up = up,
+                        .required = cluster.cfg.required_for_readyz,
                     });
                 }
             }
@@ -981,22 +982,30 @@ VoidResult Server::start() {
             out.tag_index_sheds = st.tag_index_sheds;
             return out;
         };
-        hooks.tls_cert_not_after_epoch = [this]() -> int64_t {
+        hooks.ingress_tls_cert_not_after_epoch = [this]() -> int64_t {
 #ifdef HTTPCCACHE_ENABLE_TLS
-            int64_t srv_exp = 0;
             auto snap_now = load_active_snapshot();
             if (snap_now && snap_now->server_tls_ctx) {
-                srv_exp = snap_now->server_tls_ctx->cert_not_after_epoch();
+                return snap_now->server_tls_ctx->cert_not_after_epoch();
             }
-            const int64_t adm_exp =
-                admin_server_ ? admin_server_->tls_cert_not_after_epoch() : 0;
+#endif
+            return 0;
+        };
+        hooks.admin_tls_cert_not_after_epoch = [this]() -> int64_t {
+#ifdef HTTPCCACHE_ENABLE_TLS
+            return admin_server_ ? admin_server_->tls_cert_not_after_epoch() : 0;
+#else
+            return 0;
+#endif
+        };
+        hooks.tls_cert_not_after_epoch = [ingress_fn = hooks.ingress_tls_cert_not_after_epoch,
+                                          admin_fn = hooks.admin_tls_cert_not_after_epoch]() -> int64_t {
+            const int64_t srv_exp = ingress_fn ? ingress_fn() : 0;
+            const int64_t adm_exp = admin_fn ? admin_fn() : 0;
             if (srv_exp > 0 && adm_exp > 0) {
                 return std::min(srv_exp, adm_exp);
             }
             return (srv_exp > 0) ? srv_exp : adm_exp;
-#else
-            return 0;
-#endif
         };
         hooks.config_reload_success = [this]() -> bool {
             return last_reload_success_.load(std::memory_order_acquire);
@@ -1021,6 +1030,42 @@ VoidResult Server::start() {
             auto snap_now = load_active_snapshot();
             if (!snap_now) return true;
             for (const auto& cluster : snap_now->clusters) {
+                if (cluster.backends.empty()) continue;
+                bool cluster_ok = false;
+                for (const auto& b : cluster.backends) {
+                    if (!b.health || b.health->active_healthy.load(std::memory_order_acquire)) {
+                        cluster_ok = true;
+                        break;
+                    }
+                }
+                if (!cluster_ok) return false;
+            }
+            return true;
+        };
+        hooks.readiness_ok = [this, workers_ok = hooks.workers_healthy]() -> bool {
+            if (draining_.load(std::memory_order_acquire)) return false;
+            if (workers_ok && !workers_ok()) return false;
+            auto snap_now = load_active_snapshot();
+            if (!snap_now || !snap_now->cfg) return true;
+            const auto policy = snap_now->cfg->admin.readiness_policy;
+            if (policy == config::ReadinessPolicy::DrainOnly) {
+                return true;
+            }
+            if (policy == config::ReadinessPolicy::AnyCluster) {
+                bool any_backend = false;
+                for (const auto& cluster : snap_now->clusters) {
+                    for (const auto& b : cluster.backends) {
+                        any_backend = true;
+                        if (!b.health || b.health->active_healthy.load(std::memory_order_acquire)) {
+                            return true;
+                        }
+                    }
+                }
+                return !any_backend;
+            }
+            const bool only_required = (policy == config::ReadinessPolicy::RequiredClusters);
+            for (const auto& cluster : snap_now->clusters) {
+                if (only_required && !cluster.cfg.required_for_readyz) continue;
                 if (cluster.backends.empty()) continue;
                 bool cluster_ok = false;
                 for (const auto& b : cluster.backends) {
@@ -1327,6 +1372,8 @@ VoidResult Server::run_signal_loop() {
                         Logger::instance().set_level(res->new_snap->cfg->server.log_level);
                         cache_mgr_->apply_live_config(res->new_snap->cfg->cache);
                         if (admin_server_) {
+                            admin_server_->update_readiness_policy(
+                                res->new_snap->cfg->admin.readiness_policy);
                             if (res->new_admin_auth_token) {
                                 admin_server_->update_auth_token(*res->new_admin_auth_token);
                                 util::secure_zero_string(*res->new_admin_auth_token);
@@ -1551,6 +1598,7 @@ VoidResult Server::reload_from_config(const config::Config& candidate) {
     Logger::instance().set_level(redacted_cfg->server.log_level);
     cache_mgr_->apply_live_config(redacted_cfg->cache);
     if (admin_server_) {
+        admin_server_->update_readiness_policy(redacted_cfg->admin.readiness_policy);
         if (!auth_file_changed) {
             admin_server_->update_auth_token(next_admin_token);
         }

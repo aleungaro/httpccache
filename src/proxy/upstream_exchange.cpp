@@ -153,6 +153,8 @@ void ClientConn::pump_request_body_to_upstream() {
         up_->upstream_req_body_done = true;
         arm_timer(TimerKind::UpstreamHeader,
                   active_snap().clusters[cluster_idx_].cfg.header_timeout);
+    } else if (res.consumed > 0) {
+        refresh_idle_progress_timer(TimerKind::ClientBody, cfg.limits.client_body_timeout);
     }
 }
 
@@ -307,13 +309,47 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
 
     const std::optional<size_t> exclude = is_retry ? up.backend_idx : std::nullopt;
     bool claimed_half_open = false;
-    const size_t bidx =
-        worker_.balancer().pick(cluster, now_ns, exclude, snap.generation, &claimed_half_open);
+    std::optional<size_t> he_alt_idx;
+    if (is_retry && up.retry_prefer_alt_family && cluster.cfg.happy_eyeballs &&
+        up.failed_addr_family != 0 && cluster.backends.size() > 1) {
+        const int failed_fam = up.failed_addr_family;
+        for (size_t i = 0; i < cluster.backends.size(); ++i) {
+            if (exclude && *exclude == i) continue;
+            const auto& cand = cluster.backends[i];
+            if (cand.resolved.addr.ss_family == failed_fam) continue;
+            if (cand.health) {
+                if (!cand.health->active_healthy.load(std::memory_order_acquire)) continue;
+                const MonotonicNs ejected_until =
+                    cand.health->passive_ejected_until_ns.load(std::memory_order_acquire);
+                if (ejected_until > 0) {
+                    if (now_ns < ejected_until) continue;
+                    bool expected = false;
+                    if (!cand.health->passive_half_open_inflight.compare_exchange_strong(
+                            expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        continue;
+                    }
+                    claimed_half_open = true;
+                }
+            }
+            he_alt_idx = i;
+            break;
+        }
+    }
+    up.retry_prefer_alt_family = false;
+    up.failed_addr_family = 0;
+
+    const size_t bidx = he_alt_idx
+                            ? *he_alt_idx
+                            : worker_.balancer().pick(
+                                  cluster, now_ns, exclude, snap.generation, &claimed_half_open);
     const auto& backend = cluster.backends[bidx];
     up.backend_idx = bidx;
     up.backend_id = backend.backend_id;
     up.backend_endpoint_key = backend.endpoint_key;
     up.is_half_open_probe = claimed_half_open;
+    if (!is_retry) {
+        worker_.balancer().record_request(cluster, now_ns);
+    }
     worker_.balancer().on_request_start(up.backend_id, up.backend_endpoint_key, snap.generation);
     up.upstream_started_in_balancer = true;
 
@@ -608,7 +644,13 @@ void ClientConn::send_to_upstream() {
             const auto io = up_->upstream_io->writev(std::span<const struct iovec>{&iov, 1});
             if (io.status == net::IoStatus::Ok) {
                 up_->want_read_for_write = false;
-                if (io.bytes > 0) up_->upstream_req_bytes_written = true;
+                if (io.bytes > 0) {
+                    up_->upstream_req_bytes_written = true;
+                    if (timer_kind_ == TimerKind::ClientBody) {
+                        refresh_idle_progress_timer(TimerKind::ClientBody,
+                                                    active_snap().cfg->limits.client_body_timeout);
+                    }
+                }
                 up_->upstream_write_buf.consume(io.bytes);
                 if (io.bytes < span.size()) break;
             } else if (io.status == net::IoStatus::WouldBlock ||
@@ -748,6 +790,10 @@ ClientConn::UpstreamReadOutcome ClientConn::read_from_upstream() {
     }
 
     const UpstreamReadOutcome outcome{.bytes = read_total, .hit_would_block = hit_would_block};
+    if (read_total > 0 && timer_kind_ == TimerKind::UpstreamBody) {
+        refresh_idle_progress_timer(TimerKind::UpstreamBody,
+                                    active_snap().clusters[cluster_idx_].cfg.body_timeout);
+    }
 
     // SEC2-MED-04: Continue parsing coalesced 1xx + final response in BOTH StreamingToUpstream
     // and ReadingUpstreamHeaders states!
@@ -824,6 +870,7 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
     auto& up = *up_;
 
     const auto& snap = active_snap();
+    const auto& cluster = snap.clusters[cluster_idx_];
     const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
     if (up.upstream_started_in_balancer) {
         const double rtt_us =
@@ -831,8 +878,9 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us,
-            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation);
+            cluster.cfg, now_ns, snap.generation, up.is_half_open_probe);
         up.upstream_started_in_balancer = false;
+        up.is_half_open_probe = false;
     }
     teardown_upstream(/*recycle_to_pool=*/false);
 
@@ -842,8 +890,8 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
         !up.upstream_resp_bytes_received && body_safe_to_retry &&
         (http::is_idempotent_method(req_parser_.head().method) || !up.upstream_req_bytes_written);
     const bool can_failover =
-        during_connect && !up.upstream_retried && !up.client_headers_sent && body_safe_to_retry &&
-        snap.clusters[cluster_idx_].backends.size() > 1 &&
+        during_connect && up.retries < cluster.cfg.max_retries && !up.client_headers_sent &&
+        body_safe_to_retry && cluster.backends.size() > 1 &&
         (http::is_idempotent_method(req_parser_.head().method) || !up.upstream_req_bytes_written);
 
     if (can_retry_stale || can_failover) {
@@ -853,7 +901,19 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
                       worker_.id(), up.backend_endpoint_key, during_connect ? 1 : 0,
                       up.upstream_reused ? 1 : 0);
         }
-        up.upstream_retried = true;
+        if (can_retry_stale) {
+            up.upstream_retried = true;
+        }
+        if (can_failover) {
+            ++up.retries;
+            up.upstream_retried = true;
+            if (cluster.cfg.happy_eyeballs && up.backend_idx &&
+                *up.backend_idx < cluster.backends.size()) {
+                up.failed_addr_family =
+                    cluster.backends[*up.backend_idx].resolved.addr.ss_family;
+                up.retry_prefer_alt_family = true;
+            }
+        }
         start_upstream_fetch(/*is_retry=*/true);
         return;
     }

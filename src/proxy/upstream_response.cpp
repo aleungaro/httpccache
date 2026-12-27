@@ -51,8 +51,9 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
             1000.0;
         worker_.balancer().on_request_done(
             up_->backend_id, up_->backend_endpoint_key, /*failure=*/false, rtt_us,
-            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation);
+            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation, up_->is_half_open_probe);
         up_->upstream_started_in_balancer = false;
+        up_->is_half_open_probe = false;
     }
     free_cache_body_buf();
     if (up_->reserved_inflight_bytes > 0) {
@@ -96,7 +97,7 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
         hdrs_304, /*age_s=*/0, via_scratch_, cs_scratch_, keep_alive_client_, req.minor_version);
     insert_observability_headers_before_body(
         raw304, cfg.cache.cache_status_header, "MISS",
-        client_sent_req_id_ || cfg.server.access_log);
+        client_sent_req_id_ || cfg.server.emit_request_id_header);
     teardown_upstream(recycle);
     if (!client_write_buf_.append(raw304)) {
         destroy_self();
@@ -151,7 +152,7 @@ bool ClientConn::append_passthrough_response_headers(std::string_view fwd_reason
     hdrs.append(reason);
     hdrs.append("\r\n");
 
-    const bool emit_req_id = client_sent_req_id_ || cfg.server.access_log;
+    const bool emit_req_id = client_sent_req_id_ || cfg.server.emit_request_id_header;
     std::string up_via;
     for (const auto& h : resp.headers) {
         const std::string_view name = h.name.view(resp_base);
@@ -363,8 +364,9 @@ void ClientConn::handle_upstream_headers() {
                 1000.0;
             worker_.balancer().on_request_done(
                 up.backend_id, up.backend_endpoint_key, /*failure=*/false, rtt_us,
-                snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation);
+                snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation, up.is_half_open_probe);
             up.upstream_started_in_balancer = false;
+            up.is_half_open_probe = false;
         }
         const bool recycle = resp.keep_alive && up.upstream_req_body_done &&
                              !up.upstream_no_recycle && up.upstream_write_buf.empty() &&
@@ -383,6 +385,46 @@ void ClientConn::handle_upstream_headers() {
         return;
     }
 
+    // v2.3.0: Upstream 5xx retry with ClusterRetryBudget (idempotent GET/HEAD without body,
+    // before any client response headers are flushed, and before stale-if-error fallback).
+    const bool is_retryable_5xx =
+        (resp.status_code == 502 || resp.status_code == 503 || resp.status_code == 504);
+    const auto& cluster = snap.clusters[cluster_idx_];
+    const auto& ucfg = cluster.cfg;
+    const bool is_bodyless_get_or_head =
+        (req.method == http::Method::Get || req.method == http::Method::Head) &&
+        (req.framing == http::BodyFraming::None ||
+         (req.framing == http::BodyFraming::ContentLength && req.content_length == 0)) &&
+        !up.req_body_bytes_consumed && up.upstream_req_body_done;
+    if (ucfg.retry_on_5xx && is_retryable_5xx && is_bodyless_get_or_head &&
+        !up.client_headers_sent && up.retries < ucfg.max_retries &&
+        cluster.backends.size() > 1) {
+        const MonotonicNs now_retry = worker_.reactor().cached_mono_ns();
+        if (worker_.balancer().try_consume_retry(cluster, now_retry)) {
+            if (up.upstream_started_in_balancer) {
+                const double rtt_us =
+                    static_cast<double>(
+                        std::max<MonotonicNs>(1, now_retry - up.upstream_start_mono_ns)) /
+                    1000.0;
+                worker_.balancer().on_request_done(
+                    up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us, ucfg,
+                    now_retry, snap.generation, up.is_half_open_probe);
+                up.upstream_started_in_balancer = false;
+                up.is_half_open_probe = false;
+            }
+            teardown_upstream(/*recycle_to_pool=*/false);
+            if (debug_log_enabled()) [[unlikely]] {
+                log_debug("upstream",
+                          "worker={} event=retry_5xx status={} backend={} attempt={}",
+                          worker_.id(), resp.status_code, up.backend_endpoint_key,
+                          static_cast<unsigned>(up.retries + 1));
+            }
+            ++up.retries;
+            start_upstream_fetch(/*is_retry=*/true);
+            return;
+        }
+    }
+
     // RFC 5861 §4 stale-if-error on upstream 500/502/503/504 before any client headers are sent.
     const bool is_sie_status = (resp.status_code == 500 || resp.status_code == 502 ||
                                 resp.status_code == 503 || resp.status_code == 504);
@@ -398,8 +440,10 @@ void ClientConn::handle_upstream_headers() {
                     1000.0;
                 worker_.balancer().on_request_done(
                     up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us,
-                    snap.clusters[cluster_idx_].cfg, now_mono, snap.generation);
+                    snap.clusters[cluster_idx_].cfg, now_mono, snap.generation,
+                    up.is_half_open_probe);
                 up.upstream_started_in_balancer = false;
+                up.is_half_open_probe = false;
             }
             const bool body_done = (up.resp_parser.state() == http::HttpParser::State::Complete);
             const bool recycle = body_done && resp.keep_alive &&
@@ -445,8 +489,18 @@ void ClientConn::handle_upstream_headers() {
             worker_.cache_mgr(), get_key_, up.stale_entry->vary, up.get_inval_epoch);
     }
 
+    // Never buffer Server-Sent Events (text/event-stream) for cache: stream directly to client.
+    bool is_event_stream = false;
+    if (const auto ct = resp.find_header(resp_base, "Content-Type")) {
+        std::string_view media = trim_ows(*ct);
+        if (const size_t semi = media.find(';'); semi != std::string_view::npos) {
+            media = trim_ows(media.substr(0, semi));
+        }
+        is_event_stream = ascii_iequals(media, "text/event-stream");
+    }
+
     const bool can_buffer =
-        may_store_route && up.prelim_decision.should_store &&
+        !is_event_stream && may_store_route && up.prelim_decision.should_store &&
         resp.framing != http::BodyFraming::CloseDelimited &&
         (resp_already_complete || !resp.has_content_length ||
          resp.content_length <= cfg.cache.max_object_bytes);
@@ -492,8 +546,10 @@ void ClientConn::handle_upstream_headers() {
                     1000.0;
                 worker_.balancer().on_request_done(
                     up.backend_id, up.backend_endpoint_key, is_5xx, rtt_us,
-                    snap.clusters[cluster_idx_].cfg, now_mono, snap.generation);
+                    snap.clusters[cluster_idx_].cfg, now_mono, snap.generation,
+                    up.is_half_open_probe);
                 up.upstream_started_in_balancer = false;
+                up.is_half_open_probe = false;
             }
             teardown_upstream(false);
             destroy_self();
@@ -532,9 +588,16 @@ void ClientConn::handle_upstream_headers() {
 
     state_ = State::StreamingUpstreamBody;
     const auto body_to = snap.clusters[cluster_idx_].cfg.body_timeout;
-    const auto write_to = cfg.limits.client_write_timeout;
-    up.stream_deadline_ns = now_mono + (body_to.count() + write_to.count()) * 1'000'000LL;
-    arm_timer(TimerKind::UpstreamBody, body_to);
+    if (route_max_stream_duration_ms_ > 0) {
+        up.stream_deadline_ns =
+            now_mono + static_cast<MonotonicNs>(route_max_stream_duration_ms_) * 1'000'000LL;
+        const MonotonicNs cand = now_mono + body_to.count() * 1'000'000LL;
+        last_progress_refresh_ns_ = now_mono;
+        arm_timer_deadline(TimerKind::UpstreamBody, std::min(cand, up.stream_deadline_ns));
+    } else {
+        up.stream_deadline_ns = 0;
+        arm_timer(TimerKind::UpstreamBody, body_to);
+    }
 }
 
 void ClientConn::handle_upstream_body_chunk(std::span<const std::byte> data) {
@@ -693,8 +756,9 @@ void ClientConn::finish_upstream_response() {
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, is_5xx, rtt_us,
-            snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation);
+            snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation, up.is_half_open_probe);
         up.upstream_started_in_balancer = false;
+        up.is_half_open_probe = false;
     }
     teardown_upstream(recycle);
 

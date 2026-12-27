@@ -64,6 +64,19 @@ spec:
             description: "Cluster {{ $labels.cluster }} has zero healthy backends on {{ $labels.instance }}; /readyz may fail and traffic relies on stale-if-error."
             runbook_url: "docs/RUNBOOK.md#5-upstream-outage-backend-failover--high-5xx--latency-triage"
 
+        - alert: HttpccacheUpstreamTimeoutsHigh
+          expr: |
+            rate(httpccache_upstream_timeouts_total[5m]) > 0.5
+            and
+            increase(httpccache_upstream_timeouts_total[5m]) >= 5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache upstream timeouts elevated on {{ $labels.instance }}"
+            description: "Upstream connect/header/body timeouts exceed 0.5/s ({{ $value | printf \"%.2f\" }}/s) over the last 5m on {{ $labels.instance }}."
+            runbook_url: "docs/RUNBOOK.md#5-upstream-outage-backend-failover--high-5xx--latency-triage"
+
     - name: httpccache.l2_storage
       rules:
         - alert: HttpccacheL2IoErrors
@@ -107,6 +120,16 @@ spec:
           annotations:
             summary: "httpccache L2 read/write queue shedding active on {{ $labels.instance }}"
             description: "L2 write drops or read sheds exceed 5/s for 5m on {{ $labels.instance }}."
+            runbook_url: "docs/RUNBOOK.md#1-l2-disk-enospc-crc-corruption--tombstone-drop-recovery"
+
+        - alert: HttpccacheL2TagIndexSheds
+          expr: increase(httpccache_l2_tag_index_sheds_total[15m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache L2 Surrogate-Key tag index shedding at cap on {{ $labels.instance }}"
+            description: "{{ $value }} L2 tag-index insertions were shed against cache.l2.max_tag_index_bytes in the last 15m; Surrogate-Key /purge may miss shed L2 objects until max_tag_index_bytes is raised."
             runbook_url: "docs/RUNBOOK.md#1-l2-disk-enospc-crc-corruption--tombstone-drop-recovery"
 
     - name: httpccache.overload_and_security

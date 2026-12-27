@@ -16,6 +16,7 @@ spec:
   selector:
     matchLabels:
       {{- include "httpccache.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: admin
   endpoints:
     - port: admin
       path: {{ .Values.serviceMonitor.path }}

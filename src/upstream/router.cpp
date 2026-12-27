@@ -50,6 +50,7 @@ RouteTable RouteTable::build(const config::Config& cfg) {
             .query_key_mode = r.query_key_mode,
             .query_params = std::move(sorted_params),
             .query_sort_params = r.query_sort_params,
+            .max_stream_duration_ms = r.max_stream_duration_ms,
         };
         if (r.host == "*") {
             if (!rt.default_host_) rt.default_host_.emplace();
@@ -151,6 +152,7 @@ std::optional<RouteMatch> RouteTable::match_entry(const HostEntry& entry,
                     .sort_params = r.query_sort_params,
                     .params_sorted = true,
                 },
+                .max_stream_duration_ms = r.max_stream_duration_ms,
             };
         }
     }

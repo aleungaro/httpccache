@@ -25,6 +25,7 @@ struct BackendHealthMetric {
     std::string cluster{};
     std::string backend{};
     bool up{false};
+    bool required{true};
 };
 
 struct AdminL2Stats {
@@ -67,6 +68,11 @@ struct AdminHooks {
     std::function<bool()> all_clusters_healthy{};
     std::function<std::vector<std::string>()> route_names{};
     std::function<std::vector<std::string>()> upstream_names{};
+
+    // v2.3.0: Policy-aware readiness & split ingress/admin TLS certificate expiry hooks.
+    std::function<bool()> readiness_ok{};
+    std::function<int64_t()> ingress_tls_cert_not_after_epoch{};
+    std::function<int64_t()> admin_tls_cert_not_after_epoch{};
 };
 
 } // namespace httpccache::proxy

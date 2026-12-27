@@ -546,13 +546,118 @@ void HealthChecker::finish_probe(size_t idx, bool ok) {
     }
 }
 
+void ClusterRetryBudget::record_request(MonotonicNs now_ns) noexcept {
+    const uint32_t ep = epoch_of(now_ns);
+    auto& cell = buckets_[ep % kWindowSec].req_packed;
+    uint64_t cur = cell.load(std::memory_order_relaxed);
+    while (true) {
+        const uint32_t cur_ep = static_cast<uint32_t>(cur >> 32);
+        const uint32_t cur_cnt = (cur_ep == ep) ? static_cast<uint32_t>(cur) : 0u;
+        const uint32_t next_cnt = (cur_cnt == UINT32_MAX) ? UINT32_MAX : (cur_cnt + 1u);
+        const uint64_t next = (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(next_cnt);
+        if (cell.compare_exchange_weak(cur, next, std::memory_order_relaxed,
+                                       std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+void ClusterRetryBudget::record_request() noexcept {
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    record_request(now_ns);
+}
+
+bool ClusterRetryBudget::try_consume_retry(uint32_t budget_pct, MonotonicNs now_ns) noexcept {
+    if (budget_pct == 0u) {
+        return false;
+    }
+    const uint32_t clamped_pct = std::min<uint32_t>(budget_pct, 100u);
+    const uint32_t ep = epoch_of(now_ns);
+    const size_t cur_slot = ep % kWindowSec;
+
+    uint64_t total_reqs = 0;
+    uint64_t other_retries = 0;
+    for (size_t i = 0; i < kWindowSec; ++i) {
+        const uint64_t rp = buckets_[i].req_packed.load(std::memory_order_relaxed);
+        const uint32_t r_ep = static_cast<uint32_t>(rp >> 32);
+        if (r_ep != 0u && ep >= r_ep && (ep - r_ep) < static_cast<uint32_t>(kWindowSec)) {
+            total_reqs += static_cast<uint32_t>(rp);
+        }
+        if (i != cur_slot) {
+            const uint64_t tp = buckets_[i].retry_packed.load(std::memory_order_relaxed);
+            const uint32_t t_ep = static_cast<uint32_t>(tp >> 32);
+            if (t_ep != 0u && ep >= t_ep && (ep - t_ep) < static_cast<uint32_t>(kWindowSec)) {
+                other_retries += static_cast<uint32_t>(tp);
+            }
+        }
+    }
+    const uint64_t pct_allowance = (total_reqs * static_cast<uint64_t>(clamped_pct)) / 100ULL;
+
+    auto& cur_cell = buckets_[cur_slot].retry_packed;
+    uint64_t cur = cur_cell.load(std::memory_order_relaxed);
+    while (true) {
+        const uint32_t cur_ep = static_cast<uint32_t>(cur >> 32);
+        const uint32_t cur_retries = (cur_ep == ep) ? static_cast<uint32_t>(cur) : 0u;
+        const uint64_t total_retries = other_retries + static_cast<uint64_t>(cur_retries);
+        const bool allowed =
+            (total_retries < pct_allowance) || (cur_retries < min_retries_per_sec_);
+        if (!allowed || cur_retries == UINT32_MAX) {
+            return false;
+        }
+        const uint64_t next =
+            (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(cur_retries + 1u);
+        if (cur_cell.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+bool ClusterRetryBudget::try_consume_retry(uint32_t budget_pct) noexcept {
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    return try_consume_retry(budget_pct, now_ns);
+}
+
+void WorkerBalancer::record_request(const ClusterInfo& cluster, MonotonicNs now_ns) noexcept {
+    if (cluster.retry_budget) {
+        cluster.retry_budget->record_request(now_ns);
+    }
+}
+
+bool WorkerBalancer::try_consume_retry(const ClusterInfo& cluster, MonotonicNs now_ns) noexcept {
+    if (!cluster.retry_budget) {
+        return false;
+    }
+    return cluster.retry_budget->try_consume_retry(cluster.cfg.retry_budget_percent, now_ns);
+}
+
 bool WorkerBalancer::is_healthy(const BackendInfo& b,
                                 PassiveState& ps,
                                 MonotonicNs now_ns,
                                 bool& claim_half_open) const noexcept {
     claim_half_open = false;
-    if (!b.health->active_healthy.load(std::memory_order_acquire)) {
-        return false;
+    const SharedBackendHealth* h = b.health ? b.health.get() : ps.shared_health.get();
+    if (h != nullptr) {
+        if (!h->active_healthy.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const MonotonicNs ejected_until =
+            h->passive_ejected_until_ns.load(std::memory_order_acquire);
+        if (ejected_until == 0) {
+            return true;
+        }
+        if (now_ns < ejected_until) {
+            return false;
+        }
+        if (h->passive_half_open_inflight.load(std::memory_order_acquire)) {
+            return false;
+        }
+        claim_half_open = true;
+        return true;
     }
     if (ps.ejected_until_ns == 0) {
         return true;
@@ -629,14 +734,31 @@ void WorkerBalancer::sync_backends(const std::vector<ClusterInfo>& clusters,
         for (const auto& b : cl.backends) {
             new_dense_keys[b.backend_id] = b.endpoint_key;
             new_key_to_dense_id[b.endpoint_key] = b.backend_id;
+            const bool is_reset =
+                std::find(reset_endpoints.begin(), reset_endpoints.end(), b.endpoint_key) !=
+                reset_endpoints.end();
             if (const auto it = states_.find(b.endpoint_key); it != states_.end()) {
                 new_dense_states[b.backend_id] = it->second;
-            } else if (snap_generation > 0 &&
-                       std::find(reset_endpoints.begin(), reset_endpoints.end(), b.endpoint_key) !=
-                           reset_endpoints.end()) {
+            } else if (snap_generation > 0 && is_reset) {
                 // SEC4-MED-02: Stamp reset generation so in-flight old-IP completions cannot
                 // decrement inflight or trip the circuit breaker for the newly resolved IP.
                 new_dense_states[b.backend_id].reset_snap_gen = snap_generation;
+            }
+            new_dense_states[b.backend_id].shared_health = b.health;
+            if (b.health && is_reset) {
+                if (snap_generation > 0) {
+                    uint64_t cur_gen = b.health->passive_reset_gen.load(std::memory_order_acquire);
+                    while (snap_generation > cur_gen) {
+                        if (b.health->passive_reset_gen.compare_exchange_weak(
+                                cur_gen, snap_generation, std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            b.health->reset_passive();
+                            break;
+                        }
+                    }
+                } else {
+                    b.health->reset_passive();
+                }
             }
         }
     }
@@ -671,7 +793,33 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
                             bool* claimed_half_open_out) {
     if (claimed_half_open_out) *claimed_half_open_out = false;
     const size_t n = cluster.backends.size();
-    if (n <= 1) return 0;
+    if (n == 0) return 0;
+    if (n == 1) {
+        auto& ps = state_for(cluster.backends[0], snap_generation);
+        if (cluster.backends[0].health && ps.shared_health != cluster.backends[0].health) {
+            ps.shared_health = cluster.backends[0].health;
+        }
+        SharedBackendHealth* h =
+            cluster.backends[0].health ? cluster.backends[0].health.get() : ps.shared_health.get();
+        if (snap_generation == 0 || snap_generation >= ps.reset_snap_gen) {
+            if (h != nullptr) {
+                const MonotonicNs ejected_until =
+                    h->passive_ejected_until_ns.load(std::memory_order_acquire);
+                if (ejected_until > 0 && now_ns >= ejected_until) {
+                    bool expected = false;
+                    if (h->passive_half_open_inflight.compare_exchange_strong(
+                            expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        if (claimed_half_open_out) *claimed_half_open_out = true;
+                    }
+                }
+            } else if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns &&
+                       !ps.half_open_in_flight) {
+                ps.half_open_in_flight = true;
+                if (claimed_half_open_out) *claimed_half_open_out = true;
+            }
+        }
+        return 0;
+    }
 
     // PERF-09: avoid heap-allocating std::vector<size_t> for up to 64 backends.
     size_t stack_healthy[64];
@@ -691,63 +839,107 @@ size_t WorkerBalancer::pick(const ClusterInfo& cluster,
     auto get_healthy = [&](size_t pos) noexcept -> size_t {
         return heap_healthy.empty() ? stack_healthy[pos] : heap_healthy[pos];
     };
+    auto erase_healthy_value = [&](size_t val) noexcept {
+        for (size_t pos = 0; pos < healthy_count; ++pos) {
+            if (get_healthy(pos) == val) {
+                const size_t last = healthy_count - 1;
+                if (pos != last) {
+                    if (heap_healthy.empty()) {
+                        stack_healthy[pos] = stack_healthy[last];
+                    } else {
+                        heap_healthy[pos] = heap_healthy[last];
+                    }
+                }
+                if (!heap_healthy.empty()) {
+                    heap_healthy.pop_back();
+                }
+                --healthy_count;
+                return;
+            }
+        }
+    };
 
     for (size_t i = 0; i < n; ++i) {
         if (exclude_idx && *exclude_idx == i) continue;
         auto& ps = state_for(cluster.backends[i], snap_generation);
+        if (cluster.backends[i].health && ps.shared_health != cluster.backends[i].health) {
+            ps.shared_health = cluster.backends[i].health;
+        }
         bool half_open = false;
         if (is_healthy(cluster.backends[i], ps, now_ns, half_open)) {
             push_healthy(i);
         }
     }
 
+    while (healthy_count > 0) {
+        size_t chosen = get_healthy(0);
+        if (healthy_count == 1) {
+            chosen = get_healthy(0);
+        } else if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin) {
+            // V1611-LOW-01: Per-cluster RR counter avoids cross-cluster parity starvation.
+            uint64_t& rr = cluster_rr_counters_[cluster.cfg.name];
+            chosen = get_healthy(static_cast<size_t>(rr++ % healthy_count));
+        } else {
+            // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
+            const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy_count);
+            size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy_count - 1));
+            if (idx_b >= idx_a) ++idx_b;
+
+            const size_t a = get_healthy(idx_a);
+            const size_t b = get_healthy(idx_b);
+            const auto& sa = state_for(cluster.backends[a], snap_generation);
+            const auto& sb = state_for(cluster.backends[b], snap_generation);
+            const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
+            const double score_b = static_cast<double>(sb.inflight + 1u) * sb.ewma_rtt_us;
+            chosen = (score_a <= score_b) ? a : b;
+        }
+
+        auto& ps = state_for(cluster.backends[chosen], snap_generation);
+        SharedBackendHealth* h = cluster.backends[chosen].health
+                                     ? cluster.backends[chosen].health.get()
+                                     : ps.shared_health.get();
+        // GAP-HIGH-04: Never claim half_open_in_flight for a pre-reset snapshot whose completions
+        // will be dropped by on_request_done() — otherwise half_open_in_flight would wedge forever!
+        if (h != nullptr) {
+            const MonotonicNs ejected_until =
+                h->passive_ejected_until_ns.load(std::memory_order_acquire);
+            if (ejected_until > 0 && now_ns >= ejected_until) {
+                if (snap_generation == 0 || snap_generation >= ps.reset_snap_gen) {
+                    bool expected = false;
+                    if (h->passive_half_open_inflight.compare_exchange_strong(
+                            expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        if (claimed_half_open_out) *claimed_half_open_out = true;
+                        return chosen;
+                    }
+                    // Another worker already claimed the single process-wide half-open probe:
+                    // exclude this backend and select from remaining healthy candidates.
+                    erase_healthy_value(chosen);
+                    continue;
+                }
+            }
+            return chosen;
+        }
+        if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns && !ps.half_open_in_flight &&
+            (snap_generation == 0 || snap_generation >= ps.reset_snap_gen)) {
+            ps.half_open_in_flight = true;
+            if (claimed_half_open_out) *claimed_half_open_out = true;
+        }
+        return chosen;
+    }
+
     // Panic fail-open fallback: if zero backends report healthy, choose least-inflight
     // (avoiding exclude_idx if possible).
-    if (healthy_count == 0) {
-        size_t best = (exclude_idx && *exclude_idx == 0) ? 1 : 0;
-        uint32_t best_inflight = state_for(cluster.backends[best], snap_generation).inflight;
-        for (size_t i = 0; i < n; ++i) {
-            if (exclude_idx && *exclude_idx == i) continue;
-            const uint32_t inf = state_for(cluster.backends[i], snap_generation).inflight;
-            if (inf < best_inflight) {
-                best = i;
-                best_inflight = inf;
-            }
+    size_t best = (exclude_idx && *exclude_idx == 0) ? 1 : 0;
+    uint32_t best_inflight = state_for(cluster.backends[best], snap_generation).inflight;
+    for (size_t i = 0; i < n; ++i) {
+        if (exclude_idx && *exclude_idx == i) continue;
+        const uint32_t inf = state_for(cluster.backends[i], snap_generation).inflight;
+        if (inf < best_inflight) {
+            best = i;
+            best_inflight = inf;
         }
-        return best;
     }
-
-    size_t chosen = get_healthy(0);
-    if (healthy_count == 1) {
-        chosen = get_healthy(0);
-    } else if (cluster.cfg.balancer == config::BalancerPolicy::RoundRobin) {
-        // V1611-LOW-01: Per-cluster RR counter avoids cross-cluster parity starvation.
-        uint64_t& rr = cluster_rr_counters_[cluster.cfg.name];
-        chosen = get_healthy(static_cast<size_t>(rr++ % healthy_count));
-    } else {
-        // Power-of-Two-Choices (P2C) using score = (inflight + 1) * ewma_rtt_us
-        const size_t idx_a = static_cast<size_t>(xorshift64(rng_state_) % healthy_count);
-        size_t idx_b = static_cast<size_t>(xorshift64(rng_state_) % (healthy_count - 1));
-        if (idx_b >= idx_a) ++idx_b;
-
-        const size_t a = get_healthy(idx_a);
-        const size_t b = get_healthy(idx_b);
-        const auto& sa = state_for(cluster.backends[a], snap_generation);
-        const auto& sb = state_for(cluster.backends[b], snap_generation);
-        const double score_a = static_cast<double>(sa.inflight + 1u) * sa.ewma_rtt_us;
-        const double score_b = static_cast<double>(sb.inflight + 1u) * sb.ewma_rtt_us;
-        chosen = (score_a <= score_b) ? a : b;
-    }
-
-    auto& ps = state_for(cluster.backends[chosen], snap_generation);
-    // GAP-HIGH-04: Never claim half_open_in_flight for a pre-reset snapshot whose completions
-    // will be dropped by on_request_done() — otherwise half_open_in_flight would wedge forever!
-    if (ps.ejected_until_ns > 0 && now_ns >= ps.ejected_until_ns && !ps.half_open_in_flight &&
-        (snap_generation == 0 || snap_generation >= ps.reset_snap_gen)) {
-        ps.half_open_in_flight = true;
-        if (claimed_half_open_out) *claimed_half_open_out = true;
-    }
-    return chosen;
+    return best;
 }
 
 void WorkerBalancer::on_request_start(uint32_t backend_id,
@@ -770,7 +962,8 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
                                      double rtt_us,
                                      const config::UpstreamConfig& cfg,
                                      MonotonicNs now_ns,
-                                     uint64_t req_snap_gen) {
+                                     uint64_t req_snap_gen,
+                                     bool was_half_open_probe) {
     auto& ps = state_for(backend_id, endpoint_key);
     // SEC4-MED-02: Drop completions from pre-DNS-reset snapshots so old-IP failures never
     // corrupt the newly resolved endpoint's inflight count or passive circuit breaker.
@@ -778,13 +971,52 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
         return;
     }
     if (ps.inflight > 0) --ps.inflight;
-    ps.half_open_in_flight = false;
 
     if (std::isfinite(rtt_us) && rtt_us > 1.0) {
         constexpr double kAlpha = 0.2;
         ps.ewma_rtt_us = kAlpha * rtt_us + (1.0 - kAlpha) * ps.ewma_rtt_us;
     }
 
+    if (SharedBackendHealth* h = ps.shared_health.get(); h != nullptr) {
+        if (transport_or_5xx_failure) {
+            const uint32_t fails =
+                h->passive_consec_failures.fetch_add(1, std::memory_order_acq_rel) + 1u;
+            if (fails >= cfg.passive_fail_threshold) {
+                uint32_t strikes = h->passive_eject_strikes.load(std::memory_order_relaxed);
+                while (strikes < 3u && !h->passive_eject_strikes.compare_exchange_weak(
+                                           strikes, strikes + 1u, std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+                }
+                const uint32_t mult = 1u << std::min<uint32_t>(strikes, 3u);
+                // GAP-LOW-19: Clamp base duration before multiplying to prevent int64_t overflow.
+                const int64_t base_ms =
+                    std::clamp<int64_t>(cfg.passive_eject_duration.count(), 1, 60'000);
+                const int64_t eject_ns =
+                    std::min<int64_t>(60'000'000'000LL, base_ms * 1'000'000LL * mult);
+                const MonotonicNs target_until = now_ns + eject_ns;
+                MonotonicNs cur_until =
+                    h->passive_ejected_until_ns.load(std::memory_order_acquire);
+                while (target_until > cur_until &&
+                       !h->passive_ejected_until_ns.compare_exchange_weak(
+                           cur_until, target_until, std::memory_order_release,
+                           std::memory_order_acquire)) {
+                }
+            }
+            if (was_half_open_probe) {
+                h->passive_half_open_inflight.store(false, std::memory_order_release);
+            }
+        } else {
+            h->passive_consec_failures.store(0, std::memory_order_relaxed);
+            h->passive_eject_strikes.store(0, std::memory_order_relaxed);
+            h->passive_ejected_until_ns.store(0, std::memory_order_release);
+            h->passive_half_open_inflight.store(false, std::memory_order_release);
+        }
+        return;
+    }
+
+    if (was_half_open_probe) {
+        ps.half_open_in_flight = false;
+    }
     if (transport_or_5xx_failure) {
         ++ps.consec_failures;
         if (ps.consec_failures >= cfg.passive_fail_threshold) {
@@ -800,6 +1032,7 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
         ps.consec_failures = 0;
         ps.eject_strikes = 0;
         ps.ejected_until_ns = 0;
+        ps.half_open_in_flight = false;
     }
 }
 
@@ -823,7 +1056,11 @@ void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
     }
     if (ps->inflight > 0) --ps->inflight;
     if (was_half_open_probe) {
-        ps->half_open_in_flight = false;
+        if (SharedBackendHealth* h = ps->shared_health.get(); h != nullptr) {
+            h->passive_half_open_inflight.store(false, std::memory_order_release);
+        } else {
+            ps->half_open_in_flight = false;
+        }
     }
 }
 
@@ -832,9 +1069,10 @@ void WorkerBalancer::on_request_done(const std::string& endpoint_key,
                                      double rtt_us,
                                      const config::UpstreamConfig& cfg,
                                      MonotonicNs now_ns,
-                                     uint64_t req_snap_gen) {
+                                     uint64_t req_snap_gen,
+                                     bool was_half_open_probe) {
     on_request_done(std::numeric_limits<uint32_t>::max(), endpoint_key, transport_or_5xx_failure,
-                    rtt_us, cfg, now_ns, req_snap_gen);
+                    rtt_us, cfg, now_ns, req_snap_gen, was_half_open_probe);
 }
 
 void WorkerBalancer::prune_except(const std::unordered_set<std::string>& active_endpoints) {

@@ -154,7 +154,7 @@ CacheManager::~CacheManager() {
 
 VoidResult CacheManager::start() {
     if (l2_) {
-        auto r = l2_->open();
+        auto r = l2_->open(cfg_.l2.sync_mode);
         if (!r) return r;
         // SEC3-HIGH-05: Hydrate L1 HEAD-seen flag if L2 recovery found any persisted HEAD entries.
         if (l2_->has_recovered_head_entries()) {

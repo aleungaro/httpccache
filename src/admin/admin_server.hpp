@@ -7,12 +7,14 @@
 #endif
 #include "proxy/admin_hooks.hpp"
 #include "util/error.hpp"
+#include "util/hash.hpp"
 #include "util/unique_fd.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -49,6 +51,43 @@ struct BatchPurgeParseResult {
 [[nodiscard]] std::optional<std::string> normalize_admin_purge_scheme(std::string_view raw);
 [[nodiscard]] std::optional<bool> parse_admin_purge_mode(std::string_view raw) noexcept;
 
+// Bounded SipHash-keyed per-IP token-bucket rate limiter with O(1) oldest-entry eviction.
+class PerIpRateLimiter {
+public:
+    static constexpr size_t kDefaultMaxIps = 1024;
+
+    explicit PerIpRateLimiter(size_t max_ips = kDefaultMaxIps) noexcept
+        : max_ips_(max_ips > 0 ? max_ips : 1) {}
+
+    [[nodiscard]] bool try_consume(
+        std::string_view peer_ip,
+        uint32_t rate_per_sec,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
+    void clear() noexcept {
+        map_.clear();
+        lru_.clear();
+    }
+    [[nodiscard]] size_t size() const noexcept { return map_.size(); }
+    [[nodiscard]] size_t capacity() const noexcept { return max_ips_; }
+
+private:
+    struct Entry {
+        std::string ip;
+        double tokens{0.0};
+        std::chrono::steady_clock::time_point last_refill{};
+    };
+    using LruList = std::list<Entry>;
+    using BucketMap = std::unordered_map<std::string,
+                                         LruList::iterator,
+                                         TransparentStringHash,
+                                         TransparentStringEqual>;
+
+    size_t max_ips_{kDefaultMaxIps};
+    LruList lru_;
+    BucketMap map_;
+};
+
 // Dedicated lightweight single-thread HTTP/1.1 admin server
 // (/healthz, /readyz, /metrics, POST /purge).
 class AdminServer {
@@ -71,6 +110,9 @@ public:
     [[nodiscard]] VoidResult start();
     void stop() noexcept;
     void update_auth_token(std::string_view token);
+    void update_readiness_policy(config::ReadinessPolicy policy) noexcept {
+        readiness_policy_.store(policy, std::memory_order_release);
+    }
 #ifdef HTTPCCACHE_ENABLE_TLS
     void update_tls_context(std::shared_ptr<const net::TlsServerContext> ctx);
     [[nodiscard]] int64_t tls_cert_not_after_epoch() const noexcept;
@@ -109,8 +151,8 @@ private:
     void handle_metrics(AdminConn& conn, bool head_only);
     void handle_purge(AdminConn& conn);
 
-    [[nodiscard]] bool try_consume_rate_limit() noexcept;
-    [[nodiscard]] bool try_consume_auth_fail_rate_limit() noexcept;
+    [[nodiscard]] bool try_consume_rate_limit(std::string_view peer_ip) noexcept;
+    [[nodiscard]] bool try_consume_auth_fail_rate_limit(std::string_view peer_ip) noexcept;
     [[nodiscard]] AuthStatus verify_bearer_auth(const AdminConn& conn) const;
     [[nodiscard]] std::string copy_auth_token() const;
     [[nodiscard]] std::string format_prometheus_metrics() const;
@@ -127,14 +169,12 @@ private:
     std::atomic<int64_t> tls_cert_not_after_epoch_{0};
 #endif
 
-    // Single-threaded token-bucket rate limiters:
-    // separated so unauthenticated auth-failure floods cannot starve authenticated POST /purge.
-    bool rate_limiter_initialized_{false};
-    double rate_limiter_tokens_{0.0};
-    std::chrono::steady_clock::time_point rate_limiter_last_refill_{};
-    bool auth_fail_limiter_initialized_{false};
-    double auth_fail_tokens_{0.0};
-    std::chrono::steady_clock::time_point auth_fail_last_refill_{};
+    // Single-threaded bounded per-IP token-bucket rate limiters (SipHash-keyed, max 1024 IPs):
+    // separated so one noisy or unauthenticated IP cannot starve legitimate POST /purge operators.
+    PerIpRateLimiter purge_rate_limiter_{PerIpRateLimiter::kDefaultMaxIps};
+    PerIpRateLimiter auth_fail_rate_limiter_{PerIpRateLimiter::kDefaultMaxIps};
+    std::atomic<config::ReadinessPolicy> readiness_policy_{
+        config::ReadinessPolicy::RequiredClusters};
 
     std::unique_ptr<net::Reactor> reactor_;
     UniqueFd listen_fd_;

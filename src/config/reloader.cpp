@@ -89,6 +89,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.server.access_log != candidate.server.access_log) {
         diff.live_changes.emplace_back("server.access_log");
     }
+    if (active.server.emit_request_id_header != candidate.server.emit_request_id_header) {
+        diff.live_changes.emplace_back("server.emit_request_id_header");
+    }
     if (active.server.tls.cert_file != candidate.server.tls.cert_file ||
         active.server.tls.key_file != candidate.server.tls.key_file ||
         active.server.tls.min_version != candidate.server.tls.min_version ||
@@ -103,6 +106,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.admin.auth_token_file == candidate.admin.auth_token_file &&
         active.admin.auth_token != candidate.admin.auth_token) {
         diff.live_changes.emplace_back("admin.auth_token");
+    }
+    if (active.admin.readiness_policy != candidate.admin.readiness_policy) {
+        diff.live_changes.emplace_back("admin.readiness_policy");
     }
     if (active.limits != candidate.limits) {
         diff.live_changes.emplace_back("limits");

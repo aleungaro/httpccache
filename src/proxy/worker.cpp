@@ -285,6 +285,7 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
     if (!handoff_from_cid.has_value()) {
         last_alpn_handoff_from_cid_ = 0;
     }
+    last_wheeled_conn_id_ = 0;
     if (auto started = session->start(); !started) {
         return false;
     }
@@ -293,6 +294,10 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
     if (!handoff_from_cid.has_value() && last_alpn_handoff_from_cid_ == conn_id) {
         last_alpn_handoff_from_cid_ = 0;
         return true;
+    }
+    const bool is_wheeled = (last_wheeled_conn_id_ == conn_id);
+    if (!is_wheeled) {
+        unwheeled_conns_.insert(conn_id);
     }
     conns_.emplace(conn_id, std::move(session));
     if (handoff_from_cid.has_value()) {
@@ -324,6 +329,7 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
             } else {
                 release_conn_ip(conn_id);
             }
+            unwheeled_conns_.erase(conn_id);
             conns_.erase(conn_id);
             sync_connection_gauges();
             throw;
@@ -383,8 +389,12 @@ bool Worker::adopt_virtual_session(uint64_t conn_id,
     if (pending_close_ids_.capacity() < needed_cap) {
         pending_close_ids_.reserve(std::max<size_t>(64, needed_cap * 2));
     }
+    last_wheeled_conn_id_ = 0;
     if (auto started = session->start(); !started) {
         return false;
+    }
+    if (last_wheeled_conn_id_ != conn_id) {
+        unwheeled_conns_.insert(conn_id);
     }
     virtual_conns_.emplace(conn_id, std::move(session));
     sync_connection_gauges();
@@ -392,6 +402,7 @@ bool Worker::adopt_virtual_session(uint64_t conn_id,
         try {
             schedule_timeout_sweep();
         } catch (...) {
+            unwheeled_conns_.erase(conn_id);
             virtual_conns_.erase(conn_id);
             sync_connection_gauges();
             throw;
@@ -499,6 +510,7 @@ void Worker::run_thread() {
     // Http2ClientSession::~Http2ClientSession() abort_virtual_client() sees valid pointers.
     conns_.clear();
     virtual_conns_.clear();
+    unwheeled_conns_.clear();
     conn_ip_keys_.clear();
     ip_conn_counts_.clear();
     pending_close_ids_.clear();
@@ -570,6 +582,7 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
     for (auto it = conns_.begin(); it != conns_.end();) {
         it->second->mark_force_close();
         if (it->second->is_idle()) {
+            unwheeled_conns_.erase(it->first);
             release_conn_ip(it->first);
             it = conns_.erase(it);
         } else {
@@ -603,6 +616,7 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
             }
             conns_.clear();
             virtual_conns_.clear();
+            unwheeled_conns_.clear();
             conn_ip_keys_.clear();
             ip_conn_counts_.clear();
             sync_connection_gauges();
@@ -622,6 +636,7 @@ void Worker::start_drain(MonotonicNs deadline_ns) noexcept {
         }
         conns_.clear();
         virtual_conns_.clear();
+        unwheeled_conns_.clear();
         conn_ip_keys_.clear();
         ip_conn_counts_.clear();
         sync_connection_gauges();
@@ -815,6 +830,128 @@ void Worker::schedule_timeout_sweep() {
     });
 }
 
+void Worker::wheel_push_back(uint8_t bucket, TimerWheelNode& node) noexcept {
+    auto& list = wheel_buckets_[bucket];
+    node.prev = list.tail;
+    node.next = nullptr;
+    node.bucket_idx = bucket;
+    if (list.tail) {
+        list.tail->next = &node;
+    } else {
+        list.head = &node;
+    }
+    list.tail = &node;
+    ++wheel_count_;
+}
+
+void Worker::wheel_unlink(TimerWheelNode& node) noexcept {
+    if (node.bucket_idx == TimerWheelNode::kUnlinked) {
+        return;
+    }
+    auto& list = wheel_buckets_[node.bucket_idx];
+    if (node.prev) {
+        node.prev->next = node.next;
+    } else {
+        list.head = node.next;
+    }
+    if (node.next) {
+        node.next->prev = node.prev;
+    } else {
+        list.tail = node.prev;
+    }
+    node.prev = nullptr;
+    node.next = nullptr;
+    node.bucket_idx = TimerWheelNode::kUnlinked;
+    if (wheel_count_ > 0) {
+        --wheel_count_;
+    }
+}
+
+uint8_t Worker::wheel_bucket_for_tick(int64_t target_tick) const noexcept {
+    if (target_tick < wheel_tick_) {
+        target_tick = wheel_tick_;
+    }
+    const int64_t l0_diff = target_tick - wheel_tick_;
+    if (l0_diff < static_cast<int64_t>(kWheelL0Slots)) {
+        return static_cast<uint8_t>(target_tick & 63);
+    }
+    const int64_t l1_diff = (target_tick >> 6) - (wheel_tick_ >> 6);
+    if (l1_diff < static_cast<int64_t>(kWheelL1Slots)) {
+        return static_cast<uint8_t>(kWheelL0Slots + ((target_tick >> 6) & 63));
+    }
+    return kWheelOverflowSlot;
+}
+
+void Worker::wheel_arm_or_update(TimerWheelNode& node,
+                                 uint64_t conn_id,
+                                 MonotonicNs deadline_ns) noexcept {
+    last_wheeled_conn_id_ = conn_id;
+    if (deadline_ns <= 0) {
+        wheel_unlink(node);
+        return;
+    }
+    if (wheel_count_ == 0) {
+        const MonotonicNs now_ns = reactor_.cached_mono_ns();
+        wheel_tick_ = (now_ns > 0) ? (now_ns / kWheelTickNs) : 0;
+    }
+    const int64_t target_tick = (deadline_ns + kWheelTickNs - 1) / kWheelTickNs;
+    const uint8_t target_bucket = wheel_bucket_for_tick(target_tick);
+    node.conn_id = conn_id;
+    node.deadline_ns = deadline_ns;
+    if (node.bucket_idx == target_bucket) {
+        return; // O(1) hot-path in-place update: zero list mutations
+    }
+    if (node.bucket_idx != TimerWheelNode::kUnlinked) {
+        wheel_unlink(node);
+    }
+    wheel_push_back(target_bucket, node);
+}
+
+void Worker::wheel_cascade_bucket(uint8_t src_bucket) noexcept {
+    while (TimerWheelNode* n = wheel_buckets_[src_bucket].head) {
+        wheel_unlink(*n);
+        wheel_push_back(kWheelFiringSlot, *n);
+    }
+    while (TimerWheelNode* n = wheel_buckets_[kWheelFiringSlot].head) {
+        wheel_unlink(*n);
+        if (n->deadline_ns <= 0) {
+            continue;
+        }
+        const int64_t target_tick = (n->deadline_ns + kWheelTickNs - 1) / kWheelTickNs;
+        const uint8_t dst = wheel_bucket_for_tick(target_tick);
+        wheel_push_back(dst, *n);
+    }
+}
+
+void Worker::process_wheel_firing_slot(MonotonicNs now_ns, int64_t now_tick) {
+    size_t fired = 0;
+    while (TimerWheelNode* n = wheel_buckets_[kWheelFiringSlot].head) {
+        const uint64_t cid = n->conn_id;
+        const MonotonicNs dl = n->deadline_ns;
+        wheel_unlink(*n);
+        if (dl <= 0) {
+            continue;
+        }
+        if (now_ns >= dl) {
+            if (ClientSession* sess = find_session(cid)) {
+                const MonotonicNs live_dl = sess->deadline_ns();
+                if (live_dl > 0 && now_ns >= live_dl) {
+                    sess->on_timeout();
+                    if (++fired >= 64) {
+                        fired = 0;
+                        reap_pending_closes();
+                    }
+                }
+            }
+        } else {
+            const int64_t next_tick = std::max<int64_t>(
+                now_tick + 1, (dl + kWheelTickNs - 1) / kWheelTickNs);
+            const uint8_t dst = wheel_bucket_for_tick(next_tick);
+            wheel_push_back(dst, *n);
+        }
+    }
+}
+
 void Worker::run_timeout_sweep() {
     // V167-HIGH-04: Clear fired handle immediately so an OOM failure while re-arming never leaves
     // sweep_timer_.valid() == true (which would permanently disable all worker timeouts).
@@ -844,35 +981,77 @@ void Worker::run_timeout_sweep() {
             }
         }
     }
-    // V166-LOW-01: Stack-buffered expired ID batches (0 heap allocations) + unconditional re-arm.
-    auto sweep_session_map = [&](std::unordered_map<uint64_t, std::unique_ptr<ClientSession>>& map) {
+
+    // v2.3.0: O(1)-per-tick / O(expired) 2-level hierarchical timing wheel sweep.
+    const int64_t now_tick = (now_ns > 0) ? (now_ns / kWheelTickNs) : 0;
+    if (wheel_count_ == 0) {
+        wheel_tick_ = now_tick + 1;
+    } else {
+        if (wheel_tick_ == 0) {
+            wheel_tick_ = now_tick;
+        }
+        if (now_tick - wheel_tick_ > static_cast<int64_t>(kWheelL0Slots * kWheelL1Slots)) {
+            for (uint8_t b = 0; b <= kWheelOverflowSlot; ++b) {
+                while (TimerWheelNode* n = wheel_buckets_[b].head) {
+                    wheel_unlink(*n);
+                    wheel_push_back(kWheelFiringSlot, *n);
+                }
+            }
+            wheel_tick_ = now_tick + 1;
+            process_wheel_firing_slot(now_ns, now_tick);
+        } else {
+            while (wheel_tick_ <= now_tick) {
+                if ((wheel_tick_ & 63) == 0) {
+                    const uint8_t l1_bucket =
+                        static_cast<uint8_t>(kWheelL0Slots + ((wheel_tick_ >> 6) & 63));
+                    if (wheel_buckets_[l1_bucket].head != nullptr) {
+                        wheel_cascade_bucket(l1_bucket);
+                    }
+                    if (wheel_buckets_[kWheelOverflowSlot].head != nullptr) {
+                        wheel_cascade_bucket(kWheelOverflowSlot);
+                    }
+                }
+                const uint8_t l0_bucket = static_cast<uint8_t>(wheel_tick_ & 63);
+                if (wheel_buckets_[l0_bucket].head != nullptr) {
+                    while (TimerWheelNode* n = wheel_buckets_[l0_bucket].head) {
+                        wheel_unlink(*n);
+                        wheel_push_back(kWheelFiringSlot, *n);
+                    }
+                    process_wheel_firing_slot(now_ns, now_tick);
+                }
+                ++wheel_tick_;
+            }
+        }
+    }
+
+    // Fallback sweep only for non-wheeled sessions (e.g. physical Http2ClientSession).
+    if (!unwheeled_conns_.empty()) {
         std::array<uint64_t, 64> expired{};
         for (size_t batch_idx = 0; batch_idx < 1024; ++batch_idx) {
             size_t count = 0;
-            for (const auto& [cid, conn] : map) {
-                const MonotonicNs dl = conn->deadline_ns();
-                if (dl > 0 && now_ns >= dl) {
-                    expired[count++] = cid;
-                    if (count == expired.size()) break;
+            for (uint64_t cid : unwheeled_conns_) {
+                if (ClientSession* sess = find_session(cid)) {
+                    const MonotonicNs dl = sess->deadline_ns();
+                    if (dl > 0 && now_ns >= dl) {
+                        expired[count++] = cid;
+                        if (count == expired.size()) break;
+                    }
                 }
             }
             if (count == 0) break;
             for (size_t i = 0; i < count; ++i) {
-                if (auto it = map.find(expired[i]); it != map.end()) {
-                    const MonotonicNs dl = it->second->deadline_ns();
+                if (ClientSession* sess = find_session(expired[i])) {
+                    const MonotonicNs dl = sess->deadline_ns();
                     if (dl > 0 && now_ns >= dl) {
-                        it->second->on_timeout();
+                        sess->on_timeout();
                     }
                 }
             }
-            // PERF-V1612: Reap closed connections between batches so mass idle expiration doesn't
-            // quadratically rescan already-closed entries.
             reap_pending_closes();
             if (count < expired.size()) break;
         }
-    };
-    sweep_session_map(conns_);
-    sweep_session_map(virtual_conns_);
+    }
+
     reap_pending_closes();
     sync_connection_gauges();
     if (!conns_.empty() || !virtual_conns_.empty() || !bg_revals_.empty() ||
@@ -960,6 +1139,7 @@ void Worker::close_connection(uint64_t conn_id) noexcept {
         pending_close_ids_.push_back(conn_id);
     } catch (...) {
         // Unreachable while pre-reserved >= conns_.size()+virtual_conns_.size()+1; safe fallback.
+        unwheeled_conns_.erase(conn_id);
         if (conns_.erase(conn_id) > 0) {
             release_conn_ip(conn_id);
         } else {
@@ -978,6 +1158,7 @@ void Worker::reap_pending_closes() noexcept {
     if (!pending_close_ids_.empty()) {
         for (size_t i = 0; i < pending_close_ids_.size(); ++i) {
             const uint64_t id = pending_close_ids_[i];
+            unwheeled_conns_.erase(id);
             if (conns_.erase(id) > 0) {
                 release_conn_ip(id);
             } else {

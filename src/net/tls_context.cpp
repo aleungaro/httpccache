@@ -2,6 +2,7 @@
 
 #ifdef HTTPCCACHE_ENABLE_TLS
 
+#include "util/secret_file.hpp"
 #include "util/unique_fd.hpp"
 
 #include <algorithm>
@@ -30,11 +31,8 @@ namespace httpccache::net {
 
 namespace {
 
-constexpr const char* kModernTls12Ciphers =
-    "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:DHE+CHACHA20";
+constexpr const char* kModernTls12Ciphers = "ECDHE+AESGCM:ECDHE+CHACHA20";
 
-// Reject world-accessible (0007) and group-writable (0020) private keys; allow 0600/0640/0400/0440.
-constexpr mode_t kForbiddenPrivateKeyModeBits = S_IRWXO | S_IWGRP;
 constexpr size_t kMaxPrivateKeyFileBytes = 256 * 1024;
 
 struct BufferCleanseGuard {
@@ -97,19 +95,10 @@ int no_passphrase_cb(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userda
             std::format("failed to stat TLS private key '{}': {}", path_str, std::strerror(err))));
     }
 
-    if (!S_ISREG(st.st_mode)) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("TLS private key '{}' must be a regular file", path_str)));
-    }
-
-    const mode_t perms = st.st_mode & 07777;
-    if ((perms & kForbiddenPrivateKeyModeBits) != 0) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("TLS private key '{}' has insecure permissions 0{:04o}; "
-                        "rejecting group-writable or world-accessible key (use 0600 or 0640)",
-                        path_str, static_cast<unsigned int>(perms))));
+    if (auto r = util::validate_secret_file_stat(
+            st, std::format("TLS private key '{}'", path_str));
+        !r) {
+        return std::unexpected(std::move(r.error()));
     }
 
     return std::make_pair(std::move(fd), st);
@@ -266,10 +255,18 @@ void hash_file_contents(EVP_MD_CTX* md,
         hash_bytes(md, &invalid, sizeof(invalid));
         return;
     }
-    if (is_private_key && ((st.st_mode & kForbiddenPrivateKeyModeBits) != 0)) {
-        const uint8_t insecure = 0;
-        hash_bytes(md, &insecure, sizeof(insecure));
-        return;
+    if (is_private_key) {
+        bool key_ok = false;
+        try {
+            key_ok = static_cast<bool>(util::validate_secret_file_stat(st, "TLS private key"));
+        } catch (...) {
+            key_ok = false;
+        }
+        if (!key_ok) {
+            const uint8_t insecure = 0;
+            hash_bytes(md, &insecure, sizeof(insecure));
+            return;
+        }
     }
 
     const uint8_t present = 1;

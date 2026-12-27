@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <format>
 #include <mutex>
@@ -14,6 +15,13 @@
 #include <utility>
 
 namespace httpccache::upstream {
+
+struct ResolveOutcome {
+    std::string key;
+    uint64_t config_gen{0};
+    Result<std::vector<net::ResolvedAddr>> result;
+    std::chrono::steady_clock::time_point finished_at{};
+};
 
 struct DnsRefresher::SharedState {
     std::mutex mu;
@@ -24,6 +32,8 @@ struct DnsRefresher::SharedState {
     std::shared_ptr<const config::Config> cfg;
     ResolvedMap seeded_baselines;
     ResolvedMap resolved_snapshot;
+    std::deque<ResolveOutcome> completed_resolves;
+    size_t active_resolves{0};
     uint64_t config_gen{0};
     uint64_t baseline_gen{0};
     std::atomic<bool> stop_flag{false};
@@ -41,6 +51,7 @@ struct TrackedEndpoint {
     std::vector<std::string> last_ips;
     std::vector<net::ResolvedAddr> last_addrs;
     bool has_baseline{false};
+    bool in_flight{false};
 };
 
 std::vector<std::string> extract_sorted_ips(const std::vector<net::ResolvedAddr>& addrs) {
@@ -132,11 +143,15 @@ std::vector<TrackedEndpoint> rebuild_tracked(
                 item.last_ips = std::move(seeded_ips);
                 item.last_addrs = sit->second;
                 item.has_baseline = true;
+                if (pit != prev_idx.end()) {
+                    item.in_flight = prev[pit->second].in_flight;
+                }
             } else if (pit != prev_idx.end()) {
                 const auto& old = prev[pit->second];
                 item.last_ips = old.last_ips;
                 item.last_addrs = old.last_addrs;
                 item.has_baseline = old.has_baseline;
+                item.in_flight = old.in_flight;
                 item.next_check = old.has_baseline
                                       ? std::min(old.next_check, now + item.interval)
                                       : now;
@@ -363,26 +378,56 @@ bool DnsRefresher::stop(std::chrono::milliseconds wait_timeout) {
 }
 
 void DnsRefresher::run_loop(std::shared_ptr<SharedState> st) {
+    struct InflightWorker {
+        std::thread thr;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<InflightWorker> workers;
+
+    auto reap_finished_workers = [&]() {
+        for (size_t i = 0; i < workers.size();) {
+            if (workers[i].done->load(std::memory_order_acquire)) {
+                if (workers[i].thr.joinable()) {
+                    workers[i].thr.join();
+                }
+                workers.erase(workers.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    };
+
     struct FinishGuard {
         std::shared_ptr<SharedState> state;
+        std::vector<InflightWorker>& workers_ref;
         ~FinishGuard() noexcept {
+            for (auto& w : workers_ref) {
+                if (w.thr.joinable()) {
+                    w.thr.join();
+                }
+            }
+            workers_ref.clear();
             {
                 std::scoped_lock lk(state->mu);
                 state->finished = true;
             }
             state->done_cv.notify_all();
         }
-    } finish_guard{st};
+    } finish_guard{st, workers};
 
     uint64_t seen_config_gen = 0;
     uint64_t seen_baseline_gen = 0;
     std::vector<TrackedEndpoint> tracked;
 
     while (!st->stop_flag.load(std::memory_order_acquire)) {
+        reap_finished_workers();
+
         std::shared_ptr<const config::Config> cfg_copy;
         ResolvedMap seeded_copy;
+        std::deque<ResolveOutcome> completed;
         bool config_changed = false;
         bool baseline_changed = false;
+        size_t active_now = 0;
 
         {
             std::unique_lock lk(st->mu);
@@ -398,24 +443,40 @@ void DnsRefresher::run_loop(std::shared_ptr<SharedState> st) {
                     cfg_copy = st->cfg;
                 }
                 seeded_copy = st->seeded_baselines;
+            } else if (!st->completed_resolves.empty()) {
+                completed.swap(st->completed_resolves);
             } else if (tracked.empty()) {
                 st->cv.wait(lk, [&]() {
                     return st->stop_requested || st->config_gen != seen_config_gen ||
-                           st->baseline_gen != seen_baseline_gen;
+                           st->baseline_gen != seen_baseline_gen || !st->completed_resolves.empty();
                 });
                 continue;
             } else {
-                auto next_wake = tracked[0].next_check;
-                for (size_t i = 1; i < tracked.size(); ++i) {
-                    if (tracked[i].next_check < next_wake) {
-                        next_wake = tracked[i].next_check;
+                active_now = st->active_resolves;
+                bool has_idle = false;
+                auto next_wake = std::chrono::steady_clock::time_point::max();
+                for (const auto& item : tracked) {
+                    if (!item.in_flight) {
+                        has_idle = true;
+                        if (item.next_check < next_wake) {
+                            next_wake = item.next_check;
+                        }
                     }
+                }
+                if (!has_idle || active_now >= kMaxConcurrentResolves) {
+                    st->cv.wait(lk, [&]() {
+                        return st->stop_requested || st->config_gen != seen_config_gen ||
+                               st->baseline_gen != seen_baseline_gen ||
+                               !st->completed_resolves.empty();
+                    });
+                    continue;
                 }
                 const auto now = std::chrono::steady_clock::now();
                 if (next_wake > now) {
                     st->cv.wait_until(lk, next_wake, [&]() {
                         return st->stop_requested || st->config_gen != seen_config_gen ||
-                               st->baseline_gen != seen_baseline_gen;
+                               st->baseline_gen != seen_baseline_gen ||
+                               !st->completed_resolves.empty();
                     });
                     continue;
                 }
@@ -445,130 +506,95 @@ void DnsRefresher::run_loop(std::shared_ptr<SharedState> st) {
             continue;
         }
 
-        struct PendingChange {
-            size_t idx{0};
-            std::vector<std::string> new_ips;
-            std::vector<net::ResolvedAddr> new_addrs;
-        };
+        if (!completed.empty()) {
+            struct PendingChange {
+                size_t idx{0};
+                std::vector<std::string> new_ips;
+                std::vector<net::ResolvedAddr> new_addrs;
+            };
 
-        ResolvedMap candidate_map;
-        candidate_map.reserve(tracked.size());
-        for (const auto& item : tracked) {
-            if (item.has_baseline && !item.last_addrs.empty()) {
-                candidate_map.emplace(item.key, item.last_addrs);
-            }
-        }
-
-        std::vector<PendingChange> pending_changes;
-        bool snapshot_dirty = false;
-
-        const auto now = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < tracked.size(); ++i) {
-            if (st->stop_flag.load(std::memory_order_acquire)) {
-                break;
-            }
-            auto& item = tracked[i];
-            if (item.next_check > now) {
-                continue;
+            ResolvedMap candidate_map;
+            candidate_map.reserve(tracked.size());
+            for (const auto& item : tracked) {
+                if (item.has_baseline && !item.last_addrs.empty()) {
+                    candidate_map.emplace(item.key, item.last_addrs);
+                }
             }
 
-            Result<std::vector<net::ResolvedAddr>> res =
-                st->resolver ? st->resolver(item.ep) : net::resolve_endpoint_all(item.ep);
-            const auto after = std::chrono::steady_clock::now();
-            item.next_check = after + item.interval;
+            std::vector<PendingChange> pending_changes;
+            bool snapshot_dirty = false;
 
-            if (st->stop_flag.load(std::memory_order_acquire)) {
-                break;
-            }
-
-            if (!res) {
-                log_warn("dns",
-                         "dns refresh failed endpoint={} err={} keeping_last_known_ips={}",
-                         item.key, res.error().message, item.last_ips.size());
-                continue;
-            }
-
-            auto new_ips = extract_sorted_ips(*res);
-            if (!item.has_baseline) {
-                item.last_ips = std::move(new_ips);
-                item.last_addrs = std::move(*res);
-                item.has_baseline = true;
-                candidate_map[item.key] = item.last_addrs;
-                snapshot_dirty = true;
-                continue;
-            }
-            if (new_ips != item.last_ips) {
-                log_info("dns", "dns ip set changed endpoint={} prev_count={} new_count={}",
-                         item.key, item.last_ips.size(), new_ips.size());
-                candidate_map[item.key] = *res;
-                // #61 HIGH-02: Do NOT commit last_ips until snapshot publication succeeds!
-                pending_changes.push_back(PendingChange{
-                    .idx = i,
-                    .new_ips = std::move(new_ips),
-                    .new_addrs = std::move(*res),
-                });
-            } else {
-                // Same IP set (e.g. DNS round-robin order change): keep freshest address order.
-                item.last_addrs = std::move(*res);
-                candidate_map[item.key] = item.last_addrs;
-                snapshot_dirty = true;
-            }
-        }
-
-        if (st->stop_flag.load(std::memory_order_acquire)) {
-            break;
-        }
-
-        if (snapshot_dirty && pending_changes.empty()) {
-            std::scoped_lock lk(st->mu);
-            if (!st->stop_requested && st->config_gen == seen_config_gen) {
-                for (const auto& [k, v] : candidate_map) {
-                    if (!v.empty()) {
-                        st->resolved_snapshot[k] = v;
+            for (auto& out : completed) {
+                if (st->stop_flag.load(std::memory_order_acquire)) {
+                    break;
+                }
+                size_t match_idx = tracked.size();
+                for (size_t i = 0; i < tracked.size(); ++i) {
+                    if (tracked[i].key == out.key) {
+                        match_idx = i;
+                        break;
                     }
                 }
-            }
-        }
+                if (match_idx == tracked.size()) {
+                    continue; // Endpoint removed by concurrent config reload
+                }
+                auto& item = tracked[match_idx];
+                item.in_flight = false;
 
-        if (!pending_changes.empty()) {
-            bool stop_now = false;
-            bool stale_gen = false;
-            {
-                std::scoped_lock lk(st->mu);
-                stop_now = st->stop_requested;
-                stale_gen = (st->config_gen != seen_config_gen);
+                if (out.config_gen != seen_config_gen) {
+                    // #61 HIGH-02: Concurrent SIGHUP bumped config_gen while this resolve was
+                    // in flight. Re-check immediately under the new config if IPs differ.
+                    if (out.result) {
+                        auto new_ips = extract_sorted_ips(*out.result);
+                        if (!item.has_baseline || new_ips != item.last_ips) {
+                            item.next_check = std::chrono::steady_clock::time_point::min();
+                            continue;
+                        }
+                    }
+                    item.next_check = out.finished_at + item.interval;
+                    continue;
+                }
+
+                item.next_check = out.finished_at + item.interval;
+                if (!out.result) {
+                    log_warn("dns",
+                             "dns refresh failed endpoint={} err={} keeping_last_known_ips={}",
+                             item.key, out.result.error().message, item.last_ips.size());
+                    continue;
+                }
+
+                auto new_ips = extract_sorted_ips(*out.result);
+                if (!item.has_baseline) {
+                    item.last_ips = std::move(new_ips);
+                    item.last_addrs = std::move(*out.result);
+                    item.has_baseline = true;
+                    candidate_map[item.key] = item.last_addrs;
+                    snapshot_dirty = true;
+                    continue;
+                }
+                if (new_ips != item.last_ips) {
+                    log_info("dns", "dns ip set changed endpoint={} prev_count={} new_count={}",
+                             item.key, item.last_ips.size(), new_ips.size());
+                    candidate_map[item.key] = *out.result;
+                    // #61 HIGH-02: Do NOT commit last_ips until snapshot publication succeeds!
+                    pending_changes.push_back(PendingChange{
+                        .idx = match_idx,
+                        .new_ips = std::move(new_ips),
+                        .new_addrs = std::move(*out.result),
+                    });
+                } else {
+                    // Same IP set (e.g. DNS round-robin order change): keep freshest address order.
+                    item.last_addrs = std::move(*out.result);
+                    candidate_map[item.key] = item.last_addrs;
+                    snapshot_dirty = true;
+                }
             }
-            if (stop_now) {
+
+            if (st->stop_flag.load(std::memory_order_acquire)) {
                 break;
             }
-            if (stale_gen) {
-                // #61 HIGH-02: Concurrent SIGHUP bumped config_gen_. Leave last_ips uncommitted
-                // and mark changed endpoints due immediately so the update is re-evaluated under
-                // the new config/baselines and never silently dropped.
-                for (const auto& pc : pending_changes) {
-                    tracked[pc.idx].next_check = std::chrono::steady_clock::time_point::min();
-                }
-                continue;
-            }
 
-            bool published = true;
-            if (st->on_publish) {
-                try {
-                    published = st->on_publish(candidate_map);
-                } catch (const std::exception& ex) {
-                    published = false;
-                    log_warn("dns", "dns change callback threw: {}", ex.what());
-                } catch (...) {
-                    published = false;
-                    log_warn("dns", "dns change callback threw unknown exception");
-                }
-            }
-
-            if (published) {
-                for (auto& pc : pending_changes) {
-                    tracked[pc.idx].last_ips = std::move(pc.new_ips);
-                    tracked[pc.idx].last_addrs = std::move(pc.new_addrs);
-                }
+            if (snapshot_dirty && pending_changes.empty()) {
                 std::scoped_lock lk(st->mu);
                 if (!st->stop_requested && st->config_gen == seen_config_gen) {
                     for (const auto& [k, v] : candidate_map) {
@@ -577,17 +603,129 @@ void DnsRefresher::run_loop(std::shared_ptr<SharedState> st) {
                         }
                     }
                 }
-            } else if (snapshot_dirty) {
-                // Publication failed: keep pending_changes uncommitted for retry, but still
-                // persist any newly discovered baselines for unchanged endpoints.
-                std::scoped_lock lk(st->mu);
-                if (!st->stop_requested && st->config_gen == seen_config_gen) {
-                    for (const auto& item : tracked) {
-                        if (item.has_baseline && !item.last_addrs.empty()) {
-                            st->resolved_snapshot[item.key] = item.last_addrs;
+            }
+
+            if (!pending_changes.empty()) {
+                bool stop_now = false;
+                bool stale_gen = false;
+                {
+                    std::scoped_lock lk(st->mu);
+                    stop_now = st->stop_requested;
+                    stale_gen = (st->config_gen != seen_config_gen);
+                }
+                if (stop_now) {
+                    break;
+                }
+                if (stale_gen) {
+                    // #61 HIGH-02: Concurrent SIGHUP bumped config_gen_. Leave last_ips uncommitted
+                    // and mark changed endpoints due immediately so the update is re-evaluated
+                    // under the new config/baselines and never silently dropped.
+                    for (const auto& pc : pending_changes) {
+                        tracked[pc.idx].next_check = std::chrono::steady_clock::time_point::min();
+                    }
+                    continue;
+                }
+
+                bool published = true;
+                if (st->on_publish) {
+                    try {
+                        published = st->on_publish(candidate_map);
+                    } catch (const std::exception& ex) {
+                        published = false;
+                        log_warn("dns", "dns change callback threw: {}", ex.what());
+                    } catch (...) {
+                        published = false;
+                        log_warn("dns", "dns change callback threw unknown exception");
+                    }
+                }
+
+                if (published) {
+                    for (auto& pc : pending_changes) {
+                        tracked[pc.idx].last_ips = std::move(pc.new_ips);
+                        tracked[pc.idx].last_addrs = std::move(pc.new_addrs);
+                    }
+                    std::scoped_lock lk(st->mu);
+                    if (!st->stop_requested && st->config_gen == seen_config_gen) {
+                        for (const auto& [k, v] : candidate_map) {
+                            if (!v.empty()) {
+                                st->resolved_snapshot[k] = v;
+                            }
+                        }
+                    }
+                } else if (snapshot_dirty) {
+                    // Publication failed: keep pending_changes uncommitted for retry, but still
+                    // persist any newly discovered baselines for unchanged endpoints.
+                    std::scoped_lock lk(st->mu);
+                    if (!st->stop_requested && st->config_gen == seen_config_gen) {
+                        for (const auto& item : tracked) {
+                            if (item.has_baseline && !item.last_addrs.empty()) {
+                                st->resolved_snapshot[item.key] = item.last_addrs;
+                            }
                         }
                     }
                 }
+            }
+            continue;
+        }
+
+        // Dispatch due endpoints in parallel (bounded by kMaxConcurrentResolves) so one slow or
+        // blackholed DNS zone can never head-of-line block other clusters.
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < tracked.size(); ++i) {
+            if (st->stop_flag.load(std::memory_order_acquire)) {
+                break;
+            }
+            auto& item = tracked[i];
+            if (item.in_flight || item.next_check > now) {
+                continue;
+            }
+            {
+                std::scoped_lock lk(st->mu);
+                if (st->stop_requested || st->active_resolves >= kMaxConcurrentResolves) {
+                    break;
+                }
+                ++st->active_resolves;
+            }
+            item.in_flight = true;
+
+            auto done_flag = std::make_shared<std::atomic<bool>>(false);
+            const std::string ep_key = item.key;
+            const config::EndpointAddr ep_addr = item.ep;
+            const uint64_t launch_gen = seen_config_gen;
+            try {
+                std::thread thr([st, done_flag, ep_key, ep_addr, launch_gen]() {
+                    Result<std::vector<net::ResolvedAddr>> res =
+                        st->resolver ? st->resolver(ep_addr) : net::resolve_endpoint_all(ep_addr);
+                    const auto after = std::chrono::steady_clock::now();
+                    {
+                        std::scoped_lock lk(st->mu);
+                        if (st->active_resolves > 0) {
+                            --st->active_resolves;
+                        }
+                        if (!st->stop_requested) {
+                            st->completed_resolves.push_back(ResolveOutcome{
+                                .key = ep_key,
+                                .config_gen = launch_gen,
+                                .result = std::move(res),
+                                .finished_at = after,
+                            });
+                        }
+                    }
+                    done_flag->store(true, std::memory_order_release);
+                    st->cv.notify_one();
+                });
+                workers.push_back(InflightWorker{.thr = std::move(thr), .done = std::move(done_flag)});
+            } catch (const std::exception& ex) {
+                item.in_flight = false;
+                item.next_check = now + item.interval;
+                {
+                    std::scoped_lock lk(st->mu);
+                    if (st->active_resolves > 0) {
+                        --st->active_resolves;
+                    }
+                }
+                log_warn("dns", "dns worker spawn failed endpoint={} err={}", item.key, ex.what());
+                break;
             }
         }
     }

@@ -1,0 +1,281 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  packages:
+    name: Build CPack Packages (TGZ/DEB/RPM) & SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm file dpkg-dev
+
+      - name: Configure & build hardened zero-dep Release binary
+        run: |
+          cmake -S . -B build/release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHTTPCCACHE_BUILD_TESTS=OFF \
+            -DHTTPCCACHE_BUILD_TOOLS=OFF \
+            -DHTTPCCACHE_HARDENING=ON \
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON
+          cmake --build build/release -j "$(nproc)" --target httpccache
+          ./build/release/httpccache --version
+          if ldd ./build/release/httpccache | grep -E 'libssl|libcrypto|libnghttp2'; then
+            echo "Release core binary unexpectedly linked TLS/H2 libraries!" >&2
+            exit 1
+          fi
+
+      - name: Package TGZ, DEB, and RPM via CPack
+        run: |
+          mkdir -p dist/packages
+          cpack --config build/release/CPackConfig.cmake -G "TGZ;DEB;RPM" -B dist/packages
+          (cd dist/packages && sha256sum *.tar.gz *.deb *.rpm > SHA256SUMS)
+          cat dist/packages/SHA256SUMS
+
+      - name: Generate Syft SPDX SBOM for source/packages
+        uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
+        with:
+          path: dist/packages
+          format: spdx-json
+          output-file: dist/packages/httpccache-packages.spdx.json
+
+      - name: Generate SLSA build provenance attestation for CPack artifacts
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: |
+            dist/packages/*.tar.gz
+            dist/packages/*.deb
+            dist/packages/*.rpm
+
+      - name: Upload CPack release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-packages
+          path: dist/packages/*
+          if-no-files-found: error
+
+  docker:
+    name: Multi-Arch GHCR Image (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: core
+            suffix: ""
+            enable_tls: "OFF"
+            enable_h2: "OFF"
+            flavor_latest: "true"
+          - variant: tls
+            suffix: "-tls"
+            enable_tls: "ON"
+            enable_h2: "OFF"
+            flavor_latest: "false"
+          - variant: h2
+            suffix: "-h2"
+            enable_tls: "ON"
+            enable_h2: "ON"
+            flavor_latest: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Compute lowercase GHCR image name
+        id: img
+        run: |
+          repo_lower="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=${repo_lower}" >> "${GITHUB_OUTPUT}"
+          echo "ref=${REGISTRY}/${repo_lower}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up QEMU (linux/arm64)
+        uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3.6.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d538b9b233a880e428804 # v5.7.0
+        with:
+          images: ${{ steps.img.outputs.ref }}
+          flavor: |
+            latest=${{ matrix.flavor_latest }}
+            suffix=${{ matrix.suffix }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push multi-arch image (${{ matrix.variant }})
+        id: build
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          sbom: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            ENABLE_TLS=${{ matrix.enable_tls }}
+            ENABLE_H2=${{ matrix.enable_h2 }}
+          cache-from: type=gha,scope=release-docker-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=release-docker-${{ matrix.variant }}
+
+      - name: Trivy vulnerability fail-gate (HIGH,CRITICAL)
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          image-ref: ${{ steps.img.outputs.ref }}@${{ steps.build.outputs.digest }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Generate Syft SPDX SBOM for container image
+        uses: anchore/sbom-action@9f7302141466aa6482940f15371237e9d9f4c34a # v0.19.0
+        with:
+          image: ${{ steps.img.outputs.ref }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: httpccache-image-${{ matrix.variant }}.spdx.json
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Cosign keyless sign & attest SPDX SBOM
+        env:
+          IMAGE_DIGEST_REF: ${{ steps.img.outputs.ref }}@${{ steps.build.outputs.digest }}
+          SBOM_FILE: httpccache-image-${{ matrix.variant }}.spdx.json
+        run: |
+          cosign sign --yes "${IMAGE_DIGEST_REF}"
+          cosign attest --yes --predicate "${SBOM_FILE}" --type spdxjson "${IMAGE_DIGEST_REF}"
+
+      - name: Generate SLSA provenance attestation for container image
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: ${{ steps.img.outputs.ref }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Upload image SPDX SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-image-${{ matrix.variant }}
+          path: httpccache-image-${{ matrix.variant }}.spdx.json
+          if-no-files-found: error
+
+  helm-chart:
+    name: Package & Push Helm OCI Chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Helm
+        uses: azure/setup-helm@b9e51907a09c216f16ebe8536097933489208112 # v4.3.0
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Lint, package, push & sign Helm chart to GHCR OCI
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          chart_version="${TAG_NAME#v}"
+          owner_lower="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          helm lint --strict deploy/helm/httpccache
+          mkdir -p dist/helm
+          helm package deploy/helm/httpccache \
+            --version "${chart_version}" \
+            --app-version "${chart_version}" \
+            --destination dist/helm
+          printf '%s' "${GHCR_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          push_out="$(helm push dist/helm/httpccache-"${chart_version}".tgz "oci://ghcr.io/${owner_lower}/charts" 2>&1)"
+          echo "${push_out}"
+          digest="$(printf '%s\n' "${push_out}" | awk '/^Digest:/ { print $2 }')"
+          if [ -n "${digest}" ]; then
+            cosign sign --yes "ghcr.io/${owner_lower}/charts/httpccache@${digest}"
+          fi
+
+      - name: Upload Helm chart archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: helm-chart
+          path: dist/helm/*.tgz
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs:
+      - packages
+      - docker
+      - helm-chart
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

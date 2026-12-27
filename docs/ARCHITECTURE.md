@@ -1,4 +1,4 @@
-# httpccache Architecture & Engineering Internals (`v2.2.1`)
+# httpccache Architecture & Engineering Internals (`v2.3.0`)
 
 Deep technical reference for `httpccache`'s thread-per-core runtime, 3-tier cache engine, singleflight coalescing, RFC compliance, security hardening, build/verification matrix, and repository layout.
 
@@ -51,7 +51,7 @@ flowchart LR
 ## Thread-per-Core Event Loop
 
 - **Worker Pinning & Auto-Sizing**: `SO_REUSEPORT` listeners pinned across `N` independent `epoll` workers. Setting `server.workers = 0` auto-detects effective CPUs via `min(hardware_concurrency, sched_getaffinity, cgroup v2 cpu.max / cgroup v1 cfs_quota_us)`. With `server.cpu_affinity = true`, workers pin to distinct physical cores before SMT siblings.
-- **Zero-Lock Hot Path**: Zero-copy `HttpParser` + keep-alive `Host` memoization, worker-local non-atomic `RuntimeSnapshot` pinning, cache-line-isolated `Reactor` wakeups, optimistic write-first delivery, pointer-stable `FdSlot`s with generation-tagged `FdToken` handles, and cache-line-aligned `WorkerStats` counters (hot L0 counters packed into CL0–CL2).
+- **Zero-Lock Hot Path & O(1) Timer Wheel**: Zero-copy `HttpParser` + keep-alive `Host` memoization, worker-local non-atomic `RuntimeSnapshot` pinning, cache-line-isolated `Reactor` wakeups, an intrusive 2-level hierarchical timing wheel (`O(1)` arm/update/unlink, `O(expired)` per 250ms tick with zero O(N) sweep jitter across 10,000+ idle connections), optimistic write-first delivery, pointer-stable `FdSlot`s with generation-tagged `FdToken` handles, and cache-line-aligned `WorkerStats` counters (hot L0 counters packed into CL0–CL2).
 - **Modular Transport Seam**: `PlainTcpTransport`, optional `TlsTransport`, and optional `H2StreamTransport` share a unified `net::Transport` interface and `ClientSink`/`ClientSession` hooks without imposing virtual overhead or dependencies on the default zero-dep build.
 
 ---
@@ -76,8 +76,8 @@ flowchart LR
 ### L2 Optional Disk / NVMe Tier (Format v4)
 
 - Pre-allocated (`posix_fallocate`) segmented append-only ring log (`dir_mode` restricted to `0700`/`0750`/`0770`, opened via `O_DIRECTORY | O_NOFOLLOW` + `openat` + uid/mode verification).
-- **Integrity & Recovery**: 3-way parallel hardware SSE4.2 / `consteval` CRC32C checksums on every record, startup torn-tail recovery, durable `TOMB` invalidation tombstones (exact URI, soft-purge `kTombstoneSoftFlag`, prefix, and restart `HEAD`-invalidation hydration), and `BulkPurgeFence` generation fencing between L1 demotions and L2 tag/prefix purges.
-- **Indexing & Write-Amplification Control**: `std::shared_mutex` compact `L2Index` with single-schema `Vary` enforcement, byte-capped `Surrogate-Key` tag index (`max_tag_index_bytes`), wrap-time pruning, 2-hit L2→L1 promotion filter, and exact `(seg_id, generation)` resident-slot write deduplication (-99.5% write amplification with automatic near-wrap ring rescue).
+- **Integrity, Crash Durability & Recovery**: 3-way parallel hardware SSE4.2 / `consteval` CRC32C checksums on every record, configurable `cache.l2.sync_mode` (`none` | `tombstones` default | `batch`) issuing `fdatasync()` on segment init/wrap and purge tombstones, a dedicated high-priority `tombstone_queue_` drained before data writes, startup torn-tail recovery, durable `TOMB` invalidation tombstones (exact URI, soft-purge `kTombstoneSoftFlag`, prefix, and restart `HEAD`-invalidation hydration), and `BulkPurgeFence` generation fencing between L1 demotions and L2 tag/prefix purges.
+- **Indexing & Write-Amplification Control**: `std::shared_mutex` compact `L2Index` with single-schema `Vary` enforcement, byte-capped `Surrogate-Key` tag index (`max_tag_index_bytes`), per-segment reverse tracking for `O(wrapped_seg)` wrap-time pruning, 2-hit L2→L1 promotion filter, and exact `(seg_id, generation)` resident-slot write deduplication (-99.5% write amplification with automatic near-wrap ring rescue).
 - **Async Disk I/O Pool**: Bounded 1-writer (batched `pwrite`) + hash-partitioned `K`-reader `DiskIoPool` with inline-key `ReadJob`s, per-reader private Dekker slots, zero-alloc batched inbox posting, `POSIX_FADV_DONTNEED`, I/O/CRC/tombstone observability counters + rate-limited error logs, and C++23 `std::atomic::wait` (`seq_cst`) race-free segment wrap.
 
 ---
@@ -98,22 +98,23 @@ flowchart LR
 - **Stale Serving (RFC 5861)**: `stale-while-revalidate` (singleflight-deduped background conditional revalidation) and `stale-if-error` (serve stale on upstream 5xx, connection error, or timeout, protected from 5xx eviction and fanned out to coalesced waiters).
 - **Conditional Requests & Variants**: `Vary` variant selection with `Vary: *` and proxy-rewritten `Vary` safety, `ETag`/`Last-Modified` conditional `304` revalidation (forbidding weak→strong ETag upgrades and multi-ETag spoofing), client `If-None-Match` / `If-Modified-Since` / `If-Match` (`304`/`412`), `HEAD`-from-`GET` & large-`Content-Length` `HEAD` caching, `Range` + `only-if-cached` `504`, `Authorization` & `Set-Cookie` safety (`no_store` default), and §4.4 unsafe-method invalidation (`POST`/`PUT`/`PATCH`/`DELETE`, including percent-encoded relative `Location` resolution).
 - **Per-Route Query-String Cache-Key Normalization**: Live-reloadable `query_key_mode` (`raw`, `strip_all`, `strip_list`, `allow_list`), `query_strip_params`, `query_allow_params`, and `query_sort_params` (using `std::stable_sort` to preserve duplicate parameter order). Upstream requests still forward the verbatim client target URI, while §4.4 invalidations and `POST /purge` canonicalize and normalize against the matching route policy.
-- **Observability Headers & Async Logging**: RFC 9211 `Cache-Status` (`httpccache; hit`, `httpccache; hit; detail="l2-hit"`, `httpccache; fwd=miss; collapsed; stored`, `httpccache; fwd=bypass`, etc.), `Server-Timing` (gated on `cache_status_header`), cross-client isolated `X-Request-Id` / W3C `traceparent` correlation, and a non-blocking bounded async structured logger (`server.access_log = true` for `info`-level `comp=access` logs with automatic query-string redaction `?<redacted>` and 512 priority slots reserved for `Warn`/`Error`).
+- **Observability Headers & Async Logging**: RFC 9211 `Cache-Status` (`httpccache; hit`, `httpccache; hit; detail="l2-hit"`, `httpccache; fwd=miss; collapsed; stored`, `httpccache; fwd=bypass`, etc.), `Server-Timing` (gated on `cache_status_header`), cross-client isolated `X-Request-Id` (emitted on the wire only when the client sent `X-Request-Id` or `server.emit_request_id_header = true`, keeping `server.access_log = true` on the single-`send()` L0 inline fast path) / W3C `traceparent` correlation, and a non-blocking bounded async structured logger (`server.access_log = true` for `info`-level `comp=access` logs with automatic query-string redaction `?<redacted>` and 512 priority slots reserved for `Warn`/`Error`).
 
 ### Multi-Upstream Routing & Resilience
 
-- Exact `Host`, `*.domain` subdomain wildcard, and longest segment-boundary prefix router (`strip_prefix` double-slash collapse) with pre-resolved `route_idx`, WCD guard, and `QueryKeyPolicy` folded into `RouteMatch` to avoid duplicate lookups.
+- Exact `Host`, `*.domain` subdomain wildcard, and longest segment-boundary prefix router (`strip_prefix` double-slash collapse) with pre-resolved `route_idx`, WCD guard, `QueryKeyPolicy`, and `max_stream_duration_ms` folded into `RouteMatch` to avoid duplicate lookups.
+- Idle-progress streaming & upload timeouts (`ClientBody`, `UpstreamBody`, `ClientWrite`) refreshed on forward byte progress (throttled at 250ms, zero syscalls) with optional per-route `max_stream_duration_ms` hard cap (`0` = unlimited) and direct non-buffered streaming for `text/event-stream` (SSE) responses.
 - Per-worker keep-alive `UpstreamPool` (pooling both plaintext and warm TLS 1.3 upstream sockets, isolated by canonical TLS profile SHA-256 fingerprint) with freelist-allocated cold `UpstreamTxn` state.
-- Periodic multi-IP `DnsRefresher` (`dns_refresh_interval`, retaining last-known-good IPs on transient resolver failure), dedicated active `HealthChecker` (HTTP and HTTPS/mTLS probes) with idle-pool purging on failure, and dense vector-indexed per-worker passive circuit breaker with **P2C EWMA** or **Round-Robin** load balancing.
+- Parallel non-blocking multi-IP `DnsRefresher` (`dns_refresh_interval`, bounded concurrent resolves preventing slow zones from head-of-line blocking other clusters, retaining last-known-good IPs on transient resolver failure), dedicated active `HealthChecker` (HTTP and HTTPS/mTLS probes) with idle-pool purging on failure, lock-free cross-worker shared passive circuit breaker (`SharedBackendHealth` with CAS-claimed single half-open probe), idempotent 5xx retries (`retry_on_5xx`, `max_retries`) bounded by lock-free sliding-window `ClusterRetryBudget` (`retry_budget_percent`), RFC 8305 Happy Eyeballs (`happy_eyeballs`) IPv6/IPv4 interleaving & fast alternate-family connect fallback, and **P2C EWMA** or **Round-Robin** load balancing.
 
 ### Opt-In Native TLS 1.3, mTLS & HTTP/2
 
-- **TLS 1.3 & mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`, OpenSSL 3.x / 4.x)**: TLS 1.3 ingress (`[server.tls]`) with `session_tickets = false` forward-secrecy default, optional client-CA mTLS, zero-downtime `SIGHUP` certificate hot-reload + opt-in automatic TLS cert/key/CA file watcher (`auto_reload_interval_ms`, covering server, upstream, and admin TLS certs with `(dev, ino, size, mtime, ctime, mode)` stat-cache fast path and atomic rollback), `httpccache_tls_cert_not_after_seconds` expiry gauge (`min(server, admin)`), and upstream HTTPS/mTLS (`tls`, `tls_sni`, `tls_ca_file`, strict SAN `tls_verify`, `tls_client_cert`/`tls_client_key`).
+- **TLS 1.3 & mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`, OpenSSL 3.x / 4.x)**: TLS 1.3 ingress (`[server.tls]`, ECDHE-only TLS 1.2 cipher suite when `min_version = "1.2"`) with `session_tickets = false` forward-secrecy default, optional client-CA mTLS, zero-downtime `SIGHUP` certificate hot-reload + opt-in automatic TLS cert/key/CA file watcher (`auto_reload_interval_ms`, covering server, upstream, and admin TLS certs with `(dev, ino, size, mtime, ctime, mode)` stat-cache fast path and atomic rollback), `httpccache_tls_cert_not_after_seconds` expiry gauge (aggregate min plus `{plane="ingress"}` and `{plane="admin"}`), and upstream HTTPS/mTLS (`tls`, `tls_sni`, `tls_ca_file`, strict SAN `tls_verify`, `tls_client_cert`/`tls_client_key`).
 - **HTTP/2 Ingress (`-DHTTPCCACHE_ENABLE_H2=ON`, requires TLS, links `libnghttp2`)**: ALPN `h2` / `http/1.1` negotiation, multiplexed streams sharing the full L0/L1/L2/Singleflight/invalidation pipeline, and RFC 9113 §6.8 two-phase `GOAWAY` graceful drain.
 
 ### Hardened Admin Plane & Operational Signals
 
-- Dedicated `[admin]` HTTP or HTTPS/mTLS server exposing `/healthz` (worker-heartbeat liveness), `/readyz` (drain- and cluster-health-aware), Prometheus `0.0.4` `/metrics` (15-bucket split hit/miss latency histograms, status classes, per-route/upstream SLIs, L2/H2/TLS/logger gauges, optional `require_metrics_auth`), and Bearer-authenticated, token-bucket rate-limited `POST /purge` supporting **hard & soft purge** (`X-Purge-Mode: soft`), **prefix purge** (`X-Purge-Prefix`), **`Surrogate-Key` tag purge**, and **JSON batch purge** (up to 256 deduplicated ops / 64 KiB body / 16 unique prefixes).
+- Dedicated `[admin]` HTTP or HTTPS/mTLS server exposing `/healthz` (worker-heartbeat liveness), policy-aware `/readyz` (always checking drain state and worker heartbeats, plus live-reloadable `admin.readiness_policy`: `drain_only`, `any_cluster`, `all_clusters`, or `required_clusters` using per-upstream `required_for_readyz`), Prometheus `0.0.4` `/metrics` (15-bucket split hit/miss latency histograms, status classes, per-route/upstream SLIs, L2/H2/TLS/logger gauges, optional `require_metrics_auth`), and Bearer-authenticated, bounded per-IP SipHash token-bucket rate-limited (capped at 1024 IPs with LRU eviction) `POST /purge` supporting **hard & soft purge** (`X-Purge-Mode: soft`), **prefix purge** (`X-Purge-Prefix`), **`Surrogate-Key` tag purge**, and **JSON batch purge** (up to 256 deduplicated ops / 64 KiB body / 16 unique prefixes).
 - **Signals**:
   - `SIGHUP`: Parses & validates config, atomically swaps `RuntimeSnapshot` across all workers (and reloads admin TLS context), logs warnings for restart-only fields, and safely rejects invalid configs with zero traffic disruption.
   - `SIGUSR1`: Emits a single-line logfmt `comp=stats` summary aggregating all per-worker counters.
@@ -177,9 +178,9 @@ CI (`.github/workflows/ci.yml`) additionally builds and verifies a **Clang C++23
   - Unit & property suites: `test_util`, `test_config`, `test_http_parser`, `test_http_smuggling`, `test_cache_policy`, `test_cache_l1_l2`, `test_cache_properties` (randomized S3-FIFO/L0 property tests), `test_singleflight`, `test_net_upstream`, `test_admin`.
   - Fuzz & FSM suites: `test_fuzz_smoke` (5 differential fuzzers — `HttpParser`, `TomlConfig`, `CachePolicy/CDN/Surrogate/WCD`, `L2Recovery v4`, `AdminRequest` + opt-in `H2Frames`) and `test_client_conn_fsm` (deterministic partial-I/O fault-injecting `ClientConn` FSM fuzzer built with `HTTPCCACHE_FAULT_INJECTION`, adding zero production overhead).
   - End-to-end integration suites: `test_proxy_loopback`, plus opt-in `test_tls` (TLS 1.3/mTLS, key hygiene, cert expiry, `SIGHUP` & automatic file-watcher rotation) and `test_h2` (multiplexed streams, stream caps, POST invalidation, ALPN fallback, RFC 9113 & CVE-2023-44487 hardening, two-phase `GOAWAY` drain).
-- **89-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T89`)**:
+- **93-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T93`)**:
   - Run against real sockets (`tests/conformance/run_conformance.py`) across `release`, `asan-ubsan`, and `tsan` binaries.
-  - Covers freshness, `Vary` & schema-change eviction, `304`/`412` conditionals, `HEAD`-from-`GET` & large `HEAD`, `Range` + `only-if-cached`, `Authorization`/`Set-Cookie`, WCD cookie guard (`T84`), §4.4 invalidation, smuggling/traversal/route-bypass/spoofing defense, `*.domain` wildcard + `strip_prefix`, thundering-herd & `RetryLookup` collapse, L2 persistence & tombstones across restart, Admin SLIs/auth/rate-limiting (`T82`–`T83`), `access_log` correlation (`T85`), per-route query-key normalization (`T86`), soft-purge + SWR (`T87`), host-scoped prefix purge (`T88`), JSON batch purge (`T89`), `--healthcheck`, `SIGHUP`, `SIGUSR1`, and `SIGTERM` graceful drain.
+  - Covers freshness, `Vary` & schema-change eviction, `304`/`412` conditionals, `HEAD`-from-`GET` & large `HEAD`, `Range` + `only-if-cached`, `Authorization`/`Set-Cookie`, WCD cookie guard (`T84`), §4.4 invalidation, smuggling/traversal/route-bypass/spoofing defense, `*.domain` wildcard + `strip_prefix`, thundering-herd & `RetryLookup` collapse, L2 persistence & tombstones across restart, Admin SLIs/auth/rate-limiting (`T82`–`T83`), `access_log` correlation (`T85`, `T93`), per-route query-key normalization (`T86`), soft-purge + SWR (`T87`), host-scoped prefix purge (`T88`), JSON batch purge (`T89`), `drain_only` `/readyz` + SIE (`T90`), idempotent 5xx retries (`T91`), idle-progress SSE streaming (`T92`), `--healthcheck`, `SIGHUP`, `SIGUSR1`, and `SIGTERM` graceful drain.
 
 ```bash
 # Run core verification presets locally
@@ -188,7 +189,7 @@ for preset in debug release asan-ubsan tsan gcc-analyzer; do
     ctest --preset "$preset" --output-on-failure
 done
 
-# Run 89-case black-box conformance suite
+# Run 93-case black-box conformance suite
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
 python3 tests/conformance/run_conformance.py --binary build/asan-ubsan/httpccache
 setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
@@ -200,11 +201,13 @@ setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/ts
 
 ```text
 ├── .github/workflows/
-│   └── ci.yml            # GCC 6-preset + gcov summary, Clang+clang-tidy, TLS+H2 (incl. tsan-h2), 89-case conformance
-├── CHANGELOG.md          # Release history through v2.2.1
-├── CMakeLists.txt        # CMake 3.30+ build, GNUInstallDirs install & CPack (TGZ/DEB/RPM)
+│   ├── ci.yml            # SHA-pinned GCC 6-preset + gcov, Clang+clang-tidy, TLS+H2, Helm, Docker, 93-case conformance
+│   ├── fuzz.yml          # PR & nightly 5-target libFuzzer + corpus caching
+│   └── release.yml       # Multi-arch GHCR, Trivy, Syft SBOM, Cosign, SLSA, CPack & Helm OCI
+├── CHANGELOG.md          # Release history through v2.3.0
+├── CMakeLists.txt        # CMake 3.25+ build, libFuzzer targets, GNUInstallDirs install & CPack (TGZ/DEB/RPM)
 ├── CMakePresets.json     # 14 presets (core, TLS, H2, ASan/UBSan, TSan, analyzer, coverage)
-├── Dockerfile            # Multi-stage Debian Trixie C++23 hardened image (opt-in ENABLE_TLS/ENABLE_H2)
+├── Dockerfile            # Multi-stage Debian Trixie & optional Distroless hardened images (opt-in ENABLE_TLS/ENABLE_H2)
 ├── config/
 │   ├── httpccache.example.toml
 │   └── httpccache.local-multi.toml
@@ -242,5 +245,5 @@ setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/ts
     ├── unit/
     ├── fuzz/             # Differential & smoke fuzzers (HTTP, TOML, Policy/WCD, L2 v4, Admin, H2)
     ├── integration/
-    └── conformance/      # 89-case black-box RFC 9111 + RFC 5861 + security + ops runner (T01-T89)
+    └── conformance/      # 93-case black-box RFC 9111 + RFC 5861 + security + ops runner (T01-T93)
 ```

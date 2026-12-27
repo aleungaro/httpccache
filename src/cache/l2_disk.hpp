@@ -87,6 +87,7 @@ public:
         uint64_t tag_index_bytes{0};
         uint64_t tag_index_sheds{0};
         uint64_t indexed_entries{0};
+        uint64_t fdatasyncs{0};
     };
 
     explicit L2DiskCache(config::CacheL2Config cfg,
@@ -100,7 +101,10 @@ public:
 
     // Open/pre-allocate segment files (with O_NOFOLLOW/uid/mode verification), recover valid
     // entries & tombstones into L2Index, and launch I/O threads.
-    [[nodiscard]] VoidResult open();
+    [[nodiscard]] VoidResult open(
+        std::optional<config::L2SyncMode> sync_mode_override = std::nullopt);
+
+    [[nodiscard]] config::L2SyncMode sync_mode() const noexcept { return cfg_.sync_mode; }
 
     // Drain pending writes/tombstones cleanly and join all I/O threads.
     void shutdown();
@@ -221,6 +225,9 @@ public:
     [[nodiscard]] uint64_t tag_index_sheds() const noexcept {
         return tag_index_sheds_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] uint64_t fdatasyncs_completed() const noexcept {
+        return fdatasyncs_completed_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] size_t indexed_entries() const noexcept;
     [[nodiscard]] Stats stats() const noexcept {
         return Stats{
@@ -234,6 +241,7 @@ public:
             .tag_index_bytes = tag_index_bytes(),
             .tag_index_sheds = tag_index_sheds(),
             .indexed_entries = static_cast<uint64_t>(indexed_entries()),
+            .fdatasyncs = fdatasyncs_completed(),
         };
     }
     // SEC3-HIGH-05: True if startup scan_segment() recovered any HEAD entry from disk.
@@ -398,6 +406,7 @@ private:
         bool is_soft_tombstone{false};
         bool is_prefix_tombstone{false};
         bool prefix_needs_index_rescan{false};
+        bool counted_in_pending_bytes{false};
         int64_t soft_purge_wall_s{0};
         PrimaryKey key;
         std::shared_ptr<const StoredResponse> resp;
@@ -497,6 +506,7 @@ private:
                          uint64_t off,
                          uint64_t len,
                          int err_no) noexcept;
+    bool sync_segment_fd(int fd, uint32_t seg_id, std::string_view op) noexcept;
     void record_crc_error(std::string_view reason, uint32_t seg_id, uint64_t off) noexcept;
     void record_tombstone_drop(std::string_view reason, size_t queue_size) noexcept;
     void enqueue_whole_key_tombstone(const PrimaryKey& key,
@@ -574,6 +584,8 @@ private:
     uint64_t active_generation_{1};
     uint32_t write_offset_{kDataStartOffset};
     std::vector<std::byte> writer_scratch_;
+    // Per-segment reverse tracking of primary_hashes for O(wrapped_seg) wrap pruning.
+    std::vector<std::vector<uint64_t>> seg_keys_;
 
     // Atomics mutated across writer/workers, isolated from read-mostly and mutex lines
     alignas(64) std::atomic<uint64_t> total_index_entries_{0};
@@ -584,6 +596,7 @@ private:
     std::condition_variable write_cv_;
     std::condition_variable write_empty_cv_;
     static constexpr size_t kWriteBatchCap = 32;
+    std::deque<WriteJob> tombstone_queue_;
     std::deque<WriteJob> write_queue_;
     // Fixed-size batch trackers avoid heap allocations/exceptions inside writer_loop()'s lock.
     std::array<uint64_t, kWriteBatchCap> active_batch_hashes_{};
@@ -592,6 +605,7 @@ private:
     size_t active_batch_write_count_{0};
     size_t pending_write_bytes_{0};
     uint64_t next_write_seq_{1};
+    bool writer_in_batch_{false};
     bool write_stopping_{false};
 
     // Bounded ring of recent bulk tag/prefix purge fences (protected by write_mu_).
@@ -603,6 +617,7 @@ private:
     std::atomic<bool> has_bulk_purge_fences_{false};
 
     static constexpr size_t kMaxWriteJobs = 512;
+    static constexpr size_t kMaxTombstoneJobs = 4096;
     static constexpr size_t kMaxReadJobsTotal = 1024;
 
     std::jthread writer_thread_;
@@ -618,6 +633,7 @@ private:
     std::atomic<uint64_t> tombstone_drops_{0};
     std::atomic<uint64_t> tag_index_bytes_{0};
     std::atomic<uint64_t> tag_index_sheds_{0};
+    std::atomic<uint64_t> fdatasyncs_completed_{0};
 
     // Rate-limit timestamps (monotonic ns) for error/warning logs so disk faults are never silent
     // yet cannot flood the log sink.

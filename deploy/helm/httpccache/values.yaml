@@ -1,4 +1,4 @@
-# Default values for httpccache (v2.2.1).
+# Default values for httpccache (v2.3.0).
 # Declare variables to be passed into your templates.
 
 # Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).
@@ -42,8 +42,16 @@ securityContext:
     drop:
       - ALL
 
-# Aligned with server.shutdown_grace ("15s") plus endpoint propagation & L2 flush headroom.
+# Aligned with preStop (5s) + server.shutdown_grace (15s) + endpoint propagation & L2 flush headroom.
 terminationGracePeriodSeconds: 35
+
+lifecycle:
+  preStop:
+    # Delay SIGTERM so kube-proxy / EndpointSlice removals propagate before draining connections.
+    enabled: true
+    delaySeconds: 5
+    # Set true on Kubernetes >= 1.30 (recommended for distroless images without /bin/sleep).
+    useNativeSleep: false
 
 serviceAccount:
   # Optional pre-existing ServiceAccount name; leaves pod on namespace default when empty.
@@ -54,24 +62,79 @@ service:
   type: ClusterIP
   port: 8080
   adminPort: 9090
-  # Expose the admin port on the ClusterIP Service so Prometheus ServiceMonitor can scrape /metrics.
-  # Restrict access with a Kubernetes NetworkPolicy in production.
-  exposeAdminPort: true
+  # Keep false in production: admin (:9090) is exposed via the dedicated headless <fullname>-admin
+  # Service (publishNotReadyAddresses: true) for Prometheus scraping and multi-node /purge fan-out.
+  exposeAdminPort: false
   annotations: {}
+  adminAnnotations: {}
+
+# Kubernetes NetworkPolicy isolating proxy ingress, admin :9090 (Prometheus/purge), and egress.
+networkPolicy:
+  enabled: true
+  ingress:
+    # Peers permitted to reach the client proxy port (defaults to same-namespace pods;
+    # restrict to your ingress controller namespace/pod selector in production).
+    proxyPeers:
+      - podSelector: {}
+    # Peers permitted to reach the admin port (:9090) for /metrics and /purge.
+    adminPeers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: prometheus
+    # Allow httpccache pods to reach peer pods' admin port for multi-node /purge fan-out.
+    allowSelfAdminPurge: true
+  egress:
+    allowDns: true
+    dnsNamespaceLabels:
+      kubernetes.io/metadata.name: kube-system
+    # Optional NetworkPolicyPeer list restricting upstream origin egress destinations.
+    upstreamPeers: []
+    # Ports allowed for upstream origin egress.
+    upstreamPorts:
+      - 80
+      - 443
+      - 8080
+      - 8443
+    # Additional raw egress rules appended to the NetworkPolicy.
+    extraRules: []
 
 probes:
+  # Sized for multi-GiB L2 PVC cold-start index recovery (30 * 5s = 150s startup budget).
+  startup:
+    enabled: true
+    path: /healthz
+    initialDelaySeconds: 0
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 30
+    custom: {}
   liveness:
     path: /healthz
     initialDelaySeconds: 5
     periodSeconds: 10
     timeoutSeconds: 2
     failureThreshold: 3
+    custom: {}
   readiness:
     path: /readyz
     initialDelaySeconds: 3
     periodSeconds: 5
     timeoutSeconds: 2
     failureThreshold: 2
+    custom: {}
+  # Admin mTLS probe configuration (kubelet httpGet cannot present a client certificate):
+  # - Set clientCertSecretName to mount a probe client cert at /etc/httpccache/probe-mtls (mode 0440)
+  #   and probe https://127.0.0.1:<adminPort>/healthz & /readyz with full draining semantics.
+  # - Or supply probes.{startup,liveness,readiness}.custom to use a custom local probe handler.
+  # - If neither is set while admin mTLS is active, falling back to TCP --healthcheck loses /readyz
+  #   drain & upstream-health semantics; set allowTcpReadinessFallback=false to fail fast instead.
+  mtls:
+    clientCertSecretName: ""
+    execBinary: "curl"
+    allowTcpReadinessFallback: true
 
 resources:
   requests:
@@ -130,6 +193,8 @@ admin:
   authTokenSecretKey: "auth_token"
   requireMetricsAuth: false
   purgeRateLimitPerSec: 100
+  # /readyz readiness evaluation policy: drain_only | any_cluster | all_clusters | required_clusters
+  readinessPolicy: "required_clusters"
   tls:
     enabled: false
     secretName: ""
@@ -148,6 +213,10 @@ l2:
   maxPendingWriteBytes: "64MiB"
   maxIndexEntries: 1000000
   maxTagIndexBytes: "64MiB"
+  # Crash-durability fdatasync policy: none | tombstones | batch
+  syncMode: "tombstones"
+  # Bounded sizeLimit for ephemeral emptyDir mount when l2.persistence.enabled=false.
+  emptyDirSizeLimit: "64Mi"
   persistence:
     enabled: false
     # For workloadType=Deployment, set existingClaim; for workloadType=StatefulSet, volumeClaimTemplates is used.
@@ -174,6 +243,7 @@ config:
     allowedHosts: []
     logLevel: "info"
     accessLog: false
+    emitRequestIdHeader: false
     disableCoreDumps: true
     maxTotalH2Streams: 4096
     maxConnectionsPerIp: 0
@@ -235,6 +305,11 @@ config:
       passiveFailThreshold: 5
       passiveEjectDuration: "10s"
       dnsRefreshInterval: "30s"
+      requiredForReadyz: true
+      retryOn5xx: false
+      maxRetries: 1
+      retryBudgetPercent: 20
+      happyEyeballs: true
       tls: false
       tlsSni: ""
       tlsCaFile: ""
@@ -248,6 +323,11 @@ config:
       stripPrefix: false
       cacheEnabled: true
       allowTtlSynthesisWithCookie: false
+      queryKeyMode: "raw"
+      queryStripParams: []
+      queryAllowParams: []
+      querySortParams: false
+      maxStreamDurationMs: 0
 
 extraArgs: []
 extraVolumes: []

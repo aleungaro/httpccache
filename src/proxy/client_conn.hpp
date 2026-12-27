@@ -10,6 +10,7 @@
 #include "net/transport.hpp"
 #include "proxy/client_sink.hpp"
 #include "proxy/runtime_snapshot.hpp"
+#include "proxy/worker.hpp"
 #include "util/buffer.hpp"
 
 #include <array>
@@ -65,8 +66,10 @@ struct UpstreamTxn {
     MonotonicNs stream_deadline_ns{0};
     uint64_t req_body_bytes_received{0};
     uint8_t interim_1xx_count{0};
+    uint8_t retries{0};
     uint8_t coalesce_retries_{0};   // PERF5-H1: bounded post-invalidation RetryLookup loop
     uint8_t epollerr_zero_reads{0}; // V161-HIGH-03: bound 0-byte WouldBlock retries under EPOLLERR
+    int failed_addr_family{0};      // RFC 8305 Happy Eyeballs fast alternate-family fallback
 
     bool head_revalidating_get{false};
     bool stripped_client_conditionals{false};
@@ -78,6 +81,7 @@ struct UpstreamTxn {
     bool req_body_too_large{false};
     bool upstream_reused{false};
     bool upstream_retried{false};
+    bool retry_prefer_alt_family{false};
     bool upstream_req_bytes_written{false};
     bool upstream_resp_bytes_received{false};
     bool upstream_req_body_done{false};
@@ -120,8 +124,10 @@ struct UpstreamTxn {
         stream_deadline_ns = 0;
         req_body_bytes_received = 0;
         interim_1xx_count = 0;
+        retries = 0;
         coalesce_retries_ = 0;
         epollerr_zero_reads = 0;
+        failed_addr_family = 0;
         head_revalidating_get = false;
         stripped_client_conditionals = false;
         bypass_coalesce = false;
@@ -132,6 +138,7 @@ struct UpstreamTxn {
         req_body_too_large = false;
         upstream_reused = false;
         upstream_retried = false;
+        retry_prefer_alt_family = false;
         upstream_req_bytes_written = false;
         upstream_resp_bytes_received = false;
         upstream_req_body_done = false;
@@ -508,6 +515,8 @@ private:
     void destroy_self() noexcept;
     void arm_timer(TimerKind kind, std::chrono::milliseconds delay) noexcept;
     void arm_timer_deadline(TimerKind kind, MonotonicNs deadline_ns) noexcept;
+    void refresh_idle_progress_timer(TimerKind expected_kind,
+                                     std::chrono::milliseconds timeout) noexcept;
     void cancel_timer() noexcept;
 
     Worker& worker_;
@@ -549,7 +558,9 @@ private:
 
     MonotonicNs deadline_ns_{0};
     MonotonicNs orphan_deadline_ns_{0};
+    MonotonicNs last_progress_refresh_ns_{0};
     MonotonicNs req_start_mono_ns_{0};
+    Worker::TimerWheelNode timer_node_{};
     uint64_t limits_snap_gen_{0};
     uint64_t trusted_snap_gen_{0};
 
@@ -580,6 +591,7 @@ private:
     std::string_view route_matched_prefix_; // GAP-LOW-09: zero-alloc view into pinned snap.routes
     cache::RouteTtlOverrides route_ttl_{};
     cache::QueryKeyPolicy route_query_policy_{};
+    uint64_t route_max_stream_duration_ms_{0};
     cache::RequestCacheMode req_cache_mode_{cache::RequestCacheMode::Bypass};
     cache::PrimaryKey primary_key_;
     cache::PrimaryKey get_key_;

@@ -24,6 +24,7 @@ data:
     allowed_hosts = [{{- range $i, $h := .Values.config.server.allowedHosts }}{{ if $i }}, {{ end }}{{ $h | quote }}{{- end }}]
     log_level = {{ .Values.config.server.logLevel | quote }}
     access_log = {{ .Values.config.server.accessLog }}
+    emit_request_id_header = {{ default false .Values.config.server.emitRequestIdHeader }}
     disable_core_dumps = {{ .Values.config.server.disableCoreDumps }}
     max_total_h2_streams = {{ .Values.config.server.maxTotalH2Streams }}
     max_connections_per_ip = {{ .Values.config.server.maxConnectionsPerIp }}
@@ -54,6 +55,7 @@ data:
 {{- end }}
     require_metrics_auth = {{ .Values.admin.requireMetricsAuth }}
     purge_rate_limit_per_sec = {{ .Values.admin.purgeRateLimitPerSec }}
+    readiness_policy = {{ default "required_clusters" .Values.admin.readinessPolicy | quote }}
 {{- if .Values.admin.tls.enabled }}
     tls_enabled = true
     tls_cert_file = "/etc/httpccache/admin-tls/tls.crt"
@@ -118,6 +120,7 @@ data:
     max_pending_write_bytes = {{ .Values.l2.maxPendingWriteBytes | quote }}
     max_index_entries = {{ .Values.l2.maxIndexEntries }}
     max_tag_index_bytes = {{ .Values.l2.maxTagIndexBytes | quote }}
+    sync_mode = {{ default "tombstones" .Values.l2.syncMode | quote }}
 {{- range .Values.config.upstreams }}
 
     [[upstreams]]
@@ -137,6 +140,11 @@ data:
     passive_fail_threshold = {{ default 5 .passiveFailThreshold }}
     passive_eject_duration = {{ default "10s" .passiveEjectDuration | quote }}
     dns_refresh_interval = {{ default "30s" .dnsRefreshInterval | quote }}
+    required_for_readyz = {{ if hasKey . "requiredForReadyz" }}{{ .requiredForReadyz }}{{ else }}true{{ end }}
+    retry_on_5xx = {{ default false .retryOn5xx }}
+    max_retries = {{ if hasKey . "maxRetries" }}{{ .maxRetries }}{{ else }}1{{ end }}
+    retry_budget_percent = {{ if hasKey . "retryBudgetPercent" }}{{ .retryBudgetPercent }}{{ else }}20{{ end }}
+    happy_eyeballs = {{ if hasKey . "happyEyeballs" }}{{ .happyEyeballs }}{{ else }}true{{ end }}
     tls = {{ default false .tls }}
 {{- if .tlsSni }}
     tls_sni = {{ .tlsSni | quote }}
@@ -161,6 +169,11 @@ data:
     strip_prefix = {{ default false .stripPrefix }}
     cache_enabled = {{ if hasKey . "cacheEnabled" }}{{ .cacheEnabled }}{{ else }}true{{ end }}
     allow_ttl_synthesis_with_cookie = {{ default false .allowTtlSynthesisWithCookie }}
+    query_key_mode = {{ default "raw" .queryKeyMode | quote }}
+    query_strip_params = [{{- range $i, $p := .queryStripParams }}{{ if $i }}, {{ end }}{{ $p | quote }}{{- end }}]
+    query_allow_params = [{{- range $i, $p := .queryAllowParams }}{{ if $i }}, {{ end }}{{ $p | quote }}{{- end }}]
+    query_sort_params = {{ default false .querySortParams }}
+    max_stream_duration_ms = {{ if hasKey . "maxStreamDurationMs" }}{{ .maxStreamDurationMs }}{{ else }}0{{ end }}
 {{- if .defaultTtl }}
     default_ttl = {{ .defaultTtl | quote }}
 {{- end }}

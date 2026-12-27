@@ -1280,6 +1280,7 @@ TEST(ProxyLoopback, V210PerIpCapAccessLogTracingServerTimingAndWcdCookieGuard) {
     cfg->server.cpu_affinity = false;
     cfg->server.log_level = LogLevel::Info;
     cfg->server.access_log = true;
+    cfg->server.emit_request_id_header = true;
     cfg->server.max_connections_per_ip = 2;
     cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
 
@@ -1930,4 +1931,434 @@ TEST(ProxyLoopback, V221RequestIdNonLeakServerTimingGateAndPurgeCanonicalization
 
     server.shutdown_gracefully();
     origin.stop();
+}
+
+TEST(ProxyLoopback, V230IdleProgressSseStreamingAndMaxStreamDuration) {
+    // Raw streaming TCP origin sending chunked text/event-stream responses spaced 300ms apart
+    // for ~1.8s (exceeding body_timeout=1000ms) so idle-progress refresh & max_stream_duration_ms
+    // are verified end-to-end.
+    UniqueFd lfd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    ASSERT_TRUE(lfd.valid());
+    int one = 1;
+    (void)::setsockopt(lfd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    ASSERT_EQ(::bind(lfd.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)), 0);
+    ASSERT_EQ(::listen(lfd.get(), 16), 0);
+    socklen_t slen = sizeof(sin);
+    ASSERT_EQ(::getsockname(lfd.get(), reinterpret_cast<sockaddr*>(&sin), &slen), 0);
+    const uint16_t origin_port = ntohs(sin.sin_port);
+
+    std::atomic<bool> stop_origin{false};
+    std::atomic<int> sse_origin_hits{0};
+    std::jthread origin_thread([&, raw_lfd = lfd.get()]() {
+        while (!stop_origin.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = raw_lfd, .events = POLLIN, .revents = 0};
+            const int pr = ::poll(&pfd, 1, 50);
+            if (pr <= 0) continue;
+            UniqueFd cfd(::accept4(raw_lfd, nullptr, nullptr, SOCK_CLOEXEC));
+            if (!cfd.valid()) continue;
+
+            std::string req;
+            char buf[2048];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::recv(cfd.get(), buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            if (req.find("GET /healthz ") == 0) {
+                const std::string_view ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                (void)::send(cfd.get(), ok.data(), ok.size(), MSG_NOSIGNAL);
+                continue;
+            }
+            const bool is_capped = (req.find("GET /capped") == 0);
+            const int total_chunks = is_capped ? 12 : 6;
+            if (!is_capped) {
+                sse_origin_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+            const std::string_view hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: public, max-age=60\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n";
+            if (::send(cfd.get(), hdr.data(), hdr.size(), MSG_NOSIGNAL) <= 0) continue;
+
+            bool broken = false;
+            for (int i = 0; i < total_chunks && !stop_origin.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                const std::string payload = std::format("data: ev{}\n\n", i);
+                const std::string chunk = std::format("{:x}\r\n{}\r\n", payload.size(), payload);
+                if (::send(cfd.get(), chunk.data(), chunk.size(), MSG_NOSIGNAL) <= 0) {
+                    broken = true;
+                    break;
+                }
+            }
+            if (!broken) {
+                const std::string_view fin = "0\r\n\r\n";
+                (void)::send(cfd.get(), fin.data(), fin.size(), MSG_NOSIGNAL);
+            }
+        }
+    });
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Error;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = true;
+    cfg->cache.l0.enabled = true;
+    cfg->cache.l1.shards = 4;
+    cfg->cache.l1.max_bytes = 8ULL * 1024 * 1024;
+    cfg->cache.max_object_bytes = 256 * 1024;
+
+    config::UpstreamConfig up;
+    up.name = "sse_origin";
+    up.servers.push_back(config::EndpointAddr{"127.0.0.1", origin_port});
+    up.header_timeout = std::chrono::milliseconds(2000);
+    up.body_timeout = std::chrono::milliseconds(1000); // 1s idle timeout < 1.8s total stream!
+    up.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(up);
+
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/capped",
+        .upstream = "sse_origin",
+        .cache_enabled = true,
+        .max_stream_duration_ms = 1200,
+    });
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/",
+        .upstream = "sse_origin",
+        .cache_enabled = true,
+        .max_stream_duration_ms = 0, // unlimited; idle-progress timeout only
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    // 1. /sse lasts ~1.8s (> 1s body_timeout) and completes cleanly with all 6 chunks!
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request("GET /sse HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n");
+        ASSERT_EQ(r.status, 200u);
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_NE(r.body.find(std::format("data: ev{}\n\n", i)), std::string::npos);
+        }
+    }
+
+    // 2. Second /sse request MUST hit origin again (text/event-stream is never buffered/cached!).
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request("GET /sse HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n");
+        ASSERT_EQ(r.status, 200u);
+        EXPECT_EQ(sse_origin_hits.load(), 2);
+    }
+
+    // 3. /capped (max_stream_duration_ms = 1200ms) hard-caps the 3.6s stream early!
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r =
+            c.request("GET /capped HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        EXPECT_EQ(r.status, 200u);
+        EXPECT_LT(elapsed_ms, 2800);
+        EXPECT_EQ(r.body.find("data: ev11\n\n"), std::string::npos);
+    }
+
+    stop_origin.store(true, std::memory_order_release);
+    server.shutdown_gracefully();
+}
+
+TEST(ProxyLoopback, V230Upstream5xxRetryBudgetAndHappyEyeballs) {
+    // 1. RFC 8305 §4 Happy Eyeballs family interleaving in build_runtime_snapshot().
+    {
+        auto he_cfg = std::make_shared<config::Config>();
+        config::UpstreamConfig u;
+        u.name = "dual";
+        u.happy_eyeballs = true;
+        u.servers = {
+            config::EndpointAddr{"127.0.0.1", 8080},
+            config::EndpointAddr{"127.0.0.2", 8080},
+            config::EndpointAddr{"::1", 8080},
+            config::EndpointAddr{"::2", 8080},
+        };
+        he_cfg->upstreams.push_back(u);
+        he_cfg->routes.push_back(config::RouteConfig{.host = "*", .prefix = "/", .upstream = "dual"});
+
+        auto snap = build_runtime_snapshot(he_cfg);
+        ASSERT_OK(snap);
+        ASSERT_EQ((*snap)->clusters[0].backends.size(), 4u);
+        EXPECT_EQ((*snap)->clusters[0].backends[0].resolved.addr.ss_family, AF_INET6);
+        EXPECT_EQ((*snap)->clusters[0].backends[1].resolved.addr.ss_family, AF_INET);
+        EXPECT_EQ((*snap)->clusters[0].backends[2].resolved.addr.ss_family, AF_INET6);
+        EXPECT_EQ((*snap)->clusters[0].backends[3].resolved.addr.ss_family, AF_INET);
+
+        // With happy_eyeballs = false, original order is preserved.
+        he_cfg->upstreams[0].happy_eyeballs = false;
+        auto snap_off = build_runtime_snapshot(he_cfg);
+        ASSERT_OK(snap_off);
+        EXPECT_EQ((*snap_off)->clusters[0].backends[0].resolved.addr.ss_family, AF_INET);
+        EXPECT_EQ((*snap_off)->clusters[0].backends[1].resolved.addr.ss_family, AF_INET);
+        EXPECT_EQ((*snap_off)->clusters[0].backends[2].resolved.addr.ss_family, AF_INET6);
+        EXPECT_EQ((*snap_off)->clusters[0].backends[3].resolved.addr.ss_family, AF_INET6);
+    }
+
+    // 2. End-to-end idempotent 503 retry, POST non-retry, and retry_budget_percent = 0 enforcement.
+    std::atomic<int> bad_hits{0};
+    std::atomic<int> good_hits{0};
+    MockOrigin bad_origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        if (req.path.view(base) == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        bad_hits.fetch_add(1, std::memory_order_relaxed);
+        return "HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\ndown";
+    });
+    MockOrigin good_origin([&](const ParsedHead& req, std::string_view base) -> std::string {
+        if (req.path.view(base) == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        good_hits.fetch_add(1, std::memory_order_relaxed);
+        return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 7\r\n\r\nhealthy";
+    });
+    const uint16_t bad_port = bad_origin.start();
+    const uint16_t good_port = good_origin.start();
+    ASSERT_GT(bad_port, 0u);
+    ASSERT_GT(good_port, 0u);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Error;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = true;
+
+    config::UpstreamConfig u_retry;
+    u_retry.name = "retry_up";
+    u_retry.balancer = config::BalancerPolicy::RoundRobin;
+    u_retry.servers = {
+        config::EndpointAddr{"127.0.0.1", bad_port},
+        config::EndpointAddr{"127.0.0.1", good_port},
+    };
+    u_retry.retry_on_5xx = true;
+    u_retry.max_retries = 1;
+    u_retry.retry_budget_percent = 20;
+    u_retry.passive_fail_threshold = 100; // keep both eligible so RR hits bad_origin deterministically
+    u_retry.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u_retry);
+
+    config::UpstreamConfig u_nobudget = u_retry;
+    u_nobudget.name = "nobudget_up";
+    u_nobudget.retry_budget_percent = 0; // 0% budget denies all 5xx retries
+    cfg->upstreams.push_back(u_nobudget);
+
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*", .prefix = "/nobudget", .upstream = "nobudget_up", .cache_enabled = false});
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*", .prefix = "/", .upstream = "retry_up", .cache_enabled = false});
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    TestClient c;
+    ASSERT_TRUE(c.connect_to(proxy_port));
+
+    // GET #1 hits bad_origin (RR idx 0) -> 503 -> retries to good_origin -> 200 "healthy"!
+    const auto r_get = c.request("GET /item HTTP/1.1\r\nHost: app.local\r\n\r\n");
+    ASSERT_EQ(r_get.status, 200u);
+    EXPECT_EQ(r_get.body, "healthy");
+    EXPECT_EQ(bad_hits.load(), 1);
+    EXPECT_EQ(good_hits.load(), 1);
+
+    // Send 2 POSTs under RoundRobin: one hits good_origin (200), one hits bad_origin (503) and
+    // MUST NOT retry onto good_origin!
+    const auto r_post1 = c.request(
+        "POST /submit HTTP/1.1\r\nHost: app.local\r\nContent-Length: 2\r\n\r\nhi");
+    const auto r_post2 = c.request(
+        "POST /submit HTTP/1.1\r\nHost: app.local\r\nContent-Length: 2\r\n\r\nhi");
+    EXPECT_TRUE((r_post1.status == 200u && r_post2.status == 503u) ||
+                (r_post1.status == 503u && r_post2.status == 200u));
+    EXPECT_EQ(bad_hits.load(), 2);
+    EXPECT_EQ(good_hits.load(), 2);
+
+    // Zero retry budget (/nobudget): GET hits bad_origin -> retry denied -> returns 503!
+    const auto r_nb = c.request("GET /nobudget/x HTTP/1.1\r\nHost: app.local\r\n\r\n");
+    ASSERT_EQ(r_nb.status, 503u);
+    EXPECT_EQ(r_nb.body, "down");
+
+    server.shutdown_gracefully();
+    bad_origin.stop();
+    good_origin.stop();
+}
+
+TEST(ProxyLoopback, V230AccessLogL0FastPathAndReadinessPolicies) {
+    MockOrigin origin([](const ParsedHead& req, std::string_view base) -> std::string {
+        if (req.path.view(base) == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        return "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\nContent-Length: 7\r\n\r\nl0-body";
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    // Pick a closed port for an optional down cluster.
+    uint16_t closed_port = 0;
+    {
+        UniqueFd tmp(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(tmp.valid());
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = 0;
+        ASSERT_EQ(::bind(tmp.get(), reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)), 0);
+        socklen_t slen = sizeof(sin);
+        ASSERT_EQ(::getsockname(tmp.get(), reinterpret_cast<sockaddr*>(&sin), &slen), 0);
+        closed_port = ntohs(sin.sin_port);
+    }
+
+    std::FILE* log_fp = std::tmpfile();
+    ASSERT_TRUE(log_fp != nullptr);
+    struct LogSinkGuard {
+        std::FILE* fp;
+        ~LogSinkGuard() {
+            Logger::instance().set_sink_for_test(nullptr);
+            if (fp) std::fclose(fp);
+        }
+    } log_guard{log_fp};
+    Logger::instance().set_sink_for_test(log_fp, /*allow_async=*/false);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Info;
+    cfg->server.access_log = true;
+    cfg->server.emit_request_id_header = false; // Decoupled from access_log -> L0 fast path!
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+
+    cfg->admin.enabled = true;
+    cfg->admin.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->admin.readiness_policy = config::ReadinessPolicy::RequiredClusters;
+
+    cfg->cache.enabled = true;
+    cfg->cache.l0.enabled = true;
+    cfg->cache.l1.shards = 4;
+    cfg->cache.l1.max_bytes = 8ULL * 1024 * 1024;
+    cfg->cache.max_object_bytes = 256 * 1024;
+
+    config::UpstreamConfig u_primary;
+    u_primary.name = "primary";
+    u_primary.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u_primary.required_for_readyz = true;
+    u_primary.health_check_interval = std::chrono::milliseconds(100);
+    u_primary.health_fall = 1;
+    u_primary.health_rise = 1;
+    cfg->upstreams.push_back(u_primary);
+
+    config::UpstreamConfig u_opt;
+    u_opt.name = "optional";
+    u_opt.servers = {config::EndpointAddr{"127.0.0.1", closed_port}};
+    u_opt.required_for_readyz = false;
+    u_opt.health_check_interval = std::chrono::milliseconds(100);
+    u_opt.health_check_timeout = std::chrono::milliseconds(100);
+    u_opt.health_fall = 1;
+    u_opt.health_rise = 1;
+    cfg->upstreams.push_back(u_opt);
+
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*", .prefix = "/", .upstream = "primary", .cache_enabled = true});
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+    const uint16_t admin_port = server.admin_bound_port();
+
+    auto admin_req = [&](std::string_view raw) -> SimpleResponse {
+        TestClient ac;
+        if (!ac.connect_to(admin_port)) return {};
+        return ac.request(raw);
+    };
+
+    // 1. Prime cache then hit L0 with access_log=true & emit_request_id_header=false:
+    //    NO X-Request-Id header on wire, L0 hit counter increments, comp=access logs req_id!
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r1 = c.request("GET /l0-fast HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        ASSERT_EQ(r1.status, 200u);
+        EXPECT_EQ(r1.body, "l0-body");
+        EXPECT_TRUE(r1.header("X-Request-Id").empty());
+
+        // Warm through L1 2-hit admission filter into L0, then hit L0 inline fast path!
+        for (int i = 0; i < 4; ++i) {
+            const auto rh = c.request("GET /l0-fast HTTP/1.1\r\nHost: app.local\r\n\r\n");
+            ASSERT_EQ(rh.status, 200u);
+            EXPECT_EQ(rh.body, "l0-body");
+            EXPECT_TRUE(rh.header("X-Request-Id").empty());
+        }
+        EXPECT_GE(server.stats_snapshot().l0_hits, 1ULL);
+
+        // Client-provided X-Request-Id IS still echoed on the response wire.
+        const auto r3 = c.request(
+            "GET /l0-fast HTTP/1.1\r\nHost: app.local\r\nX-Request-Id: client-echo-9\r\n\r\n");
+        ASSERT_EQ(r3.status, 200u);
+        EXPECT_EQ(r3.header("X-Request-Id"), "client-echo-9");
+    }
+
+    // 2. Wait for optional cluster health check to mark it down -> /readyz stays 200 under RequiredClusters!
+    const std::string opt_down_needle = std::format(
+        "httpccache_upstream_backend_up{{cluster=\"optional\",backend=\"127.0.0.1:{}\"}} 0\n",
+        closed_port);
+    bool opt_marked_down = false;
+    for (int i = 0; i < 60; ++i) {
+        const auto m = admin_req("GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n");
+        if (m.body.find(opt_down_needle) != std::string::npos) {
+            opt_marked_down = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(opt_marked_down);
+    EXPECT_EQ(admin_req("GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n").status, 200u);
+
+    // 3. Live reload to AllClusters -> /readyz flips to 503!
+    config::Config cand = *cfg;
+    cand.admin.readiness_policy = config::ReadinessPolicy::AllClusters;
+    ASSERT_OK(server.reload_from_config(cand));
+    EXPECT_EQ(admin_req("GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n").status, 503u);
+
+    // 4. Live reload to DrainOnly -> /readyz flips back to 200!
+    cand.admin.readiness_policy = config::ReadinessPolicy::DrainOnly;
+    ASSERT_OK(server.reload_from_config(cand));
+    EXPECT_EQ(admin_req("GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n").status, 200u);
+
+    server.shutdown_gracefully();
+    origin.stop();
+
+    std::fflush(log_fp);
+    std::rewind(log_fp);
+    std::string logs;
+    char lbuf[1024];
+    while (size_t n = std::fread(lbuf, 1, sizeof(lbuf), log_fp)) {
+        logs.append(lbuf, n);
+    }
+    EXPECT_NE(logs.find("comp=access"), std::string::npos);
+    EXPECT_NE(logs.find("cache=l0_hit"), std::string::npos);
+    EXPECT_NE(logs.find("req_id=client-echo-9"), std::string::npos);
 }

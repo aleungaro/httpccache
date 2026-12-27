@@ -1,4 +1,4 @@
-# httpccache example configuration (v2.2.1)
+# httpccache example configuration (v2.3.0)
 # Validate before deploying: httpccache --check-config config/httpccache.example.toml
 
 [server]
@@ -16,7 +16,8 @@ allowed_hosts = []               # Empty = allow any Host header; set allowlist 
 log_level = "info"               # debug | info | warn | error
 max_total_h2_streams = 4096      # Per-worker HTTP/2 virtual stream cap (rejects excess with REFUSED_STREAM)
 max_connections_per_ip = 0       # Per-worker per-client-IP connection cap (0 = unlimited)
-access_log = false               # Emit structured comp=access logs at info level with req_id / X-Request-Id
+access_log = false               # Emit structured comp=access logs at info level with req_id (keeps L0 inline fast path)
+emit_request_id_header = false   # Emit generated X-Request-Id response header when client did not send one (live-reloadable)
 disable_core_dumps = true        # Call prctl(PR_SET_DUMPABLE, 0) on Linux to protect TLS keys & secrets
 
 [server.tls]
@@ -37,7 +38,8 @@ listen = "127.0.0.1:9090"        # Bind to loopback or private network
 auth_token = ""                  # Inline Bearer token (fail-closed 403 when empty; mutually exclusive with auth_token_file)
 # auth_token_file = "/etc/httpccache/secrets/auth_token"  # Recommended: regular file mode 0600/0440 (no world/group-write)
 require_metrics_auth = false     # Set true to require Bearer auth on GET /metrics
-purge_rate_limit_per_sec = 100   # Token-bucket rate limit on POST /purge & auth failures (0 = unlimited, returns 429)
+purge_rate_limit_per_sec = 100   # Bounded per-IP token-bucket rate limit on POST /purge & auth failures (0 = unlimited, 429)
+readiness_policy = "required_clusters" # drain_only | any_cluster | all_clusters | required_clusters (live-reloadable)
 tls_enabled = false              # Enable HTTPS on [admin] listener (requires -DHTTPCCACHE_ENABLE_TLS=ON)
 tls_cert_file = ""               # Admin TLS certificate PEM path
 tls_key_file = ""                # Admin TLS private key PEM path (mode <= 0640)
@@ -98,6 +100,7 @@ max_pending_write_bytes = "64MiB"
 max_index_entries = 1_000_000
 max_tag_index_bytes = "64MiB"    # Memory cap for L2 Surrogate-Key tag index (sheds excess tags safely)
 dir_mode = "0700"                # Allowed: "0700", "0750", or "0770" (world access forbidden)
+sync_mode = "tombstones"         # L2 crash durability fdatasync policy: none | tombstones | batch (startup-only)
 
 [[upstreams]]
 name = "api_origin"
@@ -122,6 +125,11 @@ tls_ca_file = ""                 # Optional custom CA bundle for upstream verifi
 tls_verify = true                # Strict CA + SAN verification (never disable in production)
 tls_client_cert = ""             # Optional client cert for upstream mTLS
 tls_client_key = ""              # Optional client key for upstream mTLS (mode <= 0640)
+required_for_readyz = true       # Included in /readyz when admin.readiness_policy = "required_clusters" (live-reloadable)
+retry_on_5xx = false             # Retry idempotent bodyless GET/HEAD on 502/503/504 within retry budget (live-reloadable)
+max_retries = 1                  # Max upstream failover/5xx retries per request in [0, 3] (live-reloadable)
+retry_budget_percent = 20        # Sliding-window cluster retry budget % in [0, 100] (live-reloadable)
+happy_eyeballs = true            # RFC 8305 IPv6/IPv4 interleaving & fast alternate-family connect fallback (live-reloadable)
 
 [[upstreams]]
 name = "static_origin"
@@ -154,6 +162,7 @@ cache_enabled = true
 # query_strip_params = ["utm_source", "utm_medium", "fbclid"]  # Used when query_key_mode = "strip_list"
 # query_allow_params = ["page", "sort"]                        # Used when query_key_mode = "allow_list"
 # query_sort_params = false      # Sort retained query parameters lexicographically for higher cache hit ratio
+# max_stream_duration_ms = 0     # Hard cap on total streaming duration in ms (0 = unlimited, idle-progress timeout only)
 
 [[routes]]
 host = "*"
@@ -169,3 +178,4 @@ cache_enabled = true
 # query_strip_params = ["utm_source", "utm_medium", "fbclid"]  # Used when query_key_mode = "strip_list"
 # query_allow_params = ["page", "sort"]                        # Used when query_key_mode = "allow_list"
 # query_sort_params = false      # Sort retained query parameters lexicographically for higher cache hit ratio
+# max_stream_duration_ms = 0     # Hard cap on total streaming duration in ms (0 = unlimited, idle-progress timeout only)

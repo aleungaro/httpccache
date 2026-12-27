@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.3.0] - 2026-12-27
+
+### Added
+- **Streaming & SSE Resilience (`router`, `client_conn`, `upstream_exchange`, `upstream_response`, `response_delivery`)**:
+  - Converted `ClientBody`, `UpstreamBody`, and `ClientWrite` timers into **idle-progress timeouts** refreshed on forward byte progress (throttled at 250ms intervals, zero syscalls, zero overhead on L0/L1 hits) so long-lived chunked/SSE streams and large uploads never time out prematurely while making progress.
+  - Added live-reloadable per-route `max_stream_duration_ms` (`0` = unlimited, idle-progress timeout only; `> 0` = hard cap on total stream duration) replacing the hardcoded `body_timeout + client_write_timeout` cap.
+  - Bypassed cache buffering automatically for `Content-Type: text/event-stream` responses so Server-Sent Events stream immediately to clients.
+- **O(1) Worker Idle Timer Wheel (`worker`, `client_conn`)**:
+  - Replaced the 250ms O(N) full scan of `conns_` / `virtual_conns_` in `Worker::run_timeout_sweep()` with an intrusive 2-level hierarchical timing wheel (`64` × 250ms L0 slots + `64` × 16s L1 slots + overflow, `O(1)` arm/re-arm/unlink and `O(expired)` tick, zero list mutations on keep-alive L0 hits) eliminating sweep jitter across 10,000+ idle connections.
+- **Upstream Resilience — Shared Circuit Breaker, 5xx Retry Budgets, RFC 8305 Happy Eyeballs & Parallel DNS (`health`, `dns_refresher`, `runtime_snapshot`, `upstream_exchange`, `upstream_response`)**:
+  - Shared lock-free passive circuit-breaker state (`SharedBackendHealth` atomics with CAS-claimed single cross-worker half-open probe) across all workers.
+  - Added idempotent 5xx retries (`upstream.retry_on_5xx`, `max_retries` in `[0, 3]`, `retry_budget_percent` in `[0, 100]`) backed by lock-free sliding-window `ClusterRetryBudget` (10×1s buckets with low-QPS floor) for bodyless `GET`/`HEAD` requests on `502`/`503`/`504` before client headers are sent.
+  - Added RFC 8305 Happy Eyeballs (`upstream.happy_eyeballs`, default `true`): interleaves `IPv6, IPv4, ...` backends in `RuntimeSnapshot` and immediately fails over to the alternate address family on connect failure/timeout.
+  - Parallelized `DnsRefresher` (`kMaxConcurrentResolves = 4`) so slow/blackholed DNS zones never head-of-line block other clusters.
+- **L2 Crash Durability, O(wrapped_seg) Prune & Priority Tombstone Queue (`l2_disk`, `manager`, `config`)**:
+  - Added `cache.l2.sync_mode` (`"none"` | `"tombstones"` default | `"batch"`) issuing `fdatasync()` on segment init/wrap and purge tombstones, per-segment reverse tracking for `O(wrapped_seg)` wrap pruning, and a dedicated `tombstone_queue_` (`4096` jobs) drained before data writes.
+- **Decoupled `access_log` L0 Fast Path, Policy-Aware `/readyz`, Split Cert Expiry Metrics & Per-IP Admin Rate Limiter (`response_delivery`, `client_conn`, `admin_server`, `admin_hooks`, `server`)**:
+  - Added live-reloadable `server.emit_request_id_header` (default `false`): `server.access_log = true` logs `comp=access` with `req_id` at `info` level while preserving the zero-alloc single-`send()` L0 inline fast path (wire `X-Request-Id` is emitted only when client sent it or `emit_request_id_header = true`).
+  - Added live-reloadable `admin.readiness_policy` (`"drain_only"` | `"any_cluster"` | `"all_clusters"` | `"required_clusters"` default) and per-upstream `required_for_readyz`, always including worker-heartbeat health in `/readyz`.
+  - Emitted split `httpccache_tls_cert_not_after_seconds{plane="ingress"}` and `{plane="admin"}` gauges alongside the aggregate expiry metric.
+  - Replaced global admin token buckets with bounded SipHash-keyed per-IP `PerIpRateLimiter` buckets (capped at 1024 IPs with O(1) LRU eviction).
+- **Security, Packaging, Fuzzing & CI/Release Supply Chain (`secret_file`, `tls_context`, `CMakeLists.txt`, `Dockerfile`, `.github/workflows/*`, `deploy/*`, `tests/fuzz/*`)**:
+  - Unified secret-file permission validation (`07137` mask) across auth tokens and TLS private keys; restricted TLS 1.2 ciphers to ECDHE-only (`ECDHE+AESGCM:ECDHE+CHACHA20`).
+  - Lowered CMake minimum to `3.25`, added Clang `HTTPCCACHE_ENABLE_FUZZER` with 5 libFuzzer targets (including production `Http2ClientSession` fuzzing), optional distroless Docker runtime (`gcr.io/distroless/cc-debian12:nonroot`), SHA-pinned CI/Release/Fuzz workflows (Trivy, Syft SPDX SBOM, Cosign, SLSA, CPack, Helm OCI), hardened Helm chart (`NetworkPolicy`, headless admin Service, `startupProbe`, `preStop`, directory-mounted config for live SIGHUP), and new Prometheus alert rules (`HttpccacheUpstreamTimeoutsHigh`, `HttpccacheL2TagIndexSheds`).
+- **Verification & Conformance**:
+  - Extended black-box conformance suite to **93 cases (`T01`–`T93`)** covering `drain_only` `/readyz` + SIE (`T90`), idempotent 5xx retries (`T91`), idle-progress SSE streaming (`T92`), and decoupled `access_log` L0 fast path (`T93`).
+
+---
+
 ## [2.2.1] - 2026-12-09
 
 ### Security & Hardening Fixes

@@ -330,8 +330,11 @@ L2DiskCache::~L2DiskCache() {
     shutdown();
 }
 
-VoidResult L2DiskCache::open() {
+VoidResult L2DiskCache::open(std::optional<config::L2SyncMode> sync_mode_override) {
     if (opened_.load(std::memory_order_acquire)) return {};
+    if (sync_mode_override.has_value()) {
+        cfg_.sync_mode = *sync_mode_override;
+    }
 
     // GAP-LOW-10 + V167-HIGH-08: Roll back partial state (including already-started I/O threads)
     // cleanly if any step in open() fails.
@@ -339,15 +342,18 @@ VoidResult L2DiskCache::open() {
         opened_.store(false, std::memory_order_release);
         stop_and_join_threads();
         segments_.clear();
+        seg_keys_.clear();
         reader_queues_.clear();
         reader_active_slots_.clear();
         {
             std::scoped_lock lk(write_mu_);
+            tombstone_queue_.clear();
             write_queue_.clear();
             active_batch_hash_count_ = 0;
             active_batch_write_count_ = 0;
             pending_write_bytes_ = 0;
             next_write_seq_ = 1;
+            writer_in_batch_ = false;
             pending_or_inflight_writes_.store(0, std::memory_order_relaxed);
             write_stopping_ = false;
             bulk_purge_fence_head_ = 0;
@@ -444,6 +450,7 @@ VoidResult L2DiskCache::open() {
     }
 
     segments_.reserve(num_segments_);
+    seg_keys_.assign(num_segments_, {});
     struct FoundSeg {
         uint32_t id;
         uint64_t gen;
@@ -576,6 +583,9 @@ VoidResult L2DiskCache::open() {
         rollback();
         return std::unexpected(Error::from_errno(saved_errno, "write initial L2 SegmentHeader"));
     }
+    if (cfg_.sync_mode != config::L2SyncMode::None) {
+        (void)sync_segment_fd(active_seg.fd.get(), active_seg_idx_, "fdatasync_open_init");
+    }
     active_seg.generation.store(active_generation_, std::memory_order_release);
     // SEC2-LOW-03: Prune any recovered slots that pointed into the newly overwritten active segment.
     prune_index_on_wrap(active_seg_idx_, active_generation_, now_wall_s);
@@ -659,6 +669,7 @@ void L2DiskCache::shutdown() {
     reader_queues_.clear();
     reader_active_slots_.clear();
     segments_.clear();
+    seg_keys_.clear();
 }
 
 void L2DiskCache::scan_segment(SegmentState& seg, int64_t now_wall_s) {
@@ -882,6 +893,20 @@ void L2DiskCache::record_io_error(std::string_view op,
     }
 }
 
+bool L2DiskCache::sync_segment_fd(int fd, uint32_t seg_id, std::string_view op) noexcept {
+    while (true) {
+        if (::fdatasync(fd) == 0) {
+            fdatasyncs_completed_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        record_io_error(op, seg_id, 0, 0, errno);
+        return false;
+    }
+}
+
 void L2DiskCache::record_crc_error(std::string_view reason,
                                    uint32_t seg_id,
                                    uint64_t off) noexcept {
@@ -1055,6 +1080,12 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
                                std::optional<uint64_t> expected_epoch,
                                std::string_view primary_key_raw,
                                std::span<const std::string> tags) {
+    // Pre-reserve per-segment reverse tracking before taking shard.mu so recording primary_hash
+    // after a successful index insert/update is guaranteed noexcept.
+    if (slot.seg_id < seg_keys_.size()) {
+        seg_keys_[slot.seg_id].reserve(seg_keys_[slot.seg_id].size() + 1);
+    }
+
     auto& shard = index_shards_[primary_hash & (kNumIndexShards - 1)];
     std::unique_lock lk(shard.mu);
 
@@ -1091,6 +1122,12 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
                (a.generation == b.generation && a.offset >= b.offset);
     };
 
+    auto record_seg_key = [&]() noexcept {
+        if (slot.seg_id < seg_keys_.size()) {
+            seg_keys_[slot.seg_id].push_back(primary_hash);
+        }
+    };
+
     auto it = shard.map.find(primary_hash);
     if (it == shard.map.end()) {
         if (total_index_entries_.load(std::memory_order_relaxed) >= cfg_.max_index_entries) {
@@ -1104,6 +1141,8 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         shard.map.emplace(primary_hash, std::move(b));
         total_index_entries_.fetch_add(1, std::memory_order_relaxed);
         index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
+        lk.unlock();
+        record_seg_key();
         return true;
     }
 
@@ -1141,9 +1180,15 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
 
     for (uint8_t i = 0; i < bucket.count; ++i) {
         if (bucket.at(i).vary_sig_hash == slot.vary_sig_hash) {
+            bool replaced = false;
             if (slot_newer_or_eq(slot, bucket.at(i))) {
                 bucket.at(i) = slot;
                 index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
+                replaced = true;
+            }
+            lk.unlock();
+            if (replaced) {
+                record_seg_key();
             }
             return true;
         }
@@ -1170,6 +1215,8 @@ bool L2DiskCache::upsert_index(uint64_t primary_hash,
         bucket.at(victim) = slot;
         index_slot_tags(shard, primary_hash, slot.vary_sig_hash, primary_key_raw, tags);
     }
+    lk.unlock();
+    record_seg_key();
     return true;
 }
 
@@ -1467,20 +1514,26 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return false;
 
-        for (auto it = write_queue_.begin(); it != write_queue_.end();) {
-            if (!it->is_tombstone && it->key.hash == key.hash && it->put_seq < max_put_seq &&
-                it->resp &&
-                (it->resp->vary.vary_sig_hash == vary.vary_sig_hash ||
-                 it->resp->vary.vary_names_hash != vary.vary_names_hash)) {
-                pending_write_bytes_ -= it->est_bytes;
-                pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                it = write_queue_.erase(it);
-                erased_queued = true;
-            } else {
-                ++it;
+        auto erase_older_writes = [&](std::deque<WriteJob>& q) {
+            for (auto it = q.begin(); it != q.end();) {
+                if (!it->is_tombstone && it->key.hash == key.hash && it->put_seq < max_put_seq &&
+                    it->resp &&
+                    (it->resp->vary.vary_sig_hash == vary.vary_sig_hash ||
+                     it->resp->vary.vary_names_hash != vary.vary_names_hash)) {
+                    if (it->counted_in_pending_bytes) {
+                        pending_write_bytes_ -= it->est_bytes;
+                    }
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    it = q.erase(it);
+                    erased_queued = true;
+                } else {
+                    ++it;
+                }
             }
-        }
-        if (erased_queued && write_queue_.empty() && pending_write_bytes_ == 0) {
+        };
+        erase_older_writes(write_queue_);
+        erase_older_writes(tombstone_queue_);
+        if (erased_queued && tombstone_queue_.empty() && write_queue_.empty() && !writer_in_batch_) {
             queue_became_empty = true;
         }
 
@@ -1599,27 +1652,31 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
     {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return superseded;
-        if (write_queue_.size() >= kMaxWriteJobs * 2) {
-            for (auto it = write_queue_.end(); it != write_queue_.begin();) {
-                --it;
-                if (!it->is_tombstone) {
+        // Cancel any matching older demotion that slipped into write_queue_ between Step 1 & Step 3
+        // so draining tombstone_queue_ first can never persist this tombstone ahead of an older write.
+        for (auto it = write_queue_.begin(); it != write_queue_.end();) {
+            if (!it->is_tombstone && it->key.hash == key.hash && it->put_seq < max_put_seq &&
+                it->resp &&
+                (it->resp->vary.vary_sig_hash == vary.vary_sig_hash ||
+                 it->resp->vary.vary_names_hash != vary.vary_names_hash)) {
+                if (it->counted_in_pending_bytes) {
                     pending_write_bytes_ -= it->est_bytes;
-                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                    write_queue_.erase(it);
-                    write_drops_.fetch_add(1, std::memory_order_relaxed);
-                    break;
                 }
+                pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                it = write_queue_.erase(it);
+            } else {
+                ++it;
             }
         }
-        if (write_queue_.size() < kMaxWriteJobs * 4) {
-            notify = write_queue_.empty();
-            // V164-LOW-02: Enqueue before bumping pending_write_bytes_ so OOM cannot drift budget.
-            write_queue_.push_back(WriteJob{
+        if (tombstone_queue_.size() < kMaxTombstoneJobs) {
+            notify = tombstone_queue_.empty() && write_queue_.empty();
+            tombstone_queue_.push_back(WriteJob{
                 .is_tombstone = true,
                 .is_variant_tombstone = true,
                 .is_soft_tombstone = false,
                 .is_prefix_tombstone = false,
                 .prefix_needs_index_rescan = false,
+                .counted_in_pending_bytes = false,
                 .soft_purge_wall_s = 0,
                 .key = key,
                 .resp = nullptr,
@@ -1629,10 +1686,9 @@ bool L2DiskCache::invalidate_variant_before_seq(const PrimaryKey& key,
                 .put_seq = max_put_seq,
                 .write_seq = next_write_seq_++,
             });
-            pending_write_bytes_ += est;
         } else {
             dropped = true;
-            dropped_qsz = write_queue_.size();
+            dropped_qsz = tombstone_queue_.size();
         }
     }
     if (dropped) {
@@ -1658,7 +1714,8 @@ void L2DiskCache::invalidate_if_present(const PrimaryKey& key) {
 
 void L2DiskCache::enqueue_whole_key_tombstone(const PrimaryKey& key,
                                               std::optional<uint64_t> fixed_write_seq) {
-    // SEC2-HIGH-07: Enqueue lightweight on-disk Tombstone record so restarts cannot resurrect.
+    // SEC2-HIGH-07: Enqueue lightweight on-disk Tombstone record in dedicated priority queue so
+    // heavy L1 demotion storms never drop tombstones and restarts cannot resurrect purged keys.
     const size_t est = key.raw.size() + sizeof(RecordHeader);
     if (est + kDataStartOffset > cfg_.segment_size) {
         record_tombstone_drop("oversized", 0);
@@ -1670,30 +1727,34 @@ void L2DiskCache::enqueue_whole_key_tombstone(const PrimaryKey& key,
     {
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return;
-        // GAP-MED-12: Never silently drop a Tombstone under write saturation — evict a pending
-        // normal write job to make room so persisted invalidations remain durable across restarts.
-        if (write_queue_.size() >= kMaxWriteJobs * 2) {
-            for (auto it = write_queue_.end(); it != write_queue_.begin();) {
-                --it;
-                if (!it->is_tombstone) {
-                    pending_write_bytes_ -= it->est_bytes;
+        const uint64_t seq = fixed_write_seq.value_or(next_write_seq_++);
+        // Cancel any older queued write for this key so draining tombstone_queue_ first
+        // cannot write an older demotion AFTER this tombstone on disk!
+        auto erase_older = [&](std::deque<WriteJob>& q) {
+            for (auto it = q.begin(); it != q.end();) {
+                if (!it->is_tombstone && it->key.hash == key.hash && it->write_seq < seq) {
+                    if (it->counted_in_pending_bytes) {
+                        pending_write_bytes_ -= it->est_bytes;
+                    }
                     pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                    write_queue_.erase(it);
-                    write_drops_.fetch_add(1, std::memory_order_relaxed);
-                    break;
+                    it = q.erase(it);
+                } else {
+                    ++it;
                 }
             }
-        }
-        if (write_queue_.size() < kMaxWriteJobs * 4) {
-            notify = write_queue_.empty();
-            const uint64_t seq = fixed_write_seq.value_or(next_write_seq_++);
-            // V164-LOW-02: Enqueue before bumping pending_write_bytes_ so OOM cannot drift budget.
-            write_queue_.push_back(WriteJob{
+        };
+        erase_older(write_queue_);
+        erase_older(tombstone_queue_);
+
+        if (tombstone_queue_.size() < kMaxTombstoneJobs) {
+            notify = tombstone_queue_.empty() && write_queue_.empty();
+            tombstone_queue_.push_back(WriteJob{
                 .is_tombstone = true,
                 .is_variant_tombstone = false,
                 .is_soft_tombstone = false,
                 .is_prefix_tombstone = false,
                 .prefix_needs_index_rescan = false,
+                .counted_in_pending_bytes = false,
                 .soft_purge_wall_s = 0,
                 .key = key,
                 .resp = nullptr,
@@ -1703,10 +1764,9 @@ void L2DiskCache::enqueue_whole_key_tombstone(const PrimaryKey& key,
                 .put_seq = 0,
                 .write_seq = seq,
             });
-            pending_write_bytes_ += est;
         } else {
             dropped = true;
-            dropped_qsz = write_queue_.size();
+            dropped_qsz = tombstone_queue_.size();
         }
     }
     if (dropped) {
@@ -1733,26 +1793,43 @@ uint64_t L2DiskCache::enqueue_soft_tombstone(const PrimaryKey& key,
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return UINT64_MAX;
         seq = fixed_write_seq.value_or(next_write_seq_++);
-        if (write_queue_.size() >= kMaxWriteJobs * 2) {
-            for (auto it = write_queue_.end(); it != write_queue_.begin();) {
-                --it;
-                if (!it->is_tombstone) {
+        const bool was_empty = tombstone_queue_.empty() && write_queue_.empty();
+        // Preserve chronological ordering with any older matching queued writes in write_queue_:
+        // drop non-SWR/SIE writes immediately; hoist SWR/SIE writes into tombstone_queue_ right
+        // before the soft tombstone so disk order remains [write -> soft_tombstone].
+        for (auto it = write_queue_.begin(); it != write_queue_.end();) {
+            if (!it->is_tombstone && it->key.hash == key.hash && it->key.raw == key.raw &&
+                it->write_seq < seq) {
+                const bool has_stale =
+                    it->resp && compute_stale_window_s(it->resp->forbid_stale,
+                                                       it->resp->requires_revalidation,
+                                                       it->resp->stale_while_revalidate_s,
+                                                       it->resp->stale_if_error_s) > 0;
+                if (it->counted_in_pending_bytes) {
                     pending_write_bytes_ -= it->est_bytes;
-                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                    write_queue_.erase(it);
-                    write_drops_.fetch_add(1, std::memory_order_relaxed);
-                    break;
                 }
+                if (has_stale) {
+                    WriteJob hoisted = std::move(*it);
+                    hoisted.counted_in_pending_bytes = false;
+                    it = write_queue_.erase(it);
+                    tombstone_queue_.push_back(std::move(hoisted));
+                } else {
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    it = write_queue_.erase(it);
+                }
+            } else {
+                ++it;
             }
         }
-        if (write_queue_.size() < kMaxWriteJobs * 4) {
-            notify = write_queue_.empty();
-            write_queue_.push_back(WriteJob{
+        if (tombstone_queue_.size() < kMaxTombstoneJobs) {
+            notify = was_empty;
+            tombstone_queue_.push_back(WriteJob{
                 .is_tombstone = true,
                 .is_variant_tombstone = false,
                 .is_soft_tombstone = true,
                 .is_prefix_tombstone = false,
                 .prefix_needs_index_rescan = false,
+                .counted_in_pending_bytes = false,
                 .soft_purge_wall_s = soft_wall_s,
                 .key = key,
                 .resp = nullptr,
@@ -1762,10 +1839,9 @@ uint64_t L2DiskCache::enqueue_soft_tombstone(const PrimaryKey& key,
                 .put_seq = 0,
                 .write_seq = seq,
             });
-            pending_write_bytes_ += est;
         } else {
             dropped = true;
-            dropped_qsz = write_queue_.size();
+            dropped_qsz = tombstone_queue_.size();
         }
     }
     if (dropped) {
@@ -1793,26 +1869,15 @@ uint64_t L2DiskCache::enqueue_prefix_tombstone(const PrimaryKey& encoded_prefix_
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return UINT64_MAX;
         seq = next_write_seq_++;
-        if (write_queue_.size() >= kMaxWriteJobs * 2) {
-            for (auto it = write_queue_.end(); it != write_queue_.begin();) {
-                --it;
-                if (!it->is_tombstone) {
-                    pending_write_bytes_ -= it->est_bytes;
-                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                    write_queue_.erase(it);
-                    write_drops_.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        }
-        if (write_queue_.size() < kMaxWriteJobs * 4) {
-            notify = write_queue_.empty();
-            write_queue_.push_back(WriteJob{
+        if (tombstone_queue_.size() < kMaxTombstoneJobs) {
+            notify = tombstone_queue_.empty() && write_queue_.empty();
+            tombstone_queue_.push_back(WriteJob{
                 .is_tombstone = true,
                 .is_variant_tombstone = false,
                 .is_soft_tombstone = soft,
                 .is_prefix_tombstone = true,
                 .prefix_needs_index_rescan = true,
+                .counted_in_pending_bytes = false,
                 .soft_purge_wall_s = soft ? soft_wall_s : 0,
                 .key = encoded_prefix_key,
                 .resp = nullptr,
@@ -1822,10 +1887,9 @@ uint64_t L2DiskCache::enqueue_prefix_tombstone(const PrimaryKey& encoded_prefix_
                 .put_seq = 0,
                 .write_seq = seq,
             });
-            pending_write_bytes_ += est;
         } else {
             dropped = true;
-            dropped_qsz = write_queue_.size();
+            dropped_qsz = tombstone_queue_.size();
         }
     }
     if (dropped) {
@@ -1854,6 +1918,11 @@ size_t L2DiskCache::soft_invalidate(const PrimaryKey& key, int64_t now_s) {
                     ++queued_hits;
                 }
             }
+            for (const auto& j : tombstone_queue_) {
+                if (!j.is_tombstone && j.key.hash == key.hash && j.key.raw == key.raw) {
+                    ++queued_hits;
+                }
+            }
             for (size_t i = 0; i < active_batch_write_count_; ++i) {
                 const WriteJob* ab = active_batch_writes_[i];
                 if (ab && ab->key.hash == key.hash && ab->key.raw == key.raw) {
@@ -1862,9 +1931,15 @@ size_t L2DiskCache::soft_invalidate(const PrimaryKey& key, int64_t now_s) {
             }
         }
     }
+    // Soft-invalidate currently indexed slots BEFORE notifying the writer thread so the writer's
+    // soft-tombstone handler cannot race ahead and prune stale_window_s==0 entries before we count
+    // them, then sweep any pre-tombstone writes that landed between the two steps.
+    const size_t pre_hits =
+        soft_invalidate_index(key.hash, now_s, now_s, std::nullopt, std::nullopt);
     const uint64_t tomb_seq = enqueue_soft_tombstone(key, now_s);
-    const size_t idx_hits =
+    const size_t post_hits =
         soft_invalidate_index(key.hash, now_s, now_s, std::nullopt, tomb_seq);
+    const size_t idx_hits = std::max(pre_hits, post_hits);
     return idx_hits > 0 ? idx_hits : queued_hits;
 }
 
@@ -1986,19 +2061,25 @@ std::vector<PrimaryKey> L2DiskCache::purge_tag(std::string_view tag,
             return purged;
         }
         bool erased_any = false;
-        for (auto it = write_queue_.begin(); it != write_queue_.end();) {
-            if (!it->is_tombstone && it->resp &&
-                surrogate_keys_contain(it->resp->surrogate_keys, tag)) {
-                record_purged(std::move(it->key));
-                pending_write_bytes_ -= it->est_bytes;
-                pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                it = write_queue_.erase(it);
-                erased_any = true;
-            } else {
-                ++it;
+        auto cancel_tagged = [&](std::deque<WriteJob>& q) {
+            for (auto it = q.begin(); it != q.end();) {
+                if (!it->is_tombstone && it->resp &&
+                    surrogate_keys_contain(it->resp->surrogate_keys, tag)) {
+                    record_purged(std::move(it->key));
+                    if (it->counted_in_pending_bytes) {
+                        pending_write_bytes_ -= it->est_bytes;
+                    }
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    it = q.erase(it);
+                    erased_any = true;
+                } else {
+                    ++it;
+                }
             }
-        }
-        if (erased_any && write_queue_.empty() && pending_write_bytes_ == 0) {
+        };
+        cancel_tagged(write_queue_);
+        cancel_tagged(tombstone_queue_);
+        if (erased_any && tombstone_queue_.empty() && write_queue_.empty() && !writer_in_batch_) {
             queue_became_empty = true;
         }
         for (size_t i = 0; i < active_batch_write_count_; ++i) {
@@ -2121,6 +2202,12 @@ std::vector<PrimaryKey> L2DiskCache::soft_invalidate_tag(
             return affected;
         }
         for (const auto& j : write_queue_) {
+            if (!j.is_tombstone && j.resp &&
+                surrogate_keys_contain(j.resp->surrogate_keys, tag)) {
+                record_affected(j.key);
+            }
+        }
+        for (const auto& j : tombstone_queue_) {
             if (!j.is_tombstone && j.resp &&
                 surrogate_keys_contain(j.resp->surrogate_keys, tag)) {
                 record_affected(j.key);
@@ -2264,6 +2351,7 @@ size_t L2DiskCache::invalidate_prefix(std::string_view scheme,
         std::scoped_lock lk(write_mu_);
         if (write_stopping_) return 0;
 
+        const bool was_empty = tombstone_queue_.empty() && write_queue_.empty();
         bool erased_any = false;
         for (auto it = write_queue_.begin(); it != write_queue_.end();) {
             if (!it->is_tombstone &&
@@ -2276,16 +2364,58 @@ size_t L2DiskCache::invalidate_prefix(std::string_view scheme,
                     }
                 }
                 if (!soft) {
-                    pending_write_bytes_ -= it->est_bytes;
+                    if (it->counted_in_pending_bytes) {
+                        pending_write_bytes_ -= it->est_bytes;
+                    }
                     pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
                     it = write_queue_.erase(it);
+                    erased_any = true;
+                    continue;
+                }
+                // Soft prefix purge: drop non-SWR/SIE writes immediately; hoist SWR/SIE writes
+                // into tombstone_queue_ before the prefix tombstone to preserve disk order.
+                const bool has_stale =
+                    it->resp && compute_stale_window_s(it->resp->forbid_stale,
+                                                       it->resp->requires_revalidation,
+                                                       it->resp->stale_while_revalidate_s,
+                                                       it->resp->stale_if_error_s) > 0;
+                if (it->counted_in_pending_bytes) {
+                    pending_write_bytes_ -= it->est_bytes;
+                }
+                if (has_stale) {
+                    WriteJob hoisted = std::move(*it);
+                    hoisted.counted_in_pending_bytes = false;
+                    it = write_queue_.erase(it);
+                    tombstone_queue_.push_back(std::move(hoisted));
+                } else {
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    it = write_queue_.erase(it);
+                    erased_any = true;
+                }
+                continue;
+            }
+            ++it;
+        }
+        for (auto it = tombstone_queue_.begin(); it != tombstone_queue_.end();) {
+            if (!it->is_tombstone &&
+                primary_key_matches_prefix(it->key.raw, norm_scheme, norm_host, uri_prefix)) {
+                matched_queued = true;
+                if (seen_queued.emplace(PrehashedKey{.raw = it->key.raw, .hash = it->key.hash}).second) {
+                    ++queued_affected;
+                    if (affected_keys_out) {
+                        affected_keys_out->push_back(it->key);
+                    }
+                }
+                if (!soft) {
+                    pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
+                    it = tombstone_queue_.erase(it);
                     erased_any = true;
                     continue;
                 }
             }
             ++it;
         }
-        if (erased_any && write_queue_.empty() && pending_write_bytes_ == 0) {
+        if (erased_any && tombstone_queue_.empty() && write_queue_.empty() && !writer_in_batch_) {
             queue_became_empty = true;
         }
         for (size_t i = 0; i < active_batch_write_count_; ++i) {
@@ -2304,26 +2434,15 @@ size_t L2DiskCache::invalidate_prefix(std::string_view scheme,
         tomb_seq = next_write_seq_++;
         const bool needs_rescan = matched_active_batch || (soft && matched_queued);
         if (persist_prefix_tombstone && !oversized) {
-            if (write_queue_.size() >= kMaxWriteJobs * 2) {
-                for (auto it = write_queue_.end(); it != write_queue_.begin();) {
-                    --it;
-                    if (!it->is_tombstone) {
-                        pending_write_bytes_ -= it->est_bytes;
-                        pending_or_inflight_writes_.fetch_sub(1, std::memory_order_relaxed);
-                        write_queue_.erase(it);
-                        write_drops_.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
-                }
-            }
-            if (write_queue_.size() < kMaxWriteJobs * 4) {
-                notify = write_queue_.empty();
-                write_queue_.push_back(WriteJob{
+            if (tombstone_queue_.size() < kMaxTombstoneJobs) {
+                notify = was_empty;
+                tombstone_queue_.push_back(WriteJob{
                     .is_tombstone = true,
                     .is_variant_tombstone = false,
                     .is_soft_tombstone = soft,
                     .is_prefix_tombstone = true,
                     .prefix_needs_index_rescan = needs_rescan,
+                    .counted_in_pending_bytes = false,
                     .soft_purge_wall_s = soft ? now_s : 0,
                     .key = encoded_prefix,
                     .resp = nullptr,
@@ -2333,10 +2452,10 @@ size_t L2DiskCache::invalidate_prefix(std::string_view scheme,
                     .put_seq = 0,
                     .write_seq = tomb_seq,
                 });
-                pending_write_bytes_ += est;
+                queue_became_empty = false;
             } else {
                 dropped = true;
-                dropped_qsz = write_queue_.size();
+                dropped_qsz = tombstone_queue_.size();
             }
         }
     }
@@ -2448,7 +2567,7 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
             write_drops_.fetch_add(1, std::memory_order_relaxed);
             return WriteStatus::Dropped;
         }
-        notify = write_queue_.empty();
+        notify = tombstone_queue_.empty() && write_queue_.empty();
         // V164-LOW-02: Enqueue before bumping counters so OOM cannot leak pending budget/count.
         write_queue_.push_back(WriteJob{
             .is_tombstone = false,
@@ -2456,6 +2575,7 @@ L2DiskCache::WriteStatus L2DiskCache::try_enqueue_write_status(
             .is_soft_tombstone = false,
             .is_prefix_tombstone = false,
             .prefix_needs_index_rescan = false,
+            .counted_in_pending_bytes = true,
             .soft_purge_wall_s = 0,
             .key = std::move(key),
             .resp = std::move(resp),
@@ -2629,7 +2749,9 @@ bool L2DiskCache::try_enqueue_read_fused(const PrimaryKey& key,
 
 void L2DiskCache::flush_writes_for_test() {
     std::unique_lock lk(write_mu_);
-    write_empty_cv_.wait(lk, [&]() { return write_queue_.empty() && pending_write_bytes_ == 0; });
+    write_empty_cv_.wait(lk, [&]() {
+        return tombstone_queue_.empty() && write_queue_.empty() && !writer_in_batch_;
+    });
 }
 
 size_t L2DiskCache::indexed_entries() const noexcept {
@@ -2639,16 +2761,47 @@ size_t L2DiskCache::indexed_entries() const noexcept {
 void L2DiskCache::prune_index_on_wrap(uint32_t wrapped_seg_id,
                                       uint64_t new_gen,
                                       int64_t now_wall_s) {
-    for (auto& shard : index_shards_) {
+    if (wrapped_seg_id >= seg_keys_.size()) {
+        return;
+    }
+    auto& keys = seg_keys_[wrapped_seg_id];
+    if (keys.empty()) {
+        return;
+    }
+
+    // O(wrapped_seg) pruning: group & deduplicate primary_hashes by shard so we acquire locks
+    // ONLY for shards that actually held keys in wrapped_seg_id (zero full-index scan).
+    std::sort(keys.begin(), keys.end(), [](uint64_t a, uint64_t b) noexcept {
+        const uint64_t sa = a & (kNumIndexShards - 1);
+        const uint64_t sb = b & (kNumIndexShards - 1);
+        if (sa != sb) return sa < sb;
+        return a < b;
+    });
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+    size_t pos = 0;
+    while (pos < keys.size()) {
+        const size_t shard_idx = static_cast<size_t>(keys[pos] & (kNumIndexShards - 1));
+        size_t end = pos + 1;
+        while (end < keys.size() &&
+               static_cast<size_t>(keys[end] & (kNumIndexShards - 1)) == shard_idx) {
+            ++end;
+        }
+        auto& shard = index_shards_[shard_idx];
         std::unique_lock lk(shard.mu);
-        for (auto it = shard.map.begin(); it != shard.map.end();) {
+        for (size_t k = pos; k < end; ++k) {
+            const uint64_t primary_hash = keys[k];
+            const auto it = shard.map.find(primary_hash);
+            if (it == shard.map.end()) {
+                continue;
+            }
             auto& bucket = it->second;
             uint8_t removed = 0;
             for (uint8_t i = 0; i < bucket.count;) {
                 const auto& sl = bucket.at(i);
                 if ((sl.seg_id == wrapped_seg_id && sl.generation < new_gen) ||
                     sl.stale_until_wall_s <= now_wall_s) {
-                    unlink_slot_tags(shard, it->first, sl.vary_sig_hash);
+                    unlink_slot_tags(shard, primary_hash, sl.vary_sig_hash);
                     bucket.erase_at(i);
                     ++removed;
                 } else {
@@ -2659,17 +2812,25 @@ void L2DiskCache::prune_index_on_wrap(uint32_t wrapped_seg_id,
                 total_index_entries_.fetch_sub(removed, std::memory_order_relaxed);
             }
             if (bucket.count == 0) {
-                it = shard.map.erase(it);
-            } else {
-                ++it;
+                shard.map.erase(it);
             }
         }
+        pos = end;
+    }
+
+    if (keys.capacity() > 65536u) {
+        std::vector<uint64_t>().swap(keys);
+    } else {
+        keys.clear();
     }
 }
 
 bool L2DiskCache::advance_writer_segment() {
-    // Advise kernel not to keep sealed segment in page cache (avoids double-caching L1/L2).
     auto& prev_seg = *segments_[active_seg_idx_];
+    if (cfg_.sync_mode != config::L2SyncMode::None) {
+        (void)sync_segment_fd(prev_seg.fd.get(), active_seg_idx_, "fdatasync_seal_segment");
+    }
+    // Advise kernel not to keep sealed segment in page cache (avoids double-caching L1/L2).
     (void)::posix_fadvise(prev_seg.fd.get(), 0, 0, POSIX_FADV_DONTNEED);
 
     const uint32_t next_seg_idx = (active_seg_idx_ + 1u) % num_segments_;
@@ -2705,6 +2866,9 @@ bool L2DiskCache::advance_writer_segment() {
         record_io_error("advance_segment", next_seg_idx, 0, sizeof(hdr), saved_errno);
         return false;
     }
+    if (cfg_.sync_mode != config::L2SyncMode::None) {
+        (void)sync_segment_fd(seg.fd.get(), next_seg_idx, "fdatasync_new_segment");
+    }
 
     active_seg_idx_ = next_seg_idx;
     active_generation_ = next_gen;
@@ -2726,9 +2890,15 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
 
     writer_scratch_.clear();
     uint32_t batch_start_off = write_offset_;
+    bool staged_has_tombstone = false;
 
     auto flush_staged = [&]() -> bool {
-        if (writer_scratch_.empty()) return true;
+        if (writer_scratch_.empty()) {
+            staged_has_tombstone = false;
+            return true;
+        }
+        const bool had_tombstone = staged_has_tombstone;
+        staged_has_tombstone = false;
         auto& seg = *segments_[active_seg_idx_];
         const uint32_t written = static_cast<uint32_t>(writer_scratch_.size());
         const bool ok =
@@ -2740,6 +2910,12 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
             record_io_error("write_batch", active_seg_idx_, batch_start_off, written, saved_errno);
             pending_idx.clear();
             return false;
+        }
+        if (cfg_.sync_mode == config::L2SyncMode::Batch ||
+            (cfg_.sync_mode == config::L2SyncMode::Tombstones && had_tombstone)) {
+            (void)sync_segment_fd(seg.fd.get(), active_seg_idx_,
+                                  had_tombstone ? "fdatasync_tombstone_batch"
+                                                : "fdatasync_write_batch");
         }
         // V167-HIGH-07: Advance write_offset_ IMMEDIATELY after pwrite_all() succeeds (before
         // upsert_index()) so an OOM mid-index-loop can NEVER cause the next batch to overwrite
@@ -2795,6 +2971,10 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                         record_io_error("write_tombstone", active_seg_idx_, batch_start_off, tw,
                                         tomb_errno);
                         return false;
+                    }
+                    if (cfg_.sync_mode != config::L2SyncMode::None) {
+                        (void)sync_segment_fd(tseg.fd.get(), active_seg_idx_,
+                                              "fdatasync_rejected_tombstone");
                     }
                     write_offset_ = batch_start_off + tw;
                     batch_start_off = write_offset_;
@@ -2941,6 +3121,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                     reinterpret_cast<const std::byte*>(&rec),
                     sizeof(RecordHeader) - sizeof(uint32_t)});
                 std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+                staged_has_tombstone = true;
                 staged_bytes += total_len;
                 continue;
             }
@@ -3029,6 +3210,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                     reinterpret_cast<const std::byte*>(&rec),
                     sizeof(RecordHeader) - sizeof(uint32_t)});
                 std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+                staged_has_tombstone = true;
                 staged_bytes += total_len;
                 continue;
             }
@@ -3098,6 +3280,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                     reinterpret_cast<const std::byte*>(&rec),
                     sizeof(RecordHeader) - sizeof(uint32_t)});
                 std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+                staged_has_tombstone = true;
                 staged_bytes += total_len;
                 continue;
             }
@@ -3142,6 +3325,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
             rec.header_crc32c = crc32c(std::span<const std::byte>{
                 reinterpret_cast<const std::byte*>(&rec), sizeof(RecordHeader) - sizeof(uint32_t)});
             std::memcpy(writer_scratch_.data() + rec_base, &rec, sizeof(RecordHeader));
+            staged_has_tombstone = true;
             staged_bytes += total_len;
             continue;
         }
@@ -3517,14 +3701,16 @@ void L2DiskCache::writer_loop(std::stop_token st) {
         }
         batch_len = 0;
         size_t batch_est_bytes = 0;
+        size_t batch_counted_write_bytes = 0;
         uint64_t batch_normal_writes = 0;
         {
             std::unique_lock lk(write_mu_);
             write_cv_.wait(lk, [&]() {
-                return !write_queue_.empty() || write_stopping_ || st.stop_requested();
+                return !tombstone_queue_.empty() || !write_queue_.empty() || write_stopping_ ||
+                       st.stop_requested();
             });
-            if (write_queue_.empty()) {
-                if (pending_write_bytes_ == 0) {
+            if (tombstone_queue_.empty() && write_queue_.empty()) {
+                if (!writer_in_batch_) {
                     write_empty_cv_.notify_all();
                 }
                 if (write_stopping_ || st.stop_requested()) {
@@ -3533,24 +3719,34 @@ void L2DiskCache::writer_loop(std::stop_token st) {
                 }
                 continue;
             }
+            writer_in_batch_ = true;
             active_batch_hash_count_ = 0;
             active_batch_write_count_ = 0;
-            // PERF2-05: Drain up to 32 jobs / 256 KiB per write_mu_ acquisition for batched pwrite.
-            while (!write_queue_.empty() && batch_len < batch.size() &&
-                   (batch_len == 0 ||
-                    batch_est_bytes + write_queue_.front().est_bytes <= 256 * 1024)) {
-                batch[batch_len] = std::move(write_queue_.front());
-                write_queue_.pop_front();
-                const WriteJob& job = batch[batch_len];
-                ++batch_len;
-                if (!job.is_tombstone) {
-                    active_batch_hashes_[active_batch_hash_count_++] = job.key.hash;
-                    if (job.resp) {
-                        active_batch_writes_[active_batch_write_count_++] = &job;
+            // Dedicated tombstone priority queue: ALWAYS drain tombstone_queue_ FIRST so heavy L1
+            // demotion storms never starve or drop durability tombstones.
+            auto pop_from = [&](std::deque<WriteJob>& q) {
+                while (!q.empty() && batch_len < batch.size() &&
+                       (batch_len == 0 || batch_est_bytes + q.front().est_bytes <= 256 * 1024)) {
+                    batch[batch_len] = std::move(q.front());
+                    q.pop_front();
+                    const WriteJob& job = batch[batch_len];
+                    ++batch_len;
+                    if (!job.is_tombstone) {
+                        active_batch_hashes_[active_batch_hash_count_++] = job.key.hash;
+                        if (job.resp) {
+                            active_batch_writes_[active_batch_write_count_++] = &job;
+                        }
+                        ++batch_normal_writes;
                     }
-                    ++batch_normal_writes;
+                    if (job.counted_in_pending_bytes) {
+                        batch_counted_write_bytes += job.est_bytes;
+                    }
+                    batch_est_bytes += job.est_bytes;
                 }
-                batch_est_bytes += job.est_bytes;
+            };
+            pop_from(tombstone_queue_);
+            if (tombstone_queue_.empty()) {
+                pop_from(write_queue_);
             }
         }
 
@@ -3567,16 +3763,23 @@ void L2DiskCache::writer_loop(std::stop_token st) {
 
             {
                 std::scoped_lock lk(write_mu_);
+                writer_in_batch_ = false;
                 active_batch_hash_count_ = 0;
                 active_batch_write_count_ = 0;
                 if (batch_normal_writes > 0) {
                     pending_or_inflight_writes_.fetch_sub(batch_normal_writes,
                                                           std::memory_order_release);
                 }
-                pending_write_bytes_ -= batch_est_bytes;
-                if (write_queue_.empty() && pending_write_bytes_ == 0) {
+                pending_write_bytes_ -= batch_counted_write_bytes;
+                if (tombstone_queue_.empty() && write_queue_.empty()) {
                     write_empty_cv_.notify_all();
                 }
+            }
+        } else {
+            std::scoped_lock lk(write_mu_);
+            writer_in_batch_ = false;
+            if (tombstone_queue_.empty() && write_queue_.empty()) {
+                write_empty_cv_.notify_all();
             }
         }
     }

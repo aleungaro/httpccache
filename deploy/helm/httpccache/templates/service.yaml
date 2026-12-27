@@ -23,6 +23,30 @@ spec:
       targetPort: admin
       protocol: TCP
     {{- end }}
+{{- if .Values.admin.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "httpccache.fullname" . }}-admin
+  labels:
+    {{- include "httpccache.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+  {{- with .Values.service.adminAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "httpccache.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ .Values.service.adminPort }}
+      targetPort: admin
+      protocol: TCP
+{{- end }}
 {{- if eq .Values.workloadType "StatefulSet" }}
 ---
 apiVersion: v1

@@ -19,14 +19,16 @@
 namespace httpccache::upstream {
 
 // Background DNS re-resolver for hostname-based upstream endpoints.
-// Runs on a single dedicated worker thread holding only std::shared_ptr<SharedState> (never raw
-// `this`), periodically re-resolving non-numeric hostnames with dns_refresh_interval > 0 via
-// net::resolve_endpoint_all(). Baselines are seeded from published RuntimeSnapshots, IP changes
-// only commit to last_ips once snapshot publication succeeds, transient DNS failures preserve
-// last-known-good addresses, and stop() detaches safely after wait_timeout if ::getaddrinfo() is
-// stuck during SIGTERM graceful shutdown.
+// Runs a coordinator thread with bounded parallel resolution workers (up to kMaxConcurrentResolves)
+// holding only std::shared_ptr<SharedState> (never raw `this`), so a slow/blackholed DNS zone
+// never head-of-line blocks other clusters. Periodically re-resolves non-numeric hostnames with
+// dns_refresh_interval > 0 via net::resolve_endpoint_all(). Baselines are seeded from published
+// RuntimeSnapshots, IP changes only commit to last_ips once snapshot publication succeeds,
+// transient DNS failures preserve last-known-good addresses, and stop() detaches safely after
+// wait_timeout if ::getaddrinfo() is stuck during SIGTERM graceful shutdown.
 class DnsRefresher {
 public:
+    static constexpr size_t kMaxConcurrentResolves = 4;
     using ResolvedMap = std::unordered_map<std::string,
                                            std::vector<net::ResolvedAddr>,
                                            TransparentStringHash,

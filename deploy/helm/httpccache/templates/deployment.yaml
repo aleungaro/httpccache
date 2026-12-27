@@ -1,4 +1,10 @@
 {{- $isStatefulSet := eq .Values.workloadType "StatefulSet" -}}
+{{- $adminMtls := and .Values.admin.enabled .Values.admin.tls.enabled (not (empty .Values.admin.tls.clientCaSecretName)) -}}
+{{- $hasMtlsProbeCert := and $adminMtls (not (empty .Values.probes.mtls.clientCertSecretName)) -}}
+{{- $tcpReadinessFallback := and $adminMtls (not $hasMtlsProbeCert) (empty .Values.probes.readiness.custom) -}}
+{{- if and $tcpReadinessFallback (not .Values.probes.mtls.allowTcpReadinessFallback) -}}
+{{- fail "admin mTLS is enabled without probes.mtls.clientCertSecretName or probes.readiness.custom; TCP readiness fallback is disabled because it loses /readyz draining semantics" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: {{ if $isStatefulSet }}StatefulSet{{ else }}Deployment{{ end }}
 metadata:
@@ -24,6 +30,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if $tcpReadinessFallback }}
+        httpccache.io/probe-warning: "admin-mtls-tcp-readiness-fallback-loses-readyz-drain-semantics"
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -50,7 +59,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "--config"
-            - "/etc/httpccache/httpccache.toml"
+            - "/etc/httpccache/conf/httpccache.toml"
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -65,12 +74,78 @@ spec:
               containerPort: {{ include "httpccache.adminContainerPort" . }}
               protocol: TCP
             {{- end }}
+          {{- if .Values.lifecycle.preStop.enabled }}
+          lifecycle:
+            preStop:
+              {{- if .Values.lifecycle.preStop.useNativeSleep }}
+              sleep:
+                seconds: {{ .Values.lifecycle.preStop.delaySeconds }}
+              {{- else }}
+              exec:
+                command:
+                  - "sleep"
+                  - {{ .Values.lifecycle.preStop.delaySeconds | quote }}
+              {{- end }}
+          {{- end }}
+          {{- if .Values.probes.startup.enabled }}
+          startupProbe:
+            {{- if .Values.probes.startup.custom }}
+            {{- toYaml .Values.probes.startup.custom | nindent 12 }}
+            {{- else if and .Values.admin.enabled (not $adminMtls) }}
+            httpGet:
+              path: {{ .Values.probes.startup.path }}
+              port: admin
+              scheme: {{ if .Values.admin.tls.enabled }}HTTPS{{ else }}HTTP{{ end }}
+            {{- else if $hasMtlsProbeCert }}
+            exec:
+              command:
+                - {{ .Values.probes.mtls.execBinary | quote }}
+                - "--fail"
+                - "--silent"
+                - "--max-time"
+                - {{ .Values.probes.startup.timeoutSeconds | quote }}
+                - "--cacert"
+                - "/etc/httpccache/admin-tls-ca/ca.crt"
+                - "--cert"
+                - "/etc/httpccache/probe-mtls/tls.crt"
+                - "--key"
+                - "/etc/httpccache/probe-mtls/tls.key"
+                - "https://127.0.0.1:{{ include "httpccache.adminContainerPort" . }}{{ .Values.probes.startup.path }}"
+            {{- else }}
+            exec:
+              command:
+                - "/usr/local/bin/httpccache"
+                - "--healthcheck"
+                - "127.0.0.1:{{ include "httpccache.containerPort" . }}"
+            {{- end }}
+            initialDelaySeconds: {{ .Values.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          {{- end }}
           livenessProbe:
-            {{- if and .Values.admin.enabled (not (and .Values.admin.tls.enabled .Values.admin.tls.clientCaSecretName)) }}
+            {{- if .Values.probes.liveness.custom }}
+            {{- toYaml .Values.probes.liveness.custom | nindent 12 }}
+            {{- else if and .Values.admin.enabled (not $adminMtls) }}
             httpGet:
               path: {{ .Values.probes.liveness.path }}
               port: admin
               scheme: {{ if .Values.admin.tls.enabled }}HTTPS{{ else }}HTTP{{ end }}
+            {{- else if $hasMtlsProbeCert }}
+            exec:
+              command:
+                - {{ .Values.probes.mtls.execBinary | quote }}
+                - "--fail"
+                - "--silent"
+                - "--max-time"
+                - {{ .Values.probes.liveness.timeoutSeconds | quote }}
+                - "--cacert"
+                - "/etc/httpccache/admin-tls-ca/ca.crt"
+                - "--cert"
+                - "/etc/httpccache/probe-mtls/tls.crt"
+                - "--key"
+                - "/etc/httpccache/probe-mtls/tls.key"
+                - "https://127.0.0.1:{{ include "httpccache.adminContainerPort" . }}{{ .Values.probes.liveness.path }}"
             {{- else }}
             exec:
               command:
@@ -83,12 +158,32 @@ spec:
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           readinessProbe:
-            {{- if and .Values.admin.enabled (not (and .Values.admin.tls.enabled .Values.admin.tls.clientCaSecretName)) }}
+            {{- if .Values.probes.readiness.custom }}
+            {{- toYaml .Values.probes.readiness.custom | nindent 12 }}
+            {{- else if and .Values.admin.enabled (not $adminMtls) }}
             httpGet:
               path: {{ .Values.probes.readiness.path }}
               port: admin
               scheme: {{ if .Values.admin.tls.enabled }}HTTPS{{ else }}HTTP{{ end }}
+            {{- else if $hasMtlsProbeCert }}
+            exec:
+              command:
+                - {{ .Values.probes.mtls.execBinary | quote }}
+                - "--fail"
+                - "--silent"
+                - "--max-time"
+                - {{ .Values.probes.readiness.timeoutSeconds | quote }}
+                - "--cacert"
+                - "/etc/httpccache/admin-tls-ca/ca.crt"
+                - "--cert"
+                - "/etc/httpccache/probe-mtls/tls.crt"
+                - "--key"
+                - "/etc/httpccache/probe-mtls/tls.key"
+                - "https://127.0.0.1:{{ include "httpccache.adminContainerPort" . }}{{ .Values.probes.readiness.path }}"
             {{- else }}
+            # NOTE: Admin mTLS without probes.mtls.clientCertSecretName falls back to TCP --healthcheck,
+            # which does not reflect /readyz SIGTERM drain or upstream health. Set probes.mtls.clientCertSecretName
+            # or probes.readiness.custom to preserve full /readyz semantics under admin mTLS.
             exec:
               command:
                 - "/usr/local/bin/httpccache"
@@ -102,9 +197,10 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            # Mount the ConfigMap directory (not subPath) so kubelet atomically updates
+            # /etc/httpccache/conf/httpccache.toml in-place for zero-downtime SIGHUP reloads.
             - name: config
-              mountPath: /etc/httpccache/httpccache.toml
-              subPath: httpccache.toml
+              mountPath: /etc/httpccache/conf
               readOnly: true
             - name: l2-cache
               mountPath: {{ .Values.l2.dir }}
@@ -143,6 +239,11 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
+            {{- if $hasMtlsProbeCert }}
+            - name: probe-mtls
+              mountPath: /etc/httpccache/probe-mtls
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -156,7 +257,8 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Values.l2.persistence.existingClaim }}
           {{- else }}
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: {{ .Values.l2.emptyDirSizeLimit }}
           {{- end }}
         {{- end }}
         {{- if .Values.tls.ingress.enabled }}
@@ -201,6 +303,12 @@ spec:
             secretName: {{ .Values.admin.tls.clientCaSecretName }}
             defaultMode: 288
         {{- end }}
+        {{- end }}
+        {{- if $hasMtlsProbeCert }}
+        - name: probe-mtls
+          secret:
+            secretName: {{ .Values.probes.mtls.clientCertSecretName }}
+            defaultMode: 288
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

@@ -1292,3 +1292,304 @@ TEST(TlsContext, ClientContentFingerprintDetectsInPlaceRotationAndHardening) {
     EXPECT_NE(SSL_CTX_get_options((*sctx)->native_handle()) & SSL_OP_NO_RENEGOTIATION, 0u);
 }
 #endif
+
+TEST(UpstreamBalancer, CrossWorkerSharedPassiveBreakerAndSingleHalfOpenProbe) {
+    ClusterInfo cl;
+    cl.name = "shared_cb";
+    cl.cfg.name = "shared_cb";
+    cl.cfg.balancer = config::BalancerPolicy::RoundRobin;
+    cl.cfg.passive_fail_threshold = 4;
+    cl.cfg.passive_eject_duration = std::chrono::milliseconds(1000);
+
+    auto h0 = std::make_shared<SharedBackendHealth>();
+    auto h1 = std::make_shared<SharedBackendHealth>();
+    cl.backends.push_back(BackendInfo{
+        .backend_id = 0,
+        .endpoint = {"127.0.0.1", 9101},
+        .resolved = {},
+        .endpoint_key = "127.0.0.1:9101",
+        .health = h0,
+    });
+    cl.backends.push_back(BackendInfo{
+        .backend_id = 1,
+        .endpoint = {"127.0.0.1", 9102},
+        .resolved = {},
+        .endpoint_key = "127.0.0.1:9102",
+        .health = h1,
+    });
+
+    WorkerBalancer w1;
+    WorkerBalancer w2;
+    w1.sync_backends({cl}, {}, 1);
+    w2.sync_backends({cl}, {}, 1);
+
+    // 1. Split failures across 2 workers (2 + 2 == threshold 4): BOTH workers immediately eject b0!
+    constexpr MonotonicNs t0 = 10'000'000'000LL;
+    for (int i = 0; i < 2; ++i) {
+        w1.on_request_start(0, "127.0.0.1:9101", 1);
+        w1.on_request_done(0, "127.0.0.1:9101", /*failure=*/true, 100.0, cl.cfg, t0, 1);
+        w2.on_request_start(0, "127.0.0.1:9101", 1);
+        w2.on_request_done(0, "127.0.0.1:9101", /*failure=*/true, 100.0, cl.cfg, t0, 1);
+    }
+    EXPECT_EQ(h0->passive_consec_failures.load(std::memory_order_acquire), 4u);
+    EXPECT_GT(h0->passive_ejected_until_ns.load(std::memory_order_acquire), t0);
+
+    // During ejection window, BOTH workers route exclusively to b1.
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(w1.pick(cl, t0 + 500'000'000LL, std::nullopt, 1), 1u);
+        EXPECT_EQ(w2.pick(cl, t0 + 500'000'000LL, std::nullopt, 1), 1u);
+    }
+
+    // 2. After ejection expires, ONLY ONE worker across the entire process claims half-open probe!
+    const MonotonicNs t_probe = t0 + 2'000'000'000LL;
+    bool claimed1 = false;
+    const size_t p1 = w1.pick(cl, t_probe, 1, 1, &claimed1);
+    EXPECT_EQ(p1, 0u);
+    EXPECT_TRUE(claimed1);
+    EXPECT_TRUE(h0->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    // Worker 2 MUST NOT probe b0 simultaneously — routes to b1 instead!
+    bool claimed2 = false;
+    const size_t p2 = w2.pick(cl, t_probe, std::nullopt, 1, &claimed2);
+    EXPECT_EQ(p2, 1u);
+    EXPECT_FALSE(claimed2);
+
+    // 3. When w1's half-open probe succeeds, BOTH workers immediately see b0 healthy again!
+    w1.on_request_start(0, "127.0.0.1:9101", 1);
+    w1.on_request_done(0, "127.0.0.1:9101", /*failure=*/false, 50.0, cl.cfg, t_probe + 1000, 1);
+    EXPECT_EQ(h0->passive_consec_failures.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(h0->passive_ejected_until_ns.load(std::memory_order_acquire), 0LL);
+    EXPECT_FALSE(h0->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    bool saw_b0_on_w2 = false;
+    for (int i = 0; i < 4; ++i) {
+        if (w2.pick(cl, t_probe + 2000, std::nullopt, 1) == 0u) {
+            saw_b0_on_w2 = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_b0_on_w2);
+
+    // 4. Multi-threaded race on half-open claim: across 4 workers, EXACTLY 1 claims half-open!
+    for (int i = 0; i < 4; ++i) {
+        w1.on_request_done(0, "127.0.0.1:9101", true, 100.0, cl.cfg, t_probe + 5000, 1);
+    }
+    const MonotonicNs t_race = t_probe + 5'000'000'000LL;
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> claimed_count{0};
+    std::vector<std::jthread> threads;
+    for (int tid = 0; tid < 4; ++tid) {
+        threads.emplace_back([&]() {
+            WorkerBalancer local_bal;
+            local_bal.sync_backends({cl}, {}, 1);
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            bool claimed = false;
+            (void)local_bal.pick(cl, t_race, 1, 1, &claimed);
+            if (claimed) {
+                claimed_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < 4) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    threads.clear();
+    EXPECT_EQ(claimed_count.load(), 1);
+}
+
+TEST(UpstreamBalancer, ClusterRetryBudgetMathFloorWindowAndConcurrency) {
+    // 1. budget_pct == 0 strictly disables retries.
+    {
+        ClusterRetryBudget budget(2);
+        constexpr MonotonicNs t = 5'000'000'000LL;
+        for (int i = 0; i < 100; ++i) {
+            budget.record_request(t);
+        }
+        EXPECT_FALSE(budget.try_consume_retry(0, t));
+    }
+
+    // 2. Low-QPS floor (min_retries_per_sec = 2) allows 2 retries/sec even at 0 requests.
+    {
+        ClusterRetryBudget budget(2);
+        constexpr MonotonicNs t = 10'000'000'000LL;
+        EXPECT_TRUE(budget.try_consume_retry(20, t));
+        EXPECT_TRUE(budget.try_consume_retry(20, t));
+        EXPECT_FALSE(budget.try_consume_retry(20, t));
+        // Advancing 1 second opens a fresh 1-second floor bucket.
+        EXPECT_TRUE(budget.try_consume_retry(20, t + 1'000'000'000LL));
+        EXPECT_TRUE(budget.try_consume_retry(20, t + 1'000'000'000LL));
+        EXPECT_FALSE(budget.try_consume_retry(20, t + 1'000'000'000LL));
+    }
+
+    // 3. Percentage budget: 100 requests @ 20% = 20 retries, 21st rejected; crosses 1s boundary
+    //    smoothly; expires cleanly after 10s window.
+    {
+        ClusterInfo cl;
+        cl.cfg.retry_budget_percent = 20;
+        constexpr MonotonicNs t = 20'000'000'000LL;
+        for (int i = 0; i < 100; ++i) {
+            WorkerBalancer::record_request(cl, t);
+        }
+        int granted = 0;
+        for (int i = 0; i < 30; ++i) {
+            if (WorkerBalancer::try_consume_retry(cl, t)) {
+                ++granted;
+            }
+        }
+        EXPECT_EQ(granted, 20);
+
+        // 1s later: old 20 retries still count against 20% of 100 requests, only floor=2 allowed.
+        int granted_next = 0;
+        for (int i = 0; i < 10; ++i) {
+            if (WorkerBalancer::try_consume_retry(cl, t + 1'000'000'000LL)) {
+                ++granted_next;
+            }
+        }
+        EXPECT_EQ(granted_next, 2);
+
+        // 11s later: old 10s window expired; 50 new requests @ 20% -> 10 retries!
+        const MonotonicNs t_fresh = t + 12'000'000'000LL;
+        for (int i = 0; i < 50; ++i) {
+            WorkerBalancer::record_request(cl, t_fresh);
+        }
+        int fresh_granted = 0;
+        for (int i = 0; i < 20; ++i) {
+            if (WorkerBalancer::try_consume_retry(cl, t_fresh)) {
+                ++fresh_granted;
+            }
+        }
+        EXPECT_EQ(fresh_granted, 10);
+    }
+
+    // 4. Multi-threaded lock-free contention never over-grants retries.
+    {
+        ClusterRetryBudget budget(2);
+        constexpr MonotonicNs t = 50'000'000'000LL;
+        for (int i = 0; i < 200; ++i) {
+            budget.record_request(t);
+        }
+        // 200 requests * 25% = 50 exact retries allowed.
+        std::atomic<int> total_granted{0};
+        std::vector<std::jthread> threads;
+        for (int tid = 0; tid < 4; ++tid) {
+            threads.emplace_back([&]() {
+                for (int i = 0; i < 50; ++i) {
+                    if (budget.try_consume_retry(25, t)) {
+                        total_granted.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        threads.clear();
+        EXPECT_EQ(total_granted.load(), 50);
+    }
+}
+
+TEST(DnsRefresher, ParallelResolutionPreventsHeadOfLineBlocking) {
+    auto make_addr = [](const std::string& ip, uint16_t port) -> ResolvedAddr {
+        auto r = resolve_endpoint(config::EndpointAddr{ip, port});
+        return r ? *r : ResolvedAddr{};
+    };
+
+    struct BlockGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool blocked_entered{false};
+        bool release{false};
+    };
+    auto gate = std::make_shared<BlockGate>();
+
+    const ResolvedAddr fast_old = make_addr("10.1.0.1", 8080);
+    const ResolvedAddr fast1_new = make_addr("10.1.1.2", 8080);
+    const ResolvedAddr fast2_new = make_addr("10.1.2.2", 8080);
+    const ResolvedAddr fast3_new = make_addr("10.1.3.2", 8080);
+
+    std::atomic<bool> f1_published{false};
+    std::atomic<bool> f2_published{false};
+    std::atomic<bool> f3_published{false};
+
+    DnsRefresher refresher(
+        [&](const DnsRefresher::ResolvedMap& m) -> bool {
+            if (auto it = m.find("fast1.local:8080");
+                it != m.end() && !it->second.empty() &&
+                format_resolved_ip(it->second[0]) == "10.1.1.2") {
+                f1_published.store(true, std::memory_order_release);
+            }
+            if (auto it = m.find("fast2.local:8080");
+                it != m.end() && !it->second.empty() &&
+                format_resolved_ip(it->second[0]) == "10.1.2.2") {
+                f2_published.store(true, std::memory_order_release);
+            }
+            if (auto it = m.find("fast3.local:8080");
+                it != m.end() && !it->second.empty() &&
+                format_resolved_ip(it->second[0]) == "10.1.3.2") {
+                f3_published.store(true, std::memory_order_release);
+            }
+            return true;
+        },
+        [gate, fast1_new, fast2_new, fast3_new](
+            const config::EndpointAddr& ep) -> Result<std::vector<ResolvedAddr>> {
+            if (ep.host == "blackholed.invalid") {
+                std::unique_lock lk(gate->mu);
+                gate->blocked_entered = true;
+                gate->cv.notify_all();
+                gate->cv.wait(lk, [&]() { return gate->release; });
+                return std::unexpected(Error::make(ErrorCode::IoError, "timed out"));
+            }
+            if (ep.host == "fast1.local") return std::vector<ResolvedAddr>{fast1_new};
+            if (ep.host == "fast2.local") return std::vector<ResolvedAddr>{fast2_new};
+            if (ep.host == "fast3.local") return std::vector<ResolvedAddr>{fast3_new};
+            return std::unexpected(Error::make(ErrorCode::IoError, "unknown"));
+        });
+
+    auto cfg = std::make_shared<config::Config>();
+    for (const char* host : {"blackholed.invalid", "fast1.local", "fast2.local", "fast3.local"}) {
+        config::UpstreamConfig u;
+        u.name = host;
+        u.servers.push_back(config::EndpointAddr{host, 8080});
+        u.dns_refresh_interval = std::chrono::milliseconds(15);
+        cfg->upstreams.push_back(std::move(u));
+    }
+
+    DnsRefresher::ResolvedMap seed;
+    seed.emplace("blackholed.invalid:8080", std::vector<ResolvedAddr>{fast_old});
+    seed.emplace("fast1.local:8080", std::vector<ResolvedAddr>{fast_old});
+    seed.emplace("fast2.local:8080", std::vector<ResolvedAddr>{fast_old});
+    seed.emplace("fast3.local:8080", std::vector<ResolvedAddr>{fast_old});
+
+    ASSERT_OK(refresher.start(cfg, seed));
+
+    // Wait for blackholed.invalid to block in its worker thread.
+    {
+        std::unique_lock lk(gate->mu);
+        ASSERT_TRUE(gate->cv.wait_for(
+            lk, std::chrono::seconds(2), [&]() { return gate->blocked_entered; }));
+    }
+
+    // While blackholed.invalid is STILL blocked, ALL 3 fast clusters MUST resolve and publish!
+    for (int i = 0; i < 150; ++i) {
+        if (f1_published.load(std::memory_order_acquire) &&
+            f2_published.load(std::memory_order_acquire) &&
+            f3_published.load(std::memory_order_acquire)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_TRUE(f1_published.load(std::memory_order_acquire));
+    EXPECT_TRUE(f2_published.load(std::memory_order_acquire));
+    EXPECT_TRUE(f3_published.load(std::memory_order_acquire));
+
+    // Unblock blackholed.invalid and verify clean join on stop().
+    {
+        std::scoped_lock lk(gate->mu);
+        gate->release = true;
+    }
+    gate->cv.notify_all();
+    EXPECT_TRUE(refresher.stop(std::chrono::milliseconds(1000)));
+    EXPECT_FALSE(refresher.detached_on_stop());
+}

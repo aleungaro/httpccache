@@ -24,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -204,6 +205,27 @@ public:
     static constexpr size_t kMaxBackgroundRevals = 32;
 
     // Called by ClientSession to schedule deferred destruction, pipelined resume, pool sweep & drain.
+    struct TimerWheelNode {
+        static constexpr uint8_t kUnlinked = 0xFFu;
+        uint64_t conn_id{0};
+        MonotonicNs deadline_ns{0};
+        TimerWheelNode* prev{nullptr};
+        TimerWheelNode* next{nullptr};
+        uint8_t bucket_idx{kUnlinked};
+    };
+
+    static constexpr MonotonicNs kWheelTickNs = 250'000'000LL; // 250ms per tick
+    static constexpr size_t kWheelL0Slots = 64;                // 0..16s (250ms resolution)
+    static constexpr size_t kWheelL1Slots = 64;                // 16s..1024s (16s resolution)
+    static constexpr uint8_t kWheelOverflowSlot = 128;         // >= 1024s
+    static constexpr uint8_t kWheelFiringSlot = 129;           // transient slot during sweep
+    static constexpr size_t kWheelTotalBuckets = 130;
+
+    void wheel_arm_or_update(TimerWheelNode& node,
+                             uint64_t conn_id,
+                             MonotonicNs deadline_ns) noexcept;
+    void wheel_unlink(TimerWheelNode& node) noexcept;
+
     void close_connection(uint64_t conn_id) noexcept;
     void resume_pipelined(uint64_t conn_id);
     void on_connection_idle_change();
@@ -269,6 +291,10 @@ private:
     void on_accept_ready();
     void schedule_timeout_sweep();
     void run_timeout_sweep();
+    void wheel_push_back(uint8_t bucket, TimerWheelNode& node) noexcept;
+    [[nodiscard]] uint8_t wheel_bucket_for_tick(int64_t target_tick) const noexcept;
+    void wheel_cascade_bucket(uint8_t src_bucket) noexcept;
+    void process_wheel_firing_slot(MonotonicNs now_ns, int64_t now_tick);
     void reap_pending_closes() noexcept;
     void check_drain_complete() noexcept;
     [[nodiscard]] ClientSession* find_session(uint64_t conn_id) noexcept;
@@ -304,6 +330,18 @@ private:
     uint64_t req_id_rng_state_{0};
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> conns_;
     std::unordered_map<uint64_t, std::unique_ptr<ClientSession>> virtual_conns_;
+    // Non-wheeled sessions (e.g. Http2ClientSession) fallback set; empty for HTTP/1.1 & virtual ClientConns.
+    std::unordered_set<uint64_t> unwheeled_conns_;
+    uint64_t last_wheeled_conn_id_{0};
+
+    struct WheelList {
+        TimerWheelNode* head{nullptr};
+        TimerWheelNode* tail{nullptr};
+    };
+    std::array<WheelList, kWheelTotalBuckets> wheel_buckets_{};
+    int64_t wheel_tick_{0};
+    size_t wheel_count_{0};
+
     size_t active_h2_streams_{0};
     std::unordered_map<IpKey, uint32_t, IpKeyHash> ip_conn_counts_;
     std::unordered_map<uint64_t, IpKey> conn_ip_keys_;

@@ -15,6 +15,9 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data);
 
 #ifdef HTTPCCACHE_ENABLE_H2
 bool fuzz_h2_frames_one(std::span<const uint8_t> data);
+inline bool fuzz_h2_frames_one(const uint8_t* data, size_t size) {
+    return fuzz_h2_frames_one(std::span<const uint8_t>{data, size});
+}
 #endif
 
 } // namespace httpccache::fuzz

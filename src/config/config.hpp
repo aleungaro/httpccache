@@ -34,6 +34,19 @@ enum class QueryKeyMode : uint8_t {
     AllowList = 3,
 };
 
+enum class ReadinessPolicy : uint8_t {
+    DrainOnly = 0,
+    AnyCluster = 1,
+    AllClusters = 2,
+    RequiredClusters = 3,
+};
+
+enum class L2SyncMode : uint8_t {
+    None = 0,
+    Tombstones = 1,
+    Batch = 2,
+};
+
 struct ServerTlsConfig {
     bool enabled{false};
     std::string cert_file{};
@@ -65,6 +78,7 @@ struct ServerConfig {
     uint32_t max_total_h2_streams{4096};
     uint32_t max_connections_per_ip{0}; // 0 = unlimited
     bool access_log{false};
+    bool emit_request_id_header{false};
     bool disable_core_dumps{true};
     ServerTlsConfig tls{};
 
@@ -83,6 +97,7 @@ struct AdminConfig {
     std::string tls_cert_file{};
     std::string tls_key_file{};
     std::string tls_client_ca_file{};
+    ReadinessPolicy readiness_policy{ReadinessPolicy::RequiredClusters};
 
     AdminConfig() = default;
     AdminConfig(const AdminConfig&) = default;
@@ -100,6 +115,7 @@ struct AdminConfig {
             tls_cert_file = other.tls_cert_file;
             tls_key_file = other.tls_key_file;
             tls_client_ca_file = other.tls_client_ca_file;
+            readiness_policy = other.readiness_policy;
         }
         return *this;
     }
@@ -114,7 +130,8 @@ struct AdminConfig {
           tls_enabled(other.tls_enabled),
           tls_cert_file(std::move(other.tls_cert_file)),
           tls_key_file(std::move(other.tls_key_file)),
-          tls_client_ca_file(std::move(other.tls_client_ca_file)) {
+          tls_client_ca_file(std::move(other.tls_client_ca_file)),
+          readiness_policy(other.readiness_policy) {
         util::secure_zero_string(other.auth_token);
     }
     AdminConfig& operator=(AdminConfig&& other) noexcept {
@@ -131,6 +148,7 @@ struct AdminConfig {
             tls_cert_file = std::move(other.tls_cert_file);
             tls_key_file = std::move(other.tls_key_file);
             tls_client_ca_file = std::move(other.tls_client_ca_file);
+            readiness_policy = other.readiness_policy;
             util::secure_zero_string(other.auth_token);
         }
         return *this;
@@ -185,6 +203,7 @@ struct CacheL2Config {
     uint64_t max_index_entries{1'000'000};
     uint64_t max_tag_index_bytes{64ULL * 1024 * 1024};
     uint32_t dir_mode{0700};
+    L2SyncMode sync_mode{L2SyncMode::Tombstones};
 
     [[nodiscard]] bool operator==(const CacheL2Config&) const noexcept = default;
 };
@@ -240,6 +259,11 @@ struct UpstreamConfig {
     bool tls_verify{true};
     std::string tls_client_cert{};
     std::string tls_client_key{};
+    bool required_for_readyz{true};
+    bool retry_on_5xx{false};
+    uint32_t max_retries{1};
+    uint32_t retry_budget_percent{20};
+    bool happy_eyeballs{true};
 
     [[nodiscard]] bool operator==(const UpstreamConfig&) const noexcept = default;
 };
@@ -258,6 +282,7 @@ struct RouteConfig {
     std::vector<std::string> query_strip_params{};
     std::vector<std::string> query_allow_params{};
     bool query_sort_params{false};
+    uint64_t max_stream_duration_ms{0}; // 0 = unlimited
 
     [[nodiscard]] bool operator==(const RouteConfig&) const noexcept = default;
 };
@@ -281,7 +306,7 @@ struct Config {
 
 // Load an admin bearer token from a file with O_NONBLOCK (allowing K8s Secret symlinks
 // while preventing FIFO hangs), regular-file, ownership (uid == euid || 0), and permission
-// checks (07127 mask), trimming trailing CR/LF.
+// checks (07137 mask), trimming trailing CR/LF.
 [[nodiscard]] Result<std::string> load_admin_auth_token_file(std::string_view path);
 
 } // namespace httpccache::config

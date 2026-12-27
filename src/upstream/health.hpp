@@ -7,6 +7,7 @@
 #include "util/clock.hpp"
 #include "util/hash.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -29,6 +30,53 @@ namespace httpccache::upstream {
 
 struct alignas(64) SharedBackendHealth {
     std::atomic<bool> active_healthy{true};
+    // Cross-worker shared lock-free passive circuit breaker state (v2.3.0):
+    std::atomic<uint32_t> passive_consec_failures{0};
+    std::atomic<uint32_t> passive_eject_strikes{0};
+    std::atomic<MonotonicNs> passive_ejected_until_ns{0};
+    std::atomic<bool> passive_half_open_inflight{false};
+    std::atomic<uint64_t> passive_reset_gen{0};
+
+    void reset_passive() noexcept {
+        passive_consec_failures.store(0, std::memory_order_relaxed);
+        passive_eject_strikes.store(0, std::memory_order_relaxed);
+        passive_ejected_until_ns.store(0, std::memory_order_release);
+        passive_half_open_inflight.store(false, std::memory_order_release);
+    }
+};
+
+// Lock-free sliding-window per-cluster retry budget (10 x 1s buckets) capping retries to
+// budget_pct% of recent traffic, with a low-QPS floor (min_retries_per_sec) so failover works
+// even under low traffic rates.
+class ClusterRetryBudget {
+public:
+    static constexpr size_t kWindowSec = 10;
+    static constexpr uint32_t kDefaultMinRetriesPerSec = 2;
+
+    explicit ClusterRetryBudget(uint32_t min_retries_per_sec = kDefaultMinRetriesPerSec) noexcept
+        : min_retries_per_sec_(min_retries_per_sec) {}
+
+    void record_request(MonotonicNs now_ns) noexcept;
+    void record_request() noexcept;
+
+    [[nodiscard]] bool try_consume_retry(uint32_t budget_pct, MonotonicNs now_ns) noexcept;
+    [[nodiscard]] bool try_consume_retry(uint32_t budget_pct) noexcept;
+
+    [[nodiscard]] uint32_t min_retries_per_sec() const noexcept { return min_retries_per_sec_; }
+
+private:
+    struct alignas(64) Bucket {
+        std::atomic<uint64_t> req_packed{0};   // (epoch_sec << 32) | count
+        std::atomic<uint64_t> retry_packed{0}; // (epoch_sec << 32) | count
+    };
+
+    [[nodiscard]] static uint32_t epoch_of(MonotonicNs now_ns) noexcept {
+        const int64_t sec = (now_ns > 0) ? (now_ns / 1'000'000'000LL) : 0;
+        return static_cast<uint32_t>(sec) + 1u;
+    }
+
+    std::array<Bucket, kWindowSec> buckets_{};
+    uint32_t min_retries_per_sec_{kDefaultMinRetriesPerSec};
 };
 
 struct BackendInfo {
@@ -46,6 +94,7 @@ struct ClusterInfo {
     std::string name;
     config::UpstreamConfig cfg;
     std::vector<BackendInfo> backends;
+    std::shared_ptr<ClusterRetryBudget> retry_budget{std::make_shared<ClusterRetryBudget>()};
 #ifdef HTTPCCACHE_ENABLE_TLS
     std::shared_ptr<const net::TlsClientContext> tls_ctx{};
 #endif
@@ -126,11 +175,15 @@ private:
     MonotonicNs pending_retry_after_ns_{0};
 };
 
-// Strictly per-worker lock-free load balancer (P2C Least-Inflight*EWMA & Round-Robin)
-// with per-worker passive circuit breaker ejection and panic fail-open fallback.
+// Per-worker load balancer (P2C Least-Inflight*EWMA & Round-Robin) backed by lock-free
+// cross-worker SharedBackendHealth passive circuit breaker state and ClusterRetryBudget.
 class WorkerBalancer {
 public:
     WorkerBalancer() = default;
+
+    static void record_request(const ClusterInfo& cluster, MonotonicNs now_ns) noexcept;
+    [[nodiscard]] static bool try_consume_retry(const ClusterInfo& cluster,
+                                                MonotonicNs now_ns) noexcept;
 
     // Select a backend index within `cluster` (returns backend index in [0, backends.size())).
     [[nodiscard]] size_t pick(const ClusterInfo& cluster,
@@ -155,7 +208,8 @@ public:
                          double rtt_us,
                          const config::UpstreamConfig& cfg,
                          MonotonicNs now_ns,
-                         uint64_t req_snap_gen = 0);
+                         uint64_t req_snap_gen = 0,
+                         bool was_half_open_probe = true);
     // GAP-LOW-06 + LOW-N4 + V166-HIGH-02: Cancel an in-flight request without clearing
     // consec_failures/ejected_until_ns; strictly noexcept (lookup-only, never inserts into states_)
     // so ClientConn::~ClientConn() / destroy_self() cannot std::terminate() on OOM.
@@ -170,7 +224,8 @@ public:
                          double rtt_us,
                          const config::UpstreamConfig& cfg,
                          MonotonicNs now_ns,
-                         uint64_t req_snap_gen = 0);
+                         uint64_t req_snap_gen = 0,
+                         bool was_half_open_probe = true);
     void prune_except(const std::unordered_set<std::string>& active_endpoints);
 
 private:
@@ -182,6 +237,7 @@ private:
         MonotonicNs ejected_until_ns{0};
         uint64_t reset_snap_gen{0}; // SEC4-MED-02: ignore completions from pre-reset snapshots
         bool half_open_in_flight{false};
+        std::shared_ptr<SharedBackendHealth> shared_health{};
     };
 
     [[nodiscard]] PassiveState& state_for(const BackendInfo& b, uint64_t snap_generation = 0);

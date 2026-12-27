@@ -42,32 +42,18 @@ constexpr size_t kAdminMaxTotalHeadBytes = kAdminMaxRequestLineBytes + AdminServ
     return http::default_reason_phrase(status);
 }
 
-[[nodiscard]] bool try_consume_token_bucket(
-    uint32_t rate_per_sec,
-    bool& initialized,
-    double& tokens,
-    std::chrono::steady_clock::time_point& last_refill) noexcept {
-    if (rate_per_sec == 0) {
-        return true;
+[[nodiscard]] std::string_view canonicalize_rate_limit_ip(std::string_view peer_ip) noexcept {
+    if (peer_ip.empty()) {
+        return "-";
     }
-    const auto now = std::chrono::steady_clock::now();
-    const double cap = static_cast<double>(rate_per_sec);
-    if (!initialized) {
-        tokens = cap;
-        last_refill = now;
-        initialized = true;
-    } else {
-        const double elapsed_s = std::chrono::duration<double>(now - last_refill).count();
-        if (elapsed_s > 0.0) {
-            tokens = std::min(cap, tokens + elapsed_s * cap);
-            last_refill = now;
+    constexpr std::string_view kV4Mapped = "::ffff:";
+    if (peer_ip.size() > kV4Mapped.size() && ascii_istarts_with(peer_ip, kV4Mapped)) {
+        const std::string_view tail = peer_ip.substr(kV4Mapped.size());
+        if (tail.find('.') != std::string_view::npos) {
+            return tail;
         }
     }
-    if (tokens < 1.0) {
-        return false;
-    }
-    tokens -= 1.0;
-    return true;
+    return peer_ip;
 }
 
 // Constant-time byte comparison that prevents timing side channels on bearer token verification.
@@ -758,10 +744,55 @@ struct AdminServer::AdminConn {
     }
 };
 
+bool PerIpRateLimiter::try_consume(std::string_view peer_ip,
+                                   uint32_t rate_per_sec,
+                                   std::chrono::steady_clock::time_point now) {
+    if (rate_per_sec == 0) {
+        return true;
+    }
+    const std::string_view key = canonicalize_rate_limit_ip(peer_ip);
+    const double cap = static_cast<double>(rate_per_sec);
+
+    if (auto it = map_.find(key); it != map_.end()) {
+        auto list_it = it->second;
+        const double elapsed_s = std::chrono::duration<double>(now - list_it->last_refill).count();
+        if (elapsed_s > 0.0) {
+            list_it->tokens = std::min(cap, list_it->tokens + elapsed_s * cap);
+            list_it->last_refill = now;
+        }
+        lru_.splice(lru_.begin(), lru_, list_it);
+        if (list_it->tokens < 1.0) {
+            return false;
+        }
+        list_it->tokens -= 1.0;
+        return true;
+    }
+
+    while (map_.size() >= max_ips_ && !lru_.empty()) {
+        map_.erase(lru_.back().ip);
+        lru_.pop_back();
+    }
+
+    std::string owned_key(key);
+    lru_.push_front(Entry{
+        .ip = owned_key,
+        .tokens = cap - 1.0,
+        .last_refill = now,
+    });
+    try {
+        map_.emplace(std::move(owned_key), lru_.begin());
+    } catch (...) {
+        lru_.pop_front();
+        throw;
+    }
+    return true;
+}
+
 AdminServer::AdminServer(config::AdminConfig cfg, proxy::AdminHooks hooks)
     : cfg_(std::move(cfg)),
       hooks_(std::move(hooks)),
-      auth_token_(cfg_.auth_token) {
+      auth_token_(cfg_.auth_token),
+      readiness_policy_(cfg_.readiness_policy) {
     // Wipe duplicate copy in cfg_ immediately so only auth_token_ holds secret material.
     secure_zero_string(cfg_.auth_token);
 }
@@ -806,10 +837,8 @@ VoidResult AdminServer::start() {
     needs_full_reap_ = false;
     conns_.clear();
     active_conn_count_ = 0;
-    rate_limiter_initialized_ = false;
-    rate_limiter_tokens_ = 0.0;
-    auth_fail_limiter_initialized_ = false;
-    auth_fail_tokens_ = 0.0;
+    purge_rate_limiter_.clear();
+    auth_fail_rate_limiter_.clear();
 
     if (cfg_.tls_enabled) {
 #ifdef HTTPCCACHE_ENABLE_TLS
@@ -1511,18 +1540,20 @@ void AdminServer::dispatch_request(AdminConn& conn) {
     send_response(conn, 404, "text/plain; charset=utf-8", "not found\n", is_head);
 }
 
-bool AdminServer::try_consume_rate_limit() noexcept {
-    return try_consume_token_bucket(cfg_.purge_rate_limit_per_sec,
-                                    rate_limiter_initialized_,
-                                    rate_limiter_tokens_,
-                                    rate_limiter_last_refill_);
+bool AdminServer::try_consume_rate_limit(std::string_view peer_ip) noexcept {
+    try {
+        return purge_rate_limiter_.try_consume(peer_ip, cfg_.purge_rate_limit_per_sec);
+    } catch (...) {
+        return false;
+    }
 }
 
-bool AdminServer::try_consume_auth_fail_rate_limit() noexcept {
-    return try_consume_token_bucket(cfg_.purge_rate_limit_per_sec,
-                                    auth_fail_limiter_initialized_,
-                                    auth_fail_tokens_,
-                                    auth_fail_last_refill_);
+bool AdminServer::try_consume_auth_fail_rate_limit(std::string_view peer_ip) noexcept {
+    try {
+        return auth_fail_rate_limiter_.try_consume(peer_ip, cfg_.purge_rate_limit_per_sec);
+    } catch (...) {
+        return false;
+    }
 }
 
 AdminServer::AuthStatus AdminServer::verify_bearer_auth(const AdminConn& conn) const {
@@ -1568,6 +1599,54 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
         return;
     }
 
+    if (hooks_.workers_healthy && !hooks_.workers_healthy()) {
+        send_response(conn, 503, "text/plain; charset=utf-8", "unhealthy workers\n", head_only);
+        return;
+    }
+
+    if (hooks_.readiness_ok) {
+        if (!hooks_.readiness_ok()) {
+            send_response(conn, 503, "text/plain; charset=utf-8", "not ready\n", head_only);
+            return;
+        }
+        send_response(conn, 200, "text/plain; charset=utf-8", "ready\n", head_only);
+        return;
+    }
+
+    const config::ReadinessPolicy policy = readiness_policy_.load(std::memory_order_acquire);
+    if (policy == config::ReadinessPolicy::DrainOnly) {
+        send_response(conn, 200, "text/plain; charset=utf-8", "ready\n", head_only);
+        return;
+    }
+
+    if (policy == config::ReadinessPolicy::AnyCluster) {
+        if (hooks_.has_healthy_backend) {
+            if (!hooks_.has_healthy_backend()) {
+                send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
+                              head_only);
+                return;
+            }
+        } else if (hooks_.backend_health) {
+            const std::vector<proxy::BackendHealthMetric> backends = hooks_.backend_health();
+            if (!backends.empty()) {
+                bool any_up = false;
+                for (const auto& b : backends) {
+                    if (b.up) {
+                        any_up = true;
+                        break;
+                    }
+                }
+                if (!any_up) {
+                    send_response(conn, 503, "text/plain; charset=utf-8", "no healthy backends\n",
+                                  head_only);
+                    return;
+                }
+            }
+        }
+        send_response(conn, 200, "text/plain; charset=utf-8", "ready\n", head_only);
+        return;
+    }
+
     if (hooks_.all_clusters_healthy) {
         if (!hooks_.all_clusters_healthy()) {
             send_response(conn, 503, "text/plain; charset=utf-8", "unhealthy upstream cluster\n",
@@ -1584,9 +1663,13 @@ void AdminServer::handle_readyz(AdminConn& conn, bool head_only) {
     } else if (hooks_.backend_health) {
         const std::vector<proxy::BackendHealthMetric> backends = hooks_.backend_health();
         if (!backends.empty()) {
+            const bool only_required = (policy == config::ReadinessPolicy::RequiredClusters);
             std::unordered_map<std::string_view, bool> cluster_up;
             cluster_up.reserve(backends.size());
             for (const auto& b : backends) {
+                if (only_required && !b.required) {
+                    continue;
+                }
                 auto& up = cluster_up[b.cluster];
                 if (b.up) {
                     up = true;
@@ -1612,7 +1695,7 @@ void AdminServer::handle_metrics(AdminConn& conn, bool head_only) {
             conn.peer_ip.empty() ? std::string_view{"-"} : std::string_view{conn.peer_ip};
         const AuthStatus auth = verify_bearer_auth(conn);
         if (auth != AuthStatus::Ok) {
-            if (!try_consume_auth_fail_rate_limit()) {
+            if (!try_consume_auth_fail_rate_limit(peer)) {
                 log_warn("admin_audit", "action=metrics result=rate_limited peer={}", peer);
                 send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
                               head_only, "Retry-After: 1\r\n");
@@ -2022,12 +2105,32 @@ std::string AdminServer::format_prometheus_metrics() const {
                    "httpccache_logger_dropped_total{{priority=\"priority\"}} {}\n",
                    logger.dropped_normal_total(), logger.dropped_priority_total());
 
-    const int64_t cert_not_after =
-        hooks_.tls_cert_not_after_epoch ? hooks_.tls_cert_not_after_epoch() : int64_t{0};
+    const int64_t ingress_exp = hooks_.ingress_tls_cert_not_after_epoch
+                                    ? hooks_.ingress_tls_cert_not_after_epoch()
+                                    : int64_t{0};
+    int64_t admin_exp = 0;
+    if (hooks_.admin_tls_cert_not_after_epoch) {
+        admin_exp = hooks_.admin_tls_cert_not_after_epoch();
+    } else {
+#ifdef HTTPCCACHE_ENABLE_TLS
+        admin_exp = tls_cert_not_after_epoch();
+#endif
+    }
+    int64_t cert_not_after = 0;
+    if (hooks_.tls_cert_not_after_epoch) {
+        cert_not_after = hooks_.tls_cert_not_after_epoch();
+    } else if (ingress_exp > 0 && admin_exp > 0) {
+        cert_not_after = std::min(ingress_exp, admin_exp);
+    } else {
+        cert_not_after = (ingress_exp > 0) ? ingress_exp : admin_exp;
+    }
     emit("# HELP httpccache_tls_cert_not_after_seconds Leaf TLS certificate expiration Unix timestamp.\n"
          "# TYPE httpccache_tls_cert_not_after_seconds gauge\n");
-    std::format_to(std::back_inserter(out), "httpccache_tls_cert_not_after_seconds {}\n",
-                   cert_not_after);
+    std::format_to(std::back_inserter(out),
+                   "httpccache_tls_cert_not_after_seconds {}\n"
+                   "httpccache_tls_cert_not_after_seconds{{plane=\"ingress\"}} {}\n"
+                   "httpccache_tls_cert_not_after_seconds{{plane=\"admin\"}} {}\n",
+                   cert_not_after, ingress_exp, admin_exp);
 
     const bool reload_ok =
         hooks_.config_reload_success ? hooks_.config_reload_success() : true;
@@ -2053,9 +2156,9 @@ void AdminServer::handle_purge(AdminConn& conn) {
     // 1. Fail-closed bearer token authentication (constant-time comparison; never logs token).
     const AuthStatus auth = verify_bearer_auth(conn);
     if (auth != AuthStatus::Ok) {
-        // Consume from dedicated unauthenticated auth-failure bucket so unauth floods
+        // Consume from dedicated per-IP unauthenticated auth-failure bucket so unauth floods
         // cannot starve authenticated POST /purge operators.
-        if (!try_consume_auth_fail_rate_limit()) {
+        if (!try_consume_auth_fail_rate_limit(peer)) {
             log_warn("admin_audit", "action=purge result=rate_limited peer={}", peer);
             send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
                           false, "Retry-After: 1\r\n");
@@ -2073,8 +2176,8 @@ void AdminServer::handle_purge(AdminConn& conn) {
         return;
     }
 
-    // 2. Token-bucket rate limiter for authenticated POST /purge requests.
-    if (!try_consume_rate_limit()) {
+    // 2. Per-IP token-bucket rate limiter for authenticated POST /purge requests.
+    if (!try_consume_rate_limit(peer)) {
         log_warn("admin_audit", "action=purge result=rate_limited peer={}", peer);
         send_response(conn, 429, "text/plain; charset=utf-8", "too many requests\n",
                       false, "Retry-After: 1\r\n");

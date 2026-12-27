@@ -1,7 +1,7 @@
-cmake_minimum_required(VERSION 3.30)
+cmake_minimum_required(VERSION 3.25)
 
 project(httpccache
-    VERSION 2.2.1
+    VERSION 2.3.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
@@ -22,9 +22,14 @@ option(HTTPCCACHE_NATIVE_ARCH "Optimize for host CPU (-march=native)" OFF)
 option(HTTPCCACHE_HARDENING "Enable compiler and linker security hardening flags" ON)
 option(HTTPCCACHE_ENABLE_TLS "Enable opt-in OpenSSL TLS 1.3 ingress and upstream HTTPS/mTLS" OFF)
 option(HTTPCCACHE_ENABLE_H2 "Enable opt-in HTTP/2 ingress via libnghttp2 (requires HTTPCCACHE_ENABLE_TLS=ON)" OFF)
+option(HTTPCCACHE_ENABLE_FUZZER "Build standalone libFuzzer binaries (Clang)" OFF)
 
 if(HTTPCCACHE_ENABLE_H2 AND NOT HTTPCCACHE_ENABLE_TLS)
     message(FATAL_ERROR "HTTPCCACHE_ENABLE_H2=ON requires HTTPCCACHE_ENABLE_TLS=ON")
+endif()
+
+if(HTTPCCACHE_ENABLE_FUZZER AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(FATAL_ERROR "HTTPCCACHE_ENABLE_FUZZER=ON requires Clang (libFuzzer)")
 endif()
 
 if(HTTPCCACHE_ENABLE_TLS)
@@ -55,11 +60,22 @@ target_compile_options(httpccache_warnings INTERFACE
     -Wimplicit-fallthrough
     -Wswitch-enum
     -Wundef
-    -Wno-error=maybe-uninitialized
+    $<$<CXX_COMPILER_ID:GNU>:-Wno-error=maybe-uninitialized>
 )
 
 if(HTTPCCACHE_NATIVE_ARCH)
     target_compile_options(httpccache_warnings INTERFACE -march=native)
+endif()
+
+if(HTTPCCACHE_ENABLE_FUZZER)
+    target_compile_options(httpccache_warnings INTERFACE
+        -fno-omit-frame-pointer
+        -fsanitize=fuzzer-no-link,address,undefined
+        -fno-sanitize-recover=all
+    )
+    target_link_options(httpccache_warnings INTERFACE
+        -fsanitize=address,undefined
+    )
 endif()
 
 if(HTTPCCACHE_HARDENING)
@@ -67,7 +83,7 @@ if(HTTPCCACHE_HARDENING)
         -fstack-protector-strong
         -fstack-clash-protection
     )
-    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    if(NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=" AND NOT HTTPCCACHE_ENABLE_FUZZER)
         target_compile_options(httpccache_warnings INTERFACE
             -D_GLIBCXX_ASSERTIONS
             $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE>
@@ -364,7 +380,7 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
     if(HTTPCCACHE_ENABLE_H2)
         target_compile_definitions(test_fuzz_smoke PRIVATE HTTPCCACHE_ENABLE_H2=1)
-        target_link_libraries(test_fuzz_smoke PRIVATE PkgConfig::NGHTTP2)
+        target_link_libraries(test_fuzz_smoke PRIVATE httpccache_proxy PkgConfig::NGHTTP2)
     endif()
 
     # VER-01: Test-only fault-injecting build of net/upstream/proxy (production httpccache binary
@@ -461,6 +477,65 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
             LABELS unit integration tls h2
             TIMEOUT 60
         )
+    endif()
+endif()
+
+# Standalone Clang libFuzzer targets (-DHTTPCCACHE_ENABLE_FUZZER=ON)
+if(HTTPCCACHE_ENABLE_FUZZER AND PROJECT_IS_TOP_LEVEL)
+    function(httpccache_add_fuzzer)
+        cmake_parse_arguments(ARG "" "NAME" "SOURCES;LIBS" ${ARGN})
+        add_executable(${ARG_NAME} ${ARG_SOURCES})
+        target_include_directories(${ARG_NAME} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuzz
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+        target_compile_definitions(${ARG_NAME} PRIVATE HTTPCCACHE_LIBFUZZER=1)
+        target_compile_options(${ARG_NAME} PRIVATE
+            -fno-omit-frame-pointer
+            -fsanitize=fuzzer,address,undefined
+            -fno-sanitize-recover=all
+        )
+        target_link_options(${ARG_NAME} PRIVATE
+            -fsanitize=fuzzer,address,undefined
+        )
+        target_link_libraries(${ARG_NAME} PRIVATE
+            httpccache_warnings
+            ${ARG_LIBS}
+        )
+    endfunction()
+
+    httpccache_add_fuzzer(
+        NAME fuzz_http_parser
+        SOURCES tests/fuzz/fuzz_http_parser.cpp
+        LIBS httpccache_http
+    )
+
+    httpccache_add_fuzzer(
+        NAME fuzz_toml_config
+        SOURCES tests/fuzz/fuzz_toml_config.cpp
+        LIBS httpccache_config
+    )
+
+    httpccache_add_fuzzer(
+        NAME fuzz_cache_policy_key
+        SOURCES tests/fuzz/fuzz_cache_policy_key.cpp
+        LIBS httpccache_cache
+    )
+
+    httpccache_add_fuzzer(
+        NAME fuzz_l2_recovery
+        SOURCES tests/fuzz/fuzz_l2_recovery.cpp
+        LIBS httpccache_cache
+    )
+
+    httpccache_add_fuzzer(
+        NAME fuzz_admin_h2
+        SOURCES tests/fuzz/fuzz_admin_h2.cpp
+        LIBS httpccache_admin httpccache_cache
+    )
+    if(HTTPCCACHE_ENABLE_H2)
+        target_compile_definitions(fuzz_admin_h2 PRIVATE HTTPCCACHE_ENABLE_H2=1)
+        target_link_libraries(fuzz_admin_h2 PRIVATE httpccache_proxy PkgConfig::NGHTTP2)
     endif()
 endif()
 

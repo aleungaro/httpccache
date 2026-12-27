@@ -1,5 +1,6 @@
 #include "config/config.hpp"
 
+#include "util/secret_file.hpp"
 #include "util/string_util.hpp"
 #include "util/unique_fd.hpp"
 
@@ -214,7 +215,7 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
             {"listen", "workers", "reuseport", "cpu_affinity", "backlog", "shutdown_grace",
              "via_pseudonym", "max_via_hops", "default_scheme", "trusted_proxies", "allowed_hosts",
              "log_level", "max_total_h2_streams", "max_connections_per_ip", "access_log",
-             "disable_core_dumps"},
+             "emit_request_id_header", "disable_core_dumps"},
             {"tls"});
         !r) {
         return r;
@@ -282,6 +283,7 @@ VoidResult parse_server_section(const TomlTable& tbl, ServerConfig& out) {
     if (auto r = read_u32(tbl, "max_total_h2_streams", out.max_total_h2_streams); !r) return r;
     if (auto r = read_u32(tbl, "max_connections_per_ip", out.max_connections_per_ip); !r) return r;
     if (auto r = read_bool(tbl, "access_log", out.access_log); !r) return r;
+    if (auto r = read_bool(tbl, "emit_request_id_header", out.emit_request_id_header); !r) return r;
     if (auto r = read_bool(tbl, "disable_core_dumps", out.disable_core_dumps); !r) return r;
 
     if (const auto* tls = tbl.find_table("tls")) {
@@ -317,7 +319,7 @@ VoidResult parse_admin_section(const TomlTable& tbl, AdminConfig& out) {
             tbl, "admin",
             {"enabled", "listen", "auth_token", "auth_token_file", "require_metrics_auth",
              "purge_rate_limit_per_sec", "tls_enabled", "tls_cert_file", "tls_key_file",
-             "tls_client_ca_file"});
+             "tls_client_ca_file", "readiness_policy"});
         !r) {
         return r;
     }
@@ -346,6 +348,30 @@ VoidResult parse_admin_section(const TomlTable& tbl, AdminConfig& out) {
     if (auto r = read_string(tbl, "tls_cert_file", out.tls_cert_file); !r) return r;
     if (auto r = read_string(tbl, "tls_key_file", out.tls_key_file); !r) return r;
     if (auto r = read_string(tbl, "tls_client_ca_file", out.tls_client_ca_file); !r) return r;
+
+    if (const auto* rp = tbl.find_value("readiness_policy")) {
+        if (!rp->is_string()) {
+            return std::unexpected(Error::make_at(
+                ErrorCode::ConfigError, rp->line, rp->col,
+                "admin.readiness_policy expects string"));
+        }
+        const std::string_view v = rp->as_string();
+        if (v == "drain_only") {
+            out.readiness_policy = ReadinessPolicy::DrainOnly;
+        } else if (v == "any_cluster") {
+            out.readiness_policy = ReadinessPolicy::AnyCluster;
+        } else if (v == "all_clusters") {
+            out.readiness_policy = ReadinessPolicy::AllClusters;
+        } else if (v == "required_clusters") {
+            out.readiness_policy = ReadinessPolicy::RequiredClusters;
+        } else {
+            return std::unexpected(Error::make_at(
+                ErrorCode::ConfigError, rp->line, rp->col,
+                std::format("invalid admin.readiness_policy '{}' "
+                            "(expected drain_only|any_cluster|all_clusters|required_clusters)",
+                            v)));
+        }
+    }
 
     if (!out.auth_token.empty() && !out.auth_token_file.empty()) {
         return std::unexpected(Error::make(
@@ -468,7 +494,7 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
                 *l2, "cache.l2",
                 {"enabled", "dir", "max_bytes", "segment_size", "min_ttl", "reader_threads",
                  "max_pending_write_bytes", "max_index_entries", "max_tag_index_bytes",
-                 "dir_mode"});
+                 "dir_mode", "sync_mode"});
             !r) {
             return r;
         }
@@ -482,6 +508,26 @@ VoidResult parse_cache_section(const TomlTable& tbl, CacheConfig& out) {
         if (auto r = read_u64(*l2, "max_index_entries", out.l2.max_index_entries); !r) return r;
         if (auto r = read_bytes(*l2, "max_tag_index_bytes", out.l2.max_tag_index_bytes); !r) return r;
         if (auto r = read_octal_mode(*l2, "dir_mode", out.l2.dir_mode); !r) return r;
+        if (const auto* sm = l2->find_value("sync_mode")) {
+            if (!sm->is_string()) {
+                return std::unexpected(Error::make_at(
+                    ErrorCode::ConfigError, sm->line, sm->col,
+                    "cache.l2.sync_mode expects string"));
+            }
+            const std::string_view v = sm->as_string();
+            if (v == "none") {
+                out.l2.sync_mode = L2SyncMode::None;
+            } else if (v == "tombstones") {
+                out.l2.sync_mode = L2SyncMode::Tombstones;
+            } else if (v == "batch") {
+                out.l2.sync_mode = L2SyncMode::Batch;
+            } else {
+                return std::unexpected(Error::make_at(
+                    ErrorCode::ConfigError, sm->line, sm->col,
+                    std::format("invalid cache.l2.sync_mode '{}' (expected none|tombstones|batch)",
+                                v)));
+            }
+        }
     }
 
     return {};
@@ -494,7 +540,9 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
              "pool_max_idle_per_worker", "pool_idle_timeout", "health_check_path",
              "health_check_interval", "health_check_timeout", "health_fall", "health_rise",
              "passive_fail_threshold", "passive_eject_duration", "dns_refresh_interval",
-             "tls", "tls_sni", "tls_ca_file", "tls_verify", "tls_client_cert", "tls_client_key"});
+             "tls", "tls_sni", "tls_ca_file", "tls_verify", "tls_client_cert", "tls_client_key",
+             "required_for_readyz", "retry_on_5xx", "max_retries", "retry_budget_percent",
+             "happy_eyeballs"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -560,6 +608,11 @@ Result<UpstreamConfig> parse_upstream_entry(const TomlTable& tbl) {
     if (auto r = read_bool(tbl, "tls_verify", out.tls_verify); !r) return std::unexpected(r.error());
     if (auto r = read_string(tbl, "tls_client_cert", out.tls_client_cert); !r) return std::unexpected(r.error());
     if (auto r = read_string(tbl, "tls_client_key", out.tls_client_key); !r) return std::unexpected(r.error());
+    if (auto r = read_bool(tbl, "required_for_readyz", out.required_for_readyz); !r) return std::unexpected(r.error());
+    if (auto r = read_bool(tbl, "retry_on_5xx", out.retry_on_5xx); !r) return std::unexpected(r.error());
+    if (auto r = read_u32(tbl, "max_retries", out.max_retries); !r) return std::unexpected(r.error());
+    if (auto r = read_u32(tbl, "retry_budget_percent", out.retry_budget_percent); !r) return std::unexpected(r.error());
+    if (auto r = read_bool(tbl, "happy_eyeballs", out.happy_eyeballs); !r) return std::unexpected(r.error());
 
     return out;
 }
@@ -569,7 +622,8 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
             tbl, "routes",
             {"host", "prefix", "upstream", "strip_prefix", "cache_enabled",
              "default_ttl", "min_ttl", "max_ttl", "allow_ttl_synthesis_with_cookie",
-             "query_key_mode", "query_strip_params", "query_allow_params", "query_sort_params"});
+             "query_key_mode", "query_strip_params", "query_allow_params", "query_sort_params",
+             "max_stream_duration_ms"});
         !r) {
         return std::unexpected(r.error());
     }
@@ -619,6 +673,9 @@ Result<RouteConfig> parse_route_entry(const TomlTable& tbl) {
         return std::unexpected(r.error());
     }
     if (auto r = read_bool(tbl, "query_sort_params", out.query_sort_params); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = read_u64(tbl, "max_stream_duration_ms", out.max_stream_duration_ms); !r) {
         return std::unexpected(r.error());
     }
     return out;
@@ -735,25 +792,10 @@ Result<std::string> load_admin_auth_token_file(std::string_view path) {
         return std::unexpected(Error::from_errno(
             errno, std::format("fstat admin.auth_token_file '{}'", path_str)));
     }
-    if (!S_ISREG(st.st_mode)) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("admin.auth_token_file '{}' must be a regular file", path_str)));
-    }
-    const uid_t euid = ::geteuid();
-    if (st.st_uid != euid && st.st_uid != 0) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("admin.auth_token_file '{}' must be owned by current user (uid {}) or root (uid 0), got uid {}",
-                        path_str, static_cast<unsigned>(euid), static_cast<unsigned>(st.st_uid))));
-    }
-    if ((st.st_mode & 07127u) != 0u) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format(
-                "admin.auth_token_file '{}' has insecure permissions (0{:04o}); "
-                "world access (0007), group write (0020), owner execute (0100), and special bits (07000) are forbidden",
-                path_str, static_cast<unsigned>(st.st_mode & 07777u))));
+    if (auto r = util::validate_secret_file_stat(
+            st, std::format("admin.auth_token_file '{}'", path_str));
+        !r) {
+        return std::unexpected(std::move(r.error()));
     }
     constexpr size_t kMaxTokenFileBytes = 4096;
     if (st.st_size > static_cast<off_t>(kMaxTokenFileBytes)) {
@@ -1106,6 +1148,13 @@ VoidResult validate_config(const Config& cfg) {
             return err(std::format(
                 "upstream '{}' dns_refresh_interval must be 0 (disabled) or >= 100ms", u.name));
         }
+        if (u.max_retries > 3u) {
+            return err(std::format("upstream '{}' max_retries must be in [0, 3]", u.name));
+        }
+        if (u.retry_budget_percent > 100u) {
+            return err(std::format(
+                "upstream '{}' retry_budget_percent must be in [0, 100]", u.name));
+        }
         if (has_ctl_or_nul(u.tls_sni) || has_ctl_or_nul(u.tls_ca_file) ||
             has_ctl_or_nul(u.tls_client_cert) || has_ctl_or_nul(u.tls_client_key)) {
             return err(std::format("upstream '{}' TLS fields cannot contain control characters",
@@ -1181,6 +1230,11 @@ VoidResult validate_config(const Config& cfg) {
         }
         if (auto r = validate_query_params(rt.query_allow_params, "query_allow_params"); !r) {
             return r;
+        }
+        constexpr uint64_t kMaxStreamDurationMs =
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 1'000'000LL);
+        if (rt.max_stream_duration_ms > kMaxStreamDurationMs) {
+            return err("route.max_stream_duration_ms out of range");
         }
     }
 

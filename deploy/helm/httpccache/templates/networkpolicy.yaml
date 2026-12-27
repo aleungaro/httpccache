@@ -1,0 +1,85 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "httpccache.fullname" . }}
+  labels:
+    {{- include "httpccache.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "httpccache.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ include "httpccache.containerPort" . }}
+      {{- with .Values.networkPolicy.ingress.proxyPeers }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if .Values.admin.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ include "httpccache.adminContainerPort" . }}
+      {{- if or .Values.networkPolicy.ingress.adminPeers .Values.networkPolicy.ingress.allowSelfAdminPurge }}
+      from:
+        {{- with .Values.networkPolicy.ingress.adminPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.networkPolicy.ingress.allowSelfAdminPurge }}
+        - podSelector:
+            matchLabels:
+              {{- include "httpccache.selectorLabels" . | nindent 14 }}
+        {{- end }}
+      {{- else }}
+      from: []
+      {{- end }}
+    {{- end }}
+  egress:
+    {{- if .Values.networkPolicy.egress.allowDns }}
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      {{- with .Values.networkPolicy.egress.dnsNamespaceLabels }}
+      to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml . | nindent 14 }}
+      {{- end }}
+    {{- end }}
+    {{- if and .Values.admin.enabled .Values.networkPolicy.ingress.allowSelfAdminPurge }}
+    - ports:
+        - protocol: TCP
+          port: {{ include "httpccache.adminContainerPort" . }}
+      to:
+        - podSelector:
+            matchLabels:
+              {{- include "httpccache.selectorLabels" . | nindent 14 }}
+    {{- end }}
+    {{- if and .Values.networkPolicy.egress.upstreamPorts .Values.networkPolicy.egress.upstreamPeers }}
+    - ports:
+        {{- range .Values.networkPolicy.egress.upstreamPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+      to:
+        {{- toYaml .Values.networkPolicy.egress.upstreamPeers | nindent 8 }}
+    {{- else if .Values.networkPolicy.egress.upstreamPorts }}
+    - ports:
+        {{- range .Values.networkPolicy.egress.upstreamPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- else if .Values.networkPolicy.egress.upstreamPeers }}
+    - to:
+        {{- toYaml .Values.networkPolicy.egress.upstreamPeers | nindent 8 }}
+    {{- end }}
+    {{- with .Values.networkPolicy.egress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

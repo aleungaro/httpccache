@@ -4,6 +4,7 @@
 #include "config/reloader.hpp"
 #include "config/toml_parser.hpp"
 #include "config/units.hpp"
+#include "util/secret_file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -1299,4 +1300,194 @@ query_strip_params = [""]
     ASSERT_EQ(plan->effective->routes.size(), 4u);
     EXPECT_EQ(plan->effective->routes[2].query_key_mode, QueryKeyMode::StripList);
     EXPECT_TRUE(plan->effective->routes[2].query_sort_params);
+}
+
+TEST(Config, V230Phase1SchemaValidationHotReloadAndSecretFileParity) {
+    // 1. Defaults preserve 100% backward compatibility.
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_FALSE(def_cfg->server.emit_request_id_header);
+    EXPECT_EQ(def_cfg->admin.readiness_policy, ReadinessPolicy::RequiredClusters);
+    EXPECT_EQ(def_cfg->cache.l2.sync_mode, L2SyncMode::Tombstones);
+    ASSERT_EQ(def_cfg->upstreams.size(), 1u);
+    EXPECT_TRUE(def_cfg->upstreams[0].required_for_readyz);
+    EXPECT_FALSE(def_cfg->upstreams[0].retry_on_5xx);
+    EXPECT_EQ(def_cfg->upstreams[0].max_retries, 1u);
+    EXPECT_EQ(def_cfg->upstreams[0].retry_budget_percent, 20u);
+    EXPECT_TRUE(def_cfg->upstreams[0].happy_eyeballs);
+    ASSERT_EQ(def_cfg->routes.size(), 1u);
+    EXPECT_EQ(def_cfg->routes[0].max_stream_duration_ms, 0ULL);
+
+    // 2. Parse all new v2.3.0 TOML keys and enum values.
+    constexpr std::string_view kV230Toml = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+emit_request_id_header = true
+
+[admin]
+enabled = true
+readiness_policy = "any_cluster"
+
+[cache.l2]
+enabled = false
+sync_mode = "batch"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+required_for_readyz = false
+retry_on_5xx = true
+max_retries = 3
+retry_budget_percent = 50
+happy_eyeballs = false
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+max_stream_duration_ms = 60000
+)toml";
+    auto parsed = parse_config_string(kV230Toml);
+    ASSERT_OK(parsed);
+    EXPECT_TRUE(parsed->server.emit_request_id_header);
+    EXPECT_EQ(parsed->admin.readiness_policy, ReadinessPolicy::AnyCluster);
+    EXPECT_EQ(parsed->cache.l2.sync_mode, L2SyncMode::Batch);
+    EXPECT_FALSE(parsed->upstreams[0].required_for_readyz);
+    EXPECT_TRUE(parsed->upstreams[0].retry_on_5xx);
+    EXPECT_EQ(parsed->upstreams[0].max_retries, 3u);
+    EXPECT_EQ(parsed->upstreams[0].retry_budget_percent, 50u);
+    EXPECT_FALSE(parsed->upstreams[0].happy_eyeballs);
+    EXPECT_EQ(parsed->routes[0].max_stream_duration_ms, 60'000ULL);
+
+    // All readiness_policy variants and L2 sync_mode variants parse cleanly.
+    for (auto [str_val, expected] : std::initializer_list<std::pair<std::string_view, ReadinessPolicy>>{
+             {"drain_only", ReadinessPolicy::DrainOnly},
+             {"any_cluster", ReadinessPolicy::AnyCluster},
+             {"all_clusters", ReadinessPolicy::AllClusters},
+             {"required_clusters", ReadinessPolicy::RequiredClusters},
+         }) {
+        auto c = parse_config_string(std::string(kMinimalValidConfig) +
+                                     "\n[admin]\nreadiness_policy = \"" + std::string(str_val) +
+                                     "\"\n");
+        ASSERT_OK(c);
+        EXPECT_EQ(c->admin.readiness_policy, expected);
+    }
+    for (auto [str_val, expected] : std::initializer_list<std::pair<std::string_view, L2SyncMode>>{
+             {"none", L2SyncMode::None},
+             {"tombstones", L2SyncMode::Tombstones},
+             {"batch", L2SyncMode::Batch},
+         }) {
+        auto c = parse_config_string(std::string(kMinimalValidConfig) +
+                                     "\n[cache.l2]\nsync_mode = \"" + std::string(str_val) + "\"\n");
+        ASSERT_OK(c);
+        EXPECT_EQ(c->cache.l2.sync_mode, expected);
+    }
+
+    // AdminConfig Rule-of-5 copy/move preserves readiness_policy.
+    {
+        AdminConfig a1;
+        a1.readiness_policy = ReadinessPolicy::DrainOnly;
+        AdminConfig a2(a1);
+        EXPECT_EQ(a2.readiness_policy, ReadinessPolicy::DrainOnly);
+        AdminConfig a3;
+        a3 = a2;
+        EXPECT_EQ(a3.readiness_policy, ReadinessPolicy::DrainOnly);
+        AdminConfig a4(std::move(a2));
+        EXPECT_EQ(a4.readiness_policy, ReadinessPolicy::DrainOnly);
+        AdminConfig a5;
+        a5 = std::move(a4);
+        EXPECT_EQ(a5.readiness_policy, ReadinessPolicy::DrainOnly);
+    }
+
+    // 3. Reject invalid enum values and out-of-range numeric bounds.
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[admin]\nreadiness_policy = \"bogus\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[cache.l2]\nsync_mode = \"fsync_all\"\n"));
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+max_retries = 4
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml"));
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+retry_budget_percent = 101
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml"));
+    EXPECT_ERR(parse_config_string(R"toml(
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+max_stream_duration_ms = -1
+)toml"));
+    {
+        Config bad = *def_cfg;
+        bad.routes[0].max_stream_duration_ms = std::numeric_limits<uint64_t>::max();
+        EXPECT_ERR(validate_config(bad));
+    }
+
+    // 4. Hot-reload classification: emit_request_id_header, readiness_policy, upstreams, routes
+    //    are live-reloadable; cache.l2.sync_mode is startup-only.
+    auto plan = merge_for_hot_reload(*def_cfg, *parsed);
+    ASSERT_OK(plan);
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "server.emit_request_id_header"));
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "admin.readiness_policy"));
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "upstreams"));
+    EXPECT_TRUE(contains_str(plan->diff.live_changes, "routes"));
+    EXPECT_TRUE(contains_str(plan->diff.restart_required, "cache.l2"));
+
+    EXPECT_TRUE(plan->effective->server.emit_request_id_header);
+    EXPECT_EQ(plan->effective->admin.readiness_policy, ReadinessPolicy::AnyCluster);
+    EXPECT_FALSE(plan->effective->upstreams[0].required_for_readyz);
+    EXPECT_TRUE(plan->effective->upstreams[0].retry_on_5xx);
+    EXPECT_EQ(plan->effective->upstreams[0].max_retries, 3u);
+    EXPECT_EQ(plan->effective->upstreams[0].retry_budget_percent, 50u);
+    EXPECT_FALSE(plan->effective->upstreams[0].happy_eyeballs);
+    EXPECT_EQ(plan->effective->routes[0].max_stream_duration_ms, 60'000ULL);
+    // Startup-only sync_mode preserved from active!
+    EXPECT_EQ(plan->effective->cache.l2.sync_mode, L2SyncMode::Tombstones);
+
+    // 5. Shared secret-file stat validation parity (07137 mask + uid + regular file).
+    struct stat st{};
+    st.st_mode = S_IFREG | 0600;
+    st.st_uid = ::geteuid();
+    EXPECT_OK(util::validate_secret_file_stat(st, "test_secret"));
+    st.st_mode = S_IFREG | 0400;
+    EXPECT_OK(util::validate_secret_file_stat(st, "test_secret"));
+    st.st_mode = S_IFREG | 0440;
+    EXPECT_OK(util::validate_secret_file_stat(st, "test_secret"));
+    st.st_mode = S_IFREG | 0640;
+    EXPECT_OK(util::validate_secret_file_stat(st, "test_secret"));
+    st.st_uid = 0; // root-owned K8s Secret mount
+    EXPECT_OK(util::validate_secret_file_stat(st, "test_secret"));
+
+    // Forbidden mode bits: group-exec (0650), owner-exec (0700), group-write (0660), world (0644),
+    // setuid/setgid/sticky (04600/02600/01600).
+    st.st_uid = ::geteuid();
+    for (mode_t bad_mode : {mode_t{0650}, mode_t{0700}, mode_t{0660}, mode_t{0644}, mode_t{0601},
+                            mode_t{04600}, mode_t{02600}, mode_t{01600}}) {
+        st.st_mode = S_IFREG | bad_mode;
+        EXPECT_ERR(util::validate_secret_file_stat(st, "test_secret"));
+    }
+    // Non-regular file rejected.
+    st.st_mode = S_IFDIR | 0600;
+    EXPECT_ERR(util::validate_secret_file_stat(st, "test_secret"));
+    // Non-owner/non-root uid rejected.
+    st.st_mode = S_IFREG | 0600;
+    st.st_uid = ::geteuid() + 12345u;
+    EXPECT_ERR(util::validate_secret_file_stat(st, "test_secret"));
 }

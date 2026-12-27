@@ -414,6 +414,49 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
             }
         }
 
+        // RFC 8305 §4 Happy Eyeballs: when enabled and a cluster contains both IPv6 and IPv4
+        // backends, interleave address families (IPv6, IPv4, IPv6, IPv4...) preserving per-family order.
+        if (u.happy_eyeballs && ci.backends.size() > 1) {
+            std::vector<upstream::BackendInfo> v6;
+            std::vector<upstream::BackendInfo> v4;
+            std::vector<upstream::BackendInfo> other;
+            bool has_v6 = false;
+            bool has_v4 = false;
+            for (const auto& b : ci.backends) {
+                if (b.resolved.addr.ss_family == AF_INET6) {
+                    has_v6 = true;
+                } else if (b.resolved.addr.ss_family == AF_INET) {
+                    has_v4 = true;
+                }
+            }
+            if (has_v6 && has_v4) {
+                v6.reserve(ci.backends.size());
+                v4.reserve(ci.backends.size());
+                for (auto& b : ci.backends) {
+                    if (b.resolved.addr.ss_family == AF_INET6) {
+                        v6.push_back(std::move(b));
+                    } else if (b.resolved.addr.ss_family == AF_INET) {
+                        v4.push_back(std::move(b));
+                    } else {
+                        other.push_back(std::move(b));
+                    }
+                }
+                ci.backends.clear();
+                const size_t max_len = std::max(v6.size(), v4.size());
+                for (size_t i = 0; i < max_len; ++i) {
+                    if (i < v6.size()) {
+                        ci.backends.push_back(std::move(v6[i]));
+                    }
+                    if (i < v4.size()) {
+                        ci.backends.push_back(std::move(v4[i]));
+                    }
+                }
+                for (auto& b : other) {
+                    ci.backends.push_back(std::move(b));
+                }
+            }
+        }
+
         snap->clusters.push_back(std::move(ci));
     }
 

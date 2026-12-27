@@ -38,7 +38,9 @@ ClientConn::ClientConn(Worker& worker,
 ClientConn::~ClientConn() {
     // V166-HIGH-02: Isolate potentially-allocating singleflight cleanup so ~ClientConn() can
     // never call std::terminate() on OOM; always release inflight bytes, upstream, snapshot, & FD.
+    orphan_deadline_ns_ = 0;
     cancel_timer();
+    worker_.wheel_unlink(timer_node_);
     if (up_) {
         if (up_->is_flight_waiter) {
             up_->is_flight_waiter = false;
@@ -212,6 +214,8 @@ void ClientConn::force_abort_now() noexcept {
     orphan_deadline_ns_ = 0;
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
+    last_progress_refresh_ns_ = 0;
+    worker_.wheel_unlink(timer_node_);
     if (up_) {
         if (up_->is_flight_waiter) {
             up_->is_flight_waiter = false;
@@ -242,8 +246,9 @@ void ClientConn::force_abort_now() noexcept {
 }
 
 void ClientConn::arm_timer(TimerKind kind, std::chrono::milliseconds delay) noexcept {
-    const MonotonicNs target_dl =
-        worker_.reactor().cached_mono_ns() + delay.count() * 1'000'000LL;
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    last_progress_refresh_ns_ = now_ns;
+    const MonotonicNs target_dl = now_ns + delay.count() * 1'000'000LL;
     arm_timer_deadline(kind, target_dl);
 }
 
@@ -252,10 +257,30 @@ void ClientConn::arm_timer_deadline(TimerKind kind, MonotonicNs target_dl) noexc
     if (orphaned_ && orphan_deadline_ns_ > 0) {
         timer_kind_ = TimerKind::OrphanFetch;
         deadline_ns_ = std::min(target_dl, orphan_deadline_ns_);
+        worker_.wheel_arm_or_update(timer_node_, conn_id_, deadline_ns_);
         return;
     }
     timer_kind_ = kind;
     deadline_ns_ = target_dl;
+    worker_.wheel_arm_or_update(timer_node_, conn_id_, deadline_ns_);
+}
+
+void ClientConn::refresh_idle_progress_timer(TimerKind expected_kind,
+                                             std::chrono::milliseconds timeout) noexcept {
+    if (timer_kind_ != expected_kind || orphaned_ || state_ == State::Closed) {
+        return;
+    }
+    const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+    constexpr MonotonicNs kRefreshThrottleNs = 250'000'000LL; // 250ms throttle -> 0 syscalls
+    if (last_progress_refresh_ns_ > 0 && (now_ns - last_progress_refresh_ns_) < kRefreshThrottleNs) {
+        return;
+    }
+    last_progress_refresh_ns_ = now_ns;
+    MonotonicNs target_dl = now_ns + timeout.count() * 1'000'000LL;
+    if (up_ && up_->stream_deadline_ns > 0) {
+        target_dl = std::min(target_dl, up_->stream_deadline_ns);
+    }
+    arm_timer_deadline(expected_kind, target_dl);
 }
 
 void ClientConn::cancel_timer() noexcept {
@@ -263,10 +288,13 @@ void ClientConn::cancel_timer() noexcept {
     if (orphaned_ && orphan_deadline_ns_ > 0) {
         timer_kind_ = TimerKind::OrphanFetch;
         deadline_ns_ = orphan_deadline_ns_;
+        worker_.wheel_arm_or_update(timer_node_, conn_id_, deadline_ns_);
         return;
     }
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
+    last_progress_refresh_ns_ = 0;
+    worker_.wheel_unlink(timer_node_);
 }
 
 void ClientConn::abort_client_stall(uint16_t status_if_unsent) {
@@ -310,6 +338,8 @@ void ClientConn::on_timeout_impl() {
     const TimerKind kind = timer_kind_;
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
+    last_progress_refresh_ns_ = 0;
+    worker_.wheel_unlink(timer_node_);
 
     if (orphaned_ || kind == TimerKind::OrphanFetch) {
         orphan_deadline_ns_ = 0;
@@ -884,9 +914,10 @@ void ClientConn::handle_parsed_request() {
 
     const auto& req = req_parser_.head();
     const std::string_view req_base = req_parser_.head_buf();
-    if (req.has_flag(http::kHdrRequestId | http::kHdrTraceparent) || cfg.server.access_log)
+    const bool need_gen_req_id = cfg.server.access_log || cfg.server.emit_request_id_header;
+    if (req.has_flag(http::kHdrRequestId | http::kHdrTraceparent) || need_gen_req_id)
         [[unlikely]] {
-        extract_or_generate_trace_ids(req, req_base, cfg.server.access_log);
+        extract_or_generate_trace_ids(req, req_base, need_gen_req_id);
     }
 
     // GAP-MED-05: Preserve buffered pipelined requests even when client half-closed (SHUT_WR),
@@ -957,6 +988,7 @@ void ClientConn::handle_parsed_request() {
     route_idx_ = route->route_idx;
     route_ttl_.allow_ttl_synthesis_with_cookie = route->allow_ttl_synthesis_with_cookie;
     route_query_policy_ = route->query_key_policy;
+    route_max_stream_duration_ms_ = route->max_stream_duration_ms;
 
     req_cache_mode_ = route_cache_enabled_
                           ? cache::classify_request_cache_mode(req, req_base)
@@ -1082,7 +1114,6 @@ void ClientConn::record_txn_latency() noexcept {
 }
 
 void ClientConn::finish_transaction() {
-    cancel_timer();
     if (orphaned_) {
         destroy_self();
         return;
@@ -1103,6 +1134,7 @@ void ClientConn::finish_transaction() {
 
     reset_transaction_state();
     state_ = State::ReadingReqHeaders;
+    // Arm Idle directly without prior wheel_unlink so keep-alive L0 hits stay O(1) zero-mutation.
     arm_timer(TimerKind::Idle, cfg.limits.client_idle_timeout);
     update_client_interest();
 
@@ -1136,6 +1168,7 @@ void ClientConn::reset_transaction_state() {
     route_matched_prefix_ = {};
     route_ttl_ = {};
     route_query_policy_ = {};
+    route_max_stream_duration_ms_ = 0;
     using_inline_l0_wire_ = false;
     inline_wire_ptr_ = nullptr;
     inline_prefix_len_ = 0;
@@ -1196,6 +1229,7 @@ void ClientConn::close_client_side_or_orphan() {
                 active_snap().cfg->cache.orphan_fetch_timeout.count() * 1'000'000LL;
             timer_kind_ = TimerKind::OrphanFetch;
             deadline_ns_ = orphan_deadline_ns_;
+            worker_.wheel_arm_or_update(timer_node_, conn_id_, deadline_ns_);
             update_upstream_interest();
             return;
         }
@@ -1214,6 +1248,8 @@ void ClientConn::destroy_self() noexcept {
     orphan_deadline_ns_ = 0;
     timer_kind_ = TimerKind::None;
     deadline_ns_ = 0;
+    last_progress_refresh_ns_ = 0;
+    worker_.wheel_unlink(timer_node_);
     if (up_) {
         if (up_->is_flight_waiter) {
             up_->is_flight_waiter = false;

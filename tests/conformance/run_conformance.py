@@ -1957,7 +1957,7 @@ def run_suite(binary_path):
         with open(cfg_85, "w", encoding="utf-8") as f:
             f.write(
                 f'[server]\nlisten = "127.0.0.1:{p_85}"\nworkers = 1\nreuseport = false\n'
-                f'log_level = "info"\naccess_log = true\n'
+                f'log_level = "info"\naccess_log = true\nemit_request_id_header = true\n'
                 f'[cache]\nenabled = true\ncache_status_header = true\n'
                 f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
                 f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
@@ -2240,6 +2240,237 @@ def run_suite(binary_path):
             pr.send_signal(signal.SIGTERM)
             pr.communicate(timeout=10)
 
+    def run_t90():
+        # v2.3.0: admin.readiness_policy="drain_only" keeps /readyz 200 when origin is down so SIE
+        # serves stale, while flipping to 503 on SIGTERM drain.
+        cfg_90 = os.path.join(tmpdir, "t90_readiness_drain_only.toml")
+        p_90 = pick_free_port()
+        a_90 = pick_free_port()
+        state_90, orig_srv = start_mock_origin()
+        try:
+            with open(cfg_90, "w", encoding="utf-8") as f:
+                f.write(
+                    f'[server]\nlisten = "127.0.0.1:{p_90}"\nworkers = 1\nreuseport = false\n'
+                    f'log_level = "error"\nshutdown_grace = "3s"\n'
+                    f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_90}"\nreadiness_policy = "drain_only"\n'
+                    f'[cache]\nenabled = true\ncache_status_header = true\nstale_if_error_enabled = true\n'
+                    f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{orig_srv.port}"]\n'
+                    f'health_check_interval = "100ms"\nhealth_check_timeout = "100ms"\nhealth_fall = 1\nhealth_rise = 1\n'
+                    f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+                )
+            pr = subprocess.Popen([binary_path, "--config", cfg_90],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                assert wait_port_ready(p_90) and wait_port_ready(a_90)
+                state_90.set_route("/t90", {
+                    "headers": [("Cache-Control", "max-age=1, stale-if-error=60")],
+                    "body": "stale-v1",
+                })
+                st1, _, b1, _ = raw_request(p_90, b"GET /t90 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                assert st1 == 200 and b1 == b"stale-v1"
+
+                orig_srv.stop()
+                time.sleep(1.25)
+
+                sr, _, _, _ = raw_request(a_90, b"GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n")
+                assert sr == 200, f"expected /readyz 200 under drain_only when origin down, got {sr}"
+
+                st2, h2, b2, _ = raw_request(p_90, b"GET /t90 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                assert st2 == 200 and b2 == b"stale-v1", f"expected SIE 200 stale-v1, got {st2} {b2}"
+                assert "stale-if-error" in hdr(h2, "cache-status"), f"expected stale-if-error, got {h2}"
+
+                hold_sock = socket.create_connection(("127.0.0.1", p_90), timeout=3)
+                try:
+                    hold_sock.sendall(b"GET /partial HTTP/1.1\r\nHost: a.com\r\n")
+                    time.sleep(0.05)
+                    pr.send_signal(signal.SIGTERM)
+                    saw_503 = False
+                    for _ in range(30):
+                        try:
+                            sd, _, _, _ = raw_request(a_90, b"GET /readyz HTTP/1.1\r\nHost: admin\r\n\r\n")
+                            if sd == 503:
+                                saw_503 = True
+                                break
+                        except OSError:
+                            break
+                        time.sleep(0.05)
+                    assert saw_503, "expected /readyz to flip to 503 during SIGTERM drain"
+                finally:
+                    hold_sock.close()
+            finally:
+                if pr.poll() is None:
+                    pr.send_signal(signal.SIGTERM)
+                pr.communicate(timeout=10)
+        finally:
+            orig_srv.stop()
+
+    def run_t91():
+        # v2.3.0: upstream.retry_on_5xx=true fails over idempotent GET from 503 backend to healthy
+        # 200 backend, and never retries non-idempotent POST.
+        cfg_91 = os.path.join(tmpdir, "t91_retry_5xx.toml")
+        p_91 = pick_free_port()
+        with open(cfg_91, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_91}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                f'[cache]\nenabled = false\n'
+                f'[[upstreams]]\nname = "u"\nbalancer = "round_robin"\n'
+                f'servers = ["127.0.0.1:{origin.port}", "127.0.0.1:{origin2.port}"]\n'
+                f'retry_on_5xx = true\nmax_retries = 1\nretry_budget_percent = 50\n'
+                f'passive_fail_threshold = 100\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = false\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_91],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_91)
+            state.reset()
+            state2.reset()
+            state.set_route("/t91", {"status": 503, "reason": "Service Unavailable", "body": "bad-503"})
+            state2.set_route("/t91", {"status": 200, "reason": "OK", "body": "good-200"})
+
+            st1, _, b1, _ = raw_request(p_91, b"GET /t91 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"good-200", f"expected 200 good-200 on 503 retry, got {st1} {b1}"
+            assert len(state.get_log("/t91")) == 1 and len(state2.get_log("/t91")) == 1
+
+            # Two POSTs under round-robin: one hits origin2 (200), one hits origin (503) and MUST NOT retry!
+            st2a, _, b2a, _ = raw_request(
+                p_91, b"POST /t91 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 3\r\n\r\nabc")
+            st2b, _, b2b, _ = raw_request(
+                p_91, b"POST /t91 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 3\r\n\r\nabc")
+            assert sorted([st2a, st2b]) == [200, 503], f"expected one 200 and one 503 for POSTs, got {st2a}/{st2b}"
+            assert len(state.get_log("/t91")) == 2 and len(state2.get_log("/t91")) == 2
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t92():
+        # v2.3.0: Streaming chunked/SSE response lasting longer than body_timeout (1s) succeeds via
+        # idle-progress timeout refresh (chunks every 300ms for 1.8s) and bypasses cache buffering.
+        cfg_92 = os.path.join(tmpdir, "t92_sse_idle_progress.toml")
+        p_92 = pick_free_port()
+        sse_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sse_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sse_sock.bind(("127.0.0.1", 0))
+        sse_sock.listen(8)
+        sse_port = sse_sock.getsockname()[1]
+        sse_stop = threading.Event()
+        sse_hits = [0]
+
+        def sse_loop():
+            sse_sock.settimeout(0.1)
+            while not sse_stop.is_set():
+                try:
+                    c, _ = sse_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    c.settimeout(2.0)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        d = c.recv(2048)
+                        if not d:
+                            break
+                        buf += d
+                    if buf.startswith(b"GET /healthz "):
+                        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        continue
+                    sse_hits[0] += 1
+                    c.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/event-stream\r\n"
+                        b"Cache-Control: public, max-age=60\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    for i in range(6):
+                        time.sleep(0.3)
+                        payload = f"data: tick-{i}\n\n".encode()
+                        c.sendall(f"{len(payload):x}\r\n".encode() + payload + b"\r\n")
+                    c.sendall(b"0\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    c.close()
+
+        sse_thr = threading.Thread(target=sse_loop, daemon=True)
+        sse_thr.start()
+        try:
+            with open(cfg_92, "w", encoding="utf-8") as f:
+                f.write(
+                    f'[server]\nlisten = "127.0.0.1:{p_92}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+                    f'[cache]\nenabled = true\n'
+                    f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{sse_port}"]\n'
+                    f'body_timeout = "1s"\nheader_timeout = "2s"\nhealth_check_interval = "60s"\n'
+                    f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = true\n'
+                )
+            pr = subprocess.Popen([binary_path, "--config", cfg_92],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                assert wait_port_ready(p_92)
+                st, _, body, _ = raw_request(
+                    p_92, b"GET /events HTTP/1.1\r\nHost: a.com\r\nConnection: close\r\n\r\n", timeout=8.0)
+                assert st == 200, f"expected 200 for 1.8s SSE stream with 1s body_timeout, got {st}"
+                for i in range(6):
+                    assert f"data: tick-{i}\n\n".encode() in body, f"missing tick-{i} in {body!r}"
+                assert sse_hits[0] == 1
+            finally:
+                pr.send_signal(signal.SIGTERM)
+                pr.communicate(timeout=10)
+        finally:
+            sse_stop.set()
+            sse_sock.close()
+            sse_thr.join(timeout=3)
+
+    def run_t93():
+        # v2.3.0: server.access_log=true with emit_request_id_header=false logs comp=access with
+        # req_id at info level without injecting X-Request-Id on cache hits unless client sent it.
+        cfg_93 = os.path.join(tmpdir, "t93_access_log_decoupled.toml")
+        p_93 = pick_free_port()
+        with open(cfg_93, "w", encoding="utf-8") as f:
+            f.write(
+                f'[server]\nlisten = "127.0.0.1:{p_93}"\nworkers = 1\nreuseport = false\n'
+                f'log_level = "info"\naccess_log = true\nemit_request_id_header = false\n'
+                f'[cache]\nenabled = true\ncache_status_header = true\n'
+                f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+                f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+            )
+        pr = subprocess.Popen([binary_path, "--config", cfg_93],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_93)
+            state.reset()
+            state.set_route("/t93", {"headers": [("Cache-Control", "max-age=60")], "body": "fast93"})
+
+            st1, h1, b1, _ = raw_request(p_93, b"GET /t93 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st1 == 200 and b1 == b"fast93"
+            assert not hdr(h1, "x-request-id"), f"unexpected X-Request-Id on miss: {h1}"
+
+            # Warm L1 2-hit admission filter into L0 and verify L0 hits have no wire X-Request-Id
+            for _ in range(4):
+                st2, h2, b2, _ = raw_request(p_93, b"GET /t93 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                assert st2 == 200 and b2 == b"fast93"
+                assert "hit" in hdr(h2, "cache-status")
+                assert not hdr(h2, "x-request-id"), f"unexpected X-Request-Id on L0 hit: {h2}"
+
+            st3, h3, b3, _ = raw_request(
+                p_93, b"GET /t93 HTTP/1.1\r\nHost: a.com\r\nX-Request-Id: t93-client-id\r\n\r\n")
+            assert st3 == 200 and b3 == b"fast93"
+            assert hdr(h3, "x-request-id") == "t93-client-id"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            _, err_out = pr.communicate(timeout=10)
+
+        access_lines = [ln for ln in err_out.splitlines() if "level=info" in ln and "comp=access" in ln]
+        assert len(access_lines) >= 3, f"expected >=3 comp=access lines, got:\n{err_out}"
+        assert any("cache=l0_hit" in ln and re.search(r"req_id=[0-9a-f]{16}", ln) for ln in access_lines), (
+            f"expected l0_hit with 16-hex req_id in:\n{err_out}"
+        )
+        assert any("req_id=t93-client-id" in ln for ln in access_lines), (
+            f"expected echoed req_id=t93-client-id in:\n{err_out}"
+        )
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
@@ -2258,6 +2489,10 @@ def run_suite(binary_path):
         ("T87", "v2.2.0: Soft-purge (X-Purge-Mode: soft) serves stale under SWR and refreshes asynchronously", run_t87),
         ("T88", "v2.2.0: Host-scoped prefix purge (X-Purge-Prefix) evicts matching host+prefix only", run_t88),
         ("T89", "v2.2.0: JSON batch POST /purge (urls+prefixes+tags) + 413/400 validation", run_t89),
+        ("T90", "v2.3.0: admin.readiness_policy=\"drain_only\" keeps /readyz 200 for SIE while flipping 503 on SIGTERM", run_t90),
+        ("T91", "v2.3.0: upstream.retry_on_5xx=true retries idempotent GET on 503 and never retries POST", run_t91),
+        ("T92", "v2.3.0: Idle-progress streaming timeout sustains >body_timeout SSE stream without cache buffering", run_t92),
+        ("T93", "v2.3.0: server.access_log=true with emit_request_id_header=false logs req_id without wire header on L0 hits", run_t93),
     ]:
         try:
             fn()
