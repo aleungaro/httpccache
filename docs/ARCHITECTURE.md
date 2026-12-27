@@ -1,4 +1,4 @@
-# httpccache Architecture & Engineering Internals (`v2.3.0`)
+# httpccache Architecture & Engineering Internals (`v2.4.0`)
 
 Deep technical reference for `httpccache`'s thread-per-core runtime, 3-tier cache engine, singleflight coalescing, RFC compliance, security hardening, build/verification matrix, and repository layout.
 
@@ -109,7 +109,7 @@ flowchart LR
 
 ### Opt-In Native TLS 1.3, mTLS & HTTP/2
 
-- **TLS 1.3 & mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`, OpenSSL 3.x / 4.x)**: TLS 1.3 ingress (`[server.tls]`, ECDHE-only TLS 1.2 cipher suite when `min_version = "1.2"`) with `session_tickets = false` forward-secrecy default, optional client-CA mTLS, zero-downtime `SIGHUP` certificate hot-reload + opt-in automatic TLS cert/key/CA file watcher (`auto_reload_interval_ms`, covering server, upstream, and admin TLS certs with `(dev, ino, size, mtime, ctime, mode)` stat-cache fast path and atomic rollback), `httpccache_tls_cert_not_after_seconds` expiry gauge (aggregate min plus `{plane="ingress"}` and `{plane="admin"}`), and upstream HTTPS/mTLS (`tls`, `tls_sni`, `tls_ca_file`, strict SAN `tls_verify`, `tls_client_cert`/`tls_client_key`).
+- **TLS 1.3, SNI, OCSP, CRL & mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`, OpenSSL 3.x / 4.x)**: TLS 1.3 ingress (`[server.tls]`, ECDHE-only TLS 1.2 cipher suite when `min_version = "1.2"`) with `session_tickets = false` forward-secrecy default, multi-cert SNI (`[[server.tls.certificates]]` with exact & single-label `*.domain` lookup), file-backed DER OCSP stapling (`ocsp_staple_file`, bounded `<= 64 KiB` validated with `d2i_OCSP_RESPONSE`), PEM CRL revocation (`crl_file`, `admin.tls_crl_file`, `upstream.tls_crl_file` enforcing `X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL`), optional client-CA mTLS, zero-downtime `SIGHUP` hot-reload + automatic TLS/SNI/OCSP/CRL file watcher (`auto_reload_interval_ms`), minimum-expiry `httpccache_tls_cert_not_after_seconds` gauge across default + SNI + admin certs, and upstream HTTPS/mTLS (`tls`, `tls_sni`, `tls_ca_file`, `tls_crl_file`, strict SAN `tls_verify`, `tls_client_cert`/`tls_client_key`).
 - **HTTP/2 Ingress (`-DHTTPCCACHE_ENABLE_H2=ON`, requires TLS, links `libnghttp2`)**: ALPN `h2` / `http/1.1` negotiation, multiplexed streams sharing the full L0/L1/L2/Singleflight/invalidation pipeline, and RFC 9113 §6.8 two-phase `GOAWAY` graceful drain.
 
 ### Hardened Admin Plane & Operational Signals
@@ -145,7 +145,12 @@ Built with `HTTPCCACHE_HARDENING=ON` (default):
 - **Smuggling-Resistant RFC 9112 Parser**: SIMD `memchr` line scanning, strict CRLF, RFC 9112 §7.1.1 chunk-extension ABNF validation; rejects `TE + CL`, HTTP/1.0 `TE`, duplicate `Content-Length`, `204`/`1xx` with `CL`/`TE`, `101`, obs-fold, `NUL`/CTL injection, `TRACE`/`CONNECT`, leading/double-dot `Host` (plus trailing FQDN dot canonicalization), and unconditional `%00`/`%2f`/`%5c`/`/..;/` traversal sequences.
 - **Header & Forwarding Isolation**: Strips `Connection`-nominated headers safely without allowing stripping of protected end-to-end/`Vary` headers, strips `HTTP2-Settings` hop-by-hop headers, strips untrusted client-IP & forwarding headers (`X-Forwarded-*`, `True-Client-IP`, `CF-Connecting-IP`, `X-Original-*`, etc.) with dual-stack IPv4-mapped IPv6 CIDR normalization, blocks untrusted absolute-form scheme spoofing, strips origin-echoed `X-Request-Id` from cached/passthrough responses, enforces RFC 9112 §9.6 early-response drain & unconsumed-body keep-alive close, and uses `MSG_PEEK` idle-pool liveness checks.
 - **Web Cache Deception (WCD) Protection**: Blocks `route.default_ttl` / `min_ttl` synthesis on `Cookie`-bearing requests unless explicitly opted in via `route.allow_ttl_synthesis_with_cookie = true`.
-- **HTTP/2 & Connection Abuse Controls**: Per-worker `max_connections_per_ip` and `max_total_h2_streams` (`REFUSED_STREAM`), pre-ACK `MAX_CONCURRENT_STREAMS` & 5s `SETTINGS ACK` timeout, manual flow control (`no_auto_window_update`), `client_header_timeout` on deferred bodyless streams, RFC 9113 header/trailer validation, and automatic `GOAWAY(ENHANCE_YOUR_CALM)` protection against Rapid Reset (CVE-2023-44487), MadeYouReset (CVE-2025-8671), CONTINUATION, and PING/SETTINGS control-frame floods.
+- **Native O(1) L7 Edge Shield (`src/shield/`, `[shield]` & `server.strict_edge`)**:
+  - **Pre-TLS Accept Gate & IPv6 `/64` Bucketing**: Canonical `shield::ClientNetKey` normalizes IPv4/IPv4-mapped IPv6 to `/32` and masks native IPv6 to `shield.ipv6_prefix_len` (default `/64`), shared across both `server.max_connections_per_ip` and `[shield]` ACL/rate-limit tables to close IPv6 `/128` cap evasion. Pre-TLS `check_accept()` drops `ip_denylist` peers before TLS handshakes (`ip_allowlist` overrides denylist); `consume_tls_handshake()` caps per-prefix TLS handshakes.
+  - **Per-Worker Fixed-Capacity GCRA Rate Limiter**: `shield::WorkerRateLimiter` allocates a single open-addressed SipHash-1-3 table per worker (`48 B/slot`, `1.50 MiB` at default `32,768` slots, zero steady-state allocations, bounded 16-probe Clock/LRU eviction) tracking nanosecond GCRA buckets for TLS handshakes, L7 request RPS (`429 Too Many Requests` + `Retry-After`), and 4xx error-burst feedback (`record_4xx` / `check_4xx_throttle`).
+  - **Declarative Zero-Regex L7 Rules & Shadow Mode**: `shield::CompiledShieldPolicy` compiles up to 128 live-reloadable rules per `RuntimeSnapshot` matching `route_prefix`, `deny_methods`/`allow_methods`, `path_prefixes`/`path_contains`, case-insensitive `header_name`/`header_contains`/`header_missing`, `user_agent_contains`, `max_query_bytes`, and `max_content_length` (`403`/`405`/`429`). Global or per-rule `mode = "detect"` logs `comp=shield` at `info` level (never saturating `Warn`/`Error` priority slots) and increments `httpccache_shield_shadow_matches_total` without blocking.
+  - **Strict Edge Posture (`server.strict_edge = true`)**: Startup fail-closed config validation requiring `max_connections_per_ip > 0`, non-empty `allowed_hosts` with wildcard `"*"` routes, `auto_reload_interval_ms > 0` when TLS is enabled, TLS + auth/mTLS on off-loopback `[admin]`, and `tls_verify = true` on all HTTPS upstreams.
+- **HTTP/2 & Connection Abuse Controls**: Per-worker `max_connections_per_ip` (with IPv6 `/64` prefix bucketing) and `max_total_h2_streams` (`REFUSED_STREAM`), pre-ACK `MAX_CONCURRENT_STREAMS` & 5s `SETTINGS ACK` timeout, manual flow control (`no_auto_window_update`), `client_header_timeout` on deferred bodyless streams, RFC 9113 header/trailer validation, and automatic `GOAWAY(ENHANCE_YOUR_CALM)` protection against Rapid Reset (CVE-2023-44487), MadeYouReset (CVE-2025-8671), CONTINUATION, and PING/SETTINGS control-frame floods.
 
 ---
 
@@ -174,13 +179,13 @@ CI (`.github/workflows/ci.yml`) additionally builds and verifies a **Clang C++23
 
 ### Test, Fuzz & Conformance Coverage
 
-- **13–15 CTest Targets (151 CTest executions across the full 11-preset verification matrix)**:
-  - Unit & property suites: `test_util`, `test_config`, `test_http_parser`, `test_http_smuggling`, `test_cache_policy`, `test_cache_l1_l2`, `test_cache_properties` (randomized S3-FIFO/L0 property tests), `test_singleflight`, `test_net_upstream`, `test_admin`.
+- **14–16 CTest Targets**:
+  - Unit & property suites: `test_util`, `test_config`, `test_shield`, `test_http_parser`, `test_http_smuggling`, `test_cache_policy`, `test_cache_l1_l2`, `test_cache_properties` (randomized S3-FIFO/L0 property tests), `test_singleflight`, `test_net_upstream`, `test_admin`.
   - Fuzz & FSM suites: `test_fuzz_smoke` (5 differential fuzzers — `HttpParser`, `TomlConfig`, `CachePolicy/CDN/Surrogate/WCD`, `L2Recovery v4`, `AdminRequest` + opt-in `H2Frames`) and `test_client_conn_fsm` (deterministic partial-I/O fault-injecting `ClientConn` FSM fuzzer built with `HTTPCCACHE_FAULT_INJECTION`, adding zero production overhead).
-  - End-to-end integration suites: `test_proxy_loopback`, plus opt-in `test_tls` (TLS 1.3/mTLS, key hygiene, cert expiry, `SIGHUP` & automatic file-watcher rotation) and `test_h2` (multiplexed streams, stream caps, POST invalidation, ALPN fallback, RFC 9113 & CVE-2023-44487 hardening, two-phase `GOAWAY` drain).
-- **93-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T93`)**:
+  - End-to-end integration suites: `test_proxy_loopback`, plus opt-in `test_tls` (TLS 1.3/mTLS, SNI multi-cert, OCSP stapling, CRL revocation, key hygiene, cert expiry, `SIGHUP` & automatic file-watcher rotation) and `test_h2` (multiplexed streams, stream caps, POST invalidation, ALPN fallback, RFC 9113 & CVE-2023-44487 hardening, two-phase `GOAWAY` drain).
+- **97-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T97`)**:
   - Run against real sockets (`tests/conformance/run_conformance.py`) across `release`, `asan-ubsan`, and `tsan` binaries.
-  - Covers freshness, `Vary` & schema-change eviction, `304`/`412` conditionals, `HEAD`-from-`GET` & large `HEAD`, `Range` + `only-if-cached`, `Authorization`/`Set-Cookie`, WCD cookie guard (`T84`), §4.4 invalidation, smuggling/traversal/route-bypass/spoofing defense, `*.domain` wildcard + `strip_prefix`, thundering-herd & `RetryLookup` collapse, L2 persistence & tombstones across restart, Admin SLIs/auth/rate-limiting (`T82`–`T83`), `access_log` correlation (`T85`, `T93`), per-route query-key normalization (`T86`), soft-purge + SWR (`T87`), host-scoped prefix purge (`T88`), JSON batch purge (`T89`), `drain_only` `/readyz` + SIE (`T90`), idempotent 5xx retries (`T91`), idle-progress SSE streaming (`T92`), `--healthcheck`, `SIGHUP`, `SIGUSR1`, and `SIGTERM` graceful drain.
+  - Covers freshness, `Vary` & schema-change eviction, `304`/`412` conditionals, `HEAD`-from-`GET` & large `HEAD`, `Range` + `only-if-cached`, `Authorization`/`Set-Cookie`, WCD cookie guard (`T84`), §4.4 invalidation, smuggling/traversal/route-bypass/spoofing defense, `*.domain` wildcard + `strip_prefix`, thundering-herd & `RetryLookup` collapse, L2 persistence & tombstones across restart, Admin SLIs/auth/rate-limiting (`T82`–`T83`), `access_log` correlation (`T85`, `T93`), per-route query-key normalization (`T86`), soft-purge + SWR (`T87`), host-scoped prefix purge (`T88`), JSON batch purge (`T89`), `drain_only` `/readyz` + SIE (`T90`), idempotent 5xx retries (`T91`), idle-progress SSE streaming (`T92`), native `[shield]` IP ACL / shadow mode / metrics (`T94`), per-IP RPS `429` + `Retry-After` & allowlist bypass (`T95`), declarative L7 rules + live `SIGHUP` reload (`T96`), `server.strict_edge` config enforcement (`T97`), `--healthcheck`, `SIGHUP`, `SIGUSR1`, and `SIGTERM` graceful drain.
 
 ```bash
 # Run core verification presets locally
@@ -189,7 +194,7 @@ for preset in debug release asan-ubsan tsan gcc-analyzer; do
     ctest --preset "$preset" --output-on-failure
 done
 
-# Run 93-case black-box conformance suite
+# Run 97-case black-box conformance suite
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache
 python3 tests/conformance/run_conformance.py --binary build/asan-ubsan/httpccache
 setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/tsan/httpccache
@@ -204,7 +209,7 @@ setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/ts
 │   ├── ci.yml            # SHA-pinned GCC 6-preset + gcov, Clang+clang-tidy, TLS+H2, Helm, Docker, 93-case conformance
 │   ├── fuzz.yml          # PR & nightly 5-target libFuzzer + corpus caching
 │   └── release.yml       # Multi-arch GHCR, Trivy, Syft SBOM, Cosign, SLSA, CPack & Helm OCI
-├── CHANGELOG.md          # Release history through v2.3.0
+├── CHANGELOG.md          # Release history through v2.4.0
 ├── CMakeLists.txt        # CMake 3.25+ build, libFuzzer targets, GNUInstallDirs install & CPack (TGZ/DEB/RPM)
 ├── CMakePresets.json     # 14 presets (core, TLS, H2, ASan/UBSan, TSan, analyzer, coverage)
 ├── Dockerfile            # Multi-stage Debian Trixie & optional Distroless hardened images (opt-in ENABLE_TLS/ENABLE_H2)
@@ -229,6 +234,7 @@ setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/ts
 │   ├── util/             # Layer 0: Error, UniqueFd, Clock, SipHash, Buffer, Logger, WorkerStats, SecureZero
 │   ├── config/           # Layer 1: Hand-parsed TOML, unit parsers, validation, SIGHUP Reloader
 │   ├── http/             # Layer 1: RFC 9112 parser/serializer, HTTP-date, Cache-Control
+│   ├── shield/           # Layer 1: Zero-dep O(1) L7 shield policy compiler & per-worker GCRA rate limiter
 │   ├── cache/            # Layer 2: L0 Clock, L1 64-shard S3-FIFO, L2 v4 ring-log, Singleflight, RFC 9111 policy
 │   ├── net/              # Layer 2: Transport seam, optional OpenSSL TLS, Socket, TimerHeap, epoll Reactor, SignalWatcher
 │   ├── upstream/         # Layer 3: Host+prefix Router, active/passive HealthChecker, DnsRefresher, UpstreamPool
@@ -245,5 +251,5 @@ setarch x86_64 -R python3 tests/conformance/run_conformance.py --binary build/ts
     ├── unit/
     ├── fuzz/             # Differential & smoke fuzzers (HTTP, TOML, Policy/WCD, L2 v4, Admin, H2)
     ├── integration/
-    └── conformance/      # 93-case black-box RFC 9111 + RFC 5861 + security + ops runner (T01-T93)
+    └── conformance/      # 97-case black-box RFC 9111 + RFC 5861 + security + shield + ops runner (T01-T97)
 ```

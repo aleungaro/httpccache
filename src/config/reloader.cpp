@@ -24,6 +24,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.server.disable_core_dumps != candidate.server.disable_core_dumps) {
         diff.restart_required.emplace_back("server.disable_core_dumps");
     }
+    if (active.server.strict_edge != candidate.server.strict_edge) {
+        diff.restart_required.emplace_back("server.strict_edge");
+    }
     if (active.server.tls.enabled != candidate.server.tls.enabled) {
         diff.restart_required.emplace_back("server.tls.enabled");
     }
@@ -100,12 +103,18 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
         active.server.tls.http2 != candidate.server.tls.http2 ||
         active.server.tls.max_concurrent_streams != candidate.server.tls.max_concurrent_streams ||
         active.server.tls.session_tickets != candidate.server.tls.session_tickets ||
-        active.server.tls.auto_reload_interval_ms != candidate.server.tls.auto_reload_interval_ms) {
+        active.server.tls.auto_reload_interval_ms != candidate.server.tls.auto_reload_interval_ms ||
+        active.server.tls.ocsp_staple_file != candidate.server.tls.ocsp_staple_file ||
+        active.server.tls.crl_file != candidate.server.tls.crl_file ||
+        active.server.tls.certificates != candidate.server.tls.certificates) {
         diff.live_changes.emplace_back("server.tls");
     }
     if (active.admin.auth_token_file == candidate.admin.auth_token_file &&
         active.admin.auth_token != candidate.admin.auth_token) {
         diff.live_changes.emplace_back("admin.auth_token");
+    }
+    if (active.admin.tls_crl_file != candidate.admin.tls_crl_file) {
+        diff.live_changes.emplace_back("admin.tls_crl_file");
     }
     if (active.admin.readiness_policy != candidate.admin.readiness_policy) {
         diff.live_changes.emplace_back("admin.readiness_policy");
@@ -137,6 +146,9 @@ ConfigDiff diff_configs(const Config& active, const Config& candidate) {
     if (active.cache.l1.max_bytes != candidate.cache.l1.max_bytes) {
         diff.live_changes.emplace_back("cache.l1.max_bytes");
     }
+    if (active.shield != candidate.shield) {
+        diff.live_changes.emplace_back("shield");
+    }
     if (active.upstreams != candidate.upstreams) {
         diff.live_changes.emplace_back("upstreams");
     }
@@ -158,6 +170,7 @@ Result<ReloadPlan> merge_for_hot_reload(const Config& active, const Config& cand
     merged->server.cpu_affinity = active.server.cpu_affinity;
     merged->server.backlog = active.server.backlog;
     merged->server.disable_core_dumps = active.server.disable_core_dumps;
+    merged->server.strict_edge = active.server.strict_edge;
     merged->server.tls.enabled = active.server.tls.enabled;
     merged->admin.enabled = active.admin.enabled;
     merged->admin.listen = active.admin.listen;

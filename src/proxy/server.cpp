@@ -312,16 +312,29 @@ std::vector<WatchedTlsFile> collect_unique_tls_files(const config::Config& cfg) 
         add(cfg.server.tls.cert_file, false);
         add(cfg.server.tls.key_file, true);
         add(cfg.server.tls.client_ca_file, false);
+        add(cfg.server.tls.ocsp_staple_file, false);
+        add(cfg.server.tls.crl_file, false);
+        for (const auto& sni : cfg.server.tls.certificates) {
+            add(sni.cert_file, false);
+            add(sni.key_file, true);
+            add(sni.ocsp_staple_file, false);
+        }
     }
     if (cfg.admin.enabled && cfg.admin.tls_enabled) {
         add(cfg.admin.tls_cert_file, false);
         add(cfg.admin.tls_key_file, true);
         add(cfg.admin.tls_client_ca_file, false);
+        add(cfg.admin.tls_crl_file, false);
     }
     for (const auto& u : cfg.upstreams) {
         if (!u.tls) continue;
-        if (u.tls_verify && !u.tls_ca_file.empty()) {
-            add(u.tls_ca_file, false);
+        if (u.tls_verify) {
+            if (!u.tls_ca_file.empty()) {
+                add(u.tls_ca_file, false);
+            }
+            if (!u.tls_crl_file.empty()) {
+                add(u.tls_crl_file, false);
+            }
         }
         add(u.tls_client_cert, false);
         add(u.tls_client_key, true);
@@ -759,8 +772,10 @@ VoidResult Server::start() {
                         return false;
                     }
                     const uint64_t cid = worker.next_conn_id();
+                    const shield::ClientNetKey net_key =
+                        worker.active_alpn_handoff_net_key().value_or(shield::ClientNetKey{});
                     auto h2 = std::make_unique<Http2ClientSession>(
-                        worker, cid, std::move(transport), std::move(peer_ip));
+                        worker, cid, std::move(transport), std::move(peer_ip), net_key);
                     return worker.adopt_client_session(cid, std::move(h2));
                 });
         }

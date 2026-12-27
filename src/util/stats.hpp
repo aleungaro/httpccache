@@ -126,6 +126,13 @@ struct alignas(64) WorkerStats {
     std::atomic<uint64_t> h2_rst_streams{0};
     std::atomic<uint64_t> tls_handshake_errors{0};
 
+    // v2.4.0 native L7 shield counters (cold section; preserves hot CL0-CL2 layout)
+    std::atomic<uint64_t> shield_ip_denied{0};
+    std::atomic<uint64_t> shield_rate_limited{0};
+    std::atomic<uint64_t> shield_tls_rate_limited{0};
+    std::atomic<uint64_t> shield_rule_blocked{0};
+    std::atomic<uint64_t> shield_shadow_matches{0};
+
     static void inc(std::atomic<uint64_t>& counter, uint64_t delta = 1) noexcept {
         // Single-writer per-worker counter: plain load+store avoids x86 `lock addq`.
         counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
@@ -258,6 +265,13 @@ struct StatsSnapshot {
     uint64_t h2_rst_streams{0};
     uint64_t tls_handshake_errors{0};
 
+    // v2.4.0 native L7 shield counters
+    uint64_t shield_ip_denied{0};
+    uint64_t shield_rate_limited{0};
+    uint64_t shield_tls_rate_limited{0};
+    uint64_t shield_rule_blocked{0};
+    uint64_t shield_shadow_matches{0};
+
     // Combined 15-bucket request latency histogram (derived in aggregate() as hit + miss)
     std::array<uint64_t, kLatencyBucketCount> latency_buckets{};
     uint64_t latency_sum_us{0};
@@ -320,6 +334,11 @@ struct StatsSnapshot {
             out.h2_goaway_sent              += load_u64(w.h2_goaway_sent);
             out.h2_rst_streams              += load_u64(w.h2_rst_streams);
             out.tls_handshake_errors        += load_u64(w.tls_handshake_errors);
+            out.shield_ip_denied            += load_u64(w.shield_ip_denied);
+            out.shield_rate_limited         += load_u64(w.shield_rate_limited);
+            out.shield_tls_rate_limited     += load_u64(w.shield_tls_rate_limited);
+            out.shield_rule_blocked         += load_u64(w.shield_rule_blocked);
+            out.shield_shadow_matches       += load_u64(w.shield_shadow_matches);
             for (size_t i = 0; i < kLatencyBucketCount; ++i) {
                 const uint64_t hb = load_u64(w.hit_latency_buckets[i]);
                 out.hit_latency_buckets[i] += hb;
@@ -359,7 +378,9 @@ struct StatsSnapshot {
             "active_conns={} idle_pool_conns={} active_h2_streams={} "
             "status_2xx={} status_3xx={} status_4xx={} status_5xx={} "
             "status_429={} status_502={} status_504={} "
-            "h2_cap_rejects={} per_ip_rejects={} h2_goaway={} h2_rst={} tls_hs_err={}",
+            "h2_cap_rejects={} per_ip_rejects={} h2_goaway={} h2_rst={} tls_hs_err={} "
+            "shield_ip_denied={} shield_rate_limited={} shield_tls_rate_limited={} "
+            "shield_rule_blocked={} shield_shadow_matches={}",
             requests_total, l0_hits, l1_hits, l2_hits, misses, revalidations_304,
             coalesced_waiters, bypasses, invalidations, upstream_errors, client_errors,
             l1_evictions_small, l1_evictions_main, l2_writes, l2_write_drops, l2_read_sheds,
@@ -367,7 +388,9 @@ struct StatsSnapshot {
             purge_requests, purge_evictions, active_connections, idle_pool_connections,
             active_h2_streams, status_2xx, status_3xx, status_4xx, status_5xx,
             status_429, status_502, status_504, h2_stream_cap_rejects, per_ip_conn_rejects,
-            h2_goaway_sent, h2_rst_streams, tls_handshake_errors);
+            h2_goaway_sent, h2_rst_streams, tls_handshake_errors,
+            shield_ip_denied, shield_rate_limited, shield_tls_rate_limited,
+            shield_rule_blocked, shield_shadow_matches);
     }
 };
 

@@ -5,6 +5,7 @@
 #ifdef HTTPCCACHE_ENABLE_TLS
 #include "net/tls_context.hpp"
 #endif
+#include "shield/shield.hpp"
 #include "upstream/dns_refresher.hpp"
 #include "upstream/health.hpp"
 #include "upstream/router.hpp"
@@ -40,6 +41,8 @@ struct RuntimeSnapshot {
 
     // Pre-built copy of cfg->server with default_scheme = "https" for TLS ingress (0 per-req alloc).
     config::ServerConfig tls_server_cfg;
+    // v2.4.0: Immutable compiled L7 shield policy (rebuilt atomically on SIGHUP).
+    shield::CompiledShieldPolicy shield;
 #ifdef HTTPCCACHE_ENABLE_TLS
     std::shared_ptr<const net::TlsServerContext> server_tls_ctx;
     std::shared_ptr<const net::TlsServerContext> admin_tls_ctx;

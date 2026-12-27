@@ -33,6 +33,7 @@
 #include <openssl/bn.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -107,15 +108,16 @@ bool write_pem_pair(const CertBundle& b) {
     return true;
 }
 
-bool make_cert(const std::string& dir,
-               const std::string& stem,
-               const char* cn,
-               long serial,
-               bool is_ca,
-               const char* san,
-               const char* eku,
-               const CertBundle* issuer,
-               CertBundle& out) {
+bool make_cert_with_validity(const std::string& dir,
+                             const std::string& stem,
+                             const char* cn,
+                             long serial,
+                             bool is_ca,
+                             const char* san,
+                             const char* eku,
+                             const CertBundle* issuer,
+                             long validity_secs,
+                             CertBundle& out) {
     out.key = gen_ec_p256_key();
     out.cert = UniqueX509(X509_new());
     if (!out.key || !out.cert) return false;
@@ -123,7 +125,7 @@ bool make_cert(const std::string& dir,
     if (X509_set_version(out.cert.get(), 2) != 1) return false;
     if (ASN1_INTEGER_set(X509_get_serialNumber(out.cert.get()), serial) != 1) return false;
     if (!X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), -60L)) return false;
-    if (!X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), 86400L)) return false;
+    if (!X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), validity_secs)) return false;
     if (X509_set_pubkey(out.cert.get(), out.key.get()) != 1) return false;
 
     struct X509NameDeleter {
@@ -176,6 +178,114 @@ bool make_cert(const std::string& dir,
     out.cert_path = (fs::path(dir) / (stem + ".crt")).string();
     out.key_path = (fs::path(dir) / (stem + ".key")).string();
     return write_pem_pair(out);
+}
+
+bool make_cert(const std::string& dir,
+               const std::string& stem,
+               const char* cn,
+               long serial,
+               bool is_ca,
+               const char* san,
+               const char* eku,
+               const CertBundle* issuer,
+               CertBundle& out) {
+    return make_cert_with_validity(
+        dir, stem, cn, serial, is_ca, san, eku, issuer, 86400L, out);
+}
+
+bool make_ocsp_response_der(const CertBundle& ca,
+                            const CertBundle& leaf,
+                            std::vector<unsigned char>& out_der) {
+    struct OcspCertIdDeleter {
+        void operator()(OCSP_CERTID* p) const noexcept { OCSP_CERTID_free(p); }
+    };
+    struct OcspBasicRespDeleter {
+        void operator()(OCSP_BASICRESP* p) const noexcept { OCSP_BASICRESP_free(p); }
+    };
+    struct OcspRespDeleter {
+        void operator()(OCSP_RESPONSE* p) const noexcept { OCSP_RESPONSE_free(p); }
+    };
+    struct Asn1TimeDeleter {
+        void operator()(ASN1_GENERALIZEDTIME* p) const noexcept { ASN1_GENERALIZEDTIME_free(p); }
+    };
+
+    std::unique_ptr<OCSP_BASICRESP, OcspBasicRespDeleter> basic(OCSP_BASICRESP_new());
+    std::unique_ptr<OCSP_CERTID, OcspCertIdDeleter> cid(
+        OCSP_cert_to_id(EVP_sha256(), leaf.cert.get(), ca.cert.get()));
+    std::unique_ptr<ASN1_GENERALIZEDTIME, Asn1TimeDeleter> thisupd(
+        ASN1_GENERALIZEDTIME_adj(nullptr, std::time(nullptr), 0, -60L));
+    std::unique_ptr<ASN1_GENERALIZEDTIME, Asn1TimeDeleter> nextupd(
+        ASN1_GENERALIZEDTIME_adj(nullptr, std::time(nullptr), 1, 0));
+    if (!basic || !cid || !thisupd || !nextupd) return false;
+
+    if (!OCSP_basic_add1_status(basic.get(), cid.get(), V_OCSP_CERTSTATUS_GOOD, 0, nullptr,
+                                thisupd.get(), nextupd.get())) {
+        return false;
+    }
+    if (OCSP_basic_sign(basic.get(), ca.cert.get(), ca.key.get(), EVP_sha256(), nullptr, 0) != 1) {
+        return false;
+    }
+    std::unique_ptr<OCSP_RESPONSE, OcspRespDeleter> resp(
+        OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basic.get()));
+    if (!resp) return false;
+
+    const int der_len = i2d_OCSP_RESPONSE(resp.get(), nullptr);
+    if (der_len <= 0) return false;
+    out_der.resize(static_cast<size_t>(der_len));
+    unsigned char* p = out_der.data();
+    if (i2d_OCSP_RESPONSE(resp.get(), &p) != der_len) return false;
+    return true;
+}
+
+bool write_pem_crl(const CertBundle& ca,
+                   const std::vector<long>& revoked_serials,
+                   const std::string& crl_path) {
+    struct X509CrlDeleter {
+        void operator()(X509_CRL* c) const noexcept { X509_CRL_free(c); }
+    };
+    struct X509RevokedDeleter {
+        void operator()(X509_REVOKED* r) const noexcept { X509_REVOKED_free(r); }
+    };
+    struct Asn1TimeDeleter {
+        void operator()(ASN1_TIME* t) const noexcept { ASN1_TIME_free(t); }
+    };
+    struct Asn1IntDeleter {
+        void operator()(ASN1_INTEGER* i) const noexcept { ASN1_INTEGER_free(i); }
+    };
+
+    std::unique_ptr<X509_CRL, X509CrlDeleter> crl(X509_CRL_new());
+    if (!crl) return false;
+    if (X509_CRL_set_version(crl.get(), 1) != 1) return false;
+    if (X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(ca.cert.get())) != 1) {
+        return false;
+    }
+
+    std::unique_ptr<ASN1_TIME, Asn1TimeDeleter> last_upd(ASN1_TIME_new());
+    std::unique_ptr<ASN1_TIME, Asn1TimeDeleter> next_upd(ASN1_TIME_new());
+    if (!last_upd || !next_upd) return false;
+    if (!X509_gmtime_adj(last_upd.get(), -60L)) return false;
+    if (!X509_gmtime_adj(next_upd.get(), 86400L)) return false;
+    if (X509_CRL_set1_lastUpdate(crl.get(), last_upd.get()) != 1) return false;
+    if (X509_CRL_set1_nextUpdate(crl.get(), next_upd.get()) != 1) return false;
+
+    for (long serial : revoked_serials) {
+        std::unique_ptr<X509_REVOKED, X509RevokedDeleter> rev(X509_REVOKED_new());
+        std::unique_ptr<ASN1_INTEGER, Asn1IntDeleter> sn(ASN1_INTEGER_new());
+        std::unique_ptr<ASN1_TIME, Asn1TimeDeleter> rev_date(ASN1_TIME_new());
+        if (!rev || !sn || !rev_date) return false;
+        if (ASN1_INTEGER_set(sn.get(), serial) != 1) return false;
+        if (!X509_gmtime_adj(rev_date.get(), -30L)) return false;
+        if (X509_REVOKED_set_serialNumber(rev.get(), sn.get()) != 1) return false;
+        if (X509_REVOKED_set_revocationDate(rev.get(), rev_date.get()) != 1) return false;
+        if (X509_CRL_add0_revoked(crl.get(), rev.get()) != 1) return false;
+        (void)rev.release();
+    }
+
+    if (X509_CRL_sort(crl.get()) != 1) return false;
+    if (X509_CRL_sign(crl.get(), ca.key.get(), EVP_sha256()) == 0) return false;
+
+    UniqueBio bio(BIO_new_file(crl_path.c_str(), "wb"));
+    return bio && PEM_write_bio_X509_CRL(bio.get(), crl.get()) == 1;
 }
 
 struct EphemeralPki {
@@ -532,6 +642,7 @@ struct TlsClientReply {
     long peer_serial{-1};
     std::string peer_cn;
     std::string alpn;
+    std::vector<unsigned char> ocsp_staple;
     std::string raw_response;
 };
 
@@ -540,7 +651,9 @@ TlsClientReply send_https_request(uint16_t port,
                                   const std::string& ca_file,
                                   const std::string& client_cert = {},
                                   const std::string& client_key = {},
-                                  std::string_view sni = "localhost") {
+                                  std::string_view sni = "localhost",
+                                  bool verify_hostname = true,
+                                  bool request_ocsp_staple = false) {
     TlsClientReply out;
 
     UniqueSslCtx ctx(SSL_CTX_new(TLS_client_method()));
@@ -582,10 +695,14 @@ TlsClientReply send_https_request(uint16_t port,
         std::string sni_str(sni);
         (void)SSL_ctrl(ssl.get(), SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
                        const_cast<char*>(sni_str.c_str()));
-        if (!ca_file.empty()) {
+        if (!ca_file.empty() && verify_hostname) {
             X509_VERIFY_PARAM* param = SSL_get0_param(ssl.get());
             (void)X509_VERIFY_PARAM_set1_host(param, sni_str.data(), sni_str.size());
         }
+    }
+    if (request_ocsp_staple) {
+        (void)SSL_ctrl(
+            ssl.get(), SSL_CTRL_SET_TLSEXT_STATUS_REQ_TYPE, TLSEXT_STATUSTYPE_ocsp, nullptr);
     }
     SSL_set_fd(ssl.get(), fd.get());
 
@@ -595,6 +712,15 @@ TlsClientReply send_https_request(uint16_t port,
     }
     out.handshake_ok = true;
     out.tls_version = SSL_version(ssl.get());
+
+    if (request_ocsp_staple) {
+        const unsigned char* resp_ptr = nullptr;
+        const long resp_len =
+            SSL_ctrl(ssl.get(), SSL_CTRL_GET_TLSEXT_STATUS_REQ_OCSP_RESP, 0, &resp_ptr);
+        if (resp_len > 0 && resp_ptr != nullptr) {
+            out.ocsp_staple.assign(resp_ptr, resp_ptr + resp_len);
+        }
+    }
 
     const unsigned char* alpn_data = nullptr;
     unsigned int alpn_len = 0;
@@ -1610,4 +1736,407 @@ TEST(TlsContext, V230SecretFileParityMask07137AndEcdheOnlyTls12Ciphers) {
     };
     check_ecdhe_only((*sctx)->native_handle());
     check_ecdhe_only((*cctx)->native_handle());
+}
+
+TEST(TlsPki, SniMultiCertExactWildcardAndDefaultFallback) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    CertBundle exact_cert;
+    CertBundle wild_cert;
+    const std::string d = pki.dir.string();
+    // Default server1 expires in +86400s, wildcard in +43200s, exact in +7200s (minimum!).
+    ASSERT_TRUE(make_cert_with_validity(d, "sni_exact", "api.example.test", 6001, false,
+                                        "DNS:api.example.test", "serverAuth", &pki.ca1, 7200L,
+                                        exact_cert));
+    ASSERT_TRUE(make_cert_with_validity(d, "sni_wild", "*.cdn.example.test", 6002, false,
+                                        "DNS:*.cdn.example.test", "serverAuth", &pki.ca1, 43200L,
+                                        wild_cert));
+
+    // Insecure SNI private key permissions (0644) must be rejected cleanly.
+    {
+        const fs::path bad_sni_key = pki.dir / "bad_sni.key";
+        fs::copy_file(exact_cert.key_path, bad_sni_key, fs::copy_options::overwrite_existing);
+        ASSERT_EQ(::chmod(bad_sni_key.c_str(), 0644), 0);
+
+        config::ServerTlsConfig bad_tls;
+        bad_tls.enabled = true;
+        bad_tls.cert_file = pki.server1.cert_path;
+        bad_tls.key_file = pki.server1.key_path;
+        bad_tls.min_version = "1.3";
+        bad_tls.certificates.push_back(config::SniCertificateConfig{
+            .domains = {"api.example.test"},
+            .cert_file = exact_cert.cert_path,
+            .key_file = bad_sni_key.string(),
+        });
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+    }
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = pki.server1.cert_path;
+    cfg.server.tls.key_file = pki.server1.key_path;
+    cfg.server.tls.min_version = "1.3";
+    cfg.server.tls.certificates.push_back(config::SniCertificateConfig{
+        .domains = {"api.example.test"},
+        .cert_file = exact_cert.cert_path,
+        .key_file = exact_cert.key_path,
+    });
+    cfg.server.tls.certificates.push_back(config::SniCertificateConfig{
+        .domains = {"*.cdn.example.test"},
+        .cert_file = wild_cert.cert_path,
+        .key_file = wild_cert.key_path,
+    });
+
+    ASSERT_OK(config::validate_config(cfg));
+
+    // Verify cert_not_after_epoch() picks the earliest non-zero expiry across default + SNI certs.
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    auto direct_ctx = net::TlsServerContext::create(cfg.server.tls);
+    ASSERT_OK(direct_ctx);
+    EXPECT_EQ((*direct_ctx)->sni_context_count(), 2u);
+    const int64_t min_exp = (*direct_ctx)->cert_not_after_epoch();
+    EXPECT_GT(min_exp, now + 6'000);
+    EXPECT_LT(min_exp, now + 9'000);
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+    ASSERT_GT(port, 0u);
+
+    constexpr std::string_view req =
+        "GET /sni HTTP/1.1\r\nHost: api.example.test\r\nConnection: close\r\n\r\n";
+
+    // 1. Exact SNI match (and case-insensitive ClientHello SNI).
+    const auto exact_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "api.example.test", /*verify_hostname=*/true);
+    ASSERT_TRUE(exact_r.handshake_ok);
+    EXPECT_EQ(exact_r.peer_serial, 6001L);
+    EXPECT_EQ(exact_r.peer_cn, "api.example.test");
+    EXPECT_EQ(exact_r.alpn, "http/1.1");
+    EXPECT_TRUE(exact_r.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    const auto exact_upper_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "API.EXAMPLE.TEST", /*verify_hostname=*/true);
+    ASSERT_TRUE(exact_upper_r.handshake_ok);
+    EXPECT_EQ(exact_upper_r.peer_serial, 6001L);
+
+    // 2. Single-label wildcard match (*.cdn.example.test -> img.cdn.example.test).
+    const auto wild_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "img.cdn.example.test", /*verify_hostname=*/true);
+    ASSERT_TRUE(wild_r.handshake_ok);
+    EXPECT_EQ(wild_r.peer_serial, 6002L);
+    EXPECT_EQ(wild_r.peer_cn, "*.cdn.example.test");
+    EXPECT_EQ(wild_r.alpn, "http/1.1");
+    EXPECT_TRUE(wild_r.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    // 3. Multi-label subdomain deep.sub.cdn.example.test MUST NOT match *.cdn.example.test ->
+    //    falls back to default cert (serial 1001, CN=localhost).
+    const auto deep_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "deep.sub.cdn.example.test",
+        /*verify_hostname=*/false);
+    ASSERT_TRUE(deep_r.handshake_ok);
+    EXPECT_EQ(deep_r.peer_serial, 1001L);
+    EXPECT_EQ(deep_r.peer_cn, "localhost");
+
+    // 4. Bare apex cdn.example.test MUST NOT match *.cdn.example.test -> default cert.
+    const auto apex_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "cdn.example.test", /*verify_hostname=*/false);
+    ASSERT_TRUE(apex_r.handshake_ok);
+    EXPECT_EQ(apex_r.peer_serial, 1001L);
+
+    // 5. Unknown host -> falls back to default cert (serial 1001).
+    const auto unknown_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "unknown.example.test", /*verify_hostname=*/false);
+    ASSERT_TRUE(unknown_r.handshake_ok);
+    EXPECT_EQ(unknown_r.peer_serial, 1001L);
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsPki, OcspStapleDeliveredToClient) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    CertBundle sni_cert;
+    ASSERT_TRUE(make_cert(pki.dir.string(), "ocsp_sni", "ocsp.example.test", 7001, false,
+                          "DNS:ocsp.example.test", "serverAuth", &pki.ca1, sni_cert));
+
+    std::vector<unsigned char> default_der;
+    std::vector<unsigned char> sni_der;
+    ASSERT_TRUE(make_ocsp_response_der(pki.ca1, pki.server1, default_der));
+    ASSERT_TRUE(make_ocsp_response_der(pki.ca1, sni_cert, sni_der));
+    ASSERT_FALSE(default_der.empty());
+    ASSERT_FALSE(sni_der.empty());
+    ASSERT_NE(default_der, sni_der);
+
+    const fs::path default_ocsp_path = pki.dir / "default.ocsp.der";
+    const fs::path sni_ocsp_path = pki.dir / "sni.ocsp.der";
+    {
+        std::ofstream f(default_ocsp_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(default_der.data()),
+                static_cast<std::streamsize>(default_der.size()));
+    }
+    {
+        std::ofstream f(sni_ocsp_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(sni_der.data()),
+                static_cast<std::streamsize>(sni_der.size()));
+    }
+
+    // Corrupt DER file, empty file, and FIFO must all be rejected cleanly at config load.
+    {
+        const fs::path corrupt_path = pki.dir / "corrupt.ocsp.der";
+        {
+            std::ofstream f(corrupt_path, std::ios::binary);
+            f << "not-valid-asn1-der-ocsp-bytes";
+        }
+        const fs::path empty_path = pki.dir / "empty.ocsp.der";
+        {
+            std::ofstream f(empty_path, std::ios::binary);
+        }
+        const fs::path fifo_path = pki.dir / "ocsp.fifo";
+        ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+
+        config::ServerTlsConfig bad_tls;
+        bad_tls.enabled = true;
+        bad_tls.cert_file = pki.server1.cert_path;
+        bad_tls.key_file = pki.server1.key_path;
+        bad_tls.min_version = "1.3";
+
+        bad_tls.ocsp_staple_file = corrupt_path.string();
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+
+        bad_tls.ocsp_staple_file = empty_path.string();
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+
+        bad_tls.ocsp_staple_file = fifo_path.string();
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+    }
+
+    TestOrigin origin;
+    origin.use_tls = false;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_base_config(origin.port);
+    cfg.server.tls.enabled = true;
+    cfg.server.tls.cert_file = pki.server1.cert_path;
+    cfg.server.tls.key_file = pki.server1.key_path;
+    cfg.server.tls.min_version = "1.3";
+    cfg.server.tls.ocsp_staple_file = default_ocsp_path.string();
+    cfg.server.tls.certificates.push_back(config::SniCertificateConfig{
+        .domains = {"ocsp.example.test"},
+        .cert_file = sni_cert.cert_path,
+        .key_file = sni_cert.key_path,
+        .ocsp_staple_file = sni_ocsp_path.string(),
+    });
+    ASSERT_OK(config::validate_config(cfg));
+
+    proxy::Server server(std::make_shared<const config::Config>(cfg));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+    ASSERT_GT(port, 0u);
+
+    constexpr std::string_view req =
+        "GET /ocsp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    // Default cert delivers exact default OCSP DER bytes.
+    const auto def_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "localhost", /*verify_hostname=*/true,
+        /*request_ocsp_staple=*/true);
+    ASSERT_TRUE(def_r.handshake_ok);
+    EXPECT_EQ(def_r.peer_serial, 1001L);
+    EXPECT_EQ(def_r.ocsp_staple, default_der);
+    EXPECT_TRUE(def_r.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    // SNI cert delivers its own distinct OCSP DER bytes.
+    const auto sni_r = send_https_request(
+        port, req, pki.ca1.cert_path, {}, {}, "ocsp.example.test", /*verify_hostname=*/true,
+        /*request_ocsp_staple=*/true);
+    ASSERT_TRUE(sni_r.handshake_ok);
+    EXPECT_EQ(sni_r.peer_serial, 7001L);
+    EXPECT_EQ(sni_r.ocsp_staple, sni_der);
+    EXPECT_TRUE(sni_r.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    server.shutdown_gracefully();
+}
+
+TEST(TlsPki, CrlRevokesClientMtlsAndUpstreamCerts) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    const std::string d = pki.dir.string();
+    CertBundle client_ok;
+    CertBundle client_revoked;
+    CertBundle origin_ok;
+    CertBundle origin_revoked;
+    CertBundle sni_srv;
+    ASSERT_TRUE(make_cert(d, "crl_cli_ok", "crl-client-ok", 8101, false, nullptr, "clientAuth",
+                          &pki.ca1, client_ok));
+    ASSERT_TRUE(make_cert(d, "crl_cli_rev", "crl-client-revoked", 8102, false, nullptr,
+                          "clientAuth", &pki.ca1, client_revoked));
+    ASSERT_TRUE(make_cert(d, "crl_up_ok", "localhost", 8201, false, "DNS:localhost,IP:127.0.0.1",
+                          "serverAuth", &pki.ca1, origin_ok));
+    ASSERT_TRUE(make_cert(d, "crl_up_rev", "localhost", 8202, false, "DNS:localhost,IP:127.0.0.1",
+                          "serverAuth", &pki.ca1, origin_revoked));
+    ASSERT_TRUE(make_cert(d, "crl_sni", "sni.crl.test", 8301, false, "DNS:sni.crl.test",
+                          "serverAuth", &pki.ca1, sni_srv));
+
+    const std::string crl_path = (pki.dir / "ca1.crl.pem").string();
+    ASSERT_TRUE(write_pem_crl(pki.ca1, {8102L, 8202L}, crl_path));
+
+    // Invalid CRL configs (missing client_ca_file, non-CRL PEM, FIFO) must fail cleanly.
+    {
+        config::ServerTlsConfig bad_tls;
+        bad_tls.enabled = true;
+        bad_tls.cert_file = pki.server1.cert_path;
+        bad_tls.key_file = pki.server1.key_path;
+        bad_tls.min_version = "1.3";
+        bad_tls.crl_file = crl_path;
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+
+        bad_tls.client_ca_file = pki.ca1.cert_path;
+        bad_tls.crl_file = pki.ca1.cert_path; // cert PEM, not a CRL!
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+
+        const fs::path crl_fifo = pki.dir / "crl.fifo";
+        ASSERT_EQ(::mkfifo(crl_fifo.c_str(), 0600), 0);
+        bad_tls.crl_file = crl_fifo.string();
+        EXPECT_ERR(net::TlsServerContext::create(bad_tls));
+    }
+
+    // 1. Ingress mTLS CRL enforcement (both default cert and SNI child cert).
+    {
+        TestOrigin origin;
+        origin.use_tls = false;
+        ASSERT_TRUE(origin.start());
+
+        auto cfg = make_base_config(origin.port);
+        cfg.server.tls.enabled = true;
+        cfg.server.tls.cert_file = pki.server1.cert_path;
+        cfg.server.tls.key_file = pki.server1.key_path;
+        cfg.server.tls.min_version = "1.3";
+        cfg.server.tls.client_ca_file = pki.ca1.cert_path;
+        cfg.server.tls.require_client_cert = true;
+        cfg.server.tls.crl_file = crl_path;
+        cfg.server.tls.certificates.push_back(config::SniCertificateConfig{
+            .domains = {"sni.crl.test"},
+            .cert_file = sni_srv.cert_path,
+            .key_file = sni_srv.key_path,
+        });
+        ASSERT_OK(config::validate_config(cfg));
+
+        proxy::Server server(std::make_shared<const config::Config>(cfg));
+        ASSERT_OK(server.start());
+        const uint16_t port = server.bound_port();
+        ASSERT_GT(port, 0u);
+
+        constexpr std::string_view req =
+            "GET /crl-mtls HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+        // Unrevoked leaf #1 succeeds on default cert and SNI cert.
+        const auto ok_def = send_https_request(
+            port, req, pki.ca1.cert_path, client_ok.cert_path, client_ok.key_path, "localhost");
+        ASSERT_TRUE(ok_def.handshake_ok);
+        EXPECT_TRUE(ok_def.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+        const auto ok_sni = send_https_request(
+            port, req, pki.ca1.cert_path, client_ok.cert_path, client_ok.key_path, "sni.crl.test");
+        ASSERT_TRUE(ok_sni.handshake_ok);
+        EXPECT_EQ(ok_sni.peer_serial, 8301L);
+        EXPECT_TRUE(ok_sni.raw_response.find("HTTP/1.1 200 OK") != std::string::npos);
+
+        // Revoked leaf #2 is rejected on BOTH default cert and SNI cert!
+        const auto rev_def = send_https_request(
+            port, req, pki.ca1.cert_path, client_revoked.cert_path, client_revoked.key_path,
+            "localhost");
+        EXPECT_TRUE(!rev_def.handshake_ok || rev_def.raw_response.empty());
+
+        const auto rev_sni = send_https_request(
+            port, req, pki.ca1.cert_path, client_revoked.cert_path, client_revoked.key_path,
+            "sni.crl.test");
+        EXPECT_TRUE(!rev_sni.handshake_ok || rev_sni.raw_response.empty());
+
+        server.shutdown_gracefully();
+    }
+
+    // 2. Upstream TLS CRL enforcement (TlsClientContext).
+    {
+        TestOrigin up_ok;
+        up_ok.use_tls = true;
+        up_ok.cert_file = origin_ok.cert_path;
+        up_ok.key_file = origin_ok.key_path;
+        up_ok.response_cache_control = "no-store";
+        ASSERT_TRUE(up_ok.start());
+
+        auto cfg_ok = make_base_config(up_ok.port);
+        cfg_ok.upstreams[0].tls = true;
+        cfg_ok.upstreams[0].tls_sni = "localhost";
+        cfg_ok.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+        cfg_ok.upstreams[0].tls_crl_file = crl_path;
+        cfg_ok.upstreams[0].tls_verify = true;
+
+        proxy::Server srv_ok(std::make_shared<const config::Config>(cfg_ok));
+        ASSERT_OK(srv_ok.start());
+        const std::string r_ok = send_http_request(
+            srv_ok.bound_port(),
+            "GET /up-ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(r_ok.find("HTTP/1.1 200 OK") != std::string::npos);
+        EXPECT_EQ(up_ok.requests_handled.load(), 1u);
+        srv_ok.shutdown_gracefully();
+        up_ok.shutdown();
+
+        TestOrigin up_rev;
+        up_rev.use_tls = true;
+        up_rev.cert_file = origin_revoked.cert_path;
+        up_rev.key_file = origin_revoked.key_path;
+        up_rev.response_cache_control = "no-store";
+        ASSERT_TRUE(up_rev.start());
+
+        auto cfg_rev = make_base_config(up_rev.port);
+        cfg_rev.upstreams[0].tls = true;
+        cfg_rev.upstreams[0].tls_sni = "localhost";
+        cfg_rev.upstreams[0].tls_ca_file = pki.ca1.cert_path;
+        cfg_rev.upstreams[0].tls_crl_file = crl_path;
+        cfg_rev.upstreams[0].tls_verify = true;
+
+        proxy::Server srv_rev(std::make_shared<const config::Config>(cfg_rev));
+        ASSERT_OK(srv_rev.start());
+        const std::string r_rev = send_http_request(
+            srv_rev.bound_port(),
+            "GET /up-rev HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_TRUE(r_rev.find("HTTP/1.1 502 ") != std::string::npos);
+        EXPECT_EQ(up_rev.requests_handled.load(), 0u);
+        srv_rev.shutdown_gracefully();
+    }
+
+    // 3. compute_client_tls_fingerprint() changes when tls_crl_file is added or updated in-place.
+    {
+        config::UpstreamConfig ucfg;
+        ucfg.name = "crl_fp";
+        ucfg.tls = true;
+        ucfg.tls_verify = true;
+        ucfg.tls_sni = "localhost";
+        ucfg.tls_ca_file = pki.ca1.cert_path;
+
+        auto ctx_no_crl = net::TlsClientContext::create(ucfg);
+        ASSERT_OK(ctx_no_crl);
+
+        const std::string rot_crl = (pki.dir / "rotatable.crl.pem").string();
+        ASSERT_TRUE(write_pem_crl(pki.ca1, {8102L}, rot_crl));
+        ucfg.tls_crl_file = rot_crl;
+
+        auto ctx_crl_v1 = net::TlsClientContext::create(ucfg);
+        ASSERT_OK(ctx_crl_v1);
+        EXPECT_NE((*ctx_no_crl)->content_fingerprint(), (*ctx_crl_v1)->content_fingerprint());
+
+        // Overwrite CRL IN-PLACE with a different revocation list -> fingerprint must change!
+        ASSERT_TRUE(write_pem_crl(pki.ca1, {8102L, 8202L, 9999L}, rot_crl));
+        auto ctx_crl_v2 = net::TlsClientContext::create(ucfg);
+        ASSERT_OK(ctx_crl_v2);
+        EXPECT_NE((*ctx_crl_v1)->content_fingerprint(), (*ctx_crl_v2)->content_fingerprint());
+    }
 }

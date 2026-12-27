@@ -533,3 +533,36 @@ TEST(Stats, V221FifteenLatencyBucketsLabelsAndSecureZero) {
     // Capacity still holds wiped bytes until string destruction.
     EXPECT_EQ(raw_ptr[0], '\0');
 }
+
+TEST(Stats, V240ShieldCountersAndHotCacheLinePreservation) {
+    // Preserve hot L0 CL0-CL2 cache-line layout: requests_total..hit_latency_buckets stay at top.
+    static_assert(offsetof(WorkerStats, requests_total) == 0);
+    static_assert(offsetof(WorkerStats, hit_latency_buckets) < 64);
+
+    std::vector<WorkerStats> workers(2);
+    WorkerStats::inc(workers[0].shield_ip_denied, 3);
+    WorkerStats::inc(workers[0].shield_rate_limited, 5);
+    WorkerStats::inc(workers[0].shield_tls_rate_limited, 2);
+    WorkerStats::inc(workers[0].shield_rule_blocked, 7);
+    WorkerStats::inc(workers[0].shield_shadow_matches, 11);
+
+    WorkerStats::inc(workers[1].shield_ip_denied, 1);
+    WorkerStats::inc(workers[1].shield_rate_limited, 4);
+    WorkerStats::inc(workers[1].shield_tls_rate_limited, 6);
+    WorkerStats::inc(workers[1].shield_rule_blocked, 3);
+    WorkerStats::inc(workers[1].shield_shadow_matches, 9);
+
+    const StatsSnapshot snap = StatsSnapshot::aggregate(workers);
+    EXPECT_EQ(snap.shield_ip_denied, 4ULL);
+    EXPECT_EQ(snap.shield_rate_limited, 9ULL);
+    EXPECT_EQ(snap.shield_tls_rate_limited, 8ULL);
+    EXPECT_EQ(snap.shield_rule_blocked, 10ULL);
+    EXPECT_EQ(snap.shield_shadow_matches, 20ULL);
+
+    const std::string logfmt = snap.format_logfmt();
+    EXPECT_TRUE(logfmt.find("shield_ip_denied=4") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("shield_rate_limited=9") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("shield_tls_rate_limited=8") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("shield_rule_blocked=10") != std::string::npos);
+    EXPECT_TRUE(logfmt.find("shield_shadow_matches=20") != std::string::npos);
+}

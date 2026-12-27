@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(httpccache
-    VERSION 2.3.0
+    VERSION 2.4.0
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
@@ -191,6 +191,15 @@ if(HTTPCCACHE_ENABLE_TLS)
     target_link_libraries(httpccache_net PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
+# Layer 2: Native zero-dependency O(1) L7 shield (IP ACL, rate limiting, declarative rules)
+add_library(httpccache_shield STATIC
+    src/shield/shield.cpp
+)
+target_link_libraries(httpccache_shield
+    PUBLIC httpccache_util httpccache_config httpccache_http
+    PRIVATE httpccache_warnings
+)
+
 # Layer 3: Multi-upstream routing, keep-alive pools, active/passive health, DNS refresh & P2C balancer
 add_library(httpccache_upstream STATIC
     src/upstream/router.cpp
@@ -225,7 +234,7 @@ add_library(httpccache_proxy STATIC
     src/proxy/server.cpp
 )
 target_link_libraries(httpccache_proxy
-    PUBLIC httpccache_cache httpccache_upstream httpccache_admin
+    PUBLIC httpccache_cache httpccache_shield httpccache_upstream httpccache_admin
     PRIVATE httpccache_warnings
 )
 if(HTTPCCACHE_ENABLE_H2)
@@ -296,6 +305,13 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
     target_compile_definitions(test_config PRIVATE
         HTTPCCACHE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    httpccache_add_test(
+        NAME test_shield
+        SOURCES tests/unit/test_shield.cpp
+        LIBS httpccache_shield
+        LABELS unit
     )
 
     httpccache_add_test(
@@ -440,7 +456,7 @@ if(HTTPCCACHE_BUILD_TESTS AND PROJECT_IS_TOP_LEVEL)
     )
     target_compile_definitions(httpccache_proxy_fault PUBLIC HTTPCCACHE_FAULT_INJECTION)
     target_link_libraries(httpccache_proxy_fault
-        PUBLIC httpccache_cache httpccache_upstream_fault httpccache_admin_fault
+        PUBLIC httpccache_cache httpccache_shield httpccache_upstream_fault httpccache_admin_fault
         PRIVATE httpccache_warnings
     )
     if(HTTPCCACHE_ENABLE_H2)

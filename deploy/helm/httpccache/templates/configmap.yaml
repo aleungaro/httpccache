@@ -26,6 +26,7 @@ data:
     access_log = {{ .Values.config.server.accessLog }}
     emit_request_id_header = {{ default false .Values.config.server.emitRequestIdHeader }}
     disable_core_dumps = {{ .Values.config.server.disableCoreDumps }}
+    strict_edge = {{ default false .Values.config.server.strictEdge }}
     max_total_h2_streams = {{ .Values.config.server.maxTotalH2Streams }}
     max_connections_per_ip = {{ .Values.config.server.maxConnectionsPerIp }}
 
@@ -38,11 +39,27 @@ data:
 {{- if .Values.tls.ingress.clientCaSecretName }}
     client_ca_file = "/etc/httpccache/tls-ca/ca.crt"
     require_client_cert = {{ .Values.tls.ingress.requireClientCert }}
+{{- if .Values.tls.ingress.crlFile }}
+    crl_file = {{ .Values.tls.ingress.crlFile | quote }}
+{{- end }}
+{{- end }}
+{{- if .Values.tls.ingress.ocspStapleFile }}
+    ocsp_staple_file = {{ .Values.tls.ingress.ocspStapleFile | quote }}
 {{- end }}
     http2 = {{ .Values.tls.ingress.http2 }}
     max_concurrent_streams = {{ .Values.tls.ingress.maxConcurrentStreams }}
     session_tickets = {{ .Values.tls.ingress.sessionTickets }}
     auto_reload_interval_ms = {{ default 0 .Values.tls.ingress.autoReloadIntervalMs }}
+{{- range .Values.tls.ingress.certificates }}
+
+    [[server.tls.certificates]]
+    domains = [{{- range $i, $d := .domains }}{{ if $i }}, {{ end }}{{ $d | quote }}{{- end }}]
+    cert_file = {{ .certFile | quote }}
+    key_file = {{ .keyFile | quote }}
+{{- if .ocspStapleFile }}
+    ocsp_staple_file = {{ .ocspStapleFile | quote }}
+{{- end }}
+{{- end }}
 {{- end }}
 
     [admin]
@@ -62,6 +79,9 @@ data:
     tls_key_file = "/etc/httpccache/admin-tls/tls.key"
 {{- if .Values.admin.tls.clientCaSecretName }}
     tls_client_ca_file = "/etc/httpccache/admin-tls-ca/ca.crt"
+{{- if .Values.admin.tls.crlFile }}
+    tls_crl_file = {{ .Values.admin.tls.crlFile | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -121,6 +141,64 @@ data:
     max_index_entries = {{ .Values.l2.maxIndexEntries }}
     max_tag_index_bytes = {{ .Values.l2.maxTagIndexBytes | quote }}
     sync_mode = {{ default "tombstones" .Values.l2.syncMode | quote }}
+{{- if .Values.config.shield }}
+
+    [shield]
+    enabled = {{ default false .Values.config.shield.enabled }}
+    mode = {{ default "enforce" .Values.config.shield.mode | quote }}
+    ipv6_prefix_len = {{ default 64 .Values.config.shield.ipv6PrefixLen }}
+    ip_allowlist = [{{- range $i, $cidr := .Values.config.shield.ipAllowlist }}{{ if $i }}, {{ end }}{{ $cidr | quote }}{{- end }}]
+    ip_denylist = [{{- range $i, $cidr := .Values.config.shield.ipDenylist }}{{ if $i }}, {{ end }}{{ $cidr | quote }}{{- end }}]
+    max_tls_handshakes_per_sec = {{ default 0 .Values.config.shield.maxTlsHandshakesPerSec }}
+    tls_handshake_burst = {{ default 0 .Values.config.shield.tlsHandshakeBurst }}
+    max_requests_per_sec = {{ default 0 .Values.config.shield.maxRequestsPerSec }}
+    request_burst = {{ default 0 .Values.config.shield.requestBurst }}
+    max_4xx_per_sec = {{ default 0 .Values.config.shield.max4xxPerSec }}
+    error_4xx_burst = {{ default 0 .Values.config.shield.error4xxBurst }}
+    rate_limit_table_size = {{ default 32768 .Values.config.shield.rateLimitTableSize }}
+{{- range .Values.config.shield.rules }}
+
+    [[shield.rules]]
+    name = {{ .name | quote }}
+{{- if .mode }}
+    mode = {{ .mode | quote }}
+{{- end }}
+{{- if .routePrefix }}
+    route_prefix = {{ .routePrefix | quote }}
+{{- end }}
+{{- if .denyMethods }}
+    deny_methods = [{{- range $i, $m := .denyMethods }}{{ if $i }}, {{ end }}{{ $m | quote }}{{- end }}]
+{{- end }}
+{{- if .allowMethods }}
+    allow_methods = [{{- range $i, $m := .allowMethods }}{{ if $i }}, {{ end }}{{ $m | quote }}{{- end }}]
+{{- end }}
+{{- if .pathPrefixes }}
+    path_prefixes = [{{- range $i, $p := .pathPrefixes }}{{ if $i }}, {{ end }}{{ $p | quote }}{{- end }}]
+{{- end }}
+{{- if .pathContains }}
+    path_contains = [{{- range $i, $p := .pathContains }}{{ if $i }}, {{ end }}{{ $p | quote }}{{- end }}]
+{{- end }}
+{{- if .headerName }}
+    header_name = {{ .headerName | quote }}
+{{- end }}
+{{- if .headerContains }}
+    header_contains = [{{- range $i, $v := .headerContains }}{{ if $i }}, {{ end }}{{ $v | quote }}{{- end }}]
+{{- end }}
+{{- if .headerMissing }}
+    header_missing = true
+{{- end }}
+{{- if .userAgentContains }}
+    user_agent_contains = [{{- range $i, $ua := .userAgentContains }}{{ if $i }}, {{ end }}{{ $ua | quote }}{{- end }}]
+{{- end }}
+{{- if .maxQueryBytes }}
+    max_query_bytes = {{ .maxQueryBytes }}
+{{- end }}
+{{- if .maxContentLength }}
+    max_content_length = {{ .maxContentLength }}
+{{- end }}
+    status = {{ default 403 .status }}
+{{- end }}
+{{- end }}
 {{- range .Values.config.upstreams }}
 
     [[upstreams]]
@@ -151,6 +229,9 @@ data:
 {{- end }}
 {{- if .tlsCaFile }}
     tls_ca_file = {{ .tlsCaFile | quote }}
+{{- end }}
+{{- if .tlsCrlFile }}
+    tls_crl_file = {{ .tlsCrlFile | quote }}
 {{- end }}
     tls_verify = {{ if hasKey . "tlsVerify" }}{{ .tlsVerify }}{{ else }}true{{ end }}
 {{- if .tlsClientCert }}

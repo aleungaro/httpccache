@@ -164,6 +164,22 @@ spec:
             description: "{{ $value }} log lines were dropped over 5m because stderr/log sink lagged behind worker log rate."
             runbook_url: "docs/RUNBOOK.md#4-http2-tls--overload-shedding-triage"
 
+        - alert: HttpccacheShieldBlocksSpike
+          expr: |
+            (
+              rate(httpccache_shield_ip_denied_total[5m])
+              + rate(httpccache_shield_rate_limited_total[5m])
+              + rate(httpccache_shield_tls_rate_limited_total[5m])
+              + rate(httpccache_shield_rule_blocked_total[5m])
+            ) > 10
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "httpccache L7 shield blocking traffic spike on {{ $labels.instance }}"
+            description: "Native L7 shield is blocking {{ $value | printf \"%.1f\" }}/s (IP denies, RPS/4xx/TLS rate limits, or declarative rules) over the last 5m on {{ $labels.instance }}."
+            runbook_url: "docs/RUNBOOK.md#4-http2-tls--overload-shedding-triage"
+
     - name: httpccache.tls_and_config
       rules:
         - alert: HttpccacheTlsCertExpiringSoon

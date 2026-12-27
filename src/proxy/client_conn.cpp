@@ -18,20 +18,33 @@ namespace httpccache::proxy {
 
 using namespace detail;
 
-ClientConn::ClientConn(Worker& worker, uint64_t conn_id, UniqueFd client_fd, std::string peer_ip)
+ClientConn::ClientConn(Worker& worker,
+                       uint64_t conn_id,
+                       UniqueFd client_fd,
+                       std::string peer_ip,
+                       shield::ClientNetKey client_net_key)
     : worker_(worker),
       conn_id_(conn_id),
       peer_ip_(std::move(peer_ip)),
+      client_net_key_(client_net_key.valid()
+                          ? client_net_key
+                          : shield::make_client_net_key(
+                                peer_ip_, worker.snapshot()->shield.ipv6_prefix_len())),
       plain_client_io_(std::move(client_fd)),
       is_plain_tcp_(true) {}
 
 ClientConn::ClientConn(Worker& worker,
                        uint64_t conn_id,
                        std::unique_ptr<net::Transport> transport,
-                       std::string peer_ip)
+                       std::string peer_ip,
+                       shield::ClientNetKey client_net_key)
     : worker_(worker),
       conn_id_(conn_id),
       peer_ip_(std::move(peer_ip)),
+      client_net_key_(client_net_key.valid()
+                          ? client_net_key
+                          : shield::make_client_net_key(
+                                peer_ip_, worker.snapshot()->shield.ipv6_prefix_len())),
       custom_client_io_(std::move(transport)),
       is_plain_tcp_(false) {}
 
@@ -416,7 +429,7 @@ ClientConn::HandshakeOutcome ClientConn::advance_client_handshake() {
             auto handed = std::move(custom_client_io_);
             std::string peer = std::move(peer_ip_);
             const bool handed_off = worker_.handoff_alpn_transport(
-                alpn, std::move(handed), std::move(peer), conn_id_);
+                alpn, std::move(handed), std::move(peer), conn_id_, client_net_key_);
             // Old ClientConn no longer owns the transport; reap itself cleanly.
             destroy_self();
             return handed_off ? HandshakeOutcome::HandedOffAlpn : HandshakeOutcome::Failed;
@@ -908,6 +921,7 @@ void ClientConn::handle_parsed_request() {
     resp_status_ = 0;
     resp_is_cache_hit_ = false;
     txn_metrics_recorded_ = false;
+    shield_rate_limited_ = false;
     resp_bytes_sent_ = 0;
     access_cache_label_ = "none";
     WorkerStats::inc(worker_.stats().requests_total);
@@ -990,6 +1004,114 @@ void ClientConn::handle_parsed_request() {
     route_query_policy_ = route->query_key_policy;
     route_max_stream_duration_ms_ = route->max_stream_duration_ms;
 
+    if (snap.shield.enabled()) [[unlikely]] {
+        if (client_net_key_.family == AF_INET6 &&
+            client_net_key_.prefix_len != snap.shield.ipv6_prefix_len()) [[unlikely]] {
+            client_net_key_ =
+                shield::make_client_net_key(peer_ip_, snap.shield.ipv6_prefix_len());
+        }
+        const bool allowlisted = snap.shield.is_allowlisted(client_net_key_);
+        const bool can_keep_alive =
+            keep_alive_client_ && (req_parser_.state() == http::HttpParser::State::Complete);
+
+        if (!allowlisted) {
+            if (snap.shield.has_request_rate_limit()) {
+                const auto rl = worker_.rate_limiter().consume_request(
+                    client_net_key_, req_start_mono_ns_);
+                if (rl.is_blocked()) {
+                    WorkerStats::inc(worker_.stats().shield_rate_limited);
+                    shield_rate_limited_ = true;
+                    try {
+                        log_info("shield",
+                                 "action=rate_limit stage=request peer={} rule={} status={} "
+                                 "retry_after={}",
+                                 peer_ip_, rl.rule_name, rl.status, rl.retry_after_s);
+                    } catch (...) {
+                    }
+                    send_shield_block(rl.status, rl.retry_after_s, can_keep_alive);
+                    return;
+                }
+                if (rl.is_shadow()) {
+                    WorkerStats::inc(worker_.stats().shield_shadow_matches);
+                    try {
+                        log_info("shield", "action=shadow stage=request peer={} rule={}",
+                                 peer_ip_, rl.rule_name);
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (snap.shield.has_4xx_rate_limit()) {
+                const auto rl4 = worker_.rate_limiter().check_4xx_throttle(
+                    client_net_key_, req_start_mono_ns_);
+                if (rl4.is_blocked()) {
+                    WorkerStats::inc(worker_.stats().shield_rate_limited);
+                    shield_rate_limited_ = true;
+                    try {
+                        log_info("shield",
+                                 "action=rate_limit stage=4xx_throttle peer={} rule={} status={} "
+                                 "retry_after={}",
+                                 peer_ip_, rl4.rule_name, rl4.status, rl4.retry_after_s);
+                    } catch (...) {
+                    }
+                    send_shield_block(rl4.status, rl4.retry_after_s, can_keep_alive);
+                    return;
+                }
+                if (rl4.is_shadow()) {
+                    WorkerStats::inc(worker_.stats().shield_shadow_matches);
+                    try {
+                        log_info("shield", "action=shadow stage=4xx_throttle peer={} rule={}",
+                                 peer_ip_, rl4.rule_name);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+
+        if (snap.shield.has_request_checks()) {
+            const std::string_view method_sv =
+                (req.method == http::Method::Other) ? req.method_raw.view(req_base)
+                                                    : http::to_string(req.method);
+            std::string_view query_sv{};
+            if (const size_t qpos = target_.target_uri.find('?');
+                qpos != std::string_view::npos) {
+                query_sv = std::string_view(target_.target_uri).substr(qpos + 1);
+            }
+            const auto v = snap.shield.check_request(
+                client_net_key_, method_sv, norm_path, query_sv, req, req_base);
+            if (v.is_blocked()) {
+                if (v.action == shield::Action::RateLimit || v.status == 429u) {
+                    WorkerStats::inc(worker_.stats().shield_rate_limited);
+                    shield_rate_limited_ = true;
+                } else {
+                    WorkerStats::inc(worker_.stats().shield_rule_blocked);
+                }
+                try {
+                    log_info("shield",
+                             "action=block stage=rule peer={} rule={} rule_id={} status={} "
+                             "method={} path={}",
+                             peer_ip_, v.rule_name, v.rule_id, v.status, method_sv,
+                             format_safe_log_uri(norm_path));
+                } catch (...) {
+                }
+                const uint32_t retry_s =
+                    (v.status == 429u) ? std::max<uint32_t>(1u, v.retry_after_s) : 0u;
+                send_shield_block(v.status, retry_s, can_keep_alive);
+                return;
+            }
+            if (v.is_shadow()) {
+                WorkerStats::inc(worker_.stats().shield_shadow_matches);
+                try {
+                    log_info("shield",
+                             "action=shadow stage=rule peer={} rule={} rule_id={} method={} path={}",
+                             peer_ip_, v.rule_name, v.rule_id, method_sv,
+                             format_safe_log_uri(norm_path));
+                } catch (...) {
+                }
+            }
+        }
+    }
+
     req_cache_mode_ = route_cache_enabled_
                           ? cache::classify_request_cache_mode(req, req_base)
                           : cache::RequestCacheMode::Bypass;
@@ -1045,6 +1167,78 @@ void ClientConn::handle_parsed_request() {
     try_serve_from_l0_or_l1();
 }
 
+void ClientConn::send_shield_block(uint16_t status, uint32_t retry_after_s, bool keep_alive) {
+    consume_pending_head_materialized();
+    if (orphaned_) {
+        destroy_self();
+        return;
+    }
+    const auto& cfg = *active_snap().cfg;
+    const bool head_only = (req_parser_.head().method == http::Method::Head);
+    const std::string_view reason =
+        (status == 429u) ? std::string_view("Too Many Requests")
+                         : http::default_reason_phrase(status);
+    std::string_view body = "Forbidden\n";
+    if (status == 429u) {
+        body = "Too Many Requests\n";
+    } else if (status == 405u) {
+        body = "Method Not Allowed\n";
+    } else if (status != 403u) {
+        body = reason;
+    }
+
+    resp_status_ = status;
+    resp_is_cache_hit_ = false;
+    access_cache_label_ = "shield";
+    resp_bytes_sent_ = head_only ? 0u : body.size();
+    if ((cfg.server.access_log || cfg.server.emit_request_id_header) && req_id_len_ == 0) {
+        ensure_req_id_generated();
+    }
+    keep_alive_client_ = keep_alive;
+
+    std::string raw;
+    raw.reserve(256 + (head_only ? 0u : body.size()));
+    raw.append("HTTP/1.1 ");
+    char num_buf[24];
+    if (const auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), status);
+        ec == std::errc{}) {
+        raw.append(num_buf, static_cast<size_t>(p - num_buf));
+    }
+    raw.push_back(' ');
+    raw.append(reason);
+    raw.append("\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ");
+    if (const auto [p, ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), body.size());
+        ec == std::errc{}) {
+        raw.append(num_buf, static_cast<size_t>(p - num_buf));
+    }
+    raw.append("\r\n");
+    if (status == 429u && retry_after_s > 0u) {
+        raw.append("Retry-After: ");
+        if (const auto [p, ec] =
+                std::to_chars(num_buf, num_buf + sizeof(num_buf), retry_after_s);
+            ec == std::errc{}) {
+            raw.append(num_buf, static_cast<size_t>(p - num_buf));
+        }
+        raw.append("\r\n");
+    }
+    raw.append(keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+    if (!head_only) {
+        raw.append(body);
+    }
+    insert_observability_headers_before_body(
+        raw, cfg.cache.cache_status_header, "MISS",
+        client_sent_req_id_ || cfg.server.emit_request_id_header);
+    if (!client_write_buf_.append(raw)) {
+        destroy_self();
+        return;
+    }
+    state_ = State::FlushingClient;
+    flush_to_client();
+    if (state_ == State::FlushingClient) {
+        arm_timer(TimerKind::ClientWrite, worker_.snapshot()->cfg->limits.client_write_timeout);
+    }
+}
+
 void ClientConn::emit_access_log(uint64_t dur_us) const {
     const auto& snap = active_snap();
     if (!snap.cfg->server.access_log || resp_status_ == 0 || !log_enabled(LogLevel::Info)) {
@@ -1091,8 +1285,9 @@ void ClientConn::record_txn_latency() noexcept {
     if (req_start_mono_ns_ > 0 || resp_status_ != 0) {
         txn_metrics_recorded_ = true;
         uint64_t dur_us = 0;
+        MonotonicNs now_ns = 0;
         if (req_start_mono_ns_ > 0) {
-            const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+            now_ns = worker_.reactor().cached_mono_ns();
             if (now_ns > req_start_mono_ns_) {
                 dur_us = static_cast<uint64_t>(now_ns - req_start_mono_ns_) / 1000ULL;
             }
@@ -1105,7 +1300,16 @@ void ClientConn::record_txn_latency() noexcept {
                 worker_.stats().record_upstream_request(cluster_idx_, resp_is_cache_hit_,
                                                         resp_status_);
             }
-            if (active_snap().cfg->server.access_log) [[unlikely]] {
+            const auto& snap = active_snap();
+            if (snap.shield.has_4xx_rate_limit() && resp_status_ >= 400 && resp_status_ < 500 &&
+                !shield_rate_limited_ && !snap.shield.is_allowlisted(client_net_key_))
+                [[unlikely]] {
+                if (now_ns == 0) {
+                    now_ns = worker_.reactor().cached_mono_ns();
+                }
+                worker_.rate_limiter().record_4xx(client_net_key_, now_ns);
+            }
+            if (snap.cfg->server.access_log) [[unlikely]] {
                 emit_access_log(dur_us);
             }
         }
@@ -1182,6 +1386,7 @@ void ClientConn::reset_transaction_state() {
     resp_is_cache_hit_ = false;
     txn_metrics_recorded_ = false;
     client_sent_req_id_ = false;
+    shield_rate_limited_ = false;
     req_id_len_ = 0;
     traceparent_len_ = 0;
     resp_bytes_sent_ = 0;

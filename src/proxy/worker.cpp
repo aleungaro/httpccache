@@ -15,50 +15,8 @@
 
 namespace httpccache::proxy {
 
-size_t Worker::IpKeyHash::operator()(const IpKey& k) const noexcept {
-    // v2.2.1 (#128 High #3): Keyed SipHash-1-3 over canonical 17-byte (family, bytes) prevents
-    // IPv6 /64 or /48 hash-flooding collisions into a single unordered_map bucket.
-    std::array<std::byte, 17> canonical{};
-    canonical[0] = static_cast<std::byte>(k.family);
-    std::memcpy(canonical.data() + 1, k.bytes.data(), k.bytes.size());
-    return static_cast<size_t>(hash64(std::span<const std::byte>{canonical}));
-}
-
-bool Worker::parse_ip_key(std::string_view ip, IpKey& out) noexcept {
-    out = IpKey{};
-    if (ip.empty() || ip.size() >= 64) {
-        return false;
-    }
-    char buf[64];
-    std::memcpy(buf, ip.data(), ip.size());
-    buf[ip.size()] = '\0';
-
-    struct in_addr v4{};
-    if (::inet_pton(AF_INET, buf, &v4) == 1) {
-        out.family = AF_INET;
-        std::memcpy(out.bytes.data(), &v4, sizeof(v4));
-        return true;
-    }
-    struct in6_addr v6{};
-    if (::inet_pton(AF_INET6, buf, &v6) == 1) {
-        // Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to AF_INET so dual-stack listeners share caps.
-        static constexpr std::array<uint8_t, 12> kV4MappedPrefix = {
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-        if (std::memcmp(v6.s6_addr, kV4MappedPrefix.data(), kV4MappedPrefix.size()) == 0) {
-            out.family = AF_INET;
-            std::memcpy(out.bytes.data(), v6.s6_addr + 12, 4);
-        } else {
-            out.family = AF_INET6;
-            std::memcpy(out.bytes.data(), v6.s6_addr, 16);
-        }
-        return true;
-    }
-    return false;
-}
-
-bool Worker::try_acquire_ip_slot(uint64_t conn_id, std::string_view peer_ip) {
-    IpKey key;
-    if (!parse_ip_key(peer_ip, key)) {
+bool Worker::try_acquire_ip_slot(uint64_t conn_id, const shield::ClientNetKey& key) {
+    if (!key.valid()) {
         return true;
     }
     const uint32_t max_per_ip = snapshot_->cfg->server.max_connections_per_ip;
@@ -120,6 +78,9 @@ Worker::Worker(uint16_t worker_id,
     if (snapshot_) {
         balancer_.sync_backends(snapshot_->clusters, {}, snapshot_->generation);
         pool_.sync_backends(snapshot_->clusters);
+        if (snapshot_->cfg) {
+            rate_limiter_.configure(snapshot_->cfg->shield);
+        }
     }
 }
 
@@ -265,7 +226,7 @@ bool Worker::adopt_client_session(uint64_t conn_id, std::unique_ptr<ClientSessio
     // v2.2.1 (#128 Low #2): Reserve/insert conn_ip_keys_ BEFORE committing ALPN handoff adoption so
     // an OOM allocation error cleanly rolls back instead of leaving an untracked H2 session.
     const std::optional<uint64_t> handoff_from_cid = active_alpn_handoff_from_cid_;
-    const std::optional<IpKey> handoff_ip = active_alpn_handoff_ip_;
+    const std::optional<shield::ClientNetKey> handoff_ip = active_alpn_handoff_ip_;
     bool inserted_handoff_ip = false;
     if (handoff_from_cid.has_value() && handoff_ip.has_value()) {
         conn_ip_keys_.emplace(conn_id, *handoff_ip);
@@ -422,7 +383,9 @@ bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
         return false;
     }
     const uint64_t cid = next_conn_id_++;
-    if (!try_acquire_ip_slot(cid, peer_ip)) {
+    const shield::ClientNetKey net_key =
+        shield::make_client_net_key(peer_ip, snapshot_->shield.ipv6_prefix_len());
+    if (!try_acquire_ip_slot(cid, net_key)) {
         return false;
     }
     struct IpSlotGuard {
@@ -433,7 +396,8 @@ bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
             if (armed) w.release_conn_ip(cid);
         }
     } ip_guard{*this, cid};
-    auto conn = std::make_unique<ClientConn>(*this, cid, std::move(transport), std::move(peer_ip));
+    auto conn = std::make_unique<ClientConn>(
+        *this, cid, std::move(transport), std::move(peer_ip), net_key);
     if (!adopt_client_session(cid, std::move(conn))) {
         return false;
     }
@@ -444,7 +408,8 @@ bool Worker::accept_client_transport(std::unique_ptr<net::Transport> transport,
 bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
                                     std::unique_ptr<net::Transport> transport,
                                     std::string peer_ip,
-                                    uint64_t from_conn_id) {
+                                    uint64_t from_conn_id,
+                                    shield::ClientNetKey net_key) {
     if (!alpn_handoff_ || !transport || draining_) {
         return false;
     }
@@ -459,7 +424,11 @@ bool Worker::handoff_alpn_transport(std::string_view alpn_protocol,
         active_alpn_handoff_from_cid_ = from_conn_id;
         if (auto it = conn_ip_keys_.find(from_conn_id); it != conn_ip_keys_.end()) {
             active_alpn_handoff_ip_ = it->second;
+        } else if (net_key.valid()) {
+            active_alpn_handoff_ip_ = net_key;
         }
+    } else if (net_key.valid()) {
+        active_alpn_handoff_ip_ = net_key;
     }
     return alpn_handoff_(*this, alpn_protocol, std::move(transport), std::move(peer_ip));
 }
@@ -678,6 +647,9 @@ void Worker::handle_event(WorkerEvent& ev) noexcept {
                     balancer_.sync_backends(
                         snapshot_->clusters, snapshot_->changed_ip_endpoints, snapshot_->generation);
                     balancer_.prune_except(snapshot_->active_endpoints);
+                    if (snapshot_->cfg) {
+                        rate_limiter_.configure(snapshot_->cfg->shield);
+                    }
                     sync_idle_pool_gauge();
                 } else if constexpr (std::is_same_v<T, EvStartDrain>) {
                     start_drain(e.deadline_ns);
@@ -748,6 +720,54 @@ void Worker::on_accept_ready() {
                 break; // EAGAIN: no more pending connections
             }
 
+            const shield::ClientNetKey net_key =
+                shield::make_client_net_key(peer_ip, snapshot_->shield.ipv6_prefix_len());
+
+            if (snapshot_->shield.has_ip_acl()) [[unlikely]] {
+                const auto verdict = snapshot_->shield.check_accept(net_key);
+                if (verdict.is_blocked()) {
+                    WorkerStats::inc(stats_.shield_ip_denied);
+                    try {
+                        log_info("shield", "action=deny stage=accept peer={} rule={}",
+                                 peer_ip, verdict.rule_name);
+                    } catch (...) {
+                    }
+                    continue;
+                }
+                if (verdict.is_shadow()) {
+                    WorkerStats::inc(stats_.shield_shadow_matches);
+                    try {
+                        log_info("shield", "action=shadow stage=accept peer={} rule={}",
+                                 peer_ip, verdict.rule_name);
+                    } catch (...) {
+                    }
+                }
+            }
+
+            if (snapshot_->shield.has_tls_rate_limit() && snapshot_->cfg->server.tls.enabled &&
+                !snapshot_->shield.is_allowlisted(net_key)) [[unlikely]] {
+                const auto verdict =
+                    rate_limiter_.consume_tls_handshake(net_key, reactor_.cached_mono_ns());
+                if (verdict.is_blocked()) {
+                    WorkerStats::inc(stats_.shield_tls_rate_limited);
+                    try {
+                        log_info("shield",
+                                 "action=rate_limit stage=tls_accept peer={} rule={} retry_after={}",
+                                 peer_ip, verdict.rule_name, verdict.retry_after_s);
+                    } catch (...) {
+                    }
+                    continue;
+                }
+                if (verdict.is_shadow()) {
+                    WorkerStats::inc(stats_.shield_shadow_matches);
+                    try {
+                        log_info("shield", "action=shadow stage=tls_accept peer={} rule={}",
+                                 peer_ip, verdict.rule_name);
+                    } catch (...) {
+                    }
+                }
+            }
+
             if (conns_.size() >= max_conns) {
                 // Hard connection ceiling: reject cleanly without exceeding worker memory cap.
                 WorkerStats::inc(stats_.client_errors);
@@ -755,7 +775,7 @@ void Worker::on_accept_ready() {
             }
 
             const uint64_t cid = next_conn_id_++;
-            if (!try_acquire_ip_slot(cid, peer_ip)) {
+            if (!try_acquire_ip_slot(cid, net_key)) {
                 continue;
             }
             struct IpSlotGuard {
@@ -776,11 +796,11 @@ void Worker::on_accept_ready() {
                     continue;
                 }
                 conn = std::make_unique<ClientConn>(
-                    *this, cid, std::move(transport), std::move(peer_ip));
+                    *this, cid, std::move(transport), std::move(peer_ip), net_key);
             } else {
                 // Zero-allocation PlainTcpTransport hot path!
                 conn = std::make_unique<ClientConn>(
-                    *this, cid, std::move(*res), std::move(peer_ip));
+                    *this, cid, std::move(*res), std::move(peer_ip), net_key);
             }
             if (adopt_client_session(cid, std::move(conn))) {
                 ip_guard.armed = false;
@@ -1198,7 +1218,10 @@ void Worker::check_drain_complete() noexcept {
 bool Worker::inject_client_fd_for_test(UniqueFd client_fd, std::string peer_ip) {
     if (!client_fd.valid() || draining_) return false;
     const uint64_t cid = next_conn_id_++;
-    auto conn = std::make_unique<ClientConn>(*this, cid, std::move(client_fd), std::move(peer_ip));
+    const shield::ClientNetKey net_key =
+        shield::make_client_net_key(peer_ip, snapshot_->shield.ipv6_prefix_len());
+    auto conn = std::make_unique<ClientConn>(
+        *this, cid, std::move(client_fd), std::move(peer_ip), net_key);
     return adopt_client_session(cid, std::move(conn));
 }
 

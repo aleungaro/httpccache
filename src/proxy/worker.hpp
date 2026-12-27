@@ -8,6 +8,7 @@
 #include "net/transport.hpp"
 #include "proxy/client_sink.hpp"
 #include "proxy/runtime_snapshot.hpp"
+#include "shield/shield.hpp"
 #include "upstream/health.hpp"
 #include "upstream/pool.hpp"
 #include "util/stats.hpp"
@@ -154,7 +155,11 @@ public:
     [[nodiscard]] bool handoff_alpn_transport(std::string_view alpn_protocol,
                                               std::unique_ptr<net::Transport> transport,
                                               std::string peer_ip,
-                                              uint64_t from_conn_id = 0);
+                                              uint64_t from_conn_id = 0,
+                                              shield::ClientNetKey net_key = {});
+    [[nodiscard]] std::optional<shield::ClientNetKey> active_alpn_handoff_net_key() const noexcept {
+        return active_alpn_handoff_ip_;
+    }
 
     // v2.1.0: Liveness heartbeat timestamp (monotonic ms, updated on every epoll tick).
     [[nodiscard]] int64_t last_heartbeat_ms() const noexcept {
@@ -175,6 +180,7 @@ public:
     [[nodiscard]] cache::L0HotCache& l0() noexcept { return *l0_; }
     [[nodiscard]] upstream::UpstreamPool& pool() noexcept { return pool_; }
     [[nodiscard]] upstream::WorkerBalancer& balancer() noexcept { return balancer_; }
+    [[nodiscard]] shield::WorkerRateLimiter& rate_limiter() noexcept { return rate_limiter_; }
     [[nodiscard]] WorkerStats& stats() noexcept { return stats_; }
     [[nodiscard]] const std::shared_ptr<const RuntimeSnapshot>& snapshot() const noexcept {
         return snapshot_;
@@ -271,17 +277,13 @@ public:
 #endif
 
 private:
-    struct IpKey {
-        uint8_t family{0};
-        std::array<uint8_t, 16> bytes{};
-        [[nodiscard]] bool operator==(const IpKey&) const noexcept = default;
-    };
-    struct IpKeyHash {
-        [[nodiscard]] size_t operator()(const IpKey& k) const noexcept;
+    struct ClientNetKeyHash {
+        [[nodiscard]] size_t operator()(const shield::ClientNetKey& k) const noexcept {
+            return static_cast<size_t>(shield::hash_client_net_key(k));
+        }
     };
 
-    [[nodiscard]] static bool parse_ip_key(std::string_view ip, IpKey& out) noexcept;
-    [[nodiscard]] bool try_acquire_ip_slot(uint64_t conn_id, std::string_view peer_ip);
+    [[nodiscard]] bool try_acquire_ip_slot(uint64_t conn_id, const shield::ClientNetKey& key);
     void release_conn_ip(uint64_t conn_id) noexcept;
 
     void run_thread();
@@ -319,6 +321,7 @@ private:
     std::unique_ptr<cache::L0HotCache> l0_;
     upstream::UpstreamPool pool_;
     upstream::WorkerBalancer balancer_;
+    shield::WorkerRateLimiter rate_limiter_;
 
     std::mutex inbox_mu_;
     std::vector<WorkerEvent> inbox_;
@@ -343,10 +346,10 @@ private:
     size_t wheel_count_{0};
 
     size_t active_h2_streams_{0};
-    std::unordered_map<IpKey, uint32_t, IpKeyHash> ip_conn_counts_;
-    std::unordered_map<uint64_t, IpKey> conn_ip_keys_;
+    std::unordered_map<shield::ClientNetKey, uint32_t, ClientNetKeyHash> ip_conn_counts_;
+    std::unordered_map<uint64_t, shield::ClientNetKey> conn_ip_keys_;
     std::optional<uint64_t> active_alpn_handoff_from_cid_;
-    std::optional<IpKey> active_alpn_handoff_ip_;
+    std::optional<shield::ClientNetKey> active_alpn_handoff_ip_;
     uint64_t last_alpn_handoff_from_cid_{0};
     std::vector<uint64_t> pending_close_ids_; // V166-MED-01: pre-reserved noexcept close reaper
 

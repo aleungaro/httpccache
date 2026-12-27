@@ -2471,6 +2471,265 @@ def run_suite(binary_path):
             f"expected echoed req_id=t93-client-id in:\n{err_out}"
         )
 
+    def wait_reload_count(admin_port, min_total, timeout=5.0):
+        dl = time.monotonic() + timeout
+        while time.monotonic() < dl:
+            st, _, body, _ = raw_request(admin_port, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            if st == 200:
+                m = re.search(r"^httpccache_config_reload_total (\d+)$", body.decode("utf-8", "ignore"), re.M)
+                if m and int(m.group(1)) >= min_total:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def run_t94():
+        # v2.4.0: [shield] IP allow/deny + DetectOnly shadow mode + Prometheus httpccache_shield_* metrics.
+        cfg_94 = os.path.join(tmpdir, "t94_shield_ip_acl.toml")
+        p_94 = pick_free_port()
+        a_94 = pick_free_port()
+        base_cfg = (
+            f'[server]\nlisten = "127.0.0.1:{p_94}"\nworkers = 1\nreuseport = false\nlog_level = "info"\n'
+            f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_94}"\n'
+            f'[cache]\nenabled = false\n'
+            f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+            f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = false\n'
+        )
+        with open(cfg_94, "w", encoding="utf-8") as f:
+            f.write(base_cfg + '[shield]\nenabled = true\nmode = "enforce"\nip_denylist = ["127.0.0.1/32"]\n')
+
+        pr = subprocess.Popen([binary_path, "--config", cfg_94],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(a_94)
+            state.reset()
+            state.set_route("/t94", {"body": "shield-ok"})
+
+            # 1. Denied IP dropped pre-HTTP at accept()
+            dropped = False
+            try:
+                st, _, _, _ = raw_request(p_94, b"GET /t94 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                dropped = (st == 0)
+            except (ConnectionResetError, BrokenPipeError, OSError):
+                dropped = True
+            assert dropped, "expected 127.0.0.1 to be dropped pre-HTTP by shield ip_denylist"
+
+            # Verify Prometheus metric httpccache_shield_ip_denied_total >= 1
+            st_m, _, body_m, _ = raw_request(a_94, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert st_m == 200
+            m_text = body_m.decode("utf-8", "ignore")
+            m_deny = re.search(r"^httpccache_shield_ip_denied_total (\d+)$", m_text, re.M)
+            assert m_deny and int(m_deny.group(1)) >= 1, f"expected shield_ip_denied >= 1 in:\n{m_text}"
+            for metric_name in (
+                "httpccache_shield_ip_denied_total",
+                "httpccache_shield_rate_limited_total",
+                "httpccache_shield_tls_rate_limited_total",
+                "httpccache_shield_rule_blocked_total",
+                "httpccache_shield_shadow_matches_total",
+            ):
+                assert metric_name in m_text, f"missing metric {metric_name}"
+
+            # 2. SIGHUP adding ip_allowlist (overrides denylist) -> 200 OK
+            with open(cfg_94, "w", encoding="utf-8") as f:
+                f.write(
+                    base_cfg
+                    + '[shield]\nenabled = true\nmode = "enforce"\n'
+                    + 'ip_denylist = ["127.0.0.1/32"]\nip_allowlist = ["127.0.0.1/32"]\n'
+                )
+            pr.send_signal(signal.SIGHUP)
+            assert wait_reload_count(a_94, 1)
+            time.sleep(0.05)
+            st2, _, b2, _ = raw_request(p_94, b"GET /t94 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st2 == 200 and b2 == b"shield-ok", f"allowlist override failed: {st2} {b2}"
+
+            # 3. SIGHUP switching to mode="detect" without allowlist -> 200 OK + shadow counter >= 1
+            with open(cfg_94, "w", encoding="utf-8") as f:
+                f.write(base_cfg + '[shield]\nenabled = true\nmode = "detect"\nip_denylist = ["127.0.0.1/32"]\n')
+            pr.send_signal(signal.SIGHUP)
+            assert wait_reload_count(a_94, 2)
+            time.sleep(0.05)
+            st3, _, b3, _ = raw_request(p_94, b"GET /t94 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st3 == 200 and b3 == b"shield-ok", f"detect shadow mode failed: {st3} {b3}"
+
+            st_m2, _, body_m2, _ = raw_request(a_94, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert st_m2 == 200
+            m_sh = re.search(r"^httpccache_shield_shadow_matches_total (\d+)$",
+                             body_m2.decode("utf-8", "ignore"), re.M)
+            assert m_sh and int(m_sh.group(1)) >= 1, "expected shield_shadow_matches >= 1"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            _, err_out = pr.communicate(timeout=10)
+        assert "level=info comp=shield" in err_out, f"expected info comp=shield logs in:\n{err_out}"
+        assert "level=warn comp=shield" not in err_out and "level=error comp=shield" not in err_out
+
+    def run_t95():
+        # v2.4.0: [shield] per-IP RPS rate limiter returning 429 + Retry-After and allowlist bypass.
+        cfg_95 = os.path.join(tmpdir, "t95_shield_rps.toml")
+        p_95 = pick_free_port()
+        a_95 = pick_free_port()
+        base_cfg = (
+            f'[server]\nlisten = "127.0.0.1:{p_95}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+            f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_95}"\n'
+            f'[cache]\nenabled = false\n'
+            f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+            f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = false\n'
+        )
+        with open(cfg_95, "w", encoding="utf-8") as f:
+            f.write(
+                base_cfg
+                + '[shield]\nenabled = true\nmode = "enforce"\n'
+                + 'max_requests_per_sec = 2\nrequest_burst = 2\n'
+            )
+
+        pr = subprocess.Popen([binary_path, "--config", cfg_95],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_95) and wait_port_ready(a_95)
+            state.reset()
+            state.set_route("/t95", {"body": "rps-ok"})
+
+            statuses = []
+            retry_after_vals = []
+            for _ in range(6):
+                st, h, _, _ = raw_request(p_95, b"GET /t95 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                statuses.append(st)
+                if st == 429:
+                    retry_after_vals.append(hdr(h, "retry-after"))
+            assert 200 in statuses and 429 in statuses, f"expected mix of 200 and 429, got {statuses}"
+            assert all(v.isdigit() and int(v) >= 1 for v in retry_after_vals), (
+                f"expected valid Retry-After on 429, got {retry_after_vals}"
+            )
+
+            st_m, _, body_m, _ = raw_request(a_95, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert st_m == 200
+            m_rl = re.search(r"^httpccache_shield_rate_limited_total (\d+)$",
+                             body_m.decode("utf-8", "ignore"), re.M)
+            assert m_rl and int(m_rl.group(1)) >= 1
+
+            # SIGHUP adding 127.0.0.1/32 to ip_allowlist -> all burst requests succeed with 200
+            with open(cfg_95, "w", encoding="utf-8") as f:
+                f.write(
+                    base_cfg
+                    + '[shield]\nenabled = true\nmode = "enforce"\n'
+                    + 'ip_allowlist = ["127.0.0.1/32"]\n'
+                    + 'max_requests_per_sec = 2\nrequest_burst = 2\n'
+                )
+            pr.send_signal(signal.SIGHUP)
+            assert wait_reload_count(a_95, 1)
+            time.sleep(0.05)
+            for _ in range(6):
+                st, _, b, _ = raw_request(p_95, b"GET /t95 HTTP/1.1\r\nHost: a.com\r\n\r\n")
+                assert st == 200 and b == b"rps-ok", f"allowlisted IP should bypass rate limit, got {st}"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t96():
+        # v2.4.0: [shield] declarative L7 rules + live SIGHUP reload.
+        cfg_96 = os.path.join(tmpdir, "t96_shield_rules.toml")
+        p_96 = pick_free_port()
+        a_96 = pick_free_port()
+        base_cfg = (
+            f'[server]\nlisten = "127.0.0.1:{p_96}"\nworkers = 1\nreuseport = false\nlog_level = "error"\n'
+            f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_96}"\n'
+            f'[cache]\nenabled = false\n'
+            f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{origin.port}"]\nhealth_check_interval = "60s"\n'
+            f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\ncache_enabled = false\n'
+        )
+        rules_v1 = (
+            '[shield]\nenabled = true\nmode = "enforce"\n'
+            '[[shield.rules]]\nname = "no-delete"\ndeny_methods = ["DELETE"]\nstatus = 405\n'
+            '[[shield.rules]]\nname = "no-wp"\npath_prefixes = ["/wp-admin"]\nstatus = 403\n'
+            '[[shield.rules]]\nname = "no-evil-hdr"\nheader_name = "X-Attack"\nheader_contains = ["sqli"]\nstatus = 403\n'
+            '[[shield.rules]]\nname = "no-scanner-ua"\nuser_agent_contains = ["sqlmap"]\nstatus = 403\n'
+            '[[shield.rules]]\nname = "max-q"\nmax_query_bytes = 8\nstatus = 403\n'
+        )
+        with open(cfg_96, "w", encoding="utf-8") as f:
+            f.write(base_cfg + rules_v1)
+
+        pr = subprocess.Popen([binary_path, "--config", cfg_96],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert wait_port_ready(p_96) and wait_port_ready(a_96)
+            state.reset()
+            state.set_route("/ok", {"body": "clean"})
+            state.set_route("/wp-admin/panel", {"body": "secret"})
+
+            assert raw_request(p_96, b"GET /ok?a=1 HTTP/1.1\r\nHost: a.com\r\n\r\n")[0] == 200
+            assert raw_request(p_96, b"DELETE /ok HTTP/1.1\r\nHost: a.com\r\n\r\n")[0] == 405
+            assert raw_request(p_96, b"GET /wp-admin/panel HTTP/1.1\r\nHost: a.com\r\n\r\n")[0] == 403
+            assert raw_request(p_96, b"GET /ok HTTP/1.1\r\nHost: a.com\r\nX-Attack: test-SQLI-1\r\n\r\n")[0] == 403
+            assert raw_request(p_96, b"GET /ok HTTP/1.1\r\nHost: a.com\r\nUser-Agent: SqlMap/1.7\r\n\r\n")[0] == 403
+            assert raw_request(p_96, b"GET /ok?123456789 HTTP/1.1\r\nHost: a.com\r\n\r\n")[0] == 403
+
+            st_m, _, body_m, _ = raw_request(a_96, b"GET /metrics HTTP/1.1\r\nHost: admin\r\n\r\n")
+            assert st_m == 200
+            m_rb = re.search(r"^httpccache_shield_rule_blocked_total (\d+)$",
+                             body_m.decode("utf-8", "ignore"), re.M)
+            assert m_rb and int(m_rb.group(1)) == 5, f"expected 5 rule blocks, got {m_rb}"
+
+            # Live SIGHUP reload removing all rules -> /wp-admin/panel now succeeds with 200!
+            with open(cfg_96, "w", encoding="utf-8") as f:
+                f.write(base_cfg + '[shield]\nenabled = true\nmode = "enforce"\n')
+            pr.send_signal(signal.SIGHUP)
+            assert wait_reload_count(a_96, 1)
+            time.sleep(0.05)
+            st_after, _, b_after, _ = raw_request(p_96, b"GET /wp-admin/panel HTTP/1.1\r\nHost: a.com\r\n\r\n")
+            assert st_after == 200 and b_after == b"secret", f"SIGHUP rule reload failed: {st_after}"
+        finally:
+            pr.send_signal(signal.SIGTERM)
+            pr.communicate(timeout=10)
+
+    def run_t97():
+        # v2.4.0: server.strict_edge=true rejects insecure configs on --check-config and accepts hardened config.
+        def check_cfg(name, text):
+            path = os.path.join(tmpdir, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            res = subprocess.run([binary_path, "--check-config", path],
+                                 capture_output=True, text=True, timeout=10)
+            return res.returncode, res.stdout + res.stderr
+
+        # 1. Rejects max_connections_per_ip = 0
+        rc1, out1 = check_cfg(
+            "t97_bad_per_ip.toml",
+            '[server]\nlisten = "127.0.0.1:8080"\nstrict_edge = true\nallowed_hosts = ["edge.test"]\n'
+            '[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:9001"]\n'
+            '[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n',
+        )
+        assert rc1 != 0 and "max_connections_per_ip" in out1, f"expected reject on per_ip: {rc1} {out1}"
+
+        # 2. Rejects empty allowed_hosts with wildcard host="*" route
+        rc2, out2 = check_cfg(
+            "t97_bad_hosts.toml",
+            '[server]\nlisten = "127.0.0.1:8080"\nstrict_edge = true\nmax_connections_per_ip = 64\n'
+            '[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:9001"]\n'
+            '[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n',
+        )
+        assert rc2 != 0 and "allowed_hosts" in out2, f"expected reject on allowed_hosts: {rc2} {out2}"
+
+        # 3. Rejects off-loopback admin without TLS + auth
+        rc3, out3 = check_cfg(
+            "t97_bad_admin.toml",
+            '[server]\nlisten = "127.0.0.1:8080"\nstrict_edge = true\n'
+            'max_connections_per_ip = 64\nallowed_hosts = ["edge.test"]\n'
+            '[admin]\nenabled = true\nlisten = "0.0.0.0:9090"\n'
+            '[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:9001"]\n'
+            '[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n',
+        )
+        assert rc3 != 0 and "strict_edge" in out3, f"expected reject on off-loopback admin: {rc3} {out3}"
+
+        # 4. Accepts hardened strict_edge config
+        rc4, out4 = check_cfg(
+            "t97_good_strict_edge.toml",
+            '[server]\nlisten = "127.0.0.1:8080"\nstrict_edge = true\n'
+            'max_connections_per_ip = 64\nallowed_hosts = ["edge.test"]\n'
+            '[admin]\nenabled = true\nlisten = "127.0.0.1:9090"\n'
+            '[shield]\nenabled = true\nmode = "enforce"\nmax_requests_per_sec = 50\n'
+            '[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:9001"]\n'
+            '[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n',
+        )
+        assert rc4 == 0 and "Configuration OK" in out4, f"expected hardened strict_edge OK: {rc4} {out4}"
+
     for cid, label, fn in [
         ("T65", "GAP-HIGH-05: Unconditional %00/%2f/%5c/..;/ rejection when reject_dot_segments=false", run_t65),
         ("T71", "GAP-MED-18: Wildcard *.domain routing & strip_prefix double-slash collapse", run_t71),
@@ -2493,6 +2752,10 @@ def run_suite(binary_path):
         ("T91", "v2.3.0: upstream.retry_on_5xx=true retries idempotent GET on 503 and never retries POST", run_t91),
         ("T92", "v2.3.0: Idle-progress streaming timeout sustains >body_timeout SSE stream without cache buffering", run_t92),
         ("T93", "v2.3.0: server.access_log=true with emit_request_id_header=false logs req_id without wire header on L0 hits", run_t93),
+        ("T94", "v2.4.0: [shield] IP allow/deny + DetectOnly shadow mode + Prometheus httpccache_shield_* metrics", run_t94),
+        ("T95", "v2.4.0: [shield] per-IP RPS rate limiter returning 429 + Retry-After and allowlisted IP bypass", run_t95),
+        ("T96", "v2.4.0: [shield] declarative L7 rules (methods/path/header/UA/query) + live SIGHUP reload", run_t96),
+        ("T97", "v2.4.0: server.strict_edge=true rejects insecure configs on --check-config and accepts hardened edge config", run_t97),
     ]:
         try:
             fn()

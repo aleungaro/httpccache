@@ -1,4 +1,4 @@
-# Default values for httpccache (v2.3.0).
+# Default values for httpccache (v2.4.0).
 # Declare variables to be passed into your templates.
 
 # Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).
@@ -175,8 +175,14 @@ tls:
     http2: true
     maxConcurrentStreams: 128
     sessionTickets: false
-    # Automatic TLS certificate/key/CA reload poll interval in ms (0 = manual SIGHUP only; else [1000, 86400000]).
+    # Automatic TLS certificate/key/CA/OCSP/CRL reload poll interval in ms (0 = manual SIGHUP only; else [1000, 86400000]).
     autoReloadIntervalMs: 0
+    # Optional file-backed DER OCSP staple path (mounted via extraVolumes/extraVolumeMounts).
+    ocspStapleFile: ""
+    # Optional PEM CRL revocation file path for client-CA mTLS (requires clientCaSecretName).
+    crlFile: ""
+    # Optional SNI multi-cert entries: [{domains: ["api.example.com", "*.cdn.example.com"], certFile: "...", keyFile: "...", ocspStapleFile: ""}]
+    certificates: []
   upstream:
     # Optional Secret containing ca.crt mounted at /etc/httpccache/upstream-ca.
     caSecretName: ""
@@ -199,6 +205,7 @@ admin:
     enabled: false
     secretName: ""
     clientCaSecretName: ""
+    crlFile: ""
 
 # Optional L2 NVMe/PVC disk ring-log cache.
 l2:
@@ -245,6 +252,7 @@ config:
     accessLog: false
     emitRequestIdHeader: false
     disableCoreDumps: true
+    strictEdge: false
     maxTotalH2Streams: 4096
     maxConnectionsPerIp: 0
   limits:
@@ -287,6 +295,20 @@ config:
     l1:
       maxBytes: "512MiB"
       shards: 64
+  shield:
+    enabled: false
+    mode: "enforce"
+    ipv6PrefixLen: 64
+    ipAllowlist: []
+    ipDenylist: []
+    maxTlsHandshakesPerSec: 0
+    tlsHandshakeBurst: 0
+    maxRequestsPerSec: 0
+    requestBurst: 0
+    max4xxPerSec: 0
+    error4xxBurst: 0
+    rateLimitTableSize: 32768
+    rules: []
   upstreams:
     - name: origin
       servers:
@@ -313,6 +335,7 @@ config:
       tls: false
       tlsSni: ""
       tlsCaFile: ""
+      tlsCrlFile: ""
       tlsVerify: true
       tlsClientCert: ""
       tlsClientKey: ""

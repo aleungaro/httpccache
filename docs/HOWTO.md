@@ -42,10 +42,10 @@ Verify the binary and CLI flags:
 Expected output:
 
 ```text
-httpccache 2.3.0 (C++23, zero-dep Linux epoll)
+httpccache 2.4.0 (C++23, zero-dep Linux epoll)
 # Or when built with -DHTTPCCACHE_ENABLE_TLS=ON / -DHTTPCCACHE_ENABLE_H2=ON:
-# httpccache 2.3.0+tls (C++23, Linux epoll, OpenSSL TLS)
-# httpccache 2.3.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
+# httpccache 2.4.0+tls (C++23, Linux epoll, OpenSSL TLS)
+# httpccache 2.4.0+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)
 Usage: httpccache [options]
   -c, --config <path>         Path to TOML configuration file
       --check-config <path>   Validate configuration file and exit
@@ -748,6 +748,7 @@ All logs are written to `stderr` as single-line logfmt records (`ts=... level=..
 | `health` | `info` / `warn` | Active probe state transitions (`backend=<endpoint_key> status=healthy\|unhealthy`) + idle-pool purges |
 | `reload` | `info` / `warn` | `SIGHUP` hot-reload summary (`live_changes`, `restart_ignored`, `log_level`) and warnings for restart-only fields |
 | `stats` | `info` | `SIGUSR1` and shutdown aggregated counter snapshot across all workers |
+| `shield` | `info` | Native L7 shield IP denies, TLS/request/4xx rate-limit blocks, declarative rule blocks, and `detect` shadow matches |
 | `l2` | `info` / `warn` | L2 disk ring-log startup recovery, segment initialization, or I/O warnings |
 
 ### `comp=access` `cache=` Field Values
@@ -763,6 +764,7 @@ All logs are written to `stderr` as single-line logfmt records (`ts=... level=..
 | `miss` | Cache miss fetched from origin but not stored (e.g. `no-store`, `private`, `Set-Cookie`, > `max_object_bytes`) |
 | `bypass` | Bypassed cache completely (unsafe method, `cache_enabled = false`, `Authorization`, `Cache-Control: no-store`) |
 | `local_error` | Locally generated response (`400`, `404`, `413`, `502`, `504`, `508`, etc.) |
+| `shield` | Blocked by native `[shield]` rate limit (`429`) or declarative rule (`403`/`405`/`429`) |
 
 ### Checking Live Counters (`SIGUSR1`) & Graceful Shutdown (`SIGTERM`)
 
@@ -818,7 +820,7 @@ cmake --preset tsan-h2 && cmake --build --preset tsan-h2 -j
 setarch x86_64 -R ctest --preset tsan-h2 --output-on-failure
 ```
 
-### 93-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T93`)
+### 97-Case Black-Box RFC 9111 & Security Conformance Suite (`T01`–`T97`)
 
 ```bash
 python3 tests/conformance/run_conformance.py --binary build/release/httpccache

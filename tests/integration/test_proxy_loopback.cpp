@@ -2362,3 +2362,276 @@ TEST(ProxyLoopback, V230AccessLogL0FastPathAndReadinessPolicies) {
     EXPECT_NE(logs.find("cache=l0_hit"), std::string::npos);
     EXPECT_NE(logs.find("req_id=client-echo-9"), std::string::npos);
 }
+
+TEST(ProxyLoopback, V240ShieldIpAclDetectOnlyAndLiveReload) {
+    MockOrigin origin([](const ParsedHead& req, std::string_view base) -> std::string {
+        if (req.path.view(base) == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 5\r\n\r\nhello";
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    std::FILE* log_fp = std::tmpfile();
+    ASSERT_TRUE(log_fp != nullptr);
+    struct LogSinkGuard {
+        std::FILE* fp;
+        ~LogSinkGuard() {
+            Logger::instance().set_sink_for_test(nullptr);
+            if (fp) std::fclose(fp);
+        }
+    } log_guard{log_fp};
+    Logger::instance().set_sink_for_test(log_fp, /*allow_async=*/false);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Info;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = false;
+
+    cfg->shield.enabled = true;
+    cfg->shield.mode = config::ShieldMode::Enforce;
+    cfg->shield.ip_denylist.push_back(*config::parse_cidr("127.0.0.1/32"));
+
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u);
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*", .prefix = "/", .upstream = "origin", .cache_enabled = false});
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    // 1. Denied IP is dropped pre-HTTP at accept(); client sees EOF/reset (status 0).
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_EQ(r.status, 0u);
+    }
+    bool saw_deny = false;
+    for (int i = 0; i < 40; ++i) {
+        if (server.stats_snapshot().shield_ip_denied >= 1ULL) {
+            saw_deny = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(saw_deny);
+
+    // 2. Live reload adding ip_allowlist (overrides ip_denylist) -> 200 OK!
+    config::Config cand = *cfg;
+    cand.shield.ip_allowlist.push_back(*config::parse_cidr("127.0.0.1/32"));
+    ASSERT_OK(server.reload_from_config(cand));
+    bool got_200 = false;
+    for (int i = 0; i < 40; ++i) {
+        TestClient c;
+        if (c.connect_to(proxy_port)) {
+            const auto r = c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\n\r\n");
+            if (r.status == 200u && r.body == "hello") {
+                got_200 = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(got_200);
+
+    // 3. Live reload clearing allowlist and switching to DetectOnly shadow mode -> 200 OK + shadow match!
+    cand.shield.ip_allowlist.clear();
+    cand.shield.mode = config::ShieldMode::DetectOnly;
+    ASSERT_OK(server.reload_from_config(cand));
+    bool saw_shadow = false;
+    for (int i = 0; i < 40; ++i) {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        const auto r = c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        if (r.status == 200u && r.body == "hello" &&
+            server.stats_snapshot().shield_shadow_matches >= 1ULL) {
+            saw_shadow = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(saw_shadow);
+
+    server.shutdown_gracefully();
+    origin.stop();
+
+    std::fflush(log_fp);
+    std::rewind(log_fp);
+    std::string logs;
+    char lbuf[1024];
+    while (size_t n = std::fread(lbuf, 1, sizeof(lbuf), log_fp)) {
+        logs.append(lbuf, n);
+    }
+    EXPECT_NE(logs.find("level=info comp=shield"), std::string::npos);
+    EXPECT_EQ(logs.find("level=warn comp=shield"), std::string::npos);
+    EXPECT_EQ(logs.find("level=error comp=shield"), std::string::npos);
+}
+
+TEST(ProxyLoopback, V240ShieldRateLimit4xxThrottleAndDeclarativeRules) {
+    MockOrigin origin([](const ParsedHead& req, std::string_view base) -> std::string {
+        const std::string_view p = req.path.view(base);
+        if (p == "/healthz") {
+            return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        }
+        if (p == "/missing") {
+            return "HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\nnope";
+        }
+        return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 2\r\n\r\nok";
+    });
+    const uint16_t origin_port = origin.start();
+    ASSERT_GT(origin_port, 0u);
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.reuseport = false;
+    cfg->server.cpu_affinity = false;
+    cfg->server.log_level = LogLevel::Error;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->cache.enabled = false;
+
+    cfg->shield.enabled = true;
+    cfg->shield.mode = config::ShieldMode::Enforce;
+    {
+        config::ShieldRuleConfig r;
+        r.name = "deny-put";
+        r.deny_methods = {"PUT"};
+        r.status = 405;
+        cfg->shield.rules.push_back(std::move(r));
+    }
+    {
+        config::ShieldRuleConfig r;
+        r.name = "deny-wp";
+        r.path_prefixes = {"/wp-admin"};
+        r.status = 403;
+        cfg->shield.rules.push_back(std::move(r));
+    }
+    {
+        config::ShieldRuleConfig r;
+        r.name = "deny-ua";
+        r.user_agent_contains = {"badbot"};
+        r.status = 403;
+        cfg->shield.rules.push_back(std::move(r));
+    }
+    {
+        config::ShieldRuleConfig r;
+        r.name = "deny-hdr";
+        r.header_name = "X-Evil";
+        r.header_contains = {"exploit"};
+        r.status = 403;
+        cfg->shield.rules.push_back(std::move(r));
+    }
+    {
+        config::ShieldRuleConfig r;
+        r.name = "deny-big-query";
+        r.max_query_bytes = 10;
+        r.status = 403;
+        cfg->shield.rules.push_back(std::move(r));
+    }
+
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    cfg->upstreams.push_back(u);
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*", .prefix = "/", .upstream = "origin", .cache_enabled = false});
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    // 1. Declarative L7 rules
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        EXPECT_EQ(c.request("GET /ok?a=1 HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 200u);
+        EXPECT_EQ(c.request("PUT /ok HTTP/1.1\r\nHost: app.local\r\nContent-Length: 0\r\n\r\n").status,
+                  405u);
+        EXPECT_EQ(c.request("GET /wp-admin/login HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 403u);
+        EXPECT_EQ(c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\nUser-Agent: BadBot/2.0\r\n\r\n")
+                      .status,
+                  403u);
+        EXPECT_EQ(
+            c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\nX-Evil: try-EXPLOIT-now\r\n\r\n")
+                .status,
+            403u);
+        EXPECT_EQ(c.request("GET /ok?0123456789abcdef HTTP/1.1\r\nHost: app.local\r\n\r\n").status,
+                  403u);
+        EXPECT_EQ(server.stats_snapshot().shield_rule_blocked, 5ULL);
+    }
+
+    // 2. Live reload to per-IP RPS rate limit (2 RPS, burst 2) -> 429 + Retry-After!
+    config::Config cand = *cfg;
+    cand.shield.rules.clear();
+    cand.shield.max_requests_per_sec = 2;
+    cand.shield.request_burst = 2;
+    ASSERT_OK(server.reload_from_config(cand));
+    // Wait until worker consumes snapshot before bursting
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        int ok_count = 0;
+        int rl_count = 0;
+        std::string retry_after;
+        for (int i = 0; i < 6; ++i) {
+            const auto r = c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\n\r\n");
+            if (r.status == 200u) {
+                ++ok_count;
+            } else if (r.status == 429u) {
+                ++rl_count;
+                retry_after = r.header("Retry-After");
+            }
+        }
+        EXPECT_GE(ok_count, 1);
+        EXPECT_GE(rl_count, 1);
+        EXPECT_FALSE(retry_after.empty());
+        EXPECT_GE(server.stats_snapshot().shield_rate_limited, 1ULL);
+        EXPECT_GE(server.stats_snapshot().status_429, 1ULL);
+    }
+
+    // 3. Live reload adding ip_allowlist -> bypasses RPS rate limit completely!
+    cand.shield.ip_allowlist.push_back(*config::parse_cidr("127.0.0.1/32"));
+    ASSERT_OK(server.reload_from_config(cand));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_EQ(c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 200u);
+        }
+    }
+
+    // 4. Live reload to 4xx burst throttling (max_4xx_per_sec = 1, burst = 1):
+    //    bursting /missing (origin 404) triggers 429 + Retry-After on subsequent /ok!
+    cand.shield.ip_allowlist.clear();
+    cand.shield.max_requests_per_sec = 0;
+    cand.shield.request_burst = 0;
+    cand.shield.max_4xx_per_sec = 1;
+    cand.shield.error_4xx_burst = 1;
+    ASSERT_OK(server.reload_from_config(cand));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        TestClient c;
+        ASSERT_TRUE(c.connect_to(proxy_port));
+        EXPECT_EQ(c.request("GET /missing HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 404u);
+        EXPECT_EQ(c.request("GET /missing HTTP/1.1\r\nHost: app.local\r\n\r\n").status, 404u);
+        const auto r_throttled = c.request("GET /ok HTTP/1.1\r\nHost: app.local\r\n\r\n");
+        EXPECT_EQ(r_throttled.status, 429u);
+        EXPECT_FALSE(r_throttled.header("Retry-After").empty());
+    }
+
+    server.shutdown_gracefully();
+    origin.stop();
+}

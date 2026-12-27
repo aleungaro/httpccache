@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [2.4.0] - 2026-12-27
+
+### Added
+- **Native O(1) L7 Edge Shield (`src/shield/`, `runtime_snapshot`, `worker`, `client_conn`, `h2_session`)**:
+  - Added zero-dependency, zero-regex `[shield]` policy engine (`shield::CompiledShieldPolicy`) compiled immutably per `RuntimeSnapshot` and live-reloadable via `SIGHUP` with zero hot-path allocations on L0 hits.
+  - Added canonical `shield::ClientNetKey` with configurable IPv6 prefix bucketing (`shield.ipv6_prefix_len`, default `/64`, range `[32, 128]`), shared across both `[shield]` and `server.max_connections_per_ip` to close IPv6 `/128` cap evasion, and propagated cleanly across ALPN `"h2"` handoffs into stream-scoped virtual `ClientConn`s.
+  - Added pre-TLS `accept()` IPv4/IPv6 CIDR `ip_denylist` / `ip_allowlist` enforcement (`ip_allowlist` overrides denylist, rate limits, and rules) and per-worker fixed-capacity SipHash-1-3 GCRA rate limiter (`shield::WorkerRateLimiter`, `48 B/slot` = `1.50 MiB` at default `32,768` slots, bounded 16-probe Clock/LRU eviction) supporting `max_tls_handshakes_per_sec`, `max_requests_per_sec` (`429 Too Many Requests` + `Retry-After`), and `max_4xx_per_sec` error-burst feedback throttling.
+  - Added up to 128 live-reloadable declarative `[[shield.rules]]` (`route_prefix`, `deny_methods`, `allow_methods`, `path_prefixes`, `path_contains`, case-insensitive `header_name`/`header_contains`/`header_missing`, `user_agent_contains`, `max_query_bytes`, `max_content_length`, returning `403`/`405`/`429`) plus global & per-rule `"detect"` shadow mode (`comp=shield` at `info` level so `Warn`/`Error` priority logger slots are never saturated).
+- **Edge TLS PKI — SNI Multi-Cert, File-Backed OCSP Stapling & CRL Revocation (`tls_context`, `runtime_snapshot`, `admin_server`, `server`)**:
+  - Added live-reloadable `[[server.tls.certificates]]` SNI multi-cert support with exact and single-label `*.domain` wildcard selection and minimum-expiry reporting across default + SNI certs in `httpccache_tls_cert_not_after_seconds`.
+  - Added file-backed DER OCSP stapling (`server.tls.ocsp_staple_file` and per-SNI `ocsp_staple_file`, bounded `<= 64 KiB` and validated via `d2i_OCSP_RESPONSE`).
+  - Added PEM CRL revocation checking (`server.tls.crl_file`, `admin.tls_crl_file`, and `upstream.tls_crl_file`) enforcing `X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL`, with upstream TLS profile fingerprinting and full auto-watcher coverage (`auto_reload_interval_ms`) across SNI certs, OCSP staples, and CRLs.
+- **Fail-Closed Edge Posture (`server.strict_edge`)**:
+  - Added startup-only `server.strict_edge = true` invariant validator enforcing `max_connections_per_ip > 0`, non-empty `allowed_hosts` with `"*"` routes, `auto_reload_interval_ms > 0` when TLS is enabled, TLS + auth/mTLS on off-loopback `[admin]`, and `tls_verify = true` on all HTTPS upstreams.
+- **Observability, Packaging & Conformance (`admin_server`, `deploy/*`, `tests/*`)**:
+  - Exported Prometheus counters `httpccache_shield_ip_denied_total`, `httpccache_shield_rate_limited_total`, `httpccache_shield_tls_rate_limited_total`, `httpccache_shield_rule_blocked_total`, and `httpccache_shield_shadow_matches_total` plus `HttpccacheShieldBlocksSpike` alert rule in `deploy/monitoring/prometheus-rules.yaml`.
+  - Synced `Dockerfile`, `docker/httpccache.docker.toml`, Helm chart (`2.4.0`, `values.yaml` + `configmap.yaml`), `config/httpccache.example.toml`, and documentation (`README.md`, `docs/{ARCHITECTURE,HOWTO,RUNBOOK}.md`).
+  - Extended unit/integration coverage (`test_shield`, `test_tls`, `test_admin`, `test_proxy_loopback`) and black-box conformance suite to **97 cases (`T01`–`T97`)**.
+
+---
+
 ## [2.3.0] - 2026-12-27
 
 ### Added

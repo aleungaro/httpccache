@@ -28,13 +28,15 @@ std::string make_tls_profile_suffix(const config::UpstreamConfig& u) {
         return {};
     }
     std::string canonical;
-    canonical.reserve(32 + u.tls_sni.size() + u.tls_ca_file.size() + u.tls_client_cert.size() +
-                      u.tls_client_key.size());
+    canonical.reserve(32 + u.tls_sni.size() + u.tls_ca_file.size() + u.tls_crl_file.size() +
+                      u.tls_client_cert.size() + u.tls_client_key.size());
     canonical.push_back(u.tls_verify ? '1' : '0');
     canonical.push_back('\0');
     canonical.append(u.tls_sni);
     canonical.push_back('\0');
     canonical.append(u.tls_ca_file);
+    canonical.push_back('\0');
+    canonical.append(u.tls_crl_file);
     canonical.push_back('\0');
     canonical.append(u.tls_client_cert);
     canonical.push_back('\0');
@@ -88,6 +90,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
         bool tls{false};
         std::string tls_sni;
         std::string tls_ca_file;
+        std::string tls_crl_file;
         bool tls_verify{true};
         std::string tls_client_cert;
         std::string tls_client_key;
@@ -121,6 +124,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
                 .tls = cl.cfg.tls,
                 .tls_sni = cl.cfg.tls_sni,
                 .tls_ca_file = cl.cfg.tls_ca_file,
+                .tls_crl_file = cl.cfg.tls_crl_file,
                 .tls_verify = cl.cfg.tls_verify,
                 .tls_client_cert = cl.cfg.tls_client_cert,
                 .tls_client_key = cl.cfg.tls_client_key,
@@ -191,6 +195,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
     snap->cfg = cfg;
     snap->tls_server_cfg = cfg->server;
     snap->tls_server_cfg.default_scheme = "https";
+    snap->shield = shield::CompiledShieldPolicy::compile(cfg->shield);
 
 #ifdef HTTPCCACHE_ENABLE_TLS
     if (cfg->server.tls.enabled) {
@@ -215,6 +220,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
             admin_tls_cfg.key_file = cfg->admin.tls_key_file;
             admin_tls_cfg.min_version = "1.3";
             admin_tls_cfg.client_ca_file = cfg->admin.tls_client_ca_file;
+            admin_tls_cfg.crl_file = cfg->admin.tls_crl_file;
             admin_tls_cfg.require_client_cert = !cfg->admin.tls_client_ca_file.empty();
             admin_tls_cfg.http2 = false;
             admin_tls_cfg.session_tickets = false;
@@ -345,6 +351,7 @@ Result<std::shared_ptr<const RuntimeSnapshot>> build_runtime_snapshot(
             .tls = u.tls,
             .tls_sni = u.tls_sni,
             .tls_ca_file = u.tls_ca_file,
+            .tls_crl_file = u.tls_crl_file,
             .tls_verify = u.tls_verify,
             .tls_client_cert = u.tls_client_cert,
             .tls_client_key = u.tls_client_key,

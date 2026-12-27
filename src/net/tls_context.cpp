@@ -23,9 +23,11 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/ocsp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509_vfy.h>
 
 namespace httpccache::net {
 
@@ -34,6 +36,8 @@ namespace {
 constexpr const char* kModernTls12Ciphers = "ECDHE+AESGCM:ECDHE+CHACHA20";
 
 constexpr size_t kMaxPrivateKeyFileBytes = 256 * 1024;
+constexpr size_t kMaxOcspStapleBytes = 65536;
+constexpr size_t kMaxCrlFileBytes = 16 * 1024 * 1024;
 
 struct BufferCleanseGuard {
     void* ptr{nullptr};
@@ -60,6 +64,32 @@ struct EvpPkeyDeleter {
         }
     }
 };
+
+struct OcspResponseDeleter {
+    void operator()(OCSP_RESPONSE* r) const noexcept {
+        if (r != nullptr) {
+            OCSP_RESPONSE_free(r);
+        }
+    }
+};
+
+struct X509CrlDeleter {
+    void operator()(X509_CRL* c) const noexcept {
+        if (c != nullptr) {
+            X509_CRL_free(c);
+        }
+    }
+};
+
+[[nodiscard]] std::string ascii_to_lower(std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    return out;
+}
 
 int no_passphrase_cb(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userdata*/) noexcept {
     return -1;
@@ -178,6 +208,328 @@ int no_passphrase_cb(char* /*buf*/, int /*size*/, int /*rwflag*/, void* /*userda
         return std::unexpected(Error::make(
             ErrorCode::ConfigError,
             std::format("failed to apply {} '{}': {}", label, path, format_openssl_errors())));
+    }
+
+    return {};
+}
+
+[[nodiscard]] Result<std::vector<unsigned char>> load_ocsp_staple_file(
+    std::string_view path,
+    std::string_view label) {
+    if (path.empty()) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, std::format("{} path must not be empty", label)));
+    }
+    if (path.find('\0') != std::string_view::npos) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, std::format("{} path contains NUL byte", label)));
+    }
+    const std::string path_str(path);
+
+    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
+        const int err = errno;
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to open {} '{}': {}", label, path_str, std::strerror(err))));
+    }
+
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        const int err = errno;
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to stat {} '{}': {}", label, path_str, std::strerror(err))));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError, std::format("{} '{}' must be a regular file", label, path_str)));
+    }
+    if (st.st_size > static_cast<off_t>(kMaxOcspStapleBytes)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' exceeds maximum size of {} bytes",
+                        label, path_str, kMaxOcspStapleBytes)));
+    }
+
+    const size_t expected_size = st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0u;
+    const size_t buf_cap =
+        std::min<size_t>(std::max<size_t>(expected_size + 1, 1024u), kMaxOcspStapleBytes + 1);
+    std::vector<unsigned char> buf(buf_cap);
+
+    size_t total = 0;
+    while (total < buf.size()) {
+        const ssize_t n = ::read(fd.get(), buf.data() + total, buf.size() - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            const int err = errno;
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to read {} '{}': {}", label, path_str, std::strerror(err))));
+        }
+        break;
+    }
+
+    if (total == 0) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, std::format("{} '{}' is empty", label, path_str)));
+    }
+    if (total > kMaxOcspStapleBytes) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' exceeds maximum size of {} bytes",
+                        label, path_str, kMaxOcspStapleBytes)));
+    }
+    buf.resize(total);
+
+    ERR_clear_error();
+    const unsigned char* p = buf.data();
+    std::unique_ptr<OCSP_RESPONSE, OcspResponseDeleter> resp(
+        d2i_OCSP_RESPONSE(nullptr, &p, static_cast<long>(buf.size())));
+    if (!resp) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to parse DER OCSP response from {} '{}': {}",
+                        label, path_str, format_openssl_errors())));
+    }
+    if (static_cast<size_t>(p - buf.data()) != buf.size()) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' contains trailing bytes after DER OCSP response",
+                        label, path_str)));
+    }
+
+    return buf;
+}
+
+[[nodiscard]] VoidResult load_crl_into_ctx(SSL_CTX* ctx,
+                                           std::string_view path,
+                                           std::string_view label) {
+    if (path.empty()) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, std::format("{} path must not be empty", label)));
+    }
+    if (path.find('\0') != std::string_view::npos) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, std::format("{} path contains NUL byte", label)));
+    }
+    const std::string path_str(path);
+
+    UniqueFd fd(::open(path_str.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (!fd.valid()) {
+        const int err = errno;
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to open {} '{}': {}", label, path_str, std::strerror(err))));
+    }
+
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0) {
+        const int err = errno;
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to stat {} '{}': {}", label, path_str, std::strerror(err))));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError, std::format("{} '{}' must be a regular file", label, path_str)));
+    }
+    if (st.st_size > static_cast<off_t>(kMaxCrlFileBytes)) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' exceeds maximum size of {} bytes",
+                        label, path_str, kMaxCrlFileBytes)));
+    }
+
+    const size_t expected_size = st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0u;
+    const size_t buf_cap =
+        std::min<size_t>(std::max<size_t>(expected_size + 1, 4096u), kMaxCrlFileBytes + 1);
+    std::vector<unsigned char> buf(buf_cap);
+
+    size_t total = 0;
+    while (total < buf.size()) {
+        const ssize_t n = ::read(fd.get(), buf.data() + total, buf.size() - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            const int err = errno;
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to read {} '{}': {}", label, path_str, std::strerror(err))));
+        }
+        break;
+    }
+
+    if (total == 0) {
+        return std::unexpected(
+            Error::make(ErrorCode::ConfigError, std::format("{} '{}' is empty", label, path_str)));
+    }
+    if (total > kMaxCrlFileBytes) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' exceeds maximum size of {} bytes",
+                        label, path_str, kMaxCrlFileBytes)));
+    }
+
+    ERR_clear_error();
+    std::unique_ptr<BIO, BioDeleter> bio(BIO_new_mem_buf(buf.data(), static_cast<int>(total)));
+    if (!bio) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to allocate BIO for {} '{}': {}",
+                        label, path_str, format_openssl_errors())));
+    }
+    std::unique_ptr<X509_CRL, X509CrlDeleter> parsed_crl(
+        PEM_read_bio_X509_CRL(bio.get(), nullptr, &no_passphrase_cb, nullptr));
+    if (!parsed_crl) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to parse PEM CRL from {} '{}': {}",
+                        label, path_str, format_openssl_errors())));
+    }
+    ERR_clear_error();
+
+    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+    if (!store) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("SSL_CTX_get_cert_store returned null while loading {} '{}'",
+                        label, path_str)));
+    }
+    if (X509_STORE_load_file(store, path_str.c_str()) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to load {} '{}': {}", label, path_str, format_openssl_errors())));
+    }
+    if (X509_STORE_set_flags(
+            store, static_cast<unsigned long>(X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL)) !=
+        1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to enable CRL verification flags for {} '{}': {}",
+                        label, path_str, format_openssl_errors())));
+    }
+
+    return {};
+}
+
+[[nodiscard]] VoidResult configure_server_ssl_ctx(SSL_CTX* ctx,
+                                                  const config::ServerTlsConfig& cfg,
+                                                  std::string_view cert_file,
+                                                  std::string_view key_file,
+                                                  std::string_view cert_label,
+                                                  std::string_view key_label) {
+    const int min_ver = (cfg.min_version == "1.2") ? TLS1_2_VERSION : TLS1_3_VERSION;
+    if (SSL_CTX_set_min_proto_version(ctx, min_ver) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("SSL_CTX_set_min_proto_version({}) failed: {}",
+                        cfg.min_version, format_openssl_errors())));
+    }
+
+    uint64_t tls_opts = static_cast<uint64_t>(SSL_OP_NO_COMPRESSION |
+                                              SSL_OP_CIPHER_SERVER_PREFERENCE |
+                                              SSL_OP_NO_RENEGOTIATION);
+    if (!cfg.session_tickets) {
+        tls_opts |= static_cast<uint64_t>(SSL_OP_NO_TICKET);
+    }
+    (void)SSL_CTX_set_options(ctx, tls_opts);
+    if (!cfg.session_tickets) {
+        (void)SSL_CTX_set_num_tickets(ctx, 0);
+    }
+    (void)SSL_CTX_set_mode(
+        ctx,
+        static_cast<long>(SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
+                          SSL_MODE_RELEASE_BUFFERS));
+
+    // #63 LOW-04: Restrict TLS 1.2 cipher suites to modern AEAD + PFS suites.
+    if (SSL_CTX_set_cipher_list(ctx, kModernTls12Ciphers) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("SSL_CTX_set_cipher_list failed: {}", format_openssl_errors())));
+    }
+
+    // #63 MED-03: Assign a unique per-context session ID context so TLS 1.2 mTLS session
+    // resumption succeeds without SSL_R_SESSION_ID_CONTEXT_UNINITIALIZED.
+    {
+        static std::atomic<uint64_t> g_sid_ctx_seq{1};
+        const uint64_t seq = g_sid_ctx_seq.fetch_add(1, std::memory_order_relaxed);
+        std::array<unsigned char, 16> sid_ctx{};
+        static constexpr char kSidPrefix[8] = {'h', 't', 't', 'p', 'c', 'c', ':', '1'};
+        std::memcpy(sid_ctx.data(), kSidPrefix, 8);
+        std::memcpy(sid_ctx.data() + 8, &seq, sizeof(seq));
+        if (SSL_CTX_set_session_id_context(
+                ctx, sid_ctx.data(), static_cast<unsigned int>(sid_ctx.size())) != 1) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("SSL_CTX_set_session_id_context failed: {}", format_openssl_errors())));
+        }
+    }
+
+    const std::string cert_str(cert_file);
+    if (cert_str.empty() || SSL_CTX_use_certificate_chain_file(ctx, cert_str.c_str()) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("failed to load {} '{}': {}",
+                        cert_label, cert_str, format_openssl_errors())));
+    }
+
+    if (auto r = load_validated_private_key(ctx, key_file, key_label); !r) {
+        return std::unexpected(std::move(r.error()));
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            std::format("{} '{}' does not match {} '{}': {}",
+                        key_label, key_file, cert_label, cert_str, format_openssl_errors())));
+    }
+
+    if (!cfg.client_ca_file.empty()) {
+        if (SSL_CTX_load_verify_locations(ctx, cfg.client_ca_file.c_str(), nullptr) != 1) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to load server TLS client_ca_file '{}': {}",
+                            cfg.client_ca_file, format_openssl_errors())));
+        }
+        STACK_OF(X509_NAME)* ca_list = SSL_load_client_CA_file(cfg.client_ca_file.c_str());
+        if (ca_list == nullptr) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to parse client CA names from '{}': {}",
+                            cfg.client_ca_file, format_openssl_errors())));
+        }
+        SSL_CTX_set_client_CA_list(ctx, ca_list);
+
+        if (!cfg.crl_file.empty()) {
+            if (auto r = load_crl_into_ctx(ctx, cfg.crl_file, "server TLS crl_file"); !r) {
+                return std::unexpected(std::move(r.error()));
+            }
+        }
+
+        const int verify_mode =
+            cfg.require_client_cert
+                ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
+                : SSL_VERIFY_PEER;
+        SSL_CTX_set_verify(ctx, verify_mode, nullptr);
+    } else if (cfg.require_client_cert) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            "server.tls.require_client_cert requires non-empty client_ca_file"));
+    } else if (!cfg.crl_file.empty()) {
+        return std::unexpected(Error::make(
+            ErrorCode::ConfigError,
+            "server.tls.crl_file requires non-empty client_ca_file"));
     }
 
     return {};
@@ -312,7 +664,9 @@ void hash_file_contents(EVP_MD_CTX* md,
 
     if (cfg.tls_verify) {
         hash_file_contents(md.get(), cfg.tls_ca_file, /*is_private_key=*/false);
+        hash_file_contents(md.get(), cfg.tls_crl_file, /*is_private_key=*/false);
     } else {
+        hash_string(md.get(), "");
         hash_string(md.get(), "");
     }
     hash_file_contents(md.get(), cfg.tls_client_cert, /*is_private_key=*/false);
@@ -383,11 +737,102 @@ VoidResult validate_private_key_file(std::string_view path) {
     return {};
 }
 
+TlsServerContext::SniContextEntry::~SniContextEntry() noexcept {
+    if (ctx != nullptr) {
+        SSL_CTX_free(ctx);
+        ctx = nullptr;
+    }
+}
+
 TlsServerContext::~TlsServerContext() noexcept {
+    sni_exact_map_.clear();
+    sni_wildcard_map_.clear();
+    ocsp_by_ctx_.clear();
+    sni_entries_.clear();
     if (ctx_ != nullptr) {
         SSL_CTX_free(ctx_);
         ctx_ = nullptr;
     }
+}
+
+const std::vector<unsigned char>* TlsServerContext::ocsp_staple_for_ctx(
+    const SSL_CTX* active_ctx) const noexcept {
+    if (active_ctx == ctx_) {
+        return default_ocsp_staple_.empty() ? nullptr : &default_ocsp_staple_;
+    }
+    if (const auto it = ocsp_by_ctx_.find(active_ctx); it != ocsp_by_ctx_.end()) {
+        return (it->second && !it->second->empty()) ? it->second : nullptr;
+    }
+    return nullptr;
+}
+
+int TlsServerContext::sni_select_cb(SSL* ssl, int* /*al*/, void* arg) noexcept {
+    const auto* self = static_cast<const TlsServerContext*>(arg);
+    if (!ssl || !self) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    const char* servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (!servername || servername[0] == '\0') {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+
+    char lower_buf[256];
+    size_t len = 0;
+    while (servername[len] != '\0') {
+        if (len + 1 >= sizeof(lower_buf)) {
+            return SSL_TLSEXT_ERR_NOACK;
+        }
+        char ch = servername[len];
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        lower_buf[len++] = ch;
+    }
+    const std::string_view host(lower_buf, len);
+
+    SSL_CTX* matched = nullptr;
+    if (const auto it = self->sni_exact_map_.find(host); it != self->sni_exact_map_.end()) {
+        matched = it->second;
+    } else if (!self->sni_wildcard_map_.empty()) {
+        // RFC 6066 §3 / RFC 9110: single-label wildcard '*.domain' matches 'a.domain',
+        // NOT 'domain' and NOT 'a.b.domain'.
+        const size_t dot = host.find('.');
+        if (dot != std::string_view::npos && dot > 0 && dot + 1 < host.size()) {
+            const std::string_view parent = host.substr(dot + 1);
+            if (const auto wit = self->sni_wildcard_map_.find(parent);
+                wit != self->sni_wildcard_map_.end()) {
+                matched = wit->second;
+            }
+        }
+    }
+
+    if (matched != nullptr) {
+        (void)SSL_set_SSL_CTX(ssl, matched);
+        return SSL_TLSEXT_ERR_OK;
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
+int TlsServerContext::ocsp_status_cb(SSL* ssl, void* arg) noexcept {
+    const auto* self = static_cast<const TlsServerContext*>(arg);
+    if (!ssl || !self) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    const std::vector<unsigned char>* staple = self->ocsp_staple_for_ctx(SSL_get_SSL_CTX(ssl));
+    if (!staple || staple->empty()) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    auto* copy = static_cast<unsigned char*>(OPENSSL_malloc(staple->size()));
+    if (!copy) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    std::memcpy(copy, staple->data(), staple->size());
+    if (SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_STATUS_REQ_OCSP_RESP,
+                 static_cast<long>(staple->size()), copy) != 1) {
+        OPENSSL_free(copy);
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    return SSL_TLSEXT_ERR_OK;
 }
 
 int TlsServerContext::alpn_select_cb(SSL* /*ssl*/,
@@ -419,11 +864,20 @@ VoidResult TlsServerContext::set_alpn_protocols(std::vector<std::string> protoco
     }
     alpn_protocols_ = std::move(protocols);
     alpn_wire_ = std::move(*wire);
-    if (ctx_ != nullptr) {
+    auto apply_alpn = [this](SSL_CTX* target) noexcept {
+        if (target == nullptr) {
+            return;
+        }
         if (alpn_wire_.empty()) {
-            SSL_CTX_set_alpn_select_cb(ctx_, nullptr, nullptr);
+            SSL_CTX_set_alpn_select_cb(target, nullptr, nullptr);
         } else {
-            SSL_CTX_set_alpn_select_cb(ctx_, &TlsServerContext::alpn_select_cb, this);
+            SSL_CTX_set_alpn_select_cb(target, &TlsServerContext::alpn_select_cb, this);
+        }
+    };
+    apply_alpn(ctx_);
+    for (const auto& entry : sni_entries_) {
+        if (entry) {
+            apply_alpn(entry->ctx);
         }
     }
     return {};
@@ -443,97 +897,128 @@ Result<std::shared_ptr<TlsServerContext>> TlsServerContext::create(
             std::format("SSL_CTX_new(TLS_server_method) failed: {}", format_openssl_errors())));
     }
 
-    const int min_ver = (cfg.min_version == "1.2") ? TLS1_2_VERSION : TLS1_3_VERSION;
-    if (SSL_CTX_set_min_proto_version(obj->ctx_, min_ver) != 1) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("SSL_CTX_set_min_proto_version({}) failed: {}",
-                        cfg.min_version, format_openssl_errors())));
-    }
-
-    uint64_t tls_opts = static_cast<uint64_t>(SSL_OP_NO_COMPRESSION |
-                                              SSL_OP_CIPHER_SERVER_PREFERENCE |
-                                              SSL_OP_NO_RENEGOTIATION);
-    if (!cfg.session_tickets) {
-        tls_opts |= static_cast<uint64_t>(SSL_OP_NO_TICKET);
-    }
-    (void)SSL_CTX_set_options(obj->ctx_, tls_opts);
-    if (!cfg.session_tickets) {
-        (void)SSL_CTX_set_num_tickets(obj->ctx_, 0);
-    }
-    (void)SSL_CTX_set_mode(
-        obj->ctx_,
-        static_cast<long>(SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER |
-                          SSL_MODE_RELEASE_BUFFERS));
-
-    // #63 LOW-04: Restrict TLS 1.2 cipher suites to modern AEAD + PFS suites.
-    if (SSL_CTX_set_cipher_list(obj->ctx_, kModernTls12Ciphers) != 1) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("SSL_CTX_set_cipher_list failed: {}", format_openssl_errors())));
-    }
-
-    // #63 MED-03: Assign a unique per-context session ID context so TLS 1.2 mTLS session
-    // resumption succeeds without SSL_R_SESSION_ID_CONTEXT_UNINITIALIZED.
-    {
-        static std::atomic<uint64_t> g_sid_ctx_seq{1};
-        const uint64_t seq = g_sid_ctx_seq.fetch_add(1, std::memory_order_relaxed);
-        std::array<unsigned char, 16> sid_ctx{};
-        static constexpr char kSidPrefix[8] = {'h', 't', 't', 'p', 'c', 'c', ':', '1'};
-        std::memcpy(sid_ctx.data(), kSidPrefix, 8);
-        std::memcpy(sid_ctx.data() + 8, &seq, sizeof(seq));
-        if (SSL_CTX_set_session_id_context(
-                obj->ctx_, sid_ctx.data(), static_cast<unsigned int>(sid_ctx.size())) != 1) {
-            return std::unexpected(Error::make(
-                ErrorCode::ConfigError,
-                std::format("SSL_CTX_set_session_id_context failed: {}", format_openssl_errors())));
-        }
-    }
-
-    if (SSL_CTX_use_certificate_chain_file(obj->ctx_, cfg.cert_file.c_str()) != 1) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("failed to load server TLS cert '{}': {}",
-                        cfg.cert_file, format_openssl_errors())));
-    }
-    obj->cert_not_after_epoch_ = extract_cert_not_after_epoch(obj->ctx_);
-
-    if (auto r = load_validated_private_key(obj->ctx_, cfg.key_file, "server TLS private key");
+    if (auto r = configure_server_ssl_ctx(obj->ctx_, cfg, cfg.cert_file, cfg.key_file,
+                                          "server TLS cert", "server TLS private key");
         !r) {
         return std::unexpected(std::move(r.error()));
     }
-    if (SSL_CTX_check_private_key(obj->ctx_) != 1) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            std::format("server TLS private key '{}' does not match cert '{}': {}",
-                        cfg.key_file, cfg.cert_file, format_openssl_errors())));
+    obj->cert_not_after_epoch_ = extract_cert_not_after_epoch(obj->ctx_);
+
+    if (!cfg.ocsp_staple_file.empty()) {
+        auto staple = load_ocsp_staple_file(cfg.ocsp_staple_file, "server TLS ocsp_staple_file");
+        if (!staple) {
+            return std::unexpected(std::move(staple.error()));
+        }
+        obj->default_ocsp_staple_ = std::move(*staple);
     }
 
-    if (!cfg.client_ca_file.empty()) {
-        if (SSL_CTX_load_verify_locations(obj->ctx_, cfg.client_ca_file.c_str(), nullptr) != 1) {
-            return std::unexpected(Error::make(
-                ErrorCode::ConfigError,
-                std::format("failed to load server TLS client_ca_file '{}': {}",
-                            cfg.client_ca_file, format_openssl_errors())));
-        }
-        STACK_OF(X509_NAME)* ca_list = SSL_load_client_CA_file(cfg.client_ca_file.c_str());
-        if (ca_list == nullptr) {
-            return std::unexpected(Error::make(
-                ErrorCode::ConfigError,
-                std::format("failed to parse client CA names from '{}': {}",
-                            cfg.client_ca_file, format_openssl_errors())));
-        }
-        SSL_CTX_set_client_CA_list(obj->ctx_, ca_list);
+    if (!cfg.certificates.empty()) {
+        obj->sni_entries_.reserve(cfg.certificates.size());
+        for (size_t i = 0; i < cfg.certificates.size(); ++i) {
+            const auto& sc = cfg.certificates[i];
+            if (sc.domains.empty()) {
+                return std::unexpected(Error::make(
+                    ErrorCode::ConfigError,
+                    std::format("server.tls.certificates[{}].domains must not be empty", i)));
+            }
+            auto entry = std::make_unique<SniContextEntry>();
+            entry->ctx = SSL_CTX_new(TLS_server_method());
+            if (!entry->ctx) {
+                return std::unexpected(Error::make(
+                    ErrorCode::ConfigError,
+                    std::format("SSL_CTX_new(TLS_server_method) failed for SNI cert[{}]: {}",
+                                i, format_openssl_errors())));
+            }
+            if (auto r = configure_server_ssl_ctx(
+                    entry->ctx, cfg, sc.cert_file, sc.key_file,
+                    std::format("server TLS SNI cert[{}]", i),
+                    std::format("server TLS SNI private key[{}]", i));
+                !r) {
+                return std::unexpected(std::move(r.error()));
+            }
 
-        const int verify_mode =
-            cfg.require_client_cert
-                ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
-                : SSL_VERIFY_PEER;
-        SSL_CTX_set_verify(obj->ctx_, verify_mode, nullptr);
-    } else if (cfg.require_client_cert) {
-        return std::unexpected(Error::make(
-            ErrorCode::ConfigError,
-            "server.tls.require_client_cert requires non-empty client_ca_file"));
+            const int64_t child_exp = extract_cert_not_after_epoch(entry->ctx);
+            if (child_exp > 0 &&
+                (obj->cert_not_after_epoch_ == 0 || child_exp < obj->cert_not_after_epoch_)) {
+                obj->cert_not_after_epoch_ = child_exp;
+            }
+
+            if (!sc.ocsp_staple_file.empty()) {
+                auto staple = load_ocsp_staple_file(
+                    sc.ocsp_staple_file,
+                    std::format("server TLS SNI[{}] ocsp_staple_file", i));
+                if (!staple) {
+                    return std::unexpected(std::move(staple.error()));
+                }
+                entry->ocsp_staple = std::move(*staple);
+                obj->ocsp_by_ctx_.emplace(entry->ctx, &entry->ocsp_staple);
+            }
+
+            for (const auto& raw_domain : sc.domains) {
+                const std::string domain = ascii_to_lower(raw_domain);
+                if (domain.empty()) {
+                    return std::unexpected(Error::make(
+                        ErrorCode::ConfigError,
+                        std::format("server.tls.certificates[{}] contains empty domain", i)));
+                }
+                if (domain.starts_with("*.")) {
+                    const std::string suffix = domain.substr(2);
+                    if (suffix.empty() || suffix.front() == '.' || suffix.back() == '.' ||
+                        suffix.find('*') != std::string::npos) {
+                        return std::unexpected(Error::make(
+                            ErrorCode::ConfigError,
+                            std::format("server.tls.certificates[{}] invalid wildcard domain '{}'",
+                                        i, raw_domain)));
+                    }
+                    obj->sni_wildcard_map_.try_emplace(suffix, entry->ctx);
+                } else {
+                    if (domain.find('*') != std::string::npos) {
+                        return std::unexpected(Error::make(
+                            ErrorCode::ConfigError,
+                            std::format("server.tls.certificates[{}] invalid domain '{}'",
+                                        i, raw_domain)));
+                    }
+                    obj->sni_exact_map_.try_emplace(domain, entry->ctx);
+                }
+            }
+
+            obj->sni_entries_.push_back(std::move(entry));
+        }
+
+        if (SSL_CTX_callback_ctrl(
+                obj->ctx_, SSL_CTRL_SET_TLSEXT_SERVERNAME_CB,
+                reinterpret_cast<void (*)(void)>(&TlsServerContext::sni_select_cb)) != 1 ||
+            SSL_CTX_ctrl(obj->ctx_, SSL_CTRL_SET_TLSEXT_SERVERNAME_ARG, 0, obj.get()) != 1) {
+            return std::unexpected(Error::make(
+                ErrorCode::ConfigError,
+                std::format("failed to register SNI servername callback: {}",
+                            format_openssl_errors())));
+        }
+    }
+
+    if (!obj->default_ocsp_staple_.empty() || !obj->ocsp_by_ctx_.empty()) {
+        auto register_ocsp_cb = [&obj](SSL_CTX* target) -> VoidResult {
+            if (SSL_CTX_callback_ctrl(
+                    target, SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB,
+                    reinterpret_cast<void (*)(void)>(&TlsServerContext::ocsp_status_cb)) != 1 ||
+                SSL_CTX_ctrl(target, SSL_CTRL_SET_TLSEXT_STATUS_REQ_CB_ARG, 0, obj.get()) != 1) {
+                return std::unexpected(Error::make(
+                    ErrorCode::ConfigError,
+                    std::format("failed to register OCSP status callback: {}",
+                                format_openssl_errors())));
+            }
+            return {};
+        };
+        if (auto r = register_ocsp_cb(obj->ctx_); !r) {
+            return std::unexpected(std::move(r.error()));
+        }
+        for (const auto& entry : obj->sni_entries_) {
+            if (entry && !entry->ocsp_staple.empty()) {
+                if (auto r = register_ocsp_cb(entry->ctx); !r) {
+                    return std::unexpected(std::move(r.error()));
+                }
+            }
+        }
     }
 
     if (auto r = obj->set_alpn_protocols(std::move(alpn_protocols)); !r) {
@@ -604,6 +1089,14 @@ Result<std::shared_ptr<TlsClientContext>> TlsClientContext::create(
                     ErrorCode::ConfigError,
                     std::format("failed to load default CA paths for upstream '{}': {}",
                                 cfg.name, format_openssl_errors())));
+            }
+        }
+        if (!cfg.tls_crl_file.empty()) {
+            if (auto r = load_crl_into_ctx(
+                    obj->ctx_, cfg.tls_crl_file,
+                    std::format("upstream '{}' tls_crl_file", cfg.name));
+                !r) {
+                return std::unexpected(std::move(r.error()));
             }
         }
         SSL_CTX_set_verify(obj->ctx_, SSL_VERIFY_PEER, nullptr);

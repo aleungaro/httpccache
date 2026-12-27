@@ -1491,3 +1491,331 @@ max_stream_duration_ms = -1
     st.st_uid = ::geteuid() + 12345u;
     EXPECT_ERR(util::validate_secret_file_stat(st, "test_secret"));
 }
+
+TEST(Config, V240StrictEdgeFailClosedRules) {
+    // Baseline valid strict_edge config (plain HTTP, loopback admin, allowed_hosts set,
+    // max_connections_per_ip > 0).
+    constexpr std::string_view kValidStrictEdge = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+strict_edge = true
+max_connections_per_ip = 64
+allowed_hosts = ["example.com"]
+
+[admin]
+enabled = true
+listen = "127.0.0.1:9090"
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml";
+    auto base = parse_config_string(kValidStrictEdge);
+    ASSERT_OK(base);
+    EXPECT_TRUE(base->server.strict_edge);
+
+    // Rule 1: empty server.allowed_hosts when any route has host = "*"
+    {
+        Config bad = *base;
+        bad.server.allowed_hosts.clear();
+        auto r = validate_config(bad);
+        ASSERT_ERR(r);
+        EXPECT_TRUE(r.error().message.find("allowed_hosts") != std::string::npos);
+
+        // Passes if route does NOT have host = "*"
+        bad.routes[0].host = "example.com";
+        EXPECT_OK(validate_config(bad));
+    }
+
+    // Rule 2: server.max_connections_per_ip == 0
+    {
+        Config bad = *base;
+        bad.server.max_connections_per_ip = 0;
+        auto r = validate_config(bad);
+        ASSERT_ERR(r);
+        EXPECT_TRUE(r.error().message.find("max_connections_per_ip") != std::string::npos);
+    }
+
+    // Rule 3: any upstream with tls == true && tls_verify == false
+    {
+        Config bad = *base;
+        bad.upstreams[0].tls = true;
+        bad.upstreams[0].tls_verify = false;
+        auto r = validate_config(bad);
+        ASSERT_ERR(r);
+        EXPECT_TRUE(r.error().message.find("strict_edge") != std::string::npos);
+        EXPECT_TRUE(r.error().message.find("tls_verify") != std::string::npos);
+    }
+
+    // Rule 4: admin.enabled == true bound off-loopback without admin.tls_enabled AND auth/mTLS
+    {
+        // Off-loopback without TLS -> fail
+        Config bad_no_tls = *base;
+        bad_no_tls.admin.listen.host = "0.0.0.0";
+        bad_no_tls.admin.auth_token = "secret-token";
+        bad_no_tls.admin.tls_enabled = false;
+        auto r1 = validate_config(bad_no_tls);
+        ASSERT_ERR(r1);
+        EXPECT_TRUE(r1.error().message.find("strict_edge") != std::string::npos);
+
+        // Off-loopback with TLS enabled, but NO auth_token / auth_token_file / tls_client_ca_file -> fail
+        Config bad_no_auth = *base;
+        bad_no_auth.admin.listen.host = "10.0.0.5";
+        bad_no_auth.admin.tls_enabled = true;
+        bad_no_auth.admin.tls_cert_file = "/tmp/admin.crt";
+        bad_no_auth.admin.tls_key_file = "/tmp/admin.key";
+        auto r2 = validate_config(bad_no_auth);
+        ASSERT_ERR(r2);
+        EXPECT_TRUE(r2.error().message.find("strict_edge") != std::string::npos);
+
+        // Loopback variants (::1, localhost, 127.0.1.1) pass without admin TLS
+        for (std::string_view lb : {"::1", "localhost", "127.0.1.1"}) {
+            Config ok_lb = *base;
+            ok_lb.admin.listen.host = std::string(lb);
+            EXPECT_OK(validate_config(ok_lb));
+        }
+
+        // Disabled off-loopback admin passes
+        Config ok_disabled = *base;
+        ok_disabled.admin.enabled = false;
+        ok_disabled.admin.listen.host = "0.0.0.0";
+        EXPECT_OK(validate_config(ok_disabled));
+    }
+
+    // Rule 5: server.tls.enabled == true && server.tls.auto_reload_interval_ms == 0
+    {
+        Config bad_tls = *base;
+        bad_tls.server.tls.enabled = true;
+        bad_tls.server.tls.cert_file = "/tmp/server.crt";
+        bad_tls.server.tls.key_file = "/tmp/server.key";
+        bad_tls.server.tls.auto_reload_interval_ms = 0;
+        auto r = validate_config(bad_tls);
+        ASSERT_ERR(r);
+        EXPECT_TRUE(r.error().message.find("strict_edge") != std::string::npos);
+        EXPECT_TRUE(r.error().message.find("auto_reload_interval_ms") != std::string::npos);
+    }
+
+    // strict_edge is startup-only (restart_required in reloader, preserved from active)
+    {
+        Config cand = *base;
+        cand.server.strict_edge = false;
+        auto plan = merge_for_hot_reload(*base, cand);
+        ASSERT_OK(plan);
+        EXPECT_TRUE(contains_str(plan->diff.restart_required, "server.strict_edge"));
+        EXPECT_TRUE(plan->effective->server.strict_edge);
+    }
+}
+
+TEST(Config, V240EdgePkiAndShieldSchemaValidationAndHotReload) {
+    auto def_cfg = parse_config_string(kMinimalValidConfig);
+    ASSERT_OK(def_cfg);
+    EXPECT_FALSE(def_cfg->server.strict_edge);
+    EXPECT_TRUE(def_cfg->server.tls.ocsp_staple_file.empty());
+    EXPECT_TRUE(def_cfg->server.tls.crl_file.empty());
+    EXPECT_TRUE(def_cfg->server.tls.certificates.empty());
+    EXPECT_TRUE(def_cfg->upstreams[0].tls_crl_file.empty());
+    EXPECT_TRUE(def_cfg->admin.tls_crl_file.empty());
+    EXPECT_FALSE(def_cfg->shield.enabled);
+    EXPECT_EQ(def_cfg->shield.mode, ShieldMode::Enforce);
+    EXPECT_EQ(def_cfg->shield.ipv6_prefix_len, 64u);
+    EXPECT_EQ(def_cfg->shield.rate_limit_table_size, 32768u);
+
+    constexpr std::string_view kV240Toml = R"toml(
+[server]
+listen = "127.0.0.1:8080"
+
+[server.tls]
+enabled = false
+ocsp_staple_file = "/etc/httpccache/default.ocsp"
+crl_file = "/etc/httpccache/clients.crl"
+
+[[server.tls.certificates]]
+domains = ["Example.COM", "*.api.example.com"]
+cert_file = "/etc/httpccache/example.crt"
+key_file = "/etc/httpccache/example.key"
+ocsp_staple_file = "/etc/httpccache/example.ocsp"
+
+[admin]
+enabled = false
+tls_crl_file = "/etc/httpccache/admin.crl"
+
+[shield]
+enabled = true
+mode = "detect"
+ipv6_prefix_len = 56
+ip_allowlist = ["10.0.0.1/32", "2001:db8::/48"]
+ip_denylist = ["10.0.0.0/8"]
+max_tls_handshakes_per_sec = 20
+tls_handshake_burst = 40
+max_requests_per_sec = 100
+request_burst = 200
+max_4xx_per_sec = 10
+error_4xx_burst = 20
+rate_limit_table_size = 16384
+
+[[shield.rules]]
+name = "block-git"
+mode = "enforce"
+path_prefixes = ["/.git", "/.env"]
+status = 403
+
+[[shield.rules]]
+name = "api-limits"
+route_prefix = "/api/"
+allow_methods = ["GET", "HEAD"]
+header_name = "X-Api-Key"
+header_missing = true
+user_agent_contains = ["sqlmap"]
+max_query_bytes = 1024
+max_content_length = "1MiB"
+status = 405
+
+[[upstreams]]
+name = "app"
+servers = ["127.0.0.1:9000"]
+tls_crl_file = "/etc/httpccache/upstream.crl"
+
+[[routes]]
+host = "*"
+prefix = "/"
+upstream = "app"
+)toml";
+
+    auto parsed = parse_config_string(kV240Toml);
+    ASSERT_OK(parsed);
+
+    // Edge PKI parsed fields
+    EXPECT_EQ(parsed->server.tls.ocsp_staple_file, "/etc/httpccache/default.ocsp");
+    EXPECT_EQ(parsed->server.tls.crl_file, "/etc/httpccache/clients.crl");
+    ASSERT_EQ(parsed->server.tls.certificates.size(), 1u);
+    ASSERT_EQ(parsed->server.tls.certificates[0].domains.size(), 2u);
+    EXPECT_EQ(parsed->server.tls.certificates[0].domains[0], "example.com");
+    EXPECT_EQ(parsed->server.tls.certificates[0].domains[1], "*.api.example.com");
+    EXPECT_EQ(parsed->server.tls.certificates[0].cert_file, "/etc/httpccache/example.crt");
+    EXPECT_EQ(parsed->server.tls.certificates[0].key_file, "/etc/httpccache/example.key");
+    EXPECT_EQ(parsed->server.tls.certificates[0].ocsp_staple_file, "/etc/httpccache/example.ocsp");
+    EXPECT_EQ(parsed->admin.tls_crl_file, "/etc/httpccache/admin.crl");
+    EXPECT_EQ(parsed->upstreams[0].tls_crl_file, "/etc/httpccache/upstream.crl");
+
+    // AdminConfig Rule-of-5 copy/move preserves tls_crl_file
+    {
+        AdminConfig a1 = parsed->admin;
+        EXPECT_EQ(a1.tls_crl_file, "/etc/httpccache/admin.crl");
+        AdminConfig a2;
+        a2 = a1;
+        EXPECT_EQ(a2.tls_crl_file, "/etc/httpccache/admin.crl");
+        AdminConfig a3(std::move(a1));
+        EXPECT_EQ(a3.tls_crl_file, "/etc/httpccache/admin.crl");
+        AdminConfig a4;
+        a4 = std::move(a3);
+        EXPECT_EQ(a4.tls_crl_file, "/etc/httpccache/admin.crl");
+    }
+
+    // Shield parsed fields
+    EXPECT_TRUE(parsed->shield.enabled);
+    EXPECT_EQ(parsed->shield.mode, ShieldMode::DetectOnly);
+    EXPECT_EQ(parsed->shield.ipv6_prefix_len, 56u);
+    EXPECT_EQ(parsed->shield.ip_allowlist.size(), 2u);
+    EXPECT_EQ(parsed->shield.ip_denylist.size(), 1u);
+    EXPECT_EQ(parsed->shield.max_tls_handshakes_per_sec, 20u);
+    EXPECT_EQ(parsed->shield.tls_handshake_burst, 40u);
+    EXPECT_EQ(parsed->shield.max_requests_per_sec, 100u);
+    EXPECT_EQ(parsed->shield.request_burst, 200u);
+    EXPECT_EQ(parsed->shield.max_4xx_per_sec, 10u);
+    EXPECT_EQ(parsed->shield.error_4xx_burst, 20u);
+    EXPECT_EQ(parsed->shield.rate_limit_table_size, 16384u);
+    ASSERT_EQ(parsed->shield.rules.size(), 2u);
+    EXPECT_EQ(parsed->shield.rules[0].name, "block-git");
+    ASSERT_TRUE(parsed->shield.rules[0].mode.has_value());
+    EXPECT_EQ(*parsed->shield.rules[0].mode, ShieldMode::Enforce);
+    EXPECT_FALSE(parsed->shield.rules[1].mode.has_value());
+    EXPECT_EQ(parsed->shield.rules[1].max_query_bytes, 1024u);
+    EXPECT_EQ(parsed->shield.rules[1].max_content_length, 1024ULL * 1024ULL);
+    EXPECT_EQ(parsed->shield.rules[1].status, 405u);
+
+    // Hot-reload classification: server.tls, admin.tls_crl_file, upstreams, shield all live-reload
+    {
+        auto plan = merge_for_hot_reload(*def_cfg, *parsed);
+        ASSERT_OK(plan);
+        EXPECT_FALSE(plan->diff.has_restart_required());
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "server.tls"));
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "admin.tls_crl_file"));
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "upstreams"));
+        EXPECT_TRUE(contains_str(plan->diff.live_changes, "shield"));
+        EXPECT_EQ(plan->effective->server.tls.certificates.size(), 1u);
+        EXPECT_EQ(plan->effective->admin.tls_crl_file, "/etc/httpccache/admin.crl");
+        EXPECT_EQ(plan->effective->upstreams[0].tls_crl_file, "/etc/httpccache/upstream.crl");
+        EXPECT_TRUE(plan->effective->shield.enabled);
+        EXPECT_EQ(plan->effective->shield.rules.size(), 2u);
+    }
+
+    // SNI validation rejections
+    {
+        Config bad = *def_cfg;
+        bad.server.tls.certificates.push_back(SniCertificateConfig{
+            .domains = {}, .cert_file = "/a.crt", .key_file = "/a.key"});
+        EXPECT_ERR(validate_config(bad));
+    }
+    for (std::string_view bad_dom : {"*", "*.", "*.*.example.com", "example.com:443", "bad host",
+                                     "-bad.com", "bad..com"}) {
+        Config bad = *def_cfg;
+        bad.server.tls.certificates.push_back(SniCertificateConfig{
+            .domains = {std::string(bad_dom)}, .cert_file = "/a.crt", .key_file = "/a.key"});
+        EXPECT_ERR(validate_config(bad));
+    }
+    {
+        Config bad = *def_cfg;
+        bad.server.tls.certificates.push_back(SniCertificateConfig{
+            .domains = {"ok.example.com"}, .cert_file = "", .key_file = "/a.key"});
+        EXPECT_ERR(validate_config(bad));
+    }
+    {
+        Config too_many_sni = *def_cfg;
+        for (int i = 0; i < 129; ++i) {
+            too_many_sni.server.tls.certificates.push_back(SniCertificateConfig{
+                .domains = {"h" + std::to_string(i) + ".example.com"},
+                .cert_file = "/a.crt",
+                .key_file = "/a.key"});
+        }
+        EXPECT_ERR(validate_config(too_many_sni));
+        too_many_sni.server.tls.certificates.pop_back();
+        EXPECT_OK(validate_config(too_many_sni));
+    }
+
+    // Shield validation rejections
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nmode = \"bogus\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nipv6_prefix_len = 31\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nipv6_prefix_len = 129\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nrate_limit_table_size = 255\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nrate_limit_table_size = 262145\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nenabled = true\n[[shield.rules]]\nname = \"r\"\n"
+                                   "path_prefixes = [\"/a\"]\nstatus = 500\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nenabled = true\n[[shield.rules]]\nname = \"empty\"\n"));
+    EXPECT_ERR(parse_config_string(std::string(kMinimalValidConfig) +
+                                   "\n[shield]\nenabled = true\n[[shield.rules]]\nname = \"badhdr\"\n"
+                                   "header_missing = true\n"));
+    {
+        Config too_many_rules = *def_cfg;
+        for (int i = 0; i < 129; ++i) {
+            ShieldRuleConfig r;
+            r.name = "rule-" + std::to_string(i);
+            r.path_prefixes = {"/p" + std::to_string(i)};
+            too_many_rules.shield.rules.push_back(std::move(r));
+        }
+        EXPECT_ERR(validate_config(too_many_rules));
+        too_many_rules.shield.rules.pop_back();
+        EXPECT_OK(validate_config(too_many_rules));
+    }
+}

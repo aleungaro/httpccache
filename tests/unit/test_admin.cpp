@@ -931,6 +931,11 @@ TEST(AdminServer, V210ExpandedPrometheusMetrics) {
     snap.h2_goaway_sent = 6;
     snap.h2_rst_streams = 9;
     snap.tls_handshake_errors = 11;
+    snap.shield_ip_denied = 21;
+    snap.shield_rate_limited = 22;
+    snap.shield_tls_rate_limited = 23;
+    snap.shield_rule_blocked = 24;
+    snap.shield_shadow_matches = 25;
 
     snap.route_stats[0] = {.requests = 100, .hits = 80, .errors_5xx = 2};
     snap.route_stats[1] = {.requests = 50, .hits = 10, .errors_5xx = 5};
@@ -1059,6 +1064,11 @@ TEST(AdminServer, V210ExpandedPrometheusMetrics) {
     EXPECT_TRUE(has_line(r.body, "httpccache_h2_goaway_sent_total 6"));
     EXPECT_TRUE(has_line(r.body, "httpccache_h2_rst_streams_total 9"));
     EXPECT_TRUE(has_line(r.body, "httpccache_tls_handshake_errors_total 11"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_shield_ip_denied_total 21"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_shield_rate_limited_total 22"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_shield_tls_rate_limited_total 23"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_shield_rule_blocked_total 24"));
+    EXPECT_TRUE(has_line(r.body, "httpccache_shield_shadow_matches_total 25"));
 
     // L2 observability
     EXPECT_TRUE(has_line(r.body, "httpccache_l2_io_errors_total 4"));

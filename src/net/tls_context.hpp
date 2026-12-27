@@ -6,10 +6,12 @@
 #include "util/error.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <openssl/types.h>
@@ -53,13 +55,40 @@ public:
     [[nodiscard]] std::span<const unsigned char> alpn_wire() const noexcept {
         return alpn_wire_;
     }
-    // Leaf server certificate notAfter expiration timestamp in Unix epoch seconds (0 on parse error).
+    // Earliest leaf certificate notAfter expiration timestamp in Unix epoch seconds across the
+    // default certificate and all SNI certificates (0 on parse error).
     [[nodiscard]] int64_t cert_not_after_epoch() const noexcept {
         return cert_not_after_epoch_;
     }
+    [[nodiscard]] size_t sni_context_count() const noexcept { return sni_entries_.size(); }
 
 private:
+    struct SniContextEntry {
+        SSL_CTX* ctx{nullptr};
+        std::vector<unsigned char> ocsp_staple{};
+
+        SniContextEntry() noexcept = default;
+        ~SniContextEntry() noexcept;
+        SniContextEntry(const SniContextEntry&) = delete;
+        SniContextEntry& operator=(const SniContextEntry&) = delete;
+        SniContextEntry(SniContextEntry&&) = delete;
+        SniContextEntry& operator=(SniContextEntry&&) = delete;
+    };
+
+    struct TransparentStringHash {
+        using is_transparent = void;
+        [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        [[nodiscard]] size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
     TlsServerContext() noexcept = default;
+
+    [[nodiscard]] const std::vector<unsigned char>* ocsp_staple_for_ctx(
+        const SSL_CTX* active_ctx) const noexcept;
 
     static int alpn_select_cb(SSL* ssl,
                               const unsigned char** out,
@@ -68,7 +97,17 @@ private:
                               unsigned int inlen,
                               void* arg) noexcept;
 
+    static int sni_select_cb(SSL* ssl, int* al, void* arg) noexcept;
+    static int ocsp_status_cb(SSL* ssl, void* arg) noexcept;
+
     SSL_CTX* ctx_{nullptr};
+    std::vector<unsigned char> default_ocsp_staple_;
+    std::vector<std::unique_ptr<SniContextEntry>> sni_entries_;
+    std::unordered_map<std::string, SSL_CTX*, TransparentStringHash, std::equal_to<>>
+        sni_exact_map_;
+    std::unordered_map<std::string, SSL_CTX*, TransparentStringHash, std::equal_to<>>
+        sni_wildcard_map_;
+    std::unordered_map<const SSL_CTX*, const std::vector<unsigned char>*> ocsp_by_ctx_;
     std::vector<std::string> alpn_protocols_;
     std::vector<unsigned char> alpn_wire_;
     int64_t cert_not_after_epoch_{0};

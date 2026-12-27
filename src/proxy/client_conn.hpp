@@ -292,12 +292,17 @@ public:
     static constexpr size_t kHighWater = 64 * 1024;
 
     // Zero-allocation PlainTcpTransport constructor (hot path for plain HTTP/1.1).
-    ClientConn(Worker& worker, uint64_t conn_id, UniqueFd client_fd, std::string peer_ip);
+    ClientConn(Worker& worker,
+               uint64_t conn_id,
+               UniqueFd client_fd,
+               std::string peer_ip,
+               shield::ClientNetKey client_net_key = {});
     // Generic Transport constructor (Wave B TLS ingress, mock transports, etc.).
     ClientConn(Worker& worker,
                uint64_t conn_id,
                std::unique_ptr<net::Transport> transport,
-               std::string peer_ip);
+               std::string peer_ip,
+               shield::ClientNetKey client_net_key = {});
     ~ClientConn() override;
 
     ClientConn(const ClientConn&) = delete;
@@ -433,6 +438,7 @@ private:
 
     // Request dispatch & cached wire delivery (src/proxy/client_conn.cpp)
     void handle_parsed_request();
+    void send_shield_block(uint16_t status, uint32_t retry_after_s, bool keep_alive);
     void serve_l0_fast_hit(cache::LocalResponsePtr l0_hit, int64_t age_s, int64_t ttl_s);
     void serve_cached_hit(CachedPayloadHandle handle,
                           bool is_l2_hit,
@@ -522,6 +528,7 @@ private:
     Worker& worker_;
     uint64_t conn_id_{0};
     std::string peer_ip_;
+    shield::ClientNetKey client_net_key_{};
 
     net::PlainTcpTransport plain_client_io_{UniqueFd{}};
     std::unique_ptr<net::Transport> custom_client_io_;
@@ -551,6 +558,7 @@ private:
     bool resp_is_cache_hit_{false};
     bool txn_metrics_recorded_{false};
     bool client_sent_req_id_{false};
+    bool shield_rate_limited_{false};
     uint16_t resp_status_{0};
     uint8_t req_id_len_{0};
     uint8_t traceparent_len_{0};

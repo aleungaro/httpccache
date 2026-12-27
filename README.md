@@ -1,6 +1,6 @@
 # httpccache
 
-An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux (`v2.3.0`), with opt-in **OpenSSL TLS 1.3 / mTLS** and **HTTP/2** ingress.
+An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux (`v2.4.0`), with native **O(1) L7 edge shield**, opt-in **OpenSSL TLS 1.3 / SNI / OCSP / CRL / mTLS**, and **HTTP/2** ingress.
 
 `httpccache` is built for teams that want predictable, single-digit-to-low-tens-of-MiB RAM footprints (`~7–17 MiB` RSS under load), lock-free hot-key serving, and strict RFC 9111 caching & smuggling defenses without dragging in a heavy runtime. The default build is **100% zero-dependency** (C++23 standard library + Linux/POSIX syscalls only); optional compile flags enable native TLS 1.3/mTLS (`-DHTTPCCACHE_ENABLE_TLS=ON`) and HTTP/2 multiplexing (`-DHTTPCCACHE_ENABLE_H2=ON`).
 
@@ -14,8 +14,9 @@ An ultra-lean **C++23 HTTP/1.1 caching reverse proxy & origin shield** for Linux
 - **Standards-Based Policy & Flexible Purge**: RFC 9111/9213/9211/5861 freshness (`CDN-Cache-Control`, `Surrogate-Control`, `Cache-Control`, `Expires`, per-route TTLs, `Vary`, `304`/`412` conditionals, `stale-while-revalidate`, `stale-if-error`, `Cache-Status`), per-route query-string cache-key normalization, §4.4 unsafe-method invalidation, and authenticated `POST /purge` supporting **hard & soft purge**, **host-scoped prefix purge**, **`Surrogate-Key` tags**, and **JSON batch purge** (up to 256 ops).
 
 ### Security & Protocols
+- **Native O(1) L7 Edge Shield (`[shield]`)**: Zero-regex, zero-allocation pre-TLS IPv4/IPv6 CIDR allow/denylist (`ip_allowlist` overrides `ip_denylist`), configurable IPv6 `/64` prefix bucketing (shared with `server.max_connections_per_ip`), per-worker fixed-capacity GCRA token buckets for TLS handshakes, request RPS (`429` + `Retry-After`), and 4xx error-burst throttling (`48 B/slot`), declarative L7 rules (`deny_methods`, `allow_methods`, `path_prefixes`, `path_contains`, `header_name`/`header_contains`/`header_missing`, `user_agent_contains`, `max_query_bytes`, `max_content_length`), canary `"detect"` shadow mode, live `SIGHUP` reload, and fail-closed `server.strict_edge` startup guard.
 - **Smuggling & WCD Defenses**: Strict RFC 9112 parser (`TE+CL`, duplicate `CL`, obs-fold, `NUL`/CTL, traversal `%00`/`%2f`/`%5c`/`/..;/`, and `TRACE`/`CONNECT` rejection), untrusted forwarding-header stripping, Web Cache Deception cookie-TTL guard, and cross-client `X-Request-Id` isolation.
-- **Opt-In TLS 1.3, mTLS & HTTP/2**: OpenSSL 3.x/4.x ingress & upstream HTTPS/mTLS (`session_tickets = false`, strict private-key permissions, automatic cert file watcher `auto_reload_interval_ms`), plus `libnghttp2` HTTP/2 ingress with per-worker `max_total_h2_streams` caps, two-phase `GOAWAY` drain, and Rapid Reset / control-flood protection (`GOAWAY ENHANCE_YOUR_CALM`).
+- **Opt-In TLS 1.3, SNI, OCSP, CRL, mTLS & HTTP/2**: OpenSSL 3.x/4.x ingress & upstream HTTPS/mTLS with multi-cert SNI (`[[server.tls.certificates]]`, exact + single-label `*.domain`), file-backed DER OCSP stapling (`ocsp_staple_file`), PEM CRL revocation (`crl_file`, `admin.tls_crl_file`, `upstream.tls_crl_file`), `session_tickets = false`, strict private-key permissions, automatic file watcher (`auto_reload_interval_ms`), plus `libnghttp2` HTTP/2 ingress with per-worker `max_total_h2_streams` caps, two-phase `GOAWAY` drain, and Rapid Reset / control-flood protection (`GOAWAY ENHANCE_YOUR_CALM`).
 - **Hardened Binary & Memory Hygiene**: Full RELRO, PIE, Intel CET / ARM BTI, `_FORTIFY_SOURCE=3`, `-fstack-protector-strong`, keyed SipHash-1-3, `PR_SET_DUMPABLE=0`, and `explicit_bzero` / `OPENSSL_cleanse` secret zeroization.
 
 ### Operations
@@ -127,12 +128,12 @@ Measured with `python3 bench/run_bench.py --build-dir build/release --duration-s
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Full `v2.2.1` 7-scenario benchmark report, hardware/compiler details, methodology, and reproduction commands |
 | [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | Production SRE incident response: L2 recovery, emergency URI/soft/prefix/tag/batch purge, zero-downtime `SIGHUP` & auto TLS rotation, H2/overload triage |
 | [`config/httpccache.example.toml`](config/httpccache.example.toml) | Complete annotated TOML configuration reference (all live-reloadable and restart-only keys) |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release history through `v2.3.0` |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history through `v2.4.0` |
 
 ---
 
 ## Verification & License
 
-Verified across **14 CMake presets** (`release`, `debug`, `asan-ubsan`, `tsan`, `gcc-analyzer`, `coverage`, plus `-tls` and `-h2` variants), **Clang C++23 + `clang-tidy` + libFuzzer** (`5` continuous fuzz targets including production `Http2ClientSession`), **CTest matrix executions** (unit, property, differential fuzzers, fault-injecting `ClientConn` FSM, loopback/TLS/H2 integration), and a **93-case black-box RFC 9111 & security conformance suite (`T01`–`T93`)** — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#build-presets--verification-matrix).
+Verified across **14 CMake presets** (`release`, `debug`, `asan-ubsan`, `tsan`, `gcc-analyzer`, `coverage`, plus `-tls` and `-h2` variants), **Clang C++23 + `clang-tidy` + libFuzzer** (`5` continuous fuzz targets including production `Http2ClientSession`), **CTest matrix executions** (unit, `test_shield`, property, differential fuzzers, fault-injecting `ClientConn` FSM, loopback/TLS/H2 integration), and a **97-case black-box RFC 9111 & security conformance suite (`T01`–`T97`)** — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#build-presets--verification-matrix).
 
 Licensed under the [Apache License 2.0](LICENSE).

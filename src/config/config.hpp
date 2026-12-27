@@ -47,6 +47,20 @@ enum class L2SyncMode : uint8_t {
     Batch = 2,
 };
 
+enum class ShieldMode : uint8_t {
+    Enforce = 0,
+    DetectOnly = 1,
+};
+
+struct SniCertificateConfig {
+    std::vector<std::string> domains{};
+    std::string cert_file{};
+    std::string key_file{};
+    std::string ocsp_staple_file{};
+
+    [[nodiscard]] bool operator==(const SniCertificateConfig&) const noexcept = default;
+};
+
 struct ServerTlsConfig {
     bool enabled{false};
     std::string cert_file{};
@@ -58,6 +72,9 @@ struct ServerTlsConfig {
     uint32_t max_concurrent_streams{128};
     bool session_tickets{false};
     uint32_t auto_reload_interval_ms{0}; // 0 = disabled (manual SIGHUP); else [1000, 86400000]
+    std::string ocsp_staple_file{};
+    std::string crl_file{};
+    std::vector<SniCertificateConfig> certificates{};
 
     [[nodiscard]] bool operator==(const ServerTlsConfig&) const noexcept = default;
 };
@@ -80,6 +97,7 @@ struct ServerConfig {
     bool access_log{false};
     bool emit_request_id_header{false};
     bool disable_core_dumps{true};
+    bool strict_edge{false};
     ServerTlsConfig tls{};
 
     [[nodiscard]] bool operator==(const ServerConfig&) const noexcept = default;
@@ -97,6 +115,7 @@ struct AdminConfig {
     std::string tls_cert_file{};
     std::string tls_key_file{};
     std::string tls_client_ca_file{};
+    std::string tls_crl_file{};
     ReadinessPolicy readiness_policy{ReadinessPolicy::RequiredClusters};
 
     AdminConfig() = default;
@@ -115,6 +134,7 @@ struct AdminConfig {
             tls_cert_file = other.tls_cert_file;
             tls_key_file = other.tls_key_file;
             tls_client_ca_file = other.tls_client_ca_file;
+            tls_crl_file = other.tls_crl_file;
             readiness_policy = other.readiness_policy;
         }
         return *this;
@@ -131,6 +151,7 @@ struct AdminConfig {
           tls_cert_file(std::move(other.tls_cert_file)),
           tls_key_file(std::move(other.tls_key_file)),
           tls_client_ca_file(std::move(other.tls_client_ca_file)),
+          tls_crl_file(std::move(other.tls_crl_file)),
           readiness_policy(other.readiness_policy) {
         util::secure_zero_string(other.auth_token);
     }
@@ -148,6 +169,7 @@ struct AdminConfig {
             tls_cert_file = std::move(other.tls_cert_file);
             tls_key_file = std::move(other.tls_key_file);
             tls_client_ca_file = std::move(other.tls_client_ca_file);
+            tls_crl_file = std::move(other.tls_crl_file);
             readiness_policy = other.readiness_policy;
             util::secure_zero_string(other.auth_token);
         }
@@ -256,6 +278,7 @@ struct UpstreamConfig {
     bool tls{false};
     std::string tls_sni{};
     std::string tls_ca_file{};
+    std::string tls_crl_file{};
     bool tls_verify{true};
     std::string tls_client_cert{};
     std::string tls_client_key{};
@@ -287,11 +310,49 @@ struct RouteConfig {
     [[nodiscard]] bool operator==(const RouteConfig&) const noexcept = default;
 };
 
+struct ShieldRuleConfig {
+    std::string name{};
+    std::optional<ShieldMode> mode{}; // inherits [shield].mode when unset
+    std::string route_prefix{};
+    std::vector<std::string> deny_methods{};
+    std::vector<std::string> allow_methods{};
+    std::vector<std::string> path_prefixes{};
+    std::vector<std::string> path_contains{};
+    std::string header_name{};
+    std::vector<std::string> header_contains{};
+    bool header_missing{false};
+    std::vector<std::string> user_agent_contains{};
+    uint32_t max_query_bytes{0};
+    uint64_t max_content_length{0};
+    uint16_t status{403}; // 403 | 405 | 429
+
+    [[nodiscard]] bool operator==(const ShieldRuleConfig&) const noexcept = default;
+};
+
+struct ShieldConfig {
+    bool enabled{false};
+    ShieldMode mode{ShieldMode::Enforce};
+    uint8_t ipv6_prefix_len{64}; // [32, 128]
+    std::vector<CidrPrefix> ip_allowlist{};
+    std::vector<CidrPrefix> ip_denylist{};
+    uint32_t max_tls_handshakes_per_sec{0};
+    uint32_t tls_handshake_burst{0};
+    uint32_t max_requests_per_sec{0};
+    uint32_t request_burst{0};
+    uint32_t max_4xx_per_sec{0};
+    uint32_t error_4xx_burst{0};
+    uint32_t rate_limit_table_size{32768}; // [256, 262144]
+    std::vector<ShieldRuleConfig> rules{}; // max 128 rules
+
+    [[nodiscard]] bool operator==(const ShieldConfig&) const noexcept = default;
+};
+
 struct Config {
     ServerConfig server{};
     AdminConfig admin{};
     LimitsConfig limits{};
     CacheConfig cache{};
+    ShieldConfig shield{};
     std::vector<UpstreamConfig> upstreams{};
     std::vector<RouteConfig> routes{};
 

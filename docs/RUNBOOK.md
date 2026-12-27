@@ -167,12 +167,12 @@ The running daemon **stays healthy on its previous `RuntimeSnapshot`**. Inspect 
 
 ## 4. HTTP/2, TLS & Overload Shedding Triage
 
-**Triggering Alerts:** `HttpccacheH2StreamCapRejects`, `HttpccachePerIpConnRejects`, `HttpccacheLoggerQueueDrops`
+**Triggering Alerts:** `HttpccacheH2StreamCapRejects`, `HttpccachePerIpConnRejects`, `HttpccacheLoggerQueueDrops`, `HttpccacheShieldBlocksSpike`
 
 ### Diagnostic Snapshot
 ```bash
 curl -s http://127.0.0.1:9090/metrics | grep -E \
-  'httpccache_(active_connections|active_h2_streams|h2_stream_cap_rejects_total|h2_goaway_sent_total|h2_rst_streams_total|per_ip_conn_rejects_total|tls_handshake_errors_total|inflight_fetch_bytes|logger_dropped_total)'
+  'httpccache_(active_connections|active_h2_streams|h2_stream_cap_rejects_total|h2_goaway_sent_total|h2_rst_streams_total|per_ip_conn_rejects_total|tls_handshake_errors_total|inflight_fetch_bytes|logger_dropped_total|shield_)'
 ```
 
 ### Playbook by Signal
@@ -185,7 +185,10 @@ curl -s http://127.0.0.1:9090/metrics | grep -E \
   - Rapid Reset (CVE-2023-44487), MadeYouReset (CVE-2025-8671), CONTINUATION, and PING/SETTINGS floods automatically trigger `GOAWAY(ENHANCE_YOUR_CALM)` per connection.
   - Pair with `server.max_connections_per_ip` (live-reloadable via `SIGHUP`) and upstream edge WAF/rate-limiting if distributed across many connections.
 - **Per-IP Connection Rejections (`httpccache_per_ip_conn_rejects_total`):**
-  - Verify whether traffic arrives behind a NAT/LB whose IP is hitting `server.max_connections_per_ip`. Ensure upstream LB pools stay below the per-IP threshold or tune `server.max_connections_per_ip` live via `SIGHUP`.
+  - Note: Native IPv6 clients are bucketed by `shield.ipv6_prefix_len` (default `/64`) to prevent `/128` bypasses. Verify whether traffic arrives behind a NAT/LB whose IP is hitting `server.max_connections_per_ip`. Ensure upstream LB pools stay below the per-IP threshold or tune `server.max_connections_per_ip` live via `SIGHUP`.
+- **L7 Shield Block Spikes (`HttpccacheShieldBlocksSpike`, `httpccache_shield_*_total`):**
+  - Inspect `comp=shield` `info` logs (`action=deny|rate_limit|block|shadow`) to distinguish genuine abuse from false positives.
+  - To investigate a false positive without dropping traffic, flip `[shield].mode = "detect"` (or set `mode = "detect"` on an individual `[[shield.rules]]` entry) or add trusted caller CIDRs to `shield.ip_allowlist`, validate with `--check-config`, and reload live via `SIGHUP` (rate-limit buckets are preserved when `rate_limit_table_size` is unchanged).
 - **Logger Queue Drops (`httpccache_logger_dropped_total`):**
   - Slow stdout/stderr log collectors never block epoll workers; the bounded async queue drops excess `Info`/`Debug` lines first while preserving 512 priority slots for `Warn`/`Error`.
   - Check if `--log-level debug` or `server.access_log = true` was left enabled under extreme RPS. Revert `log_level = "info"` / `access_log = false` and send `SIGHUP`.
@@ -217,7 +220,9 @@ curl -s http://127.0.0.1:9090/metrics | grep -E \
 | `server.allowed_hosts` | Explicit internal hostnames | Explicit mesh hostnames | **Mandatory** exact allowlist |
 | `server.trusted_proxies` | Exact upstream LB/proxy CIDRs | Mesh ingress gateway CIDRs | Exact edge LB/WAF CIDRs |
 | `server.disable_core_dumps` | `true` (default, `PR_SET_DUMPABLE=0`) | `true` | `true` |
-| `server.tls.min_version` | N/A | `"1.3"` + `require_client_cert = true` | `"1.3"` (or `"1.2"` AEAD+PFS) |
+| `server.strict_edge` | `false` | `true` (recommended) | **`true`** (fail-closed edge guard) |
+| `[shield]` L7 shield | Optional | Optional (`ip_allowlist` / `detect`) | Enabled (CIDR ACL + GCRA RPS/4xx/TLS + rules) |
+| `server.tls.min_version` | N/A | `"1.3"` + `require_client_cert = true` + `crl_file` | `"1.3"` (SNI multi-cert + `ocsp_staple_file`) |
 | `server.tls.session_tickets` | N/A | `false` (default, strict PFS) | `false` (default) |
 | `server.max_total_h2_streams` | N/A | Tuned to pod memory limit | Tuned + `max_connections_per_ip > 0` |
 | `upstream.tls_verify` | `true` (if HTTPS origin) | `true` (strict CA + SAN + mTLS) | `true` (never disable) |

@@ -453,11 +453,16 @@ private:
 Http2ClientSession::Http2ClientSession(Worker& worker,
                                        uint64_t conn_id,
                                        std::unique_ptr<net::Transport> transport,
-                                       std::string peer_ip)
+                                       std::string peer_ip,
+                                       shield::ClientNetKey client_net_key)
     : worker_(worker),
       conn_id_(conn_id),
       transport_(std::move(transport)),
-      peer_ip_(std::move(peer_ip)) {}
+      peer_ip_(std::move(peer_ip)),
+      client_net_key_(client_net_key.valid()
+                          ? client_net_key
+                          : shield::make_client_net_key(
+                                peer_ip_, worker.snapshot()->shield.ipv6_prefix_len())) {}
 
 Http2ClientSession::~Http2ClientSession() {
     force_abort_now();
@@ -1108,7 +1113,7 @@ void Http2ClientSession::dispatch_pending_streams() {
             auto vtransport = std::make_unique<H2StreamTransport>(st);
             const uint64_t vcid = worker_.next_conn_id();
             auto vconn = std::make_unique<ClientConn>(
-                worker_, vcid, std::move(vtransport), peer_ip_);
+                worker_, vcid, std::move(vtransport), peer_ip_, client_net_key_);
             ClientConn* vraw = vconn.get();
             st->virtual_conn_id = vcid;
             st->virtual_conn = vraw;

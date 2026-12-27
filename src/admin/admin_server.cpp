@@ -848,6 +848,7 @@ VoidResult AdminServer::start() {
         tls_cfg.key_file = cfg_.tls_key_file;
         tls_cfg.min_version = "1.3";
         tls_cfg.client_ca_file = cfg_.tls_client_ca_file;
+        tls_cfg.crl_file = cfg_.tls_crl_file;
         tls_cfg.require_client_cert = !cfg_.tls_client_ca_file.empty();
         tls_cfg.http2 = false;
         tls_cfg.session_tickets = false;
@@ -2066,6 +2067,32 @@ std::string AdminServer::format_prometheus_metrics() const {
          "# TYPE httpccache_tls_handshake_errors_total counter\n");
     std::format_to(std::back_inserter(out), "httpccache_tls_handshake_errors_total {}\n",
                    stats.tls_handshake_errors);
+
+    // v2.4.0 native L7 shield counters.
+    emit("# HELP httpccache_shield_ip_denied_total Total connections denied by shield IP denylist.\n"
+         "# TYPE httpccache_shield_ip_denied_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_shield_ip_denied_total {}\n",
+                   stats.shield_ip_denied);
+
+    emit("# HELP httpccache_shield_rate_limited_total Total requests rate-limited by shield.\n"
+         "# TYPE httpccache_shield_rate_limited_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_shield_rate_limited_total {}\n",
+                   stats.shield_rate_limited);
+
+    emit("# HELP httpccache_shield_tls_rate_limited_total Total TLS handshakes rate-limited by shield.\n"
+         "# TYPE httpccache_shield_tls_rate_limited_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_shield_tls_rate_limited_total {}\n",
+                   stats.shield_tls_rate_limited);
+
+    emit("# HELP httpccache_shield_rule_blocked_total Total requests blocked by declarative shield rules.\n"
+         "# TYPE httpccache_shield_rule_blocked_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_shield_rule_blocked_total {}\n",
+                   stats.shield_rule_blocked);
+
+    emit("# HELP httpccache_shield_shadow_matches_total Total shield matches in detect_only shadow mode.\n"
+         "# TYPE httpccache_shield_shadow_matches_total counter\n");
+    std::format_to(std::back_inserter(out), "httpccache_shield_shadow_matches_total {}\n",
+                   stats.shield_shadow_matches);
 
     // v2.1.0 L2 observability (when l2_stats hook is installed).
     if (hooks_.l2_stats) {

@@ -3,6 +3,7 @@
 #include "net/reactor.hpp"
 #include "net/transport.hpp"
 #include "proxy/client_sink.hpp"
+#include "shield/shield.hpp"
 #include "util/clock.hpp"
 #include "util/error.hpp"
 
@@ -47,7 +48,8 @@ public:
     Http2ClientSession(Worker& worker,
                        uint64_t conn_id,
                        std::unique_ptr<net::Transport> transport,
-                       std::string peer_ip);
+                       std::string peer_ip,
+                       shield::ClientNetKey client_net_key = {});
     ~Http2ClientSession() override;
 
     Http2ClientSession(const Http2ClientSession&) = delete;
@@ -154,6 +156,7 @@ private:
     uint64_t conn_id_{0};
     std::unique_ptr<net::Transport> transport_;
     std::string peer_ip_;
+    shield::ClientNetKey client_net_key_{};
     net::FdToken fd_tok_{};
 
     UniqueNghttp2Session session_;
