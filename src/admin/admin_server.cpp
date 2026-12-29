@@ -213,49 +213,6 @@ void append_escaped_prom_label(std::string& out, std::string_view value) {
     return std::nullopt;
 }
 
-enum class JsonContentType : uint8_t {
-    NotJson = 0,
-    ValidJson,
-    InvalidCharset,
-};
-
-[[nodiscard]] JsonContentType classify_json_content_type(std::string_view raw) noexcept {
-    const std::string_view trimmed = trim_ows(raw);
-    const size_t semi = trimmed.find(';');
-    const std::string_view media =
-        trim_ows(semi == std::string_view::npos ? trimmed : trimmed.substr(0, semi));
-    if (!ascii_iequals(media, "application/json")) {
-        return JsonContentType::NotJson;
-    }
-    if (semi == std::string_view::npos) {
-        return JsonContentType::ValidJson;
-    }
-    std::string_view params = trimmed.substr(semi + 1);
-    while (!params.empty()) {
-        const size_t next_semi = params.find(';');
-        const std::string_view param =
-            trim_ows(next_semi == std::string_view::npos ? params : params.substr(0, next_semi));
-        if (!param.empty()) {
-            const size_t eq = param.find('=');
-            if (eq != std::string_view::npos) {
-                const std::string_view k = trim_ows(param.substr(0, eq));
-                std::string_view v = trim_ows(param.substr(eq + 1));
-                if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
-                    v = v.substr(1, v.size() - 2);
-                }
-                if (ascii_iequals(k, "charset") && !ascii_iequals(v, "utf-8")) {
-                    return JsonContentType::InvalidCharset;
-                }
-            }
-        }
-        if (next_semi == std::string_view::npos) {
-            break;
-        }
-        params = params.substr(next_semi + 1);
-    }
-    return JsonContentType::ValidJson;
-}
-
 // Strict, zero-dependency RFC 8259 JSON object parser tailored to the POST /purge batch schema:
 // {"mode":"hard"|"soft","scheme":"http"|"https","host":"...","urls":[...],"prefixes":[...],"tags":[...]}
 class BatchPurgeJsonParser {
@@ -738,6 +695,57 @@ std::optional<bool> parse_admin_purge_mode(std::string_view raw) noexcept {
     return parse_purge_mode(raw);
 }
 
+JsonContentType classify_json_content_type(std::string_view raw) noexcept {
+    const std::string_view trimmed = trim_ows(raw);
+    const size_t semi = trimmed.find(';');
+    const std::string_view media =
+        trim_ows(semi == std::string_view::npos ? trimmed : trimmed.substr(0, semi));
+    if (!ascii_iequals(media, "application/json")) {
+        return JsonContentType::NotJson;
+    }
+    if (semi == std::string_view::npos) {
+        return JsonContentType::ValidJson;
+    }
+    std::string_view params = trimmed.substr(semi + 1);
+    while (!params.empty()) {
+        const size_t next_semi = params.find(';');
+        const std::string_view param =
+            trim_ows(next_semi == std::string_view::npos ? params : params.substr(0, next_semi));
+        if (!param.empty()) {
+            const size_t eq = param.find('=');
+            if (eq != std::string_view::npos) {
+                const std::string_view k = trim_ows(param.substr(0, eq));
+                std::string_view v = trim_ows(param.substr(eq + 1));
+                if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+                    v = v.substr(1, v.size() - 2);
+                }
+                if (ascii_iequals(k, "charset") && !ascii_iequals(v, "utf-8")) {
+                    return JsonContentType::InvalidCharset;
+                }
+            }
+        }
+        if (next_semi == std::string_view::npos) {
+            break;
+        }
+        params = params.substr(next_semi + 1);
+    }
+    return JsonContentType::ValidJson;
+}
+
+bool verify_bearer_auth_headers(std::span<const std::string_view> auth_headers,
+                                std::string_view expected_token) noexcept {
+    if (auth_headers.size() != 1) {
+        return false;
+    }
+    const std::string_view auth_val = trim_ows(auth_headers[0]);
+    constexpr std::string_view kBearerPrefix = "Bearer ";
+    if (!ascii_istarts_with(auth_val, kBearerPrefix)) {
+        return false;
+    }
+    const std::string_view provided_token = auth_val.substr(kBearerPrefix.size());
+    return constant_time_equals(provided_token, expected_token);
+}
+
 struct AdminServer::AdminConn {
     enum class State : uint8_t {
         TlsHandshake = 0,
@@ -753,7 +761,6 @@ struct AdminServer::AdminConn {
     net::TimerHandle timeout_timer{};
     http::HttpParser parser;
     std::string raw_head_buf;
-    bool saw_auth_header{false};
     State state{State::ReadingHead};
     size_t body_bytes_read{0};
     bool buffer_body{false};
@@ -771,7 +778,11 @@ struct AdminServer::AdminConn {
           peer_ip(std::move(peer)),
           parser(http::HttpParser::Mode::Request, make_admin_parser_limits()),
           state(transport && !transport->handshake_done() ? State::TlsHandshake
-                                                          : State::ReadingHead) {}
+                                                          : State::ReadingHead) {
+        // Pre-reserve max head buffer + 1 read chunk so multi-read requests carrying
+        // Authorization: Bearer tokens never trigger unzeroed heap reallocations.
+        raw_head_buf.reserve(kAdminMaxTotalHeadBytes + 4096);
+    }
 
     void zeroize_sensitive_buffers() noexcept {
         // Clear parser view before wiping raw_head_buf so no view dangles.
@@ -779,7 +790,6 @@ struct AdminServer::AdminConn {
         if (!raw_head_buf.empty()) {
             util::secure_zero_string(raw_head_buf);
         }
-        saw_auth_header = false;
     }
 
     ~AdminConn() noexcept {
@@ -851,7 +861,7 @@ AdminServer::~AdminServer() {
 }
 
 VoidResult AdminServer::start() {
-    if (started_) {
+    if (started_.load(std::memory_order_acquire)) {
         return {};
     }
 
@@ -871,7 +881,7 @@ VoidResult AdminServer::start() {
 #endif
             self.bound_port_.store(0, std::memory_order_release);
             self.stop_requested_.store(false, std::memory_order_release);
-            self.started_ = false;
+            self.started_.store(false, std::memory_order_release);
         }
     } guard{*this};
 
@@ -939,7 +949,7 @@ VoidResult AdminServer::start() {
     reactor_->set_post_tick_handler([this]() noexcept { reap_closed_conns(); });
 
     thread_ = std::jthread([this]() { run_loop(); });
-    started_ = true;
+    started_.store(true, std::memory_order_release);
     guard.armed = false;
 
     log_info("admin", "admin_server started listen={}:{} tls={}",
@@ -948,7 +958,7 @@ VoidResult AdminServer::start() {
 }
 
 void AdminServer::stop() noexcept {
-    if (!started_) {
+    if (!started_.load(std::memory_order_acquire)) {
         return;
     }
     stop_requested_.store(true, std::memory_order_release);
@@ -963,11 +973,11 @@ void AdminServer::stop() noexcept {
     }
     shutdown_connections();
     reactor_.reset();
+    started_.store(false, std::memory_order_release);
 #ifdef HTTPCCACHE_ENABLE_TLS
     update_tls_context(nullptr);
 #endif
     bound_port_.store(0, std::memory_order_release);
-    started_ = false;
 }
 
 void AdminServer::update_auth_token(std::string_view token) {
@@ -978,6 +988,10 @@ void AdminServer::update_auth_token(std::string_view token) {
 
 #ifdef HTTPCCACHE_ENABLE_TLS
 void AdminServer::update_tls_context(std::shared_ptr<const net::TlsServerContext> ctx) {
+    if (!ctx && cfg_.tls_enabled && started_.load(std::memory_order_acquire)) {
+        log_error("admin", "admin_tls_context_update_rejected reason=null_context_while_tls_enabled");
+        return;
+    }
     std::scoped_lock lk(tls_mu_);
     const int64_t expiry = ctx ? ctx->cert_not_after_epoch() : int64_t{0};
     tls_ctx_ = std::move(ctx);
@@ -1117,13 +1131,18 @@ void AdminServer::on_accept() {
         }
 
         std::unique_ptr<net::Transport> transport;
+        if (cfg_.tls_enabled) {
 #ifdef HTTPCCACHE_ENABLE_TLS
-        std::shared_ptr<const net::TlsServerContext> active_tls_ctx;
-        {
-            std::scoped_lock lk(tls_mu_);
-            active_tls_ctx = tls_ctx_;
-        }
-        if (active_tls_ctx) {
+            std::shared_ptr<const net::TlsServerContext> active_tls_ctx;
+            {
+                std::scoped_lock lk(tls_mu_);
+                active_tls_ctx = tls_ctx_;
+            }
+            if (!active_tls_ctx) {
+                log_error("admin", "admin_tls_context_missing peer={} action=drop",
+                          peer_ip.empty() ? std::string_view{"-"} : std::string_view{peer_ip});
+                continue; // Fail closed: never downgrade TLS-enabled listener to plaintext
+            }
             auto tls = net::TlsTransport::create_server(std::move(*acc), std::move(active_tls_ctx));
             if (!tls) {
                 log_warn("admin", "admin_tls_create_failed peer={} error={}",
@@ -1131,12 +1150,14 @@ void AdminServer::on_accept() {
                 continue;
             }
             transport = std::move(*tls);
+#else
+            log_error("admin", "admin_tls_unsupported peer={} action=drop",
+                      peer_ip.empty() ? std::string_view{"-"} : std::string_view{peer_ip});
+            continue;
+#endif
         } else {
             transport = std::make_unique<net::PlainTcpTransport>(std::move(*acc));
         }
-#else
-        transport = std::make_unique<net::PlainTcpTransport>(std::move(*acc));
-#endif
 
         const uint64_t id = next_conn_id_++;
         auto conn = std::make_unique<AdminConn>(id, std::move(transport), peer_ip);
@@ -1347,7 +1368,6 @@ void AdminServer::on_conn_read(AdminConn& conn) {
 
             const auto& head = conn.parser.head();
             const std::string_view head_base = conn.parser.head_buf();
-            conn.saw_auth_header = !head.all_headers(head_base, "Authorization").empty();
             const std::string_view req_path =
                 head.path.empty() ? std::string_view{"/"} : head.path.view(head_base);
             conn.buffer_body = (head.method == http::Method::Post && req_path == "/purge");
@@ -1612,18 +1632,7 @@ AdminServer::AuthStatus AdminServer::verify_bearer_auth(const AdminConn& conn) c
     const std::string_view base = conn.parser.head_buf();
 
     const auto auth_headers = head.all_headers(base, "Authorization");
-    if (auth_headers.size() != 1) {
-        return AuthStatus::Unauthorized;
-    }
-
-    const std::string_view auth_val = trim_ows(auth_headers[0]);
-    constexpr std::string_view kBearerPrefix = "Bearer ";
-    if (!ascii_istarts_with(auth_val, kBearerPrefix)) {
-        return AuthStatus::Unauthorized;
-    }
-
-    const std::string_view provided_token = auth_val.substr(kBearerPrefix.size());
-    if (!constant_time_equals(provided_token, expected_token)) {
+    if (!verify_bearer_auth_headers(auth_headers, expected_token)) {
         return AuthStatus::Unauthorized;
     }
     return AuthStatus::Ok;

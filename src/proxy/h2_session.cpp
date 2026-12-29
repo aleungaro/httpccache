@@ -198,6 +198,7 @@ struct Http2ClientSession::StreamState {
     size_t req_unconsumed_h2_data{0};
     bool has_req_body{false};
     bool req_eof{false};
+    bool req_body_limit_exceeded{false};
 
     // Zero-copy pinned cached payload (L0 LocalResponsePtr or L1/L2 StoredResponse)
     CachedPayloadHandle pinned_cached_payload;
@@ -718,6 +719,7 @@ VoidResult Http2ClientSession::start() {
     nghttp2_session_callbacks_set_on_invalid_header_callback(cbs.get(), on_invalid_header_cb);
     nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs.get(), on_data_chunk_recv_cb);
     nghttp2_session_callbacks_set_on_frame_recv_callback(cbs.get(), on_frame_recv_cb);
+    nghttp2_session_callbacks_set_on_frame_send_callback(cbs.get(), on_frame_send_cb);
     nghttp2_session_callbacks_set_on_invalid_frame_recv_callback(
         cbs.get(), on_invalid_frame_recv_cb);
     nghttp2_session_callbacks_set_on_stream_close_callback(cbs.get(), on_stream_close_cb);
@@ -1136,9 +1138,6 @@ void Http2ClientSession::read_from_client() {
             if (closing_after_flush_) {
                 break;
             }
-            if (io.bytes < buf.size() && !transport_->has_pending_read_bytes()) {
-                break;
-            }
         } else if (io.status == net::IoStatus::WouldBlock ||
                    io.status == net::IoStatus::WantRead) {
             want_write_for_read_ = false;
@@ -1207,7 +1206,7 @@ void Http2ClientSession::dispatch_pending_streams() {
                 continue;
             }
             auto st = it->second;
-            if (st->rejected_local || st->virtual_conn != nullptr) {
+            if ((st->rejected_local && !st->req_body_limit_exceeded) || st->virtual_conn != nullptr) {
                 continue;
             }
 
@@ -1265,11 +1264,13 @@ void Http2ClientSession::dispatch_pending_streams() {
             const bool has_body = !head_only_done && (st->has_req_body || !st->req_body_buf.empty());
             const std::optional<uint64_t> cl_opt =
                 st->has_content_length ? std::optional<uint64_t>(st->content_length) : std::nullopt;
+            const uint64_t init_body_bytes =
+                std::exchange(st->req_body_limit_exceeded, false) ? st->req_body_bytes : 0u;
             vraw->start_h2_request(meta, hdrs, has_body, head_only_done, cl_opt,
-                                   !st->req_body_buf.empty());
+                                   !st->req_body_buf.empty(), init_body_bytes);
 
             // Feed any DATA/END_STREAM that already arrived alongside HEADERS in the same read.
-            if (!closed_ && st->virtual_conn != nullptr &&
+            if (!closed_ && st->virtual_conn != nullptr && !st->rejected_local &&
                 (!st->req_body_buf.empty() || (st->req_eof && !head_only_done))) {
                 pump_stream_req_body(*st);
             }
@@ -1290,6 +1291,10 @@ void Http2ClientSession::dispatch_pending_streams() {
             }
             it->second->queued_data = false;
             if (!it->second->virtual_conn) {
+                continue;
+            }
+            if (std::exchange(it->second->req_body_limit_exceeded, false)) {
+                it->second->virtual_conn->reject_h2_body_limit_exceeded(it->second->req_body_bytes);
                 continue;
             }
             pump_stream_req_body(*it->second);
@@ -1971,9 +1976,44 @@ int Http2ClientSession::on_data_chunk_recv_cb(nghttp2_session* session,
     const uint64_t max_body = self->worker_.snapshot()->cfg->limits.max_request_body_bytes;
     st.req_body_bytes += len;
     if (st.req_body_bytes > max_body) {
-        (void)nghttp2_session_consume_connection(session, len);
+        // v3.0.2 (#228 #2): Reclaim all prior buffered request bytes + current chunk on the
+        // connection flow-control window, clear req_body_buf, and reset if headers already sent.
+        const size_t to_consume = st.req_unconsumed_h2_data + len;
+        st.req_unconsumed_h2_data = 0;
+        st.req_body_buf.clear();
+        if (to_consume > 0) {
+            (void)nghttp2_session_consume_connection(session, to_consume);
+        }
         st.rejected_local = true;
         st.deferred_deadline_ns = 0;
+        if (st.resp_headers_submitted) {
+            WorkerStats::inc(self->worker_.stats().client_errors);
+            (void)nghttp2_submit_rst_stream(
+                session, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_CANCEL);
+            if (st.virtual_conn) {
+                self->pending_closed_streams_.push_back(it->second);
+            }
+            return 0;
+        }
+        // v3.0.2 (#226 #5): On lengthless H2 DATA, enforce a tighter Shield max_content_length
+        // status/counter before falling back to global max_request_body_bytes 413.
+        if (!st.has_content_length && st.virtual_conn != nullptr &&
+            st.virtual_conn->has_tighter_shield_body_limit(max_body)) {
+            st.req_body_limit_exceeded = true;
+            self->enqueue_data_stream(st);
+            return 0;
+        }
+        const auto& snap = *self->worker_.snapshot();
+        if (!st.has_content_length && st.virtual_conn == nullptr &&
+            snap.shield.enabled() && snap.shield.has_request_checks()) {
+            st.req_body_limit_exceeded = true;
+            if (!st.headers_dispatched) {
+                st.has_req_body = true;
+                st.headers_dispatched = true;
+                self->pending_ready_streams_.push_back(stream_id);
+            }
+            return 0;
+        }
         WorkerStats::inc(self->worker_.stats().client_errors);
         self->submit_local_error_response(stream_id, 413, "Content Too Large\n");
         if (st.virtual_conn) {
@@ -2183,6 +2223,24 @@ int Http2ClientSession::on_frame_recv_cb(nghttp2_session* session,
         return 0;
     }
 
+    return 0;
+}
+
+int Http2ClientSession::on_frame_send_cb(nghttp2_session* session,
+                                         const nghttp2_frame* frame,
+                                         void* user_data) {
+    auto* self = static_cast<Http2ClientSession*>(user_data);
+    if ((frame->hd.type == NGHTTP2_HEADERS || frame->hd.type == NGHTTP2_DATA) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0u) {
+        if (auto it = self->streams_.find(frame->hd.stream_id);
+            it != self->streams_.end() && it->second && !it->second->req_eof) {
+            // v3.0.2 (#228 #2, RFC 9113 §8.1): Response completed (END_STREAM) while request is
+            // still open (half-closed local). Submit RST_STREAM(NO_ERROR) so on_stream_close_cb
+            // immediately reclaims streams_, active_h2_streams_, and connection window.
+            (void)nghttp2_submit_rst_stream(
+                session, NGHTTP2_FLAG_NONE, frame->hd.stream_id, NGHTTP2_NO_ERROR);
+        }
+    }
     return 0;
 }
 

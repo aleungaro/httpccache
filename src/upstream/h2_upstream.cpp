@@ -324,6 +324,8 @@ public:
         return used < limit ? (limit - used) : 0;
     }
 
+    [[nodiscard]] bool is_retiring() const noexcept { return retiring_; }
+
     [[nodiscard]] bool is_idle() const noexcept {
         return state_ == State::Active && streams_.empty() && queued_streams_.empty();
     }
@@ -811,6 +813,28 @@ private:
         st->request_submitted = true;
         streams_.emplace(sid, std::move(st));
         touch_activity();
+        if (nghttp2_session_get_next_stream_id(session_.get()) >= (1u << 31)) {
+            retiring_ = true;
+            state_ = State::Draining;
+            std::vector<std::shared_ptr<StreamEntry>> unsent;
+            if (!queued_streams_.empty()) {
+                unsent.reserve(queued_streams_.size());
+                for (auto& q : queued_streams_) {
+                    if (q && !q->cancelled) {
+                        unsent.push_back(std::move(q));
+                    }
+                }
+                queued_streams_.clear();
+            }
+            if (pool_ != nullptr) {
+                H2UpstreamPool* pool = pool_;
+                const BucketKey bkey = bucket_key_;
+                pool->on_conn_retiring(bkey, shared_from_this());
+                if (!unsent.empty()) {
+                    pool->redispatch_queued_streams(bkey, std::move(unsent), defer_errors);
+                }
+            }
+        }
         return true;
     }
 
@@ -970,9 +994,9 @@ private:
                                     nghttp2_strerror(static_cast<int>(rv)))));
                     return;
                 }
-                if (io.bytes < buf.size() && !transport_->has_pending_read_bytes()) {
-                    break;
-                }
+                // Drain until WantRead/WouldBlock/WantWrite/Eof or kMaxReadBytesPerTick:
+                // OpenSSL SSL_read() returns at most one TLS record per call even when
+                // additional TLS records are already readable in the kernel socket buffer.
             } else if (io.status == net::IoStatus::WouldBlock ||
                        io.status == net::IoStatus::WantRead) {
                 want_write_for_read_ = false;
@@ -1510,7 +1534,7 @@ private:
     void on_deferred_work() {
         deferred_work_scheduled_ = false;
         auto self_guard = shared_from_this();
-        if (state_ == State::Closed || !pool_) {
+        if (state_ == State::Closed || !pool_ || deferred_fail_scheduled_) {
             return;
         }
         if (!pending_events_.empty()) {
@@ -1532,9 +1556,12 @@ private:
     }
 
     void schedule_deferred_failure(Error err) {
-        if (!pool_) {
+        if (!pool_ || state_ == State::Closed || deferred_fail_scheduled_) {
             return;
         }
+        deferred_fail_scheduled_ = true;
+        retiring_ = true;
+        pool_->on_conn_retiring(bucket_key_, shared_from_this());
         std::weak_ptr<H2UpstreamConn> weak = shared_from_this();
         pool_->reactor_.defer([weak, err = std::move(err)]() mutable {
             if (auto self = weak.lock()) {
@@ -1544,9 +1571,12 @@ private:
     }
 
     void schedule_deferred_alpn_fallback() {
-        if (!pool_) {
+        if (!pool_ || state_ == State::Closed || deferred_fail_scheduled_) {
             return;
         }
+        deferred_fail_scheduled_ = true;
+        retiring_ = true;
+        pool_->on_conn_retiring(bucket_key_, shared_from_this());
         std::weak_ptr<H2UpstreamConn> weak = shared_from_this();
         pool_->reactor_.defer([weak]() {
             if (auto self = weak.lock()) {
@@ -1911,23 +1941,16 @@ private:
 
         if (error_code == NGHTTP2_NO_ERROR) {
             if (!st->end_stream_queued) {
-                if (st->headers_delivered) {
-                    st->end_stream_queued = true;
-                    PendingEvent ev;
-                    ev.kind = PendingEvent::Kind::Data;
-                    ev.stream = std::move(st);
-                    ev.stream_id = stream_id;
-                    ev.end_stream = true;
-                    self->pending_events_.push_back(std::move(ev));
-                } else {
-                    PendingEvent ev;
-                    ev.kind = PendingEvent::Kind::Error;
-                    ev.stream = std::move(st);
-                    ev.stream_id = stream_id;
-                    ev.err = Error::make(ErrorCode::ProtocolError,
-                                         "upstream HTTP/2 stream closed before response headers");
-                    self->pending_events_.push_back(std::move(ev));
-                }
+                // Per RFC 9113 §8.1, RST_STREAM(NO_ERROR) is only valid after response END_STREAM
+                // (when end_stream_queued is already true). Closing before END_STREAM is a
+                // truncation/protocol error and must never be fabricated as clean EOF.
+                PendingEvent ev;
+                ev.kind = PendingEvent::Kind::Error;
+                ev.stream = std::move(st);
+                ev.stream_id = stream_id;
+                ev.err = Error::make(ErrorCode::ProtocolError,
+                                     "upstream HTTP/2 stream closed before END_STREAM");
+                self->pending_events_.push_back(std::move(ev));
             }
         } else {
             PendingEvent ev;
@@ -2034,6 +2057,7 @@ private:
     bool in_pump_writes_{false};
     bool in_dispatch_{false};
     bool deferred_work_scheduled_{false};
+    bool deferred_fail_scheduled_{false};
 };
 
 // ---- H2UpstreamPool ----
@@ -2412,7 +2436,9 @@ std::shared_ptr<H2UpstreamPool::H2UpstreamConn> H2UpstreamPool::spawn_conn(Bucke
     if (!conn->start_connect()) {
         return nullptr;
     }
-    bucket.conns.push_back(conn);
+    if (!conn->is_retiring()) {
+        bucket.conns.push_back(conn);
+    }
     return conn;
 }
 

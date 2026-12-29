@@ -805,3 +805,101 @@ TEST(Shield, V301GcraReloadClampOverflowSafetyAndAbuserRetentionEviction) {
         EXPECT_EQ(rl.consume_request(abuser, t0).action, Action::RateLimit);
     }
 }
+
+TEST(Shield, V302HostHeaderRuleMatchesH2ReqHostWithoutHeaderList) {
+    // Build an HTTP/2-style ParsedHead where `req.host` is populated (from :authority / host)
+    // and `req.headers` does NOT contain a "Host" entry.
+    auto make_h2_head = [](std::string_view host_buf) {
+        http::ParsedHead head{};
+        head.method = http::Method::Get;
+        if (!host_buf.empty()) {
+            head.host = http::Slice{.off = 0u, .len = static_cast<uint32_t>(host_buf.size())};
+        }
+        return head;
+    };
+
+    const ClientIpAddr client = make_client_ip_addr("203.0.113.42");
+
+    // 1. header_name = "Host" + header_contains must match req.host case-insensitively over H2.
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        {
+            ShieldRuleConfig r;
+            r.name = "block-evil-host";
+            r.header_name = "Host";
+            r.header_contains = {"EVIL.example"};
+            r.status = 403;
+            cfg.rules.push_back(std::move(r));
+        }
+        const CompiledShieldPolicy policy(cfg);
+        const std::string evil = "sub.evil.example.com";
+        const std::string good = "good.example.org";
+        const auto h_evil = make_h2_head(evil);
+        const auto h_good = make_h2_head(good);
+
+        ScopedAllocCounter allocs;
+        const auto v_evil = policy.check_request(client, "GET", "/", "", h_evil, evil);
+        EXPECT_EQ(v_evil.action, Action::Deny);
+        EXPECT_EQ(v_evil.rule_name, "block-evil-host");
+
+        const auto v_good = policy.check_request(client, "GET", "/", "", h_good, good);
+        EXPECT_EQ(v_good.action, Action::Allow);
+        EXPECT_EQ(allocs.count(), 0u);
+    }
+
+    // 2. header_name = "Host" + header_missing = true must NOT false-positive on H2 requests
+    //    with req.host populated, and MUST match when both req.host and headers lack Host.
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        {
+            ShieldRuleConfig r;
+            r.name = "require-host";
+            r.header_name = "host";
+            r.header_missing = true;
+            r.status = 400;
+            cfg.rules.push_back(std::move(r));
+        }
+        const CompiledShieldPolicy policy(cfg);
+        const std::string present_host = "api.example.com";
+        const std::string empty_host;
+        const auto h_present = make_h2_head(present_host);
+        const auto h_missing = make_h2_head(empty_host);
+
+        ScopedAllocCounter allocs;
+        EXPECT_EQ(policy.check_request(client, "GET", "/v1", "", h_present, present_host).action,
+                  Action::Allow);
+        const auto v_miss = policy.check_request(client, "GET", "/v1", "", h_missing, empty_host);
+        EXPECT_EQ(v_miss.action, Action::Deny);
+        EXPECT_EQ(v_miss.status, 400u);
+        EXPECT_EQ(allocs.count(), 0u);
+    }
+
+    // 3. header_name = "Host" presence-only rule matches H2 req.host.
+    {
+        ShieldConfig cfg;
+        cfg.enabled = true;
+        cfg.mode = ShieldMode::Enforce;
+        {
+            ShieldRuleConfig r;
+            r.name = "host-present";
+            r.header_name = "HOST";
+            r.status = 403;
+            cfg.rules.push_back(std::move(r));
+        }
+        const CompiledShieldPolicy policy(cfg);
+        const std::string present_host = "api.example.com";
+        const std::string empty_host;
+        EXPECT_EQ(policy.check_request(client, "GET", "/", "", make_h2_head(present_host),
+                                       present_host)
+                      .action,
+                  Action::Deny);
+        EXPECT_EQ(policy.check_request(client, "GET", "/", "", make_h2_head(empty_host),
+                                       empty_host)
+                      .action,
+                  Action::Allow);
+    }
+}

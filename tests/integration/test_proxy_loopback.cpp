@@ -3259,6 +3259,131 @@ TEST(ProxyLoopback, V301WsAcceptVerificationAndCleanEpollHupDrain) {
     origin_thr.join();
 }
 
+TEST(ProxyLoopback, V302WsTunnelOver64KiBWithEpollHupDrainsTailBytes) {
+    // v3.0.2 (#226 #1): Upstream sending >64 KiB (exceeding upstream_read_buf kHighWater) and
+    // closing immediately (EPOLLHUP) MUST schedule schedule_deferred_tunnel_drain() after Step 4
+    // frees buffer space so every unread tail byte drains cleanly without stalling until TunnelIdle.
+    auto listen_res = net::create_listen_socket(
+        config::EndpointAddr{.host = "127.0.0.1", .port = 0}, /*reuseport=*/false, 128);
+    ASSERT_OK(listen_res);
+    UniqueFd origin_listen = std::move(*listen_res);
+    const uint16_t origin_port = net::get_bound_port(origin_listen.get());
+    ASSERT_GT(origin_port, 0u);
+
+    const std::string burst_tail = std::string(192u * 1024u, 'Q') + "WS-V302-TAIL-EOF-MARKER";
+    std::atomic<bool> stop_origin{false};
+    std::thread origin_thr([&]() {
+        std::vector<std::thread> workers;
+        while (!stop_origin.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = origin_listen.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1, 20) <= 0) continue;
+            int cfd = ::accept4(origin_listen.get(), nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) continue;
+            workers.emplace_back([cfd, &burst_tail]() {
+                UniqueFd guard(cfd);
+                struct timeval tv{.tv_sec = 5, .tv_usec = 0};
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                std::string buf;
+                char tmp[4096];
+                while (buf.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) return;
+                    buf.append(tmp, static_cast<size_t>(n));
+                }
+                auto send_all = [&](std::string_view sv) {
+                    size_t off = 0;
+                    while (off < sv.size()) {
+                        const ssize_t n = ::send(cfd, sv.data() + off, sv.size() - off, MSG_NOSIGNAL);
+                        if (n <= 0) return;
+                        off += static_cast<size_t>(n);
+                    }
+                };
+                send_all(
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+                send_all(burst_tail);
+                // Close immediately to trigger EPOLLHUP while >64 KiB remains buffered in kernel!
+            });
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    });
+
+    auto cfg = std::make_shared<config::Config>();
+    cfg->server.listen = config::EndpointAddr{"127.0.0.1", 0};
+    cfg->server.workers = 1;
+    cfg->server.shutdown_grace = std::chrono::milliseconds(1500);
+    cfg->limits.client_idle_timeout = std::chrono::milliseconds(5000);
+    config::UpstreamConfig u;
+    u.name = "origin";
+    u.servers = {config::EndpointAddr{"127.0.0.1", origin_port}};
+    u.health_check_interval = std::chrono::milliseconds(60'000);
+    u.body_timeout = std::chrono::milliseconds(5000);
+    cfg->upstreams.push_back(u);
+    cfg->routes.push_back(config::RouteConfig{
+        .host = "*",
+        .prefix = "/ws",
+        .upstream = "origin",
+        .cache_enabled = false,
+        .allow_websocket = true,
+    });
+
+    Server server(cfg);
+    ASSERT_OK(server.start());
+    const uint16_t proxy_port = server.bound_port();
+
+    {
+        UniqueFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(fd.valid());
+        struct timeval tv{.tv_sec = 4, .tv_usec = 0};
+        (void)::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in psin{};
+        psin.sin_family = AF_INET;
+        psin.sin_port = htons(proxy_port);
+        psin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(::connect(fd.get(), reinterpret_cast<const sockaddr*>(&psin), sizeof(psin)), 0);
+
+        const std::string req =
+            "GET /ws/big-hup HTTP/1.1\r\nHost: ws.local\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        ASSERT_EQ(::send(fd.get(), req.data(), req.size(), MSG_NOSIGNAL),
+                  static_cast<ssize_t>(req.size()));
+
+        // Pause briefly so origin finishes writing 192 KiB + closes (EPOLLHUP) while
+        // upstream_read_buf (64 KiB) fills up and client delays reading.
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string rx;
+        rx.reserve(burst_tail.size() + 256);
+        char rbuf[4096];
+        while (true) {
+            const ssize_t n = ::recv(fd.get(), rbuf, sizeof(rbuf), 0);
+            if (n <= 0) break;
+            rx.append(rbuf, static_cast<size_t>(n));
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+        EXPECT_LT(elapsed_ms, 2500);
+        const size_t hend = rx.find("\r\n\r\n");
+        ASSERT_NE(hend, std::string::npos);
+        const std::string payload = rx.substr(hend + 4);
+        EXPECT_EQ(payload.size(), burst_tail.size());
+        EXPECT_EQ(payload, burst_tail);
+    }
+
+    server.shutdown_gracefully();
+    stop_origin.store(true, std::memory_order_release);
+    origin_thr.join();
+}
+
 TEST(ProxyLoopback, V301ShieldStreamingChunkedMaxContentLengthAnd404AndIpv6Acl) {
     // v3.0.1 (#203 #1, #3, #4):
     // 1. Chunked POST exceeding shield.rules.max_content_length MUST be blocked during streaming.

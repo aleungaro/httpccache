@@ -599,6 +599,16 @@ void ClientConn::on_timeout_impl() {
             return;
         case TimerKind::ClientWrite:
             if (state_ == State::StreamingUpstreamBody) {
+                const MonotonicNs now_ns = worker_.reactor().cached_mono_ns();
+                if (up_ && up_->stream_deadline_ns > 0 && now_ns >= up_->stream_deadline_ns) {
+                    // v3.0.2 (#226 #5): Route max_stream_duration_ms expired while client was
+                    // backpressured — treat identically to TimerKind::UpstreamBody deadline cap
+                    // rather than reporting a client stall via abort_client_stall(0).
+                    teardown_upstream(/*recycle_to_pool=*/false);
+                    release_singleflight_pass_if_leader();
+                    destroy_self();
+                    return;
+                }
                 abort_client_stall(0);
             } else {
                 destroy_self();
@@ -717,6 +727,22 @@ void ClientConn::schedule_deferred_upstream_read() noexcept {
             const uint64_t cid = conn_id_;
             worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
         }
+    } catch (...) {
+        up_->upstream_read_deferred = false;
+    }
+}
+
+void ClientConn::schedule_deferred_tunnel_drain() noexcept {
+    if (state_ != State::Tunneling || !up_ || !up_->tunnel_upstream_hup ||
+        up_->tunnel_upstream_eof || up_->upstream_read_deferred || up_->want_write_for_read ||
+        !up_->upstream_io) {
+        return;
+    }
+    up_->upstream_read_deferred = true;
+    const uint64_t cid = conn_id_;
+    Worker* wptr = &worker_;
+    try {
+        worker_.reactor().defer([wptr, cid]() { wptr->resume_pipelined(cid); });
     } catch (...) {
         up_->upstream_read_deferred = false;
     }
@@ -956,7 +982,8 @@ void ClientConn::start_h2_request(const ClientRequestMeta& meta,
                                   bool has_body,
                                   bool end_stream,
                                   std::optional<uint64_t> content_length,
-                                  bool has_initial_body_bytes) {
+                                  bool has_initial_body_bytes,
+                                  uint64_t initial_body_bytes) {
     if (state_ == State::Closed || orphaned_ || sink_ == nullptr) return;
     const auto& snap = active_snap();
     const auto& cfg = *snap.cfg;
@@ -1070,7 +1097,13 @@ void ClientConn::start_h2_request(const ClientRequestMeta& meta,
     sr.head.minor_version = 1;
     sr.head.keep_alive = false;
 
-    sr.head.headers.reserve(headers.size());
+    sr.head.headers.reserve(headers.size() + (sr.head.host.empty() ? 0u : 1u));
+    // v3.0.2 (#229 #2): Synthesize "host" into sr.head.headers so Shield Host rules and
+    // Vary: Host cache keys match HTTP/1.1 identically.
+    if (!sr.head.host.empty()) {
+        const http::Slice ns = pack_slice("host");
+        sr.head.headers.push_back(http::HeaderField{.name = ns, .value = sr.head.host});
+    }
     for (const auto& h : headers) {
         const std::string_view val = trim_ows(h.value);
         const uint32_t flag = header_flag_for_name(h.name);
@@ -1113,8 +1146,41 @@ void ClientConn::start_h2_request(const ClientRequestMeta& meta,
 
     sr.is_tls = meta.is_tls && (meta.scheme != "http");
     sr.has_initial_body_bytes = has_initial_body_bytes;
+    sr.initial_body_bytes = initial_body_bytes;
 
     handle_parsed_request();
+}
+
+void ClientConn::reject_h2_body_limit_exceeded(uint64_t body_bytes) {
+    if (state_ == State::Closed || orphaned_ || sink_response_done_) {
+        return;
+    }
+    const uint64_t max_req_body = active_snap().cfg->limits.max_request_body_bytes;
+    if (shield_max_content_length_ > 0 && shield_max_content_length_ <= max_req_body &&
+        body_bytes > shield_max_content_length_) {
+        const uint16_t st = shield_max_content_length_status_;
+        if (st == 429u) {
+            WorkerStats::inc(worker_.stats().shield_rate_limited);
+            shield_rate_limited_ = true;
+        } else {
+            WorkerStats::inc(worker_.stats().shield_rule_blocked);
+        }
+        try {
+            log_info("shield",
+                     "action=block stage=rule_body peer={} rule={} rule_id={} status={} bytes={}",
+                     peer_ip_, shield_max_content_length_rule_name_,
+                     shield_max_content_length_rule_id_, st, body_bytes);
+        } catch (...) {
+        }
+        teardown_upstream(false);
+        release_singleflight_pass_if_leader();
+        send_shield_block(st, st == 429u ? 1u : 0u, false);
+        return;
+    }
+    WorkerStats::inc(worker_.stats().client_errors);
+    teardown_upstream(false);
+    release_singleflight_pass_if_leader();
+    send_local_error(413, "Content Too Large\n", false);
 }
 
 size_t ClientConn::feed_h2_request_body(std::span<const std::byte> data, bool end_stream) {
@@ -1696,6 +1762,19 @@ void ClientConn::handle_parsed_request() {
         }
     }
 
+    // v3.0.2 (#226 #5): When a lengthless H2 request arrives with an oversized initial DATA frame
+    // in the same read as HEADERS, enforce tighter Shield max_content_length before global 413.
+    if (structured_req_ && structured_req_->initial_body_bytes > 0) {
+        const uint64_t init_bytes = structured_req_->initial_body_bytes;
+        const uint64_t max_req_body = cfg.limits.max_request_body_bytes;
+        if ((shield_max_content_length_ > 0 && shield_max_content_length_ <= max_req_body &&
+             init_bytes > shield_max_content_length_) ||
+            init_bytes > max_req_body) {
+            reject_h2_body_limit_exceeded(init_bytes);
+            return;
+        }
+    }
+
     const auto route = snap.routes.match(target_.normalized_authority, norm_path);
     if (!route) {
         const bool can_keep_alive = keep_alive_client_ && req_body_done;
@@ -2230,9 +2309,11 @@ void ClientConn::on_tunnel_upstream_event(uint32_t events) {
     if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
         up_->upstream_hit_want_read = false;
     }
-    // v3.0.1 (#204 #2): Do NOT set tunnel_upstream_eof before draining unread tail bytes!
+    // v3.0.1 (#204 #2) + v3.0.2 (#226 #2): Do NOT set tunnel_upstream_eof before draining unread
+    // tail bytes, and clear want_write_for_read on EPOLLHUP so Step 3 drains or observes EOF.
     if ((events & EPOLLHUP) != 0u) {
         up_->tunnel_upstream_hup = true;
+        up_->want_write_for_read = false;
     }
     if (up_->want_read_for_write && (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0u) {
         up_->want_read_for_write = false;
@@ -2418,7 +2499,7 @@ void ClientConn::pump_tunnel() {
     // freed buffer space, schedule a deferred drain to read any remaining unread tail bytes.
     if (up_->tunnel_upstream_hup && !up_->tunnel_upstream_eof &&
         up_->upstream_read_buf.remaining_capacity() > 0) {
-        schedule_deferred_upstream_read();
+        schedule_deferred_tunnel_drain();
     }
 }
 

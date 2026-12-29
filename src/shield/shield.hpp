@@ -252,7 +252,7 @@ private:
         uint32_t hash_tag{0};
         ClientNetKey key{};
         uint8_t occupied{0};
-        uint8_t ref_bit{0};
+        uint8_t pad{0};
     };
 
     static_assert(sizeof(Slot) == 48, "WorkerRateLimiter::Slot must stay 48B (1.5MiB at 32768 slots)");

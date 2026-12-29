@@ -1737,6 +1737,64 @@ TEST(AdminServer, V221AdminTlsHotReloadAndCertExpiry) {
     EXPECT_EQ(srv.tls_cert_not_after_epoch(), 0);
 }
 
+TEST(AdminServer, V302TlsUpdateNullRejectedFailClosed) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("httpccache_admin_tls_failclosed_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+    ASSERT_FALSE(ec);
+    struct DirCleanup {
+        fs::path p;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(p, cleanup_ec);
+        }
+    } cleanup{tmp_dir};
+
+    AdminTlsCertBundle ca;
+    AdminTlsCertBundle server;
+    const std::string dir_str = tmp_dir.string();
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "ca", "AdminFailClosedCA", 1, true, nullptr, nullptr,
+                                     nullptr, ca, 86400L * 365));
+    ASSERT_TRUE(make_admin_test_cert(dir_str, "server", "localhost", 10, false,
+                                     "DNS:localhost,IP:127.0.0.1", "serverAuth", &ca, server,
+                                     86400L));
+
+    config::AdminConfig cfg;
+    cfg.enabled = true;
+    cfg.listen = {.host = "127.0.0.1", .port = 0};
+    cfg.tls_enabled = true;
+    cfg.tls_cert_file = server.cert_path;
+    cfg.tls_key_file = server.key_path;
+
+    admin::AdminServer srv(cfg, proxy::AdminHooks{});
+    ASSERT_OK(srv.start());
+    const uint16_t port = srv.bound_port();
+
+    const int64_t expiry_before = srv.tls_cert_not_after_epoch();
+    ASSERT_GT(expiry_before, 0);
+
+    // Passing nullptr while TLS-enabled AdminServer is running MUST be rejected (fail-closed,
+    // never clearing tls_ctx_ or downgrading accepted sockets to plaintext).
+    srv.update_tls_context(nullptr);
+    EXPECT_EQ(srv.tls_cert_not_after_epoch(), expiry_before);
+
+    bool hs_ok = false;
+    EXPECT_EQ(send_tls_request(port, ca.cert_path, "", "",
+                               "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n", hs_ok)
+                  .status,
+              200);
+    ASSERT_TRUE(hs_ok);
+
+    // Plaintext HTTP must NOT succeed on a TLS-enabled admin listener!
+    EXPECT_EQ(send_raw_request(port, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").status, 0);
+
+    srv.stop();
+    EXPECT_EQ(srv.tls_cert_not_after_epoch(), 0);
+}
+
 #else
 
 TEST(AdminServer, V210AdminTlsRejectedWithoutTlsBuild) {

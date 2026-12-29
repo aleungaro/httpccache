@@ -3109,3 +3109,279 @@ TEST(CacheL1L2, V301L2SegKeysGrowthStaleTombstoneOrderAndSoftCapSafety) {
         std::filesystem::remove_all(dir);
     }
 }
+
+TEST(CacheL1L2, V302MultiVaryTagPurgeBulkFenceOverflowAndSoftPurgeFromL2) {
+    auto read_l2_sync = [](L2DiskCache& l2, const PrimaryKey& key,
+                           std::vector<OwnedHeader> hdrs = {}) {
+        std::promise<L2ReadResult> prom;
+        auto fut = prom.get_future();
+        if (!l2.try_enqueue_read(key, std::move(hdrs),
+                                 [&](L2ReadResult r) { prom.set_value(std::move(r)); })) {
+            return L2ReadResult{.hit = false, .response = nullptr};
+        }
+        return fut.get();
+    };
+
+    auto make_vary_resp = [](std::string_view body, int64_t ttl_s, IClock& clk,
+                             std::string_view ae_val, int64_t swr_s,
+                             std::vector<std::string> tags) {
+        auto r = std::make_shared<StoredResponse>();
+        r->status_code = 200;
+        r->reason_phrase = "OK";
+        r->freshness_lifetime_s = ttl_s;
+        r->corrected_initial_age_s = 0;
+        r->response_mono_ns = clk.now_mono_ns();
+        r->stored_at_wall_s = clk.now_wall_epoch_s();
+        r->expires_at_wall_s = clk.now_wall_epoch_s() + ttl_s;
+        r->stale_while_revalidate_s = swr_s;
+        r->surrogate_keys = std::move(tags);
+        r->wire_content_length = body.size();
+        if (!ae_val.empty()) {
+            r->vary.header_names = {"accept-encoding"};
+            r->vary.header_values = {std::string(ae_val)};
+            r->vary.recompute_hash();
+        }
+        r->update_fresh_until();
+        const std::string hdrs =
+            "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+        r->pack_storage(hdrs, as_bytes_sv(body));
+        return r;
+    };
+
+    // 1. #229 #1: Multi-Vary tag purge (hard & soft) + concurrent fresh write for one variant
+    //    must NEVER suppress the tombstone and resurrect purged sibling variants on restart!
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v302_multi_vary_tag_purge");
+        std::filesystem::remove_all(dir);
+
+        config::CacheL2Config cfg;
+        cfg.enabled = true;
+        cfg.dir = dir;
+        cfg.segment_size = 2 * 1024 * 1024;
+        cfg.max_bytes = 4 * 1024 * 1024;
+        cfg.reader_threads = 1;
+        cfg.sync_mode = config::L2SyncMode::None;
+
+        constexpr int kHardKeys = 32;
+        constexpr int kSoftKeys = 32;
+        std::vector<PrimaryKey> hard_keys;
+        std::vector<PrimaryKey> soft_keys;
+        hard_keys.reserve(kHardKeys);
+        soft_keys.reserve(kSoftKeys);
+        for (int i = 0; i < kHardKeys; ++i) {
+            hard_keys.push_back(
+                build_primary_key(Method::Get, "http", "v.com", std::format("/mv-hard/{}", i)));
+        }
+        for (int i = 0; i < kSoftKeys; ++i) {
+            soft_keys.push_back(
+                build_primary_key(Method::Get, "http", "v.com", std::format("/mv-soft/{}", i)));
+        }
+
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& k : hard_keys) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    k, make_vary_resp("br-old", 600, clk, "br", 0, {"mv-hard-tag"})));
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    k, make_vary_resp("gzip-old", 600, clk, "gzip", 0, {"mv-hard-tag"})));
+            }
+            for (const auto& k : soft_keys) {
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    k, make_vary_resp("br-soft-old", 600, clk, "br", 300, {"mv-soft-tag"})));
+                ASSERT_TRUE(l2.try_enqueue_write(
+                    k, make_vary_resp("gzip-soft-old", 600, clk, "gzip", 300, {"mv-soft-tag"})));
+            }
+            l2.flush_writes_for_test();
+
+            // Concurrently write fresh `gzip` variants while hard + soft tag purges run so the
+            // newer `gzip` write races between Step 1 (tomb_seq reservation) and Step 3 (tombstone).
+            std::atomic<bool> stop_writer{false};
+            std::thread writer([&]() {
+                while (!stop_writer.load(std::memory_order_acquire)) {
+                    for (const auto& k : hard_keys) {
+                        (void)l2.try_enqueue_write(
+                            k, make_vary_resp("gzip-new", 600, clk, "gzip", 0, {"mv-new"}));
+                    }
+                    for (const auto& k : soft_keys) {
+                        (void)l2.try_enqueue_write(
+                            k, make_vary_resp("gzip-soft-new", 600, clk, "gzip", 300, {"mv-new"}));
+                    }
+                }
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            (void)l2.purge_tag("mv-hard-tag");
+            (void)l2.soft_invalidate_tag("mv-soft-tag", clk.now_wall_epoch_s());
+            stop_writer.store(true, std::memory_order_release);
+            writer.join();
+            l2.flush_writes_for_test();
+            l2.shutdown();
+        }
+
+        // Restart: NO purged `br` sibling may resurrect (hard) or resurrect as fresh (soft)!
+        {
+            L2DiskCache l2(cfg, clk);
+            ASSERT_OK(l2.open());
+            for (const auto& k : hard_keys) {
+                const auto r = read_l2_sync(l2, k, {{"Accept-Encoding", "br"}});
+                EXPECT_FALSE(r.hit);
+            }
+            for (const auto& k : soft_keys) {
+                const auto r = read_l2_sync(l2, k, {{"Accept-Encoding", "br"}});
+                if (r.hit && r.response) {
+                    EXPECT_FALSE(r.response->is_fresh(clk.now_mono_ns()));
+                }
+            }
+            l2.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+
+    // 2. #229 #3: Long-lived L1 entry MUST still demote to L2 after >64 unrelated bulk purges,
+    //    while concurrent active bulk purges keep the min-active watermark conservative.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v302_bulk_fence_watermark");
+        std::filesystem::remove_all(dir);
+
+        config::CacheConfig cfg;
+        cfg.l1.shards = 1;
+        cfg.l1.max_bytes = 64 * 1024;
+        cfg.l2.enabled = true;
+        cfg.l2.dir = dir;
+        cfg.l2.segment_size = 512 * 1024;
+        cfg.l2.max_bytes = 1024 * 1024;
+        cfg.l2.reader_threads = 1;
+        cfg.l2.min_ttl = std::chrono::milliseconds(10'000);
+        cfg.l2.sync_mode = config::L2SyncMode::None;
+
+        CacheManager mgr(cfg, clk);
+        ASSERT_OK(mgr.start());
+
+        // Verify min-active watermark ordering across overlapping bulk purges.
+        const uint64_t g1 = mgr.l1().begin_bulk_purge();
+        const uint64_t g2 = mgr.l1().begin_bulk_purge();
+        EXPECT_LT(mgr.l1().current_completed_bulk_purge_gen(), g1);
+        mgr.l1().finish_bulk_purge(g2);
+        EXPECT_LT(mgr.l1().current_completed_bulk_purge_gen(), g1);
+        mgr.l1().finish_bulk_purge(g1);
+        EXPECT_EQ(mgr.l1().current_completed_bulk_purge_gen(), g2);
+
+        // Insert a long-lived entry and promote it into S3-FIFO Main via a Small hit + eviction.
+        const PrimaryKey k_old = build_primary_key(Method::Get, "http", "keep.com", "/long-lived");
+        auto req_old = make_get("/long-lived");
+        const std::string payload(8 * 1024, 'L');
+        ASSERT_TRUE(mgr.store(k_old, make_vary_resp(payload, 600, clk, "", 0, {"keep-tag"}),
+                              std::nullopt));
+        // Hit k_old so S3-FIFO promotes it from Small to Main when Small fills.
+        ASSERT_EQ(mgr.l1().lookup(k_old, req_old.head(), req_old.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+        // Push filler into Small to move k_old into Main.
+        for (int i = 0; i < 4; ++i) {
+            const PrimaryKey kf =
+                build_primary_key(Method::Get, "http", "fill.com", std::format("/small/{}", i));
+            ASSERT_TRUE(mgr.store(kf, make_vary_resp(payload, 600, clk, "", 0, {}), std::nullopt));
+        }
+        // Confirm k_old is still resident in L1 (Main) and not yet in L2.
+        ASSERT_EQ(mgr.l1().lookup(k_old, req_old.head(), req_old.head_buf(), clk.now_mono_ns()).status,
+                  L1LookupResult::Status::Hit);
+        mgr.l2()->flush_writes_for_test();
+        ASSERT_FALSE(mgr.l2()->may_contain(k_old.hash, clk.now_wall_epoch_s()));
+
+        // Run 70 unrelated bulk purges (> kMaxBulkPurgeFences = 64) to overflow the fence ring!
+        for (int i = 0; i < 70; ++i) {
+            if (i % 2 == 0) {
+                (void)mgr.purge_tag(std::format("unrelated-tag-{}", i), PurgeMode::Hard);
+            } else {
+                (void)mgr.purge_prefix("http", "other.com", std::format("/unrelated/{}/", i),
+                                       PurgeMode::Hard);
+            }
+        }
+        EXPECT_GE(mgr.l1().current_completed_bulk_purge_gen(), 70u);
+
+        // Now shrink L1 budget to force Main eviction of k_old -> MUST demote to L2!
+        config::CacheConfig shrunk = cfg;
+        shrunk.l1.max_bytes = 4 * 1024;
+        mgr.apply_live_config(shrunk);
+        mgr.l2()->flush_writes_for_test();
+
+        EXPECT_TRUE(mgr.l2()->may_contain(k_old.hash, clk.now_wall_epoch_s()));
+        const auto rd = read_l2_sync(*mgr.l2(), k_old);
+        ASSERT_TRUE(rd.hit && rd.response != nullptr);
+        EXPECT_EQ(rd.response->body_len, payload.size());
+
+        mgr.shutdown();
+        std::filesystem::remove_all(dir);
+    }
+
+    // 3. #229 #4: Soft-purged L2 hit sets from_l2=true even with l2_generation==0 so max-stale
+    //    promotion neither hard-tombstones L2 SWR/SIE entries nor overwrites a fresher live L1 entry.
+    {
+        FakeClock clk(1'700'000'000LL, 10'000'000'000LL);
+        const std::string dir = temp_l2_dir("v302_soft_purge_from_l2");
+        std::filesystem::remove_all(dir);
+
+        config::CacheConfig cfg;
+        cfg.l1.shards = 4;
+        cfg.l1.max_bytes = 1024 * 1024;
+        cfg.l2.enabled = true;
+        cfg.l2.dir = dir;
+        cfg.l2.segment_size = 512 * 1024;
+        cfg.l2.max_bytes = 1024 * 1024;
+        cfg.l2.reader_threads = 1;
+        cfg.l2.sync_mode = config::L2SyncMode::None;
+
+        const PrimaryKey k = build_primary_key(Method::Get, "http", "swr.com", "/soft-promote");
+        auto req = make_get("/soft-promote");
+
+        {
+            CacheManager mgr(cfg, clk);
+            ASSERT_OK(mgr.start());
+
+            ASSERT_TRUE(mgr.l2()->try_enqueue_write(
+                k, make_vary_resp("v1-swr", 300, clk, "", 600, {})));
+            mgr.l2()->flush_writes_for_test();
+            ASSERT_EQ(mgr.l2()->soft_invalidate(k, clk.now_wall_epoch_s()), 1u);
+            mgr.l2()->flush_writes_for_test();
+
+            const auto rd1 = read_l2_sync(*mgr.l2(), k);
+            ASSERT_TRUE(rd1.hit && rd1.response != nullptr);
+            EXPECT_TRUE(rd1.response->from_l2);
+            EXPECT_EQ(rd1.response->l2_generation, 0u);
+            EXPECT_FALSE(rd1.response->is_fresh(clk.now_mono_ns()));
+
+            // Promote soft-purged L2 hit into empty L1 (simulating max-stale ServeFresh).
+            EXPECT_EQ(mgr.store_detailed(k, rd1.response, std::nullopt), StoreStatus::Stored);
+            mgr.l2()->flush_writes_for_test();
+
+            // L2 SWR slot must NOT have been hard-erased or hard-tombstoned!
+            EXPECT_TRUE(mgr.l2()->may_contain(k.hash, clk.now_wall_epoch_s()));
+            const auto rd2 = read_l2_sync(*mgr.l2(), k);
+            ASSERT_TRUE(rd2.hit && rd2.response != nullptr);
+            EXPECT_TRUE(rd2.response->from_l2);
+            EXPECT_FALSE(rd2.response->is_fresh(clk.now_mono_ns()));
+
+            // Now store a fresh upstream V2 into L1, then attempt a lagging promotion of the
+            // soft-purged L2 hit: L1 overwrite guard must reject it (EpochMismatch) and keep V2!
+            auto v2 = make_vary_resp("v2-fresh", 300, clk, "", 600, {});
+            EXPECT_FALSE(v2->from_l2);
+            EXPECT_EQ(mgr.store_detailed(k, v2, std::nullopt), StoreStatus::Stored);
+            EXPECT_EQ(mgr.store_detailed(k, rd1.response, std::nullopt), StoreStatus::EpochMismatch);
+
+            const auto l1_res = mgr.l1().lookup(k, req.head(), req.head_buf(), clk.now_mono_ns());
+            ASSERT_EQ(l1_res.status, L1LookupResult::Status::Hit);
+            ASSERT_TRUE(l1_res.response != nullptr);
+            const auto body_sp = l1_res.response->body_bytes();
+            EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(body_sp.data()),
+                                       body_sp.size()),
+                      "v2-fresh");
+
+            mgr.shutdown();
+        }
+
+        std::filesystem::remove_all(dir);
+    }
+}

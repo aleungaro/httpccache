@@ -59,6 +59,7 @@ struct UpstreamTxn {
     std::string upstream_target_uri;
     std::optional<size_t> backend_idx;
     uint32_t backend_id{0};
+    const upstream::SharedBackendHealth* backend_shared_health{nullptr};
     uint64_t pool_purge_epoch{0};
     uint64_t get_inval_epoch{0};
     std::string backend_endpoint_key;
@@ -139,6 +140,7 @@ struct UpstreamTxn {
         upstream_target_uri.clear();
         backend_idx.reset();
         backend_id = 0;
+        backend_shared_health = nullptr;
         pool_purge_epoch = 0;
         get_inval_epoch = 0;
         backend_endpoint_key.clear();
@@ -333,8 +335,13 @@ public:
                           bool has_body,
                           bool end_stream = true,
                           std::optional<uint64_t> content_length = std::nullopt,
-                          bool has_initial_body_bytes = false);
+                          bool has_initial_body_bytes = false,
+                          uint64_t initial_body_bytes = 0);
     [[nodiscard]] size_t feed_h2_request_body(std::span<const std::byte> data, bool end_stream);
+    [[nodiscard]] bool has_tighter_shield_body_limit(uint64_t max_req_body) const noexcept {
+        return shield_max_content_length_ > 0 && shield_max_content_length_ <= max_req_body;
+    }
+    void reject_h2_body_limit_exceeded(uint64_t body_bytes);
     void on_sink_writable() noexcept;
     void on_sink_closed() noexcept;
 
@@ -348,6 +355,7 @@ private:
     struct StructuredRequest {
         http::ParsedHead head;
         std::string buf;
+        uint64_t initial_body_bytes{0};
         bool body_done{true};
         bool is_tls{false};
         bool has_initial_body_bytes{false};
@@ -470,6 +478,7 @@ private:
     void update_client_interest() noexcept;
     void schedule_deferred_client_read() noexcept;
     void schedule_deferred_upstream_read() noexcept;
+    void schedule_deferred_tunnel_drain() noexcept;
 
     // Request dispatch & cached wire delivery (src/proxy/client_conn.cpp)
     void handle_parsed_request();

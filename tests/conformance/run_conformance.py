@@ -2957,11 +2957,11 @@ def run_suite(binary_path):
             ws_thr.join(timeout=3)
 
     def run_t100():
-        # v3.0.1: serve_range_from_cache=false falls back to origin on Range requests, and
-        # httpccache --version reports 3.0.1.
+        # v3.0.2: serve_range_from_cache=false falls back to origin on Range requests, and
+        # httpccache --version reports 3.0.2.
         ver = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=10)
-        assert ver.returncode == 0 and "3.0.1" in ver.stdout, (
-            f"expected --version to report 3.0.1, got rc={ver.returncode} out={ver.stdout!r}"
+        assert ver.returncode == 0 and "3.0.2" in ver.stdout, (
+            f"expected --version to report 3.0.2, got rc={ver.returncode} out={ver.stdout!r}"
         )
 
         cfg_100 = os.path.join(tmpdir, "t100_range_off.toml")
@@ -3031,7 +3031,7 @@ def run_suite(binary_path):
         ("T97", "v2.4.0: server.strict_edge=true rejects insecure configs on --check-config and accepts hardened edge config", run_t97),
         ("T98", "v3.0.0: Zero-copy 206 Partial Content (bytes=0-9, bytes=-5), 416, and If-Range strong/weak ETag from cache", run_t98),
         ("T99", "v3.0.0: Opt-in WebSocket 101 bidirectional echo tunnel (allow_websocket=true) and rejection when false", run_t99),
-        ("T100", "v3.0.1: cache.serve_range_from_cache=false bypasses to origin on Range and --version reports 3.0.1", run_t100),
+        ("T100", "v3.0.2: cache.serve_range_from_cache=false bypasses to origin on Range and --version reports 3.0.2", run_t100),
     ]:
         try:
             fn()

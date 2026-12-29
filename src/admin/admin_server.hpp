@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -42,6 +43,12 @@ struct BatchPurgeParseResult {
     std::string error_message{};
 };
 
+enum class JsonContentType : uint8_t {
+    NotJson = 0,
+    ValidJson,
+    InvalidCharset,
+};
+
 // Production RFC 8259 JSON batch purge parser & validators (also exercised directly by fuzzers).
 [[nodiscard]] BatchPurgeParseResult parse_batch_purge_json(std::string_view src,
                                                            BatchPurgeRequest& out);
@@ -50,6 +57,9 @@ struct BatchPurgeParseResult {
 [[nodiscard]] bool is_valid_admin_purge_tag(std::string_view tag) noexcept;
 [[nodiscard]] std::optional<std::string> normalize_admin_purge_scheme(std::string_view raw);
 [[nodiscard]] std::optional<bool> parse_admin_purge_mode(std::string_view raw) noexcept;
+[[nodiscard]] JsonContentType classify_json_content_type(std::string_view raw) noexcept;
+[[nodiscard]] bool verify_bearer_auth_headers(std::span<const std::string_view> auth_headers,
+                                              std::string_view expected_token) noexcept;
 
 // Bounded SipHash-keyed per-IP token-bucket rate limiter with O(1) oldest-entry eviction.
 class PerIpRateLimiter {
@@ -188,7 +198,7 @@ private:
 
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<bool> stop_requested_{false};
-    bool started_{false};
+    std::atomic<bool> started_{false};
     std::jthread thread_;
 };
 

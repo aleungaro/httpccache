@@ -1027,17 +1027,20 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
                                      const config::UpstreamConfig& cfg,
                                      MonotonicNs now_ns,
                                      uint64_t req_snap_gen,
-                                     bool was_half_open_probe) {
+                                     bool was_half_open_probe,
+                                     const SharedBackendHealth* expected_health) {
     auto& ps = state_for(backend_id, endpoint_key);
     // SEC4-MED-02: Drop completions from pre-DNS-reset snapshots so old-IP failures never
     // corrupt the newly resolved endpoint's inflight count or passive circuit breaker.
-    // Still release half-open ownership if this completion WAS a half-open probe so a reused
-    // SharedBackendHealth can never remain permanently wedged across a reload race.
+    // Still release half-open ownership if this completion WAS a half-open probe for the
+    // same SharedBackendHealth instance (never clear a freshly allocated replacement instance).
     if (req_snap_gen != 0 && req_snap_gen < ps.reset_snap_gen) {
         if (was_half_open_probe) {
             if (SharedBackendHealth* h = ps.shared_health.get(); h != nullptr) {
-                h->passive_half_open_inflight.store(false, std::memory_order_release);
-            } else {
+                if (expected_health == nullptr || expected_health == h) {
+                    h->passive_half_open_inflight.store(false, std::memory_order_release);
+                }
+            } else if (expected_health == nullptr) {
                 ps.half_open_in_flight = false;
             }
         }
@@ -1112,7 +1115,8 @@ void WorkerBalancer::on_request_done(uint32_t backend_id,
 void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
                                           const std::string& endpoint_key,
                                           uint64_t req_snap_gen,
-                                          bool was_half_open_probe) noexcept {
+                                          bool was_half_open_probe,
+                                          const SharedBackendHealth* expected_health) noexcept {
     // V166-HIGH-02: Never insert into states_[] on cancellation so teardown paths stay noexcept.
     PassiveState* ps = nullptr;
     if (backend_id < dense_states_.size() && dense_keys_[backend_id] == endpoint_key) [[likely]] {
@@ -1127,8 +1131,10 @@ void WorkerBalancer::on_request_cancelled(uint32_t backend_id,
     if (req_snap_gen != 0 && req_snap_gen < ps->reset_snap_gen) {
         if (was_half_open_probe) {
             if (SharedBackendHealth* h = ps->shared_health.get(); h != nullptr) {
-                h->passive_half_open_inflight.store(false, std::memory_order_release);
-            } else {
+                if (expected_health == nullptr || expected_health == h) {
+                    h->passive_half_open_inflight.store(false, std::memory_order_release);
+                }
+            } else if (expected_health == nullptr) {
                 ps->half_open_in_flight = false;
             }
         }
@@ -1150,9 +1156,10 @@ void WorkerBalancer::on_request_done(const std::string& endpoint_key,
                                      const config::UpstreamConfig& cfg,
                                      MonotonicNs now_ns,
                                      uint64_t req_snap_gen,
-                                     bool was_half_open_probe) {
+                                     bool was_half_open_probe,
+                                     const SharedBackendHealth* expected_health) {
     on_request_done(std::numeric_limits<uint32_t>::max(), endpoint_key, transport_or_5xx_failure,
-                    rtt_us, cfg, now_ns, req_snap_gen, was_half_open_probe);
+                    rtt_us, cfg, now_ns, req_snap_gen, was_half_open_probe, expected_health);
 }
 
 void WorkerBalancer::prune_except(const std::unordered_set<std::string>& active_endpoints) {

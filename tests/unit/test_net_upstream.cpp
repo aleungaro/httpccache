@@ -1861,3 +1861,72 @@ TEST(DnsRefresher, V301ResolverExceptionSafetyAndSighupRemoveReaddSingleInflight
         EXPECT_TRUE(refresher.stop(std::chrono::milliseconds(1000)));
     }
 }
+
+TEST(UpstreamBalancer, V302StalePreResetProbeDoesNotClearNewSharedHealthHalfOpen) {
+    auto make_addr = [](const std::string& ip, uint16_t port) -> ResolvedAddr {
+        auto r = resolve_endpoint(config::EndpointAddr{ip, port});
+        return r ? *r : ResolvedAddr{};
+    };
+
+    ClusterInfo cl;
+    cl.name = "dns_reset_cl";
+    cl.cfg.name = "dns_reset_cl";
+    cl.cfg.passive_fail_threshold = 2;
+    cl.cfg.passive_eject_duration = std::chrono::milliseconds(2000);
+
+    auto h1 = std::make_shared<SharedBackendHealth>();
+    cl.backends.push_back(BackendInfo{
+        .backend_id = 0,
+        .endpoint = {"127.0.0.1", 9301},
+        .resolved = make_addr("127.0.0.1", 9301),
+        .endpoint_key = "127.0.0.1:9301",
+        .health = h1,
+    });
+
+    WorkerBalancer bal;
+    bal.sync_backends({cl}, {}, /*snap_generation=*/1);
+
+    constexpr MonotonicNs t0 = 10'000'000'000LL;
+    // Trip h1 in gen 1 and claim a half-open probe on h1.
+    bal.on_request_start(0, "127.0.0.1:9301", 1);
+    bal.on_request_done(0, "127.0.0.1:9301", true, 100.0, cl.cfg, t0, 1);
+    bal.on_request_start(0, "127.0.0.1:9301", 1);
+    bal.on_request_done(0, "127.0.0.1:9301", true, 100.0, cl.cfg, t0, 1);
+    const MonotonicNs t1 = t0 + 3'000'000'000LL;
+    bool claimed_h1 = false;
+    EXPECT_EQ(bal.pick(cl, t1, std::nullopt, 1, &claimed_h1), 0u);
+    ASSERT_TRUE(claimed_h1);
+    ASSERT_TRUE(h1->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    // Simulate DNS IP/TLS change: allocate fresh SharedBackendHealth h2 at snap_gen = 2.
+    auto h2 = std::make_shared<SharedBackendHealth>();
+    cl.backends[0].health = h2;
+    bal.sync_backends({cl}, {"127.0.0.1:9301"}, /*snap_generation=*/2);
+
+    // Trip h2 in gen 2 and claim a gen-2 half-open probe on h2.
+    bal.on_request_start(0, "127.0.0.1:9301", 2);
+    bal.on_request_done(0, "127.0.0.1:9301", true, 100.0, cl.cfg, t1, 2);
+    bal.on_request_start(0, "127.0.0.1:9301", 2);
+    bal.on_request_done(0, "127.0.0.1:9301", true, 100.0, cl.cfg, t1, 2);
+    const MonotonicNs t2 = t1 + 3'000'000'000LL;
+    bool claimed_h2 = false;
+    EXPECT_EQ(bal.pick(cl, t2, std::nullopt, 2, &claimed_h2), 0u);
+    ASSERT_TRUE(claimed_h2);
+    ASSERT_TRUE(h2->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    // Stale pre-reset gen-1 probe finishing/cancelling with expected_health = h1.get() must NOT
+    // prematurely clear h2->passive_half_open_inflight!
+    bal.on_request_cancelled(0, "127.0.0.1:9301", /*req_snap_gen=*/1,
+                             /*was_half_open_probe=*/true, h1.get());
+    EXPECT_TRUE(h2->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    bal.on_request_done(0, "127.0.0.1:9301", /*failure=*/true, 50.0, cl.cfg, t2,
+                        /*req_snap_gen=*/1, /*was_half_open_probe=*/true, h1.get());
+    EXPECT_TRUE(h2->passive_half_open_inflight.load(std::memory_order_acquire));
+
+    // Conversely, if the SAME SharedBackendHealth instance (h2.get()) is passed on a pre-reset
+    // completion, it MUST still release passive_half_open_inflight so reused health never wedges.
+    bal.on_request_cancelled(0, "127.0.0.1:9301", /*req_snap_gen=*/1,
+                             /*was_half_open_probe=*/true, h2.get());
+    EXPECT_FALSE(h2->passive_half_open_inflight.load(std::memory_order_acquire));
+}

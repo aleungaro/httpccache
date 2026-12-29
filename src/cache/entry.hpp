@@ -256,6 +256,9 @@ struct alignas(64) StoredResponse {
     // allowing L1 eviction to skip redundant re-writes while the on-disk slot is safely resident.
     uint64_t l2_generation{0};
     uint32_t l2_seg_id{0};
+    // Explicit L2-origin flag (true for ALL L2DiskCache::process_read() hits, including
+    // soft-purged hits whose l2_generation is cleared to 0).
+    bool from_l2{false};
 
     // Single exact-sized shared allocation for 2-iovec writev delivery & zero-copy soft-purge:
     //   [0 .. static_hdr_len)                : pre-formatted static HTTP headers + "\r\n"

@@ -1,4 +1,5 @@
 #include "config/reloader.hpp"
+#include "util/secure_zero.hpp"
 
 namespace httpccache::config {
 
@@ -178,6 +179,7 @@ Result<ReloadPlan> merge_for_hot_reload(const Config& active, const Config& cand
     if (active.admin.auth_token_file != candidate.admin.auth_token_file) {
         merged->admin.auth_token_file = active.admin.auth_token_file;
         merged->admin.auth_token_loaded_from_file = active.admin.auth_token_loaded_from_file;
+        util::secure_zero_string(merged->admin.auth_token);
         merged->admin.auth_token = active.admin.auth_token;
     }
     merged->admin.require_metrics_auth = active.admin.require_metrics_auth;

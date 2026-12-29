@@ -1,4 +1,4 @@
-# httpccache example configuration (v3.0.1)
+# httpccache example configuration (v3.0.2)
 # Validate before deploying: httpccache --check-config config/httpccache.example.toml
 
 [server]

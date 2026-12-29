@@ -198,18 +198,18 @@ StoreStatus CacheManager::store_detailed(const PrimaryKey& key,
     } demote_guard{l1_, demotes};
 
     L1EvictionCounters evicts{};
-    const uint64_t src_l2_gen = resp ? resp->l2_generation : 0;
+    const bool is_from_l2 = resp && (resp->from_l2 || resp->l2_generation != 0);
     // PERF-V1612: Hold a shared_ptr ref instead of deep-copying resp->vary on every fresh L2-enabled store.
     std::shared_ptr<const StoredResponse> resp_ref_for_l2 =
-        (l2_ && resp && src_l2_gen == 0) ? resp : nullptr;
+        (l2_ && resp && !is_from_l2) ? resp : nullptr;
     const MonotonicNs ts = now_mono_ns > 0 ? now_mono_ns : clock_.now_mono_ns();
-    // V1610-HIGH-02: If a fresh upstream write (l2_generation == 0) targets a key resident in L2,
+    // V1610-HIGH-02: If a fresh upstream write (!is_from_l2) targets a key resident in L2,
     // bump inval_epochs_ atomically inside l1_.put_detailed() so in-flight L2 reads of stale V1
     // observe an epoch mismatch and neither serve nor promote V1 over fresh V2.
     const int64_t wall_for_l2 =
-        (l2_ && src_l2_gen == 0) ? (now_wall_s > 0 ? now_wall_s : clock_.now_wall_epoch_s()) : 0;
+        (l2_ && !is_from_l2) ? (now_wall_s > 0 ? now_wall_s : clock_.now_wall_epoch_s()) : 0;
     const bool force_bump_epoch =
-        (l2_ && src_l2_gen == 0 && l2_->may_contain(key.hash, wall_for_l2));
+        (l2_ && !is_from_l2 && l2_->may_contain(key.hash, wall_for_l2));
     const L1PutResult put_res = l1_.put_detailed(
         key, std::move(resp), expected_epoch, ts, l2_ ? &demotes : nullptr,
         stats ? &evicts : nullptr, force_bump_epoch);
@@ -278,10 +278,17 @@ uint64_t CacheManager::purge_tag(std::string_view tag, PurgeMode mode, WorkerSta
         return 0;
     }
 
+    struct BulkPurgeGuard {
+        L1S3FifoCache& l1;
+        uint64_t gen;
+        ~BulkPurgeGuard() noexcept { l1.finish_bulk_purge(gen); }
+    };
+
     if (mode == PurgeMode::Soft) {
         const int64_t now_wall = clock_.now_wall_epoch_s();
         const MonotonicNs now_mono = clock_.now_mono_ns();
-        const uint64_t purge_gen = l1_.bump_bulk_purge_gen();
+        const uint64_t purge_gen = l1_.begin_bulk_purge();
+        BulkPurgeGuard purge_guard{l1_, purge_gen};
         if (l2_) {
             l2_->record_bulk_purge_tag_fence(tag, /*soft=*/true, now_wall, purge_gen);
         }
@@ -314,7 +321,8 @@ uint64_t CacheManager::purge_tag(std::string_view tag, PurgeMode mode, WorkerSta
         return affected;
     }
 
-    const uint64_t purge_gen = l1_.bump_bulk_purge_gen();
+    const uint64_t purge_gen = l1_.begin_bulk_purge();
+    BulkPurgeGuard purge_guard{l1_, purge_gen};
     if (l2_) {
         l2_->record_bulk_purge_tag_fence(tag, /*soft=*/false, 0, purge_gen);
     }
@@ -423,7 +431,13 @@ uint64_t CacheManager::purge_prefix(std::string_view scheme,
     const int64_t now_wall = clock_.now_wall_epoch_s();
     const MonotonicNs now_mono = soft ? clock_.now_mono_ns() : 0;
 
-    const uint64_t purge_gen = l1_.bump_bulk_purge_gen();
+    struct BulkPurgeGuard {
+        L1S3FifoCache& l1;
+        uint64_t gen;
+        ~BulkPurgeGuard() noexcept { l1.finish_bulk_purge(gen); }
+    };
+    const uint64_t purge_gen = l1_.begin_bulk_purge();
+    BulkPurgeGuard purge_guard{l1_, purge_gen};
     if (l2_) {
         l2_->record_bulk_purge_prefix_fence(scheme, normalized_authority, canon_prefix, soft,
                                             now_wall, purge_gen);

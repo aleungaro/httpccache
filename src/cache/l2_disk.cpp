@@ -1500,12 +1500,12 @@ bool L2DiskCache::has_newer_key_in_index(uint64_t primary_hash,
     std::shared_lock lk(shard.mu);
     const auto it = shard.map.find(primary_hash);
     if (it == shard.map.end()) return false;
-    for (uint8_t i = 0; i < it->second.count; ++i) {
-        if (it->second.at(i).write_seq >= min_write_seq) {
-            return true;
-        }
-    }
-    return false;
+    // Only suppress whole-key/soft tombstones when the key is a single non-Vary slot
+    // (vary_names_hash == 0) with write_seq >= min_write_seq. For multi-Vary keys, a
+    // newer write for one variant does NOT supersede older purged sibling variants on restart.
+    return it->second.count == 1 &&
+           it->second.at(0).vary_names_hash == 0 &&
+           it->second.at(0).write_seq >= min_write_seq;
 }
 
 bool L2DiskCache::is_superseded_by_overwrite_fence(uint64_t primary_hash,
@@ -3279,7 +3279,9 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
                 for (auto it = pending_idx.begin(); it != pending_idx.end();) {
                     if (it->primary_hash == job.key.hash) {
                         if (job.write_seq > 0 && it->slot.write_seq >= job.write_seq) {
-                            has_newer_staged = true;
+                            if (it->slot.vary_names_hash == 0) {
+                                has_newer_staged = true;
+                            }
                             ++it;
                             continue;
                         }
@@ -3364,7 +3366,7 @@ void L2DiskCache::process_write_batch(std::span<const WriteJob> batch) {
             bool has_newer_staged = false;
             for (const auto& pe : pending_idx) {
                 if (pe.primary_hash == job.key.hash && job.write_seq > 0 &&
-                    pe.slot.write_seq >= job.write_seq) {
+                    pe.slot.write_seq >= job.write_seq && pe.slot.vary_names_hash == 0) {
                     has_newer_staged = true;
                     break;
                 }
@@ -3721,6 +3723,7 @@ L2ReadResult L2DiskCache::process_read(const ReadJob& job,
         resp->freshness_lifetime_s = rec.freshness_lifetime_s;
         resp->l2_generation = slot.generation;
         resp->l2_seg_id = slot.seg_id;
+        resp->from_l2 = true;
         resp->corrected_initial_age_s = std::clamp<int64_t>(
             rec.corrected_initial_age_s + elapsed_s, 0, http::kMaxDeltaSeconds);
         resp->response_mono_ns = now_mono_ns;

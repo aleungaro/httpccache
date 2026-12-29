@@ -566,3 +566,50 @@ TEST(Stats, V240ShieldCountersAndHotCacheLinePreservation) {
     EXPECT_TRUE(logfmt.find("shield_rule_blocked=10") != std::string::npos);
     EXPECT_TRUE(logfmt.find("shield_shadow_matches=20") != std::string::npos);
 }
+
+TEST(Stats, V302SecureZeroStringSsoPostMoveAndEntityStatsCacheLineAlignment) {
+    // #229 #7: entity_stats must start on a 64B cache-line boundary (CL5, offset 320) so
+    // entity_stats[0] (48B) fits completely within a single cache line.
+    static_assert(alignof(WorkerStats) >= 64);
+    static_assert(sizeof(EntityPairCounters) == 48);
+    static_assert(offsetof(WorkerStats, entity_stats) % 64 == 0);
+    static_assert((offsetof(WorkerStats, entity_stats) % 64) + sizeof(EntityPairCounters) <= 64);
+    EXPECT_EQ(offsetof(WorkerStats, entity_stats) % 64, 0u);
+    EXPECT_EQ(offsetof(WorkerStats, entity_stats), 320u);
+
+    // #229 #5: secure_zero_string() must wipe full capacity() including moved-from SSO buffers
+    // and trailing bytes beyond current size() after truncation.
+    {
+        std::string src = "tok-sso-1234"; // Fits in SSO on both libstdc++ (15B) and libc++ (22B)
+        const size_t cap = src.capacity();
+        ASSERT_GT(cap, 0u);
+        std::string dst = std::move(src);
+        EXPECT_TRUE(src.empty());
+        util::secure_zero_string(src);
+        EXPECT_TRUE(src.empty());
+        const volatile unsigned char* raw =
+            reinterpret_cast<const volatile unsigned char*>(src.data());
+        for (size_t i = 0; i < src.capacity(); ++i) {
+            EXPECT_EQ(static_cast<unsigned int>(raw[i]), 0u);
+        }
+        util::secure_zero_string(dst);
+        const volatile unsigned char* dst_raw =
+            reinterpret_cast<const volatile unsigned char*>(dst.data());
+        for (size_t i = 0; i < dst.capacity(); ++i) {
+            EXPECT_EQ(static_cast<unsigned int>(dst_raw[i]), 0u);
+        }
+    }
+
+    {
+        std::string s(64, 'K');
+        const size_t cap = s.capacity();
+        s.resize(4); // Trailing 60 bytes still contain 'K' in buffer
+        util::secure_zero_string(s);
+        EXPECT_TRUE(s.empty());
+        const volatile unsigned char* raw =
+            reinterpret_cast<const volatile unsigned char*>(s.data());
+        for (size_t i = 0; i < cap; ++i) {
+            EXPECT_EQ(static_cast<unsigned int>(raw[i]), 0u);
+        }
+    }
+}

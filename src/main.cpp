@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <memory>
 #include <optional>
@@ -99,6 +100,10 @@ int run_healthcheck_https(std::string_view target,
                  "Healthcheck HTTPS requires TLS support; rebuild with -DHTTPCCACHE_ENABLE_TLS=ON\n");
     return 1;
 #else
+    // v3.0.2 (#228 #3): Ignore SIGPIPE so peer resets during SSL_connect()/SSL_write() return
+    // clean I/O errors and allow failover to remaining resolved addresses instead of exit 141.
+    std::signal(SIGPIPE, SIG_IGN);
+
     if (path.empty() || path.front() != '/' ||
         path.find_first_of("\r\n \t") != std::string_view::npos) {
         std::fprintf(stderr, "Healthcheck HTTPS invalid path '%.*s'\n",
@@ -153,11 +158,17 @@ int run_healthcheck_https(std::string_view target,
         return prc > 0;
     };
 
+    const std::string host_header =
+        (ep->port != 443u)
+            ? ep->to_string()
+            : (ep->host.find(':') != std::string::npos ? ("[" + ep->host + "]") : ep->host);
     std::string req;
-    req.reserve(path.size() + 64);
+    req.reserve(path.size() + host_header.size() + 64);
     req.append("GET ");
     req.append(path);
-    req.append(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    req.append(" HTTP/1.1\r\nHost: ");
+    req.append(host_header);
+    req.append("\r\nConnection: close\r\n\r\n");
 
     for (const auto& addr : *resolved_all) {
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -239,16 +250,18 @@ int run_healthcheck_https(std::string_view target,
         }
 
         const size_t eol = resp.find("\r\n");
-        const std::string_view status_line =
-            (eol == std::string::npos) ? std::string_view(resp)
-                                       : std::string_view(resp).substr(0, eol);
-        if ((status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) &&
-            status_line.size() >= 12) {
-            uint16_t code = 0;
-            const auto [p, ec] =
-                std::from_chars(status_line.data() + 9, status_line.data() + 12, code);
-            if (ec == std::errc{} && p == status_line.data() + 12 && code >= 200 && code <= 299) {
-                return 0;
+        if (eol != std::string::npos) {
+            const std::string_view status_line = std::string_view(resp).substr(0, eol);
+            if ((status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) &&
+                status_line.size() >= 12 &&
+                (status_line.size() == 12 || status_line[12] == ' ')) {
+                uint16_t code = 0;
+                const auto [p, ec] =
+                    std::from_chars(status_line.data() + 9, status_line.data() + 12, code);
+                if (ec == std::errc{} && p == status_line.data() + 12 &&
+                    code >= 200 && code <= 299) {
+                    return 0;
+                }
             }
         }
     }
@@ -283,11 +296,11 @@ int main(int argc, char** argv) {
         }
         if (arg == "--version") {
 #if defined(HTTPCCACHE_ENABLE_TLS) && defined(HTTPCCACHE_ENABLE_H2)
-            std::printf("httpccache 3.0.1+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
+            std::printf("httpccache 3.0.2+tls+h2 (C++23, Linux epoll, OpenSSL TLS, nghttp2 HTTP/2)\n");
 #elif defined(HTTPCCACHE_ENABLE_TLS)
-            std::printf("httpccache 3.0.1+tls (C++23, Linux epoll, OpenSSL TLS)\n");
+            std::printf("httpccache 3.0.2+tls (C++23, Linux epoll, OpenSSL TLS)\n");
 #else
-            std::printf("httpccache 3.0.1 (C++23, zero-dep Linux epoll)\n");
+            std::printf("httpccache 3.0.2 (C++23, zero-dep Linux epoll)\n");
 #endif
             return 0;
         }

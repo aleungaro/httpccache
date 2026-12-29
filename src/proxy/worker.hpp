@@ -127,6 +127,7 @@ public:
                                            int backlog);
     [[nodiscard]] uint16_t bound_port() const noexcept;
 
+    [[nodiscard]] VoidResult init_reactor_inline();
     [[nodiscard]] VoidResult start(int pin_cpu = -1);
     void join();
 

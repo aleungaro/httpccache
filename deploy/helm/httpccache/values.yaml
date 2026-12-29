@@ -1,4 +1,4 @@
-# Default values for httpccache (v3.0.1).
+# Default values for httpccache (v3.0.2).
 # Declare variables to be passed into your templates.
 
 # Workload controller kind: "Deployment" (stateless/ephemeral L2) or "StatefulSet" (per-pod L2 PVC).

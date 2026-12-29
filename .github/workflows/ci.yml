@@ -375,16 +375,29 @@ jobs:
             --set networkPolicy.enabled=true \
             --set 'networkPolicy.ingress.proxyPeers=[]' > /tmp/helm-mtls.yaml
 
+          helm template ci-admin-tls deploy/helm/httpccache \
+            --set tls.ingress.enabled=false \
+            --set tls.ingress.autoReloadIntervalMs=5000 \
+            --set admin.tls.enabled=true \
+            --set admin.tls.secretName=admin-tls > /tmp/helm-admin-tls.yaml
+
           python3 - <<'PY'
           import yaml
 
-          for path in ("/tmp/helm-deploy.yaml", "/tmp/helm-sts.yaml", "/tmp/helm-mtls.yaml"):
+          for path in ("/tmp/helm-deploy.yaml", "/tmp/helm-sts.yaml", "/tmp/helm-mtls.yaml", "/tmp/helm-admin-tls.yaml"):
               with open(path, encoding="utf-8") as f:
                   docs = [d for d in yaml.safe_load_all(f) if d is not None]
               kinds = [d.get("kind") for d in docs]
               assert "ConfigMap" in kinds, f"missing ConfigMap in {path}"
               assert "Service" in kinds, f"missing Service in {path}"
               assert "NetworkPolicy" in kinds, f"missing NetworkPolicy in {path}"
+              if path == "/tmp/helm-admin-tls.yaml":
+                  cm = next(d for d in docs if d.get("kind") == "ConfigMap")
+                  toml = cm["data"]["httpccache.toml"]
+                  assert "enabled = false" in toml, "expected ingress TLS disabled"
+                  assert "auto_reload_interval_ms = 5000" in toml, (
+                      "auto_reload_interval_ms must be emitted when ingress TLS is disabled"
+                  )
               if path == "/tmp/helm-mtls.yaml":
                   dep = next(d for d in docs if d.get("kind") == "Deployment")
                   c = dep["spec"]["template"]["spec"]["containers"][0]
@@ -455,3 +468,152 @@ jobs:
             "httpccache:ci-${{ matrix.variant }}" --version
           docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
             "httpccache:ci-${{ matrix.variant }}" --check-config /etc/httpccache/httpccache.toml
+
+      - name: Smoke test distroless-h2 TLS trust-store & /var/cache/httpccache
+        if: matrix.variant == 'distroless-h2'
+        run: |
+          python3 - <<'PY'
+          import http.server, io, json, os, socket, ssl, subprocess, tarfile, tempfile, threading, time
+
+          image = "httpccache:ci-distroless-h2"
+
+          # 1. Verify ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt is baked into image metadata.
+          env_list = json.loads(
+              subprocess.check_output(["docker", "inspect", "--format", "{{json .Config.Env}}", image], text=True)
+          ) or []
+          assert "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt" in env_list, (
+              f"missing SSL_CERT_FILE in image env: {env_list}"
+          )
+
+          # 2. Verify image filesystem contains non-empty CA bundle and 0700 65532:65532 /var/cache/httpccache.
+          cid = subprocess.check_output(["docker", "create", image], text=True).strip()
+          try:
+              tar_bytes = subprocess.check_output(["docker", "export", cid])
+          finally:
+              subprocess.run(["docker", "rm", "-f", cid], check=False, stdout=subprocess.DEVNULL)
+
+          found_ca = False
+          found_cache_dir = False
+          with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+              for m in tf.getmembers():
+                  name = m.name.lstrip("./")
+                  if name == "etc/ssl/certs/ca-certificates.crt":
+                      assert m.size > 0, "distroless ca-certificates.crt is empty"
+                      found_ca = True
+                  elif name == "var/cache/httpccache":
+                      assert m.isdir(), "/var/cache/httpccache is not a directory"
+                      assert (m.mode & 0o7777) == 0o700, f"expected 0700, got {oct(m.mode & 0o7777)}"
+                      assert m.uid == 65532 and m.gid == 65532, f"expected 65532:65532, got {m.uid}:{m.gid}"
+                      found_cache_dir = True
+          assert found_ca, "missing /etc/ssl/certs/ca-certificates.crt in distroless-h2"
+          assert found_cache_dir, "missing /var/cache/httpccache in distroless-h2"
+
+          def free_port():
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1", 0))
+                  return s.getsockname()[1]
+
+          with tempfile.TemporaryDirectory(prefix="distroless_h2_smoke_") as td:
+              os.chmod(td, 0o755)
+              ca_key = os.path.join(td, "ca.key")
+              ca_crt = os.path.join(td, "ca.crt")
+              srv_key = os.path.join(td, "srv.key")
+              srv_csr = os.path.join(td, "srv.csr")
+              srv_crt = os.path.join(td, "srv.crt")
+              ext_cfg = os.path.join(td, "ext.cnf")
+              with open(ext_cfg, "w", encoding="utf-8") as f:
+                  f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+              subprocess.check_call([
+                  "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                  "-nodes", "-days", "1", "-subj", "/CN=DistrolessSmokeCA",
+                  "-keyout", ca_key, "-out", ca_crt,
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.check_call([
+                  "openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                  "-nodes", "-subj", "/CN=localhost",
+                  "-keyout", srv_key, "-out", srv_csr,
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              subprocess.check_call([
+                  "openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
+                  "-CAcreateserial", "-out", srv_crt, "-days", "1", "-extfile", ext_cfg,
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              os.chmod(ca_crt, 0o644)
+
+              # 3. Verify OpenSSL default verify paths read SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+              #    via --healthcheck-https WITHOUT --ca and WITHOUT -e SSL_CERT_FILE.
+              class _Handler(http.server.BaseHTTPRequestHandler):
+                  def do_GET(self):
+                      self.send_response(200)
+                      self.send_header("Content-Length", "2")
+                      self.end_headers()
+                      self.wfile.write(b"ok")
+                  def log_message(self, *args):
+                      pass
+
+              https_port = free_port()
+              httpd = http.server.HTTPServer(("127.0.0.1", https_port), _Handler)
+              sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              sctx.load_cert_chain(srv_crt, srv_key)
+              httpd.socket = sctx.wrap_socket(httpd.socket, server_side=True)
+              t = threading.Thread(target=httpd.serve_forever, daemon=True)
+              t.start()
+              try:
+                  subprocess.check_call([
+                      "docker", "run", "--rm", "--network=host", "--read-only",
+                      "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+                      "-v", f"{ca_crt}:/etc/ssl/certs/ca-certificates.crt:ro",
+                      image, "--healthcheck-https", f"127.0.0.1:{https_port}", "/healthz",
+                  ])
+              finally:
+                  httpd.shutdown()
+                  httpd.server_close()
+                  t.join(timeout=5)
+
+              # 4. Verify L2DiskCache::open() succeeds on image-initialized /var/cache/httpccache volume.
+              p_port = free_port()
+              a_port = free_port()
+              u_port = free_port()
+              cfg_path = os.path.join(td, "l2.toml")
+              with open(cfg_path, "w", encoding="utf-8") as f:
+                  f.write(
+                      f'[server]\nlisten = "127.0.0.1:{p_port}"\nworkers = 1\nreuseport = false\n'
+                      f'[admin]\nenabled = true\nlisten = "127.0.0.1:{a_port}"\n'
+                      f'[cache.l2]\nenabled = true\ndir = "/var/cache/httpccache"\n'
+                      f'max_bytes = "32MiB"\nsegment_size = "16MiB"\nreader_threads = 1\n'
+                      f'[[upstreams]]\nname = "u"\nservers = ["127.0.0.1:{u_port}"]\nhealth_check_interval = "60s"\n'
+                      f'[[routes]]\nhost = "*"\nprefix = "/"\nupstream = "u"\n'
+                  )
+              os.chmod(cfg_path, 0o644)
+
+              cname = f"httpccache-distroless-l2-{os.getpid()}"
+              subprocess.check_call([
+                  "docker", "run", "-d", "--name", cname, "--network=host", "--read-only",
+                  "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+                  "-v", f"{cfg_path}:/etc/httpccache/smoke.toml:ro",
+                  image, "--config", "/etc/httpccache/smoke.toml",
+              ], stdout=subprocess.DEVNULL)
+              try:
+                  deadline = time.monotonic() + 10.0
+                  ready = False
+                  while time.monotonic() < deadline:
+                      try:
+                          with socket.create_connection(("127.0.0.1", a_port), timeout=0.3) as sock:
+                              sock.sendall(b"GET /healthz HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n")
+                              if b"200 OK" in sock.recv(4096):
+                                  ready = True
+                                  break
+                      except OSError:
+                          time.sleep(0.1)
+                  if not ready:
+                      logs = subprocess.run(["docker", "logs", cname], text=True, capture_output=True)
+                      raise AssertionError(f"distroless-h2 L2 container failed /healthz:\n{logs.stdout}\n{logs.stderr}")
+                  subprocess.check_call(["docker", "stop", "-t", "5", cname], stdout=subprocess.DEVNULL)
+                  rc = subprocess.check_output(
+                      ["docker", "inspect", "--format", "{{.State.ExitCode}}", cname], text=True
+                  ).strip()
+                  assert rc == "0", f"expected clean exit 0, got {rc}"
+              finally:
+                  subprocess.run(["docker", "rm", "-f", cname], check=False, stdout=subprocess.DEVNULL)
+
+          print("distroless-h2 TLS trust-store & /var/cache/httpccache smoke check PASSED")
+          PY

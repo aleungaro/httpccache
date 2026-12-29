@@ -86,8 +86,8 @@ struct alignas(64) WorkerStats {
     std::atomic<int64_t> active_connections{0};
     std::array<std::atomic<uint64_t>, kLatencyBucketCount> miss_latency_buckets{};
 
-    // --- Compactly paired per-route & per-upstream counters ---
-    std::array<EntityPairCounters, kMaxMetricEntities> entity_stats{};
+    // --- Compactly paired per-route & per-upstream counters (CL5: 64B-aligned so [0] fits in 1 CL) ---
+    alignas(64) std::array<EntityPairCounters, kMaxMetricEntities> entity_stats{};
 
     // --- Cold / infrequent counters & gauges ---
     std::atomic<uint64_t> revalidations_304{0};

@@ -398,6 +398,11 @@ private:
                     const uint32_t ver = ++item_version_;
                     resp_body = std::format("updated:v{}:{}", ver, body_in);
                     extra_hdrs = "Cache-Control: no-store\r\n";
+                } else if (path == "/vary-host-parity" || path == "/vary-host-parity-2") {
+                    std::scoped_lock lk(mu_);
+                    const uint32_t hit_no = ++path_hits_[path];
+                    resp_body = std::format("vary-host path={} hit={}", path, hit_no);
+                    extra_hdrs = "Cache-Control: public, max-age=60\r\nVary: Host\r\n";
                 } else {
                     std::scoped_lock lk(mu_);
                     const uint32_t hit_no = ++path_hits_[path];
@@ -673,6 +678,50 @@ public:
         return sid;
     }
 
+    int32_t submit_custom_request(
+        std::string_view method,
+        std::string_view path,
+        std::string_view authority,
+        const std::vector<std::pair<std::string, std::string>>& extra_headers,
+        std::string body,
+        bool include_content_length,
+        bool hold_open) {
+        std::vector<nghttp2_nv> nva;
+        nva.push_back(make_nv(":method", method));
+        nva.push_back(make_nv(":scheme", "https"));
+        nva.push_back(make_nv(":path", path));
+        nva.push_back(make_nv(":authority", authority));
+        std::string cl_str;
+        if (include_content_length && !body.empty()) {
+            cl_str = std::to_string(body.size());
+            nva.push_back(make_nv("content-length", cl_str));
+        }
+        for (const auto& [k, v] : extra_headers) {
+            nva.push_back(make_nv(k, v));
+        }
+
+        int32_t sid = -1;
+        if (body.empty() && !hold_open) {
+            sid = nghttp2_submit_request(sess_.get(), nullptr, nva.data(), nva.size(), nullptr,
+                                         nullptr);
+        } else {
+            auto payload = std::make_unique<UploadState>(std::move(body));
+            payload->hold_open = hold_open;
+            nghttp2_data_provider prd{};
+            prd.source.ptr = payload.get();
+            prd.read_callback = upload_read_cb;
+            sid = nghttp2_submit_request(sess_.get(), nullptr, nva.data(), nva.size(), &prd,
+                                         nullptr);
+            if (sid > 0) {
+                uploads_[sid] = std::move(payload);
+            }
+        }
+        if (sid > 0) {
+            responses_[sid] = H2Response{};
+        }
+        return sid;
+    }
+
     int32_t submit_deferred_get_without_end_stream(std::string_view path) {
         std::vector<nghttp2_nv> nva;
         nva.push_back(make_nv(":method", "GET"));
@@ -874,6 +923,12 @@ private:
             up->off += take;
         }
         if (up->off >= up->data.size()) {
+            if (up->hold_open) {
+                if (take > 0) {
+                    return static_cast<ssize_t>(take);
+                }
+                return NGHTTP2_ERR_DEFERRED;
+            }
             *data_flags |= NGHTTP2_DATA_FLAG_EOF;
         }
         return static_cast<ssize_t>(take);
@@ -2046,7 +2101,9 @@ private:
                             ? buf.substr(sp1 + 1, sp2 - sp1 - 1)
                             : "/";
                     buf.erase(0, pos + 4);
-                    h1_requests.fetch_add(1, std::memory_order_relaxed);
+                    if (path != "/healthz") {
+                        h1_requests.fetch_add(1, std::memory_order_relaxed);
+                    }
                     const std::string body =
                         std::format("h1-fallback conn={} path={}", conn_seq, path);
                     const std::string resp = std::format(
@@ -2408,5 +2465,187 @@ TEST(Http2, V301H2UpstreamBackpressureAndPostNonRetry) {
     }
 
     client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, V302HalfClosedLocalStreamReclaimsSlotsAndConnWindow) {
+    // v3.0.2 (#228 #2):
+    // 1. Early local responses (405 on TRACE, 413 on oversized lengthless POST) while client has
+    //    NOT sent END_STREAM (!req_eof) MUST emit RST_STREAM(NO_ERROR) via on_frame_send_cb so
+    //    streams_ and active_h2_streams_ are reclaimed immediately (never wedging worker cap).
+    // 2. Oversized lengthless POST uploads exceeding max_request_body_bytes across >512 KiB total
+    //    MUST reclaim st.req_unconsumed_h2_data + len on the connection flow-control window.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_tls_h2_config(origin.port(), pki, /*enable_h2=*/true, /*max_streams=*/16);
+    cfg.server.workers = 1;
+    cfg.server.max_total_h2_streams = 2;
+    cfg.limits.max_request_body_bytes = 64u * 1024u;
+    auto cfg_ptr = std::make_shared<const config::Config>(std::move(cfg));
+
+    proxy::Server server(cfg_ptr);
+    ASSERT_OK(server.start());
+
+    H2TestClient client;
+    ASSERT_TRUE(client.connect(server.bound_port(), pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(client.negotiated_alpn(), "h2");
+
+    // 1. Send 6 TRACE requests with hold_open=true (no client END_STREAM) under worker cap = 2.
+    //    Each receives 405 + RST_STREAM(NO_ERROR) and frees its active_h2_streams slot immediately.
+    for (int i = 0; i < 6; ++i) {
+        const int32_t sid = client.submit_custom_request(
+            "TRACE", std::format("/trace-{}", i), "localhost", {}, "", false, /*hold_open=*/true);
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(client.pump_until([&]() { return client.response(sid).closed; }, 4000));
+        EXPECT_EQ(client.response(sid).status, 405);
+    }
+
+    // 2. Send 10 oversized lengthless POST uploads (80 KiB each = 800 KiB > 512 KiB kConnLocalWindow)
+    //    with hold_open=true (no client END_STREAM). Every stream returns 413 and reclaims both
+    //    active_h2_streams and connection flow-control window so none wedge.
+    const std::string big_chunk(80u * 1024u, 'X');
+    for (int i = 0; i < 10; ++i) {
+        const int32_t sid = client.submit_custom_request(
+            "POST", std::format("/big-413-{}", i), "localhost", {}, big_chunk,
+            /*include_content_length=*/false, /*hold_open=*/true);
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(client.pump_until([&]() { return client.response(sid).closed; }, 4000));
+        EXPECT_EQ(client.response(sid).status, 413);
+    }
+
+    for (int i = 0; i < 40 && server.stats_snapshot().active_h2_streams > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(server.stats_snapshot().active_h2_streams, 0LL);
+
+    // Subsequent normal request succeeds cleanly on the same connection.
+    const int32_t s_ok = client.submit_request("GET", "/after-reclaim-ok");
+    ASSERT_TRUE(s_ok > 0);
+    ASSERT_TRUE(client.pump_until([&]() { return client.response(s_ok).closed; }, 4000));
+    EXPECT_EQ(client.response(s_ok).status, 200);
+    EXPECT_FALSE(client.response(s_ok).got_rst);
+
+    client.close();
+    server.shutdown_gracefully();
+}
+
+TEST(Http2, V302ShieldMaxContentLengthOnLengthlessDataAndHostVaryParity) {
+    // v3.0.2 (#226 #5, #229 #2):
+    // 1. On lengthless H2 DATA jumping directly past global max_request_body_bytes, a tighter
+    //    Shield max_content_length rule enforces its status/counter (403 + shield_rule_blocked)
+    //    before global 413.
+    // 2. Shield header_name="Host" rules match H2 :authority identically to HTTP/1.1 Host.
+    // 3. Vary: Host shares identical cache keys between HTTP/1.1 and HTTP/2 clients.
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockOrigin origin;
+    ASSERT_TRUE(origin.start());
+
+    auto cfg = make_tls_h2_config(origin.port(), pki);
+    cfg.server.workers = 1;
+    cfg.limits.max_request_body_bytes = 1024;
+    cfg.shield.enabled = true;
+    cfg.shield.mode = config::ShieldMode::Enforce;
+
+    config::ShieldRuleConfig body_rule;
+    body_rule.name = "h2_tight_body";
+    body_rule.route_prefix = "/shield-upload";
+    body_rule.max_content_length = 64;
+    body_rule.status = 403;
+    cfg.shield.rules.push_back(std::move(body_rule));
+
+    config::ShieldRuleConfig host_rule;
+    host_rule.name = "h2_block_host";
+    host_rule.header_name = "Host";
+    host_rule.header_contains = {"blocked.example"};
+    host_rule.status = 403;
+    cfg.shield.rules.push_back(std::move(host_rule));
+
+    proxy::Server server(std::make_shared<const config::Config>(std::move(cfg)));
+    ASSERT_OK(server.start());
+    const uint16_t port = server.bound_port();
+
+    H2TestClient h2;
+    ASSERT_TRUE(h2.connect(port, pki.ca.cert_path, {"h2"}));
+    ASSERT_EQ(h2.negotiated_alpn(), "h2");
+
+    // 1. Lengthless H2 POST with 2048B DATA (> global 1024B AND > tighter Shield 64B) -> 403!
+    {
+        const uint64_t before = server.stats_snapshot().shield_rule_blocked;
+        const int32_t sid = h2.submit_custom_request(
+            "POST", "/shield-upload", "localhost", {}, std::string(2048, 'B'),
+            /*include_content_length=*/false, /*hold_open=*/false);
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(h2.pump_until([&]() { return h2.response(sid).closed; }, 4000));
+        EXPECT_EQ(h2.response(sid).status, 403);
+        EXPECT_GE(server.stats_snapshot().shield_rule_blocked, before + 1u);
+    }
+
+    // 2. Shield header_name="Host" rule blocks H2 request with :authority=blocked.example -> 403!
+    {
+        const uint64_t before = server.stats_snapshot().shield_rule_blocked;
+        const int32_t sid = h2.submit_custom_request(
+            "GET", "/host-check", "blocked.example", {}, "", false, false);
+        ASSERT_TRUE(sid > 0);
+        ASSERT_TRUE(h2.pump_until([&]() { return h2.response(sid).closed; }, 4000));
+        EXPECT_EQ(h2.response(sid).status, 403);
+        EXPECT_GE(server.stats_snapshot().shield_rule_blocked, before + 1u);
+    }
+
+    // 3. Vary: Host parity between TLS HTTP/1.1 and HTTP/2.
+    auto send_tls_h1 = [&](std::string_view req_bytes) -> std::string {
+        H2TestClient h1;
+        if (!h1.connect(port, pki.ca.cert_path, {"http/1.1"})) return {};
+        if (h1.negotiated_alpn() != "http/1.1") return {};
+        size_t sent = 0;
+        while (sent < req_bytes.size()) {
+            const int w = SSL_write(h1.raw_ssl(), req_bytes.data() + sent,
+                                    static_cast<int>(req_bytes.size() - sent));
+            if (w <= 0) return {};
+            sent += static_cast<size_t>(w);
+        }
+        std::string resp;
+        char buf[4096];
+        while (true) {
+            const int r = SSL_read(h1.raw_ssl(), buf, static_cast<int>(sizeof(buf)));
+            if (r <= 0) break;
+            resp.append(buf, static_cast<size_t>(r));
+        }
+        h1.close();
+        return resp;
+    };
+
+    // 3a. Prime via HTTP/1.1 -> HIT via HTTP/2!
+    const std::string h1_prime = send_tls_h1(
+        "GET /vary-host-parity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    ASSERT_NE(h1_prime.find("HTTP/1.1 200 OK"), std::string::npos);
+    EXPECT_EQ(origin.get_count("/vary-host-parity"), 1u);
+
+    const int32_t s_h2_hit = h2.submit_request("GET", "/vary-host-parity");
+    ASSERT_TRUE(s_h2_hit > 0);
+    ASSERT_TRUE(h2.pump_until([&]() { return h2.response(s_h2_hit).closed; }, 4000));
+    EXPECT_EQ(h2.response(s_h2_hit).status, 200);
+    EXPECT_NE(h2.response(s_h2_hit).header_value("cache-status").find("hit"), std::string::npos);
+    EXPECT_EQ(origin.get_count("/vary-host-parity"), 1u);
+
+    // 3b. Prime via HTTP/2 -> HIT via HTTP/1.1!
+    const int32_t s_h2_prime = h2.submit_request("GET", "/vary-host-parity-2");
+    ASSERT_TRUE(s_h2_prime > 0);
+    ASSERT_TRUE(h2.pump_until([&]() { return h2.response(s_h2_prime).closed; }, 4000));
+    EXPECT_EQ(h2.response(s_h2_prime).status, 200);
+    EXPECT_EQ(origin.get_count("/vary-host-parity-2"), 1u);
+
+    const std::string h1_hit = send_tls_h1(
+        "GET /vary-host-parity-2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    ASSERT_NE(h1_hit.find("HTTP/1.1 200 OK"), std::string::npos);
+    EXPECT_NE(h1_hit.find("hit"), std::string::npos);
+    EXPECT_EQ(origin.get_count("/vary-host-parity-2"), 1u);
+
+    h2.close();
     server.shutdown_gracefully();
 }

@@ -388,7 +388,11 @@ bool CompiledShieldPolicy::rule_matches_head_predicates(const CompiledRule& rule
     }
 
     if (!rule.header_name.empty()) {
+        const bool check_host = ascii_iequals(rule.header_name, "host") && !req.host.empty();
         if (rule.header_missing) {
+            if (check_host) {
+                return false;
+            }
             for (const auto& h : req.headers) {
                 if (ascii_iequals(h.name.view(req_base), rule.header_name)) {
                     return false;
@@ -396,24 +400,37 @@ bool CompiledShieldPolicy::rule_matches_head_predicates(const CompiledRule& rule
             }
         } else if (!rule.header_contains_lower.empty()) {
             bool matched = false;
-            for (const auto& h : req.headers) {
-                if (!ascii_iequals(h.name.view(req_base), rule.header_name)) continue;
-                const std::string_view val = h.value.view(req_base);
+            if (check_host) {
+                const std::string_view host_val = req.host.view(req_base);
                 for (const auto& needle : rule.header_contains_lower) {
-                    if (ascii_icontains_prelowered(val, needle)) {
+                    if (ascii_icontains_prelowered(host_val, needle)) {
                         matched = true;
                         break;
                     }
                 }
-                if (matched) break;
+            }
+            if (!matched) {
+                for (const auto& h : req.headers) {
+                    if (!ascii_iequals(h.name.view(req_base), rule.header_name)) continue;
+                    const std::string_view val = h.value.view(req_base);
+                    for (const auto& needle : rule.header_contains_lower) {
+                        if (ascii_icontains_prelowered(val, needle)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
+                }
             }
             if (!matched) return false;
         } else {
-            bool present = false;
-            for (const auto& h : req.headers) {
-                if (ascii_iequals(h.name.view(req_base), rule.header_name)) {
-                    present = true;
-                    break;
+            bool present = check_host;
+            if (!present) {
+                for (const auto& h : req.headers) {
+                    if (ascii_iequals(h.name.view(req_base), rule.header_name)) {
+                        present = true;
+                        break;
+                    }
                 }
             }
             if (!present) return false;
@@ -590,7 +607,7 @@ void WorkerRateLimiter::configure(const config::ShieldConfig& cfg) {
                                       .hash_tag = 0u,
                                       .key = {},
                                       .occupied = 0u,
-                                      .ref_bit = 0u,
+                                      .pad = 0u,
                                   });
         mask_ = target_cap - 1u;
         occupied_ = 0u;
@@ -624,7 +641,6 @@ WorkerRateLimiter::Slot& WorkerRateLimiter::find_or_insert_slot(const ClientNetK
         Slot& s = table_[idx];
         if (s.occupied) {
             if (s.hash_tag == tag && s.key == key) {
-                s.ref_bit = 1u;
                 return s;
             }
         } else if (first_empty == table_.size()) {
@@ -640,7 +656,6 @@ WorkerRateLimiter::Slot& WorkerRateLimiter::find_or_insert_slot(const ClientNetK
         s.hash_tag = tag;
         s.key = key;
         s.occupied = 1u;
-        s.ref_bit = 1u;
         ++occupied_;
         return s;
     }
@@ -685,7 +700,6 @@ WorkerRateLimiter::Slot& WorkerRateLimiter::find_or_insert_slot(const ClientNetK
     dst.hash_tag = tag;
     dst.key = key;
     dst.occupied = 1u;
-    dst.ref_bit = 1u;
     ++evictions_;
     return dst;
 }

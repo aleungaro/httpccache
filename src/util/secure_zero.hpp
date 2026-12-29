@@ -30,8 +30,10 @@ inline void secure_zero(void* ptr, size_t len) noexcept {
 }
 
 inline void secure_zero_string(std::string& s) noexcept {
-    if (!s.empty()) {
-        secure_zero(s.data(), s.size());
+    const size_t cap = s.capacity();
+    if (cap > 0) {
+        s.resize(cap, '\0');
+        secure_zero(s.data(), cap);
     }
     s.clear();
 }

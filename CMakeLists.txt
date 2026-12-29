@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(httpccache
-    VERSION 3.0.1
+    VERSION 3.0.2
     DESCRIPTION "Zero-dependency C++23 HTTP/1.1 caching reverse proxy with opt-in TLS 1.3 and HTTP/2"
     LANGUAGES CXX
 )
@@ -571,13 +571,24 @@ if(HTTPCCACHE_ENABLE_FUZZER AND PROJECT_IS_TOP_LEVEL)
     )
 
     httpccache_add_fuzzer(
-        NAME fuzz_admin_h2
+        NAME fuzz_admin
         SOURCES tests/fuzz/fuzz_admin_h2.cpp
         LIBS httpccache_admin httpccache_cache
     )
+    target_compile_definitions(fuzz_admin PRIVATE HTTPCCACHE_LIBFUZZER_ADMIN=1)
     if(HTTPCCACHE_ENABLE_H2)
-        target_compile_definitions(fuzz_admin_h2 PRIVATE HTTPCCACHE_ENABLE_H2=1)
-        target_link_libraries(fuzz_admin_h2 PRIVATE httpccache_proxy PkgConfig::NGHTTP2)
+        target_compile_definitions(fuzz_admin PRIVATE HTTPCCACHE_ENABLE_H2=1)
+        target_link_libraries(fuzz_admin PRIVATE httpccache_proxy PkgConfig::NGHTTP2)
+
+        httpccache_add_fuzzer(
+            NAME fuzz_h2
+            SOURCES tests/fuzz/fuzz_admin_h2.cpp
+            LIBS httpccache_admin httpccache_cache httpccache_proxy PkgConfig::NGHTTP2
+        )
+        target_compile_definitions(fuzz_h2 PRIVATE
+            HTTPCCACHE_ENABLE_H2=1
+            HTTPCCACHE_LIBFUZZER_H2=1
+        )
     endif()
 endif()
 

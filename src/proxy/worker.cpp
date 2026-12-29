@@ -119,8 +119,7 @@ uint16_t Worker::bound_port() const noexcept {
     return listen_fd_.valid() ? net::get_bound_port(listen_fd_.get()) : 0;
 }
 
-VoidResult Worker::start(int pin_cpu) {
-    pin_cpu_ = pin_cpu;
+VoidResult Worker::init_reactor_inline() {
     if (auto r = reactor_.init(); !r) return r;
 
     reactor_.set_wakeup_handler([this]() { drain_inbox(); });
@@ -132,6 +131,12 @@ VoidResult Worker::start(int pin_cpu) {
     last_heartbeat_ms_.store(
         SystemClock::instance().now_mono().time_since_epoch().count() / 1'000'000LL,
         std::memory_order_relaxed);
+    return {};
+}
+
+VoidResult Worker::start(int pin_cpu) {
+    pin_cpu_ = pin_cpu;
+    if (auto r = init_reactor_inline(); !r) return r;
 
     if (listen_fd_.valid()) {
         auto tok = reactor_.add_fd(listen_fd_.get(), EPOLLIN, [this](uint32_t) {

@@ -45,6 +45,7 @@ namespace {
     copy->wire_content_length = orig.wire_content_length;
     copy->l2_generation = 0;
     copy->l2_seg_id = 0;
+    copy->from_l2 = orig.from_l2;
 
     // Zero-copy share of immutable static_headers + body storage (eliminates up to 2 MiB memcpy
     // under exclusive shard.mu_ and avoids 2x RSS spike during large soft purges).
@@ -503,9 +504,10 @@ L1PutResult L1S3FifoCache::put_detailed(const PrimaryKey& key,
         }
 
         auto it = shard.primary_index.find(PrehashedKeyView{node->primary_key, node->primary_hash});
-        // V1610-HIGH-02: Never let a lagging L2 promotion (l2_generation != 0) overwrite a live
-        // L1 Response variant (which may be a fresher upstream store with a lower put_seq).
-        if (node->response->l2_generation != 0 && it != shard.primary_index.end()) {
+        // V1610-HIGH-02: Never let a lagging L2 promotion (from_l2 or l2_generation != 0)
+        // overwrite a live L1 Response variant (which may be a fresher upstream store).
+        if ((node->response->from_l2 || node->response->l2_generation != 0) &&
+            it != shard.primary_index.end()) {
             const auto& existing_bucket = it->second;
             for (uint8_t i = 0; i < existing_bucket.size(); ++i) {
                 const CacheEntry* existing = existing_bucket.at(i);
@@ -1189,19 +1191,46 @@ void L1S3FifoCache::evict_from_main(Shard& shard,
         if (demote_out && e->kind == EntryKind::Response && e->response &&
             !e->response->requires_revalidation &&
             e->response->remaining_ttl_s(now_mono_ns) >= opts_.min_l2_ttl_s) {
+            const uint64_t demote_bulk_gen = std::max(
+                e->put_bulk_gen, l1_completed_bulk_purge_gen_.load(std::memory_order_acquire));
             // V162-LOW-01: push_back BEFORE fetch_add so bad_alloc never leaks inflight_demotes_.
             demote_out->push_back(L1DemoteCandidate{
                 .key = PrimaryKey{.raw = e->primary_key, .hash = e->primary_hash},
                 .response = e->response,
                 .observed_epoch = observed_ep,
                 .put_seq = e->put_seq,
-                .bulk_purge_gen = e->put_bulk_gen,
+                .bulk_purge_gen = demote_bulk_gen,
             });
             inflight_demotes_.fetch_add(1, std::memory_order_release);
         }
         deferred_drops.push(owned_e.get());
         (void)owned_e.release();
         if (evict_out) ++evict_out->main_evictions;
+    }
+}
+
+uint64_t L1S3FifoCache::begin_bulk_purge() {
+    std::scoped_lock lk(bulk_purge_mu_);
+    if (active_bulk_purges_.size() == active_bulk_purges_.capacity()) {
+        active_bulk_purges_.reserve(std::max<size_t>(4u, active_bulk_purges_.capacity() * 2u));
+    }
+    const uint64_t gen = bulk_purge_gen_.fetch_add(1, std::memory_order_seq_cst) + 1;
+    active_bulk_purges_.push_back(gen);
+    last_tracked_bulk_purge_gen_ = gen;
+    return gen;
+}
+
+void L1S3FifoCache::finish_bulk_purge(uint64_t gen) noexcept {
+    std::scoped_lock lk(bulk_purge_mu_);
+    if (const auto it = std::find(active_bulk_purges_.begin(), active_bulk_purges_.end(), gen);
+        it != active_bulk_purges_.end()) {
+        active_bulk_purges_.erase(it);
+    }
+    const uint64_t completed = active_bulk_purges_.empty()
+                                   ? last_tracked_bulk_purge_gen_
+                                   : (active_bulk_purges_.front() - 1u);
+    if (completed > l1_completed_bulk_purge_gen_.load(std::memory_order_relaxed)) {
+        l1_completed_bulk_purge_gen_.store(completed, std::memory_order_release);
     }
 }
 

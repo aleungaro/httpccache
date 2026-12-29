@@ -241,6 +241,9 @@ public:
     int slow_path_delay_ms{150};
     size_t large_get_body_bytes{0};
     bool drop_after_request_received{false};
+    bool rst_no_error_before_end_stream{false};
+    std::atomic<bool> rst_conn1_now{false};
+    std::atomic<bool> conn1_rst_closed{false};
     uint32_t send_interim_1xx_count{0};
     uint32_t send_trailer_count{0};
 
@@ -490,6 +493,15 @@ private:
             std::memcpy(buf, st.resp_body.data() + st.resp_off, take);
             st.resp_off += take;
         }
+        if (ctx->origin->rst_no_error_before_end_stream) {
+            if (take > 0) {
+                return static_cast<ssize_t>(take);
+            }
+            // All partial bytes already sent without END_STREAM; now send RST_STREAM(NO_ERROR).
+            (void)nghttp2_submit_rst_stream(ctx->session, NGHTTP2_FLAG_NONE, stream_id,
+                                            NGHTTP2_NO_ERROR);
+            return NGHTTP2_ERR_DEFERRED;
+        }
         if (st.resp_off == st.resp_body.size()) {
             *data_flags |= NGHTTP2_DATA_FLAG_EOF;
             if (ctx->origin->send_trailer_count > 0) {
@@ -670,6 +682,19 @@ private:
                                                          nullptr);
                         }
                     }
+                    if (rst_no_error_before_end_stream) {
+                        st->resp_body = "partial-";
+                        const std::array<nghttp2_nv, 2> hdrs{{
+                            make_nv(":status", "200"),
+                            make_nv("content-type", "text/plain"),
+                        }};
+                        nghttp2_data_provider prd{};
+                        prd.source.ptr = nullptr;
+                        prd.read_callback = &MockH2Origin::resp_read_cb;
+                        (void)nghttp2_submit_response(sess.get(), sid, hdrs.data(), hdrs.size(),
+                                                      &prd);
+                        continue;
+                    }
                     const std::string conn_hdr = std::to_string(conn_seq);
                     const std::string cl_hdr = std::to_string(st->resp_body.size());
                     const std::array<nghttp2_nv, 4> hdrs{{
@@ -685,6 +710,16 @@ private:
                 }
             }
 
+            if (conn_seq == 1 && rst_conn1_now.load(std::memory_order_acquire)) {
+                struct linger lg{};
+                lg.l_onoff = 1;
+                lg.l_linger = 0;
+                (void)::setsockopt(ufd.get(), SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                ssl.reset();
+                ufd.reset();
+                conn1_rst_closed.store(true, std::memory_order_release);
+                return;
+            }
             if (ctx.force_drop) {
                 break;
             }
@@ -1910,6 +1945,222 @@ TEST(H2Upstream, V301NegativeAlpnCacheAvoidsSecondHandshake) {
     // purge_profile clears matching negative ALPN cache entries.
     pool.purge_profile("negcache");
     EXPECT_FALSE(pool.is_alpn_negatively_cached(pool_key, tls_ctx, "localhost"));
+
+    pool.close_all();
+    origin.stop();
+}
+
+TEST(H2Upstream, V302RstStreamNoErrorBeforeEndStreamTriggersError) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockH2Origin origin;
+    origin.rst_no_error_before_end_stream = true;
+    ASSERT_TRUE(origin.start(pki.server.cert_path, pki.server.key_path));
+
+    auto tls_ctx = make_h2_client_ctx(pki, /*http2=*/true);
+    ASSERT_TRUE(tls_ctx != nullptr);
+
+    net::Reactor reactor;
+    ASSERT_OK(reactor.init());
+    upstream::H2UpstreamPool pool(reactor, SystemClock::instance());
+
+    const config::EndpointAddr ep{.host = "127.0.0.1", .port = origin.port()};
+    const std::string pool_key = std::format("127.0.0.1:{}|rstnoerr", origin.port());
+
+    bool got_headers = false;
+    uint16_t status_code = 0;
+    bool clean_eof = false;
+    bool reset_fired = false;
+    bool error_fired = false;
+    bool before_sent = true;
+    ErrorCode err_code = ErrorCode::None;
+    std::string err_msg;
+    std::string received_body;
+
+    upstream::H2UpstreamRequest req{
+        .method = "GET",
+        .scheme = "https",
+        .authority = "localhost",
+        .path = "/truncated-rst-no-error",
+    };
+    upstream::H2UpstreamCallbacks cbs;
+    cbs.on_headers = [&](uint16_t sc, std::vector<std::pair<std::string, std::string>>, bool es) {
+        got_headers = true;
+        status_code = sc;
+        if (es) {
+            clean_eof = true;
+            reactor.stop();
+        }
+    };
+    cbs.on_data = [&](std::span<const std::byte> chunk, bool es) {
+        received_body.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+        if (es) {
+            clean_eof = true;
+            reactor.stop();
+        }
+    };
+    cbs.on_reset = [&](uint32_t) {
+        reset_fired = true;
+        reactor.stop();
+    };
+    cbs.on_error_detail = [&](Error err, bool before) {
+        error_fired = true;
+        before_sent = before;
+        err_code = err.code;
+        err_msg = err.message;
+        reactor.stop();
+    };
+
+    ASSERT_NE(pool.start_stream(pool_key, ep, "localhost", tls_ctx, req, std::move(cbs), 3000),
+              0u);
+
+    auto stop_timer = reactor.schedule_after(std::chrono::milliseconds(3000), [&]() {
+        reactor.stop();
+    });
+    reactor.run();
+    reactor.cancel_timer(stop_timer);
+
+    EXPECT_TRUE(got_headers);
+    EXPECT_EQ(status_code, 200u);
+    EXPECT_EQ(received_body, "partial-");
+    EXPECT_FALSE(clean_eof);
+    EXPECT_FALSE(reset_fired);
+    EXPECT_TRUE(error_fired);
+    EXPECT_FALSE(before_sent);
+    EXPECT_EQ(err_code, ErrorCode::ProtocolError);
+    EXPECT_TRUE(err_msg.find("END_STREAM") != std::string::npos);
+    EXPECT_EQ(pool.active_stream_count(), 0u);
+
+    pool.close_all();
+    origin.stop();
+}
+
+TEST(H2Upstream, V302DeferredFailureDetachesConnImmediately) {
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    MockH2Origin origin;
+    ASSERT_TRUE(origin.start(pki.server.cert_path, pki.server.key_path));
+
+    auto tls_ctx = make_h2_client_ctx(pki, /*http2=*/true);
+    ASSERT_TRUE(tls_ctx != nullptr);
+
+    net::Reactor reactor;
+    ASSERT_OK(reactor.init());
+    upstream::H2UpstreamPool pool(reactor, SystemClock::instance());
+
+    const config::EndpointAddr ep{.host = "127.0.0.1", .port = origin.port()};
+    const std::string pool_key = std::format("127.0.0.1:{}|deferdetach", origin.port());
+
+    // 1. Warm conn #1 so it sits idle & Active in bucket.conns, then inside the same reactor
+    //    run have origin RST conn #1 before returning to epoll_wait so conn #1 is still Active
+    //    in bucket.conns when stream #1 and stream #2 are submitted back-to-back in the same tick.
+    bool warm_done = false;
+    bool s1_failed = false;
+    bool s2_done = false;
+    bool s2_failed = false;
+    std::string s2_body;
+    size_t active_after_s1 = 99;
+    size_t draining_after_s1 = 99;
+    size_t active_after_s2 = 99;
+    size_t draining_after_s2 = 99;
+
+    {
+        upstream::H2UpstreamRequest req{
+            .method = "GET", .scheme = "https", .authority = "localhost", .path = "/warm"};
+        upstream::H2UpstreamCallbacks cbs;
+        cbs.on_data = [&](std::span<const std::byte>, bool es) {
+            if (!es) {
+                return;
+            }
+            warm_done = true;
+
+            // Have origin RST conn #1 without TLS close_notify while we are still inside this
+            // reactor tick (before epoll_wait can observe EPOLLIN/EPOLLERR on conn #1).
+            origin.rst_conn1_now.store(true, std::memory_order_release);
+            const auto rst_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!origin.conn1_rst_closed.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < rst_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+            // Stream #1 picks stale Active conn #1 -> pump_writes(/*defer_errors=*/true) hits
+            // ECONNRESET/EPIPE -> schedule_deferred_failure() MUST detach conn #1 immediately!
+            {
+                upstream::H2UpstreamRequest req1{.method = "GET",
+                                                 .scheme = "https",
+                                                 .authority = "localhost",
+                                                 .path = "/stale-s1"};
+                upstream::H2UpstreamCallbacks cbs1;
+                cbs1.on_error_detail = [&](Error, bool) {
+                    s1_failed = true;
+                    if (s1_failed && (s2_done || s2_failed)) {
+                        reactor.stop();
+                    }
+                };
+                const uint64_t h1 = pool.start_stream(pool_key, ep, "localhost", tls_ctx, req1,
+                                                      std::move(cbs1), 3000);
+                EXPECT_NE(h1, 0u);
+            }
+
+            active_after_s1 = pool.active_connection_count();
+            draining_after_s1 = pool.draining_connection_count();
+
+            // Stream #2 in the SAME tick MUST spawn fresh conn #2 instead of reusing dying conn #1.
+            {
+                upstream::H2UpstreamRequest req2{.method = "GET",
+                                                 .scheme = "https",
+                                                 .authority = "localhost",
+                                                 .path = "/fresh-s2"};
+                upstream::H2UpstreamCallbacks cbs2;
+                cbs2.on_data = [&](std::span<const std::byte> chunk, bool es2) {
+                    s2_body.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+                    if (es2) {
+                        s2_done = true;
+                        if (s1_failed && s2_done) {
+                            reactor.stop();
+                        }
+                    }
+                };
+                cbs2.on_error_detail = [&](Error, bool) {
+                    s2_failed = true;
+                    reactor.stop();
+                };
+                const uint64_t h2 = pool.start_stream(pool_key, ep, "localhost", tls_ctx, req2,
+                                                      std::move(cbs2), 3000);
+                EXPECT_NE(h2, 0u);
+            }
+
+            active_after_s2 = pool.active_connection_count();
+            draining_after_s2 = pool.draining_connection_count();
+        };
+        cbs.on_error = [&](Error) { reactor.stop(); };
+        ASSERT_NE(pool.start_stream(pool_key, ep, "localhost", tls_ctx, req, std::move(cbs), 3000),
+                  0u);
+    }
+
+    auto stop_timer = reactor.schedule_after(std::chrono::milliseconds(4000), [&]() {
+        reactor.stop();
+    });
+    reactor.run();
+    reactor.cancel_timer(stop_timer);
+
+    EXPECT_TRUE(warm_done);
+    EXPECT_TRUE(origin.conn1_rst_closed.load(std::memory_order_acquire));
+    EXPECT_EQ(active_after_s1, 0u);
+    EXPECT_EQ(draining_after_s1, 1u);
+    EXPECT_EQ(active_after_s2, 1u);
+    EXPECT_EQ(draining_after_s2, 1u);
+    EXPECT_TRUE(s1_failed);
+    EXPECT_FALSE(s2_failed);
+    EXPECT_TRUE(s2_done);
+    EXPECT_EQ(s2_body, "conn=2 path=/fresh-s2");
+    EXPECT_EQ(origin.accepted_conns.load(), 2u);
+    EXPECT_EQ(pool.draining_connection_count(), 0u);
+    EXPECT_EQ(pool.active_connection_count(), 1u);
+    EXPECT_EQ(pool.active_stream_count(), 0u);
 
     pool.close_all();
     origin.stop();

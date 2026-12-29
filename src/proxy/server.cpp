@@ -291,8 +291,11 @@ TlsFileStatKey make_stat_key(const struct stat& st) noexcept {
     };
 }
 
+constexpr size_t kMaxHashedFileBytes = 16 * 1024 * 1024;
+
 bool validate_tls_stat(const struct stat& st, bool is_private_key) noexcept {
-    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > static_cast<off_t>(kMaxHashedFileBytes)) {
         return false;
     }
     if (is_private_key) {
@@ -379,7 +382,6 @@ bool hash_single_tls_file(const std::string& path,
         return false;
     }
 
-    constexpr size_t kMaxHashedFileBytes = 16 * 1024 * 1024;
     std::array<unsigned char, 4096> buf{};
     BufferCleanseGuard cleanse{buf.data(), buf.size()};
     size_t total = 0;
@@ -387,7 +389,9 @@ bool hash_single_tls_file(const std::string& path,
         const size_t want = std::min(buf.size(), kMaxHashedFileBytes - total);
         const ssize_t n = ::read(fd.get(), buf.data(), want);
         if (n > 0) {
-            (void)EVP_DigestUpdate(fmd.ptr, buf.data(), static_cast<size_t>(n));
+            if (EVP_DigestUpdate(fmd.ptr, buf.data(), static_cast<size_t>(n)) != 1) {
+                return false;
+            }
             total += static_cast<size_t>(n);
             continue;
         }
@@ -401,6 +405,17 @@ bool hash_single_tls_file(const std::string& path,
     }
     if (total == 0) {
         return false;
+    }
+    if (total == kMaxHashedFileBytes) {
+        unsigned char extra = 0;
+        BufferCleanseGuard cleanse_extra{&extra, 1};
+        ssize_t n = 0;
+        do {
+            n = ::read(fd.get(), &extra, 1);
+        } while (n < 0 && errno == EINTR);
+        if (n != 0) {
+            return false;
+        }
     }
     unsigned int dlen = 0;
     return EVP_DigestFinal_ex(fmd.ptr, out_sha256.data(), &dlen) == 1 && dlen == out_sha256.size();
@@ -495,10 +510,13 @@ bool hash_single_tls_file(const std::string& path,
 
             const uint64_t plen = static_cast<uint64_t>(f.path.size());
             const uint64_t fsize = static_cast<uint64_t>(meta.size);
-            (void)EVP_DigestUpdate(md.ptr, &plen, sizeof(plen));
-            (void)EVP_DigestUpdate(md.ptr, f.path.data(), f.path.size());
-            (void)EVP_DigestUpdate(md.ptr, &fsize, sizeof(fsize));
-            (void)EVP_DigestUpdate(md.ptr, fsha.data(), fsha.size());
+            if (EVP_DigestUpdate(md.ptr, &plen, sizeof(plen)) != 1 ||
+                EVP_DigestUpdate(md.ptr, f.path.data(), f.path.size()) != 1 ||
+                EVP_DigestUpdate(md.ptr, &fsize, sizeof(fsize)) != 1 ||
+                EVP_DigestUpdate(md.ptr, fsha.data(), fsha.size()) != 1) {
+                if (stat_cache != nullptr) stat_cache->clear();
+                return std::nullopt;
+            }
 
             if (stat_cache != nullptr) {
                 next_entries.push_back(TlsWatchStatCache::Entry{

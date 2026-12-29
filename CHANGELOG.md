@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.0.2] - 2026-12-29
+
+### Security & Reliability Fixes
+- **HTTP/2 Ingress & Upstream Pool Hardening (`h2_session`, `h2_upstream`, `client_conn`)**:
+  - Fixed `H2UpstreamConn::on_stream_close_cb` fabricating a clean EOF when an H2 origin aborts a lengthless response with `RST_STREAM(NGHTTP2_NO_ERROR)` before `END_STREAM`, preventing truncated responses and cache poisoning.
+  - Fixed ingress H2 half-closed (local) stream lifecycle leaks: on `413` body-limit rejection, `on_data_chunk_recv_cb` now reclaims `st.req_unconsumed_h2_data + len` on the connection window, clears `req_body_buf`, and resets (`NGHTTP2_CANCEL`) if response headers were already submitted; registered `on_frame_send_cb` to emit `RST_STREAM(NGHTTP2_NO_ERROR)` (RFC 9113 §8.1) whenever a response finishes (`END_STREAM`) while `!st.req_eof`, immediately reclaiming `streams_`, `active_h2_streams_`, and connection flow-control window.
+  - Enforced tighter Shield `max_content_length` status/counters ahead of global `max_request_body_bytes` `413` on lengthless H2 `DATA` frames (including single-frame jumps in the same read as `HEADERS`), and synthesized `"host"` into `StructuredRequest::head.headers` for 100% H1/H2 parity on both Shield `Host` rules and `Vary: Host` cache keys.
+  - Hardened `H2UpstreamConn::schedule_deferred_failure()` / `schedule_deferred_alpn_fallback()` with `deferred_fail_scheduled_` and immediate `retiring_ = true` + `on_conn_retiring()` detachment so dead connections cannot be re-selected in the same tick; immediately retired connections upon reaching stream ID `2^31 - 1`.
+- **WebSocket `101`, Balancer, TLS Watcher & `--healthcheck-https` (`client_conn`, `upstream_exchange`, `upstream_response`, `health`, `server`, `main`)**:
+  - Added `ClientConn::schedule_deferred_tunnel_drain()` for `State::Tunneling` `EPOLLHUP` tail drains (>64 KiB unread bytes after detaching hung-up upstream FD) and cleared `want_write_for_read` on `EPOLLHUP` in `on_tunnel_upstream_event()`, eliminating tunnel stalls and tail-frame truncation.
+  - Checked `up_->stream_deadline_ns` before `abort_client_stall(0)` in `TimerKind::ClientWrite` so backpressured `max_stream_duration_ms` expirations are not misattributed to `client_errors`.
+  - Passed request-scoped `SharedBackendHealth*` (`expected_health`) from `ClientConn` into `WorkerBalancer::{on_request_done,on_request_cancelled}()` so stale pre-reset half-open probes never clear a newly allocated `SharedBackendHealth::passive_half_open_inflight`.
+  - Hardened `Server` TLS file watcher (`validate_tls_stat` / `hash_single_tls_file` / `compute_tls_files_fingerprint`) to reject `>16 MiB` files, verify EOF at the cap, and check every `EVP_DigestUpdate()` return value.
+  - Fixed `--healthcheck-https` to ignore `SIGPIPE` (preventing exit `141` and preserving multi-address failover), send dynamic `Host:` derived from target `host[:port]` instead of hardcoded `localhost`, and strictly validate CRLF + delimiter after the 3-digit HTTP status code.
+- **Cache Engine, Native L7 Shield, Admin Plane & Secret Zeroization (`l1_s3fifo`, `l2_disk`, `manager`, `entry`, `shield`, `admin_server`, `secure_zero`, `reloader`)**:
+  - Restricted `L2DiskCache::has_newer_key_in_index()` tombstone suppression to single non-Vary slots so multi-Vary tag/soft purges cannot be skipped and resurrect purged sibling variants on restart.
+  - Added min-active `BulkPurgeFence` watermark tracking (`begin_bulk_purge` / `finish_bulk_purge`) so long-lived L1 entries continue demoting cleanly to L2 after >64 unrelated bulk purges.
+  - Added explicit `StoredResponse::from_l2` flag so `max-stale` L2 soft-purged hits promoted to L1 never collide with the `l2_generation == 0` fresh-upstream sentinel or hard-tombstone L2 SWR/SIE entries.
+  - Updated `CompiledShieldPolicy::rule_matches_head_predicates()` to evaluate `req.host` for `Host` rules alongside `req.headers`.
+  - Made `AdminServer::on_accept()` fail-closed when `cfg_.tls_enabled` has a null TLS context, rejected `update_tls_context(nullptr)` while running, pre-reserved `AdminConn::raw_head_buf` to prevent unzeroed bearer-token heap reallocations, and wiped full `capacity()` in `secure_zero_string()` (covering moved-from SSO tokens and `reloader.cpp`).
+- **Containers, Helm, Release Supply Chain & Fuzzing (`Dockerfile`, `deploy/helm`, `.github/workflows`, `CMakeLists.txt`, `worker`, `tests/fuzz`)**:
+  - Set `ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` and preserved `0700` (`65532:65532`) permissions on `/var/cache/httpccache` in `runtime-distroless`, with an offline distroless TLS trust-store & L2 smoke check in CI.
+  - Emitted `server.tls.auto_reload_interval_ms` in Helm `configmap.yaml` even when only admin/upstream TLS is enabled; pinned `BASE_IMAGE` to an immutable `@sha256` digest across Trivy scan and multi-arch push in `release.yml` and switched `core` `flavor_latest` to `"auto"`.
+  - Added `Worker::init_reactor_inline()` wiring `reap_pending_closes()` into `fuzz_h2`, split `fuzz_admin_h2` into dedicated `fuzz_admin` and `fuzz_h2` libFuzzer targets covering `PerIpRateLimiter`, `classify_json_content_type`, and `verify_bearer_auth_headers`, and expanded `fuzz_l2_recovery` with live v4 records + `try_enqueue_read()`.
+
+### Performance Improvements
+- Removed early short-TLS-record breaks in `Http2ClientSession::read_from_client()` and `H2UpstreamConn::read_from_origin()`, draining buffered TLS records up to the 256 KiB per-tick cap without extra `epoll_wait` round trips.
+- Aligned `WorkerStats::entity_stats` to 64 bytes (`alignas(64)`) so `entity_stats[0]` fits cleanly in a single cache line, and removed dead hot-path stores to `WorkerRateLimiter::Slot::ref_bit`.
+
+---
+
 ## [3.0.1] - 2026-12-27
 
 ### Security & Hardening Fixes

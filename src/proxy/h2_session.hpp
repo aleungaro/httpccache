@@ -137,6 +137,9 @@ private:
     static int on_frame_recv_cb(nghttp2_session* session,
                                 const nghttp2_frame* frame,
                                 void* user_data);
+    static int on_frame_send_cb(nghttp2_session* session,
+                                const nghttp2_frame* frame,
+                                void* user_data);
     static int on_invalid_frame_recv_cb(nghttp2_session* session,
                                         const nghttp2_frame* frame,
                                         int lib_error_code,

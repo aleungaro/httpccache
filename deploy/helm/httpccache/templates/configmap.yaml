@@ -32,6 +32,7 @@ data:
 
     [server.tls]
     enabled = {{ .Values.tls.ingress.enabled }}
+    auto_reload_interval_ms = {{ default 0 .Values.tls.ingress.autoReloadIntervalMs }}
 {{- if .Values.tls.ingress.enabled }}
     cert_file = "/etc/httpccache/tls/tls.crt"
     key_file = "/etc/httpccache/tls/tls.key"
@@ -49,7 +50,6 @@ data:
     http2 = {{ .Values.tls.ingress.http2 }}
     max_concurrent_streams = {{ .Values.tls.ingress.maxConcurrentStreams }}
     session_tickets = {{ .Values.tls.ingress.sessionTickets }}
-    auto_reload_interval_ms = {{ default 0 .Values.tls.ingress.autoReloadIntervalMs }}
 {{- range .Values.tls.ingress.certificates }}
 
     [[server.tls.certificates]]

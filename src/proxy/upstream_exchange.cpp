@@ -426,6 +426,7 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
     const auto& backend = cluster.backends[bidx];
     up.backend_idx = bidx;
     up.backend_id = backend.backend_id;
+    up.backend_shared_health = backend.health.get();
     up.backend_endpoint_key = backend.endpoint_key;
     up.is_half_open_probe = claimed_half_open;
     if (!is_retry && bg_reval_id_ == 0 && !up.h2_fallback_http1) {
@@ -437,8 +438,9 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
         if (claimed_half_open) {
             worker_.balancer().on_request_cancelled(
                 up.backend_id, up.backend_endpoint_key, snap.generation,
-                /*was_half_open_probe=*/true);
+                /*was_half_open_probe=*/true, up.backend_shared_health);
             up.is_half_open_probe = false;
+            up.backend_shared_health = nullptr;
         }
         throw;
     }
@@ -452,9 +454,11 @@ void ClientConn::start_upstream_fetch(bool is_retry) {
         // Fallback if TLS context was absent: re-run HTTP/1.1 path cleanly.
         if (up.upstream_started_in_balancer) {
             worker_.balancer().on_request_cancelled(
-                up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe);
+                up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe,
+                up.backend_shared_health);
             up.upstream_started_in_balancer = false;
             up.is_half_open_probe = false;
+            up.backend_shared_health = nullptr;
         }
         up.h2_fallback_http1 = true;
         start_upstream_fetch(is_retry);
@@ -1006,9 +1010,11 @@ void ClientConn::handle_upstream_io_error(bool during_connect, bool is_timeout) 
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us,
-            cluster.cfg, now_ns, snap.generation, up.is_half_open_probe);
+            cluster.cfg, now_ns, snap.generation, up.is_half_open_probe,
+            up.backend_shared_health);
         up.upstream_started_in_balancer = false;
         up.is_half_open_probe = false;
+        up.backend_shared_health = nullptr;
     }
     teardown_upstream(/*recycle_to_pool=*/false);
 
@@ -1121,9 +1127,11 @@ void ClientConn::teardown_upstream(bool recycle_to_pool) {
     if (up.upstream_started_in_balancer) {
         const auto& snap = active_snap();
         worker_.balancer().on_request_cancelled(
-            up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe);
+            up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe,
+            up.backend_shared_health);
         up.upstream_started_in_balancer = false;
         up.is_half_open_probe = false;
+        up.backend_shared_health = nullptr;
     }
 
     up.want_read_for_write = false;
@@ -1517,9 +1525,11 @@ void ClientConn::on_h2_upstream_fallback_http1() {
         if (up.upstream_started_in_balancer) {
             const auto& snap = active_snap();
             worker_.balancer().on_request_cancelled(
-                up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe);
+                up.backend_id, up.backend_endpoint_key, snap.generation, up.is_half_open_probe,
+                up.backend_shared_health);
             up.upstream_started_in_balancer = false;
             up.is_half_open_probe = false;
+            up.backend_shared_health = nullptr;
         }
         start_upstream_fetch(/*is_retry=*/false);
     } catch (const std::exception& ex) {

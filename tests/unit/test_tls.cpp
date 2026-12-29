@@ -2563,3 +2563,223 @@ TEST(Tls, V301HealthcheckHttpsAgainstMtlsAdminServer) {
 
     server.shutdown_gracefully();
 }
+
+TEST(Tls, V302HealthcheckHttpsSigpipeFailoverHostHeaderAndStrictStatusLine) {
+    // v3.0.2 (#228 #3):
+    // 1. `--healthcheck-https` ignores SIGPIPE on peer reset (exits 1 cleanly, never signal 13)
+    //    and fails over across multiple resolved addresses when the first address RSTs.
+    // 2. Sends Host: <host:port> (or <host> on 443) rather than hardcoded "Host: localhost".
+    // 3. Strictly validates HTTP status line (requires CRLF and space/EOL after 3rd digit).
+    const fs::path exe_path = fs::read_symlink("/proc/self/exe");
+    const fs::path bin_path = exe_path.parent_path() / "httpccache";
+    ASSERT_TRUE(fs::exists(bin_path));
+
+    EphemeralPki pki;
+    ASSERT_TRUE(pki.init());
+
+    SSL_CTX* raw_sctx = SSL_CTX_new(TLS_server_method());
+    ASSERT_NE(raw_sctx, nullptr);
+    struct CtxGuard {
+        SSL_CTX* p;
+        ~CtxGuard() {
+            if (p) SSL_CTX_free(p);
+        }
+    } sctx_guard{raw_sctx};
+    ASSERT_EQ(SSL_CTX_use_certificate_file(raw_sctx, pki.server1.cert_path.c_str(), SSL_FILETYPE_PEM),
+              1);
+    ASSERT_EQ(SSL_CTX_use_PrivateKey_file(raw_sctx, pki.server1.key_path.c_str(), SSL_FILETYPE_PEM),
+              1);
+
+    auto run_probe_status = [&](const std::vector<std::string>& args) -> int {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            std::vector<char*> argv;
+            argv.reserve(args.size() + 2);
+            std::string bin_s = bin_path.string();
+            argv.push_back(bin_s.data());
+            std::vector<std::string> copy = args;
+            for (auto& a : copy) {
+                argv.push_back(a.data());
+            }
+            argv.push_back(nullptr);
+            ::execv(bin_s.c_str(), argv.data());
+            ::_exit(127);
+        }
+        if (pid < 0) return -1;
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        return status;
+    };
+
+    // Custom TLS server verifying Host header, strict status-line parsing, and RST/SIGPIPE.
+    auto listen_res = net::create_listen_socket(
+        config::EndpointAddr{.host = "127.0.0.1", .port = 0}, /*reuseport=*/false, 64);
+    ASSERT_OK(listen_res);
+    UniqueFd listen_fd = std::move(*listen_res);
+    const uint16_t port = net::get_bound_port(listen_fd.get());
+    ASSERT_GT(port, 0u);
+
+    std::mutex mu;
+    std::string mode = "ok";
+    std::string last_req;
+    std::atomic<bool> stop{false};
+
+    std::thread srv_thr([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            struct pollfd pfd{.fd = listen_fd.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&pfd, 1, 20) <= 0) continue;
+            const int cfd = ::accept4(listen_fd.get(), nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) continue;
+            UniqueFd guard(cfd);
+            std::string cur_mode;
+            {
+                std::scoped_lock lk(mu);
+                cur_mode = mode;
+            }
+            if (cur_mode == "rst_immediate") {
+                struct linger lg{.l_onoff = 1, .l_linger = 0};
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                continue;
+            }
+            SSL* ssl = SSL_new(raw_sctx);
+            if (!ssl) continue;
+            SSL_set_fd(ssl, cfd);
+            if (SSL_accept(ssl) == 1) {
+                if (cur_mode == "rst_after_hs") {
+                    SSL_free(ssl);
+                    struct linger lg{.l_onoff = 1, .l_linger = 0};
+                    (void)::setsockopt(cfd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                    continue;
+                }
+                char buf[2048];
+                const int n = SSL_read(ssl, buf, static_cast<int>(sizeof(buf)));
+                if (n > 0) {
+                    std::scoped_lock lk(mu);
+                    last_req.assign(buf, static_cast<size_t>(n));
+                }
+                std::string_view resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                if (cur_mode == "no_crlf") {
+                    resp = "HTTP/1.1 200 OK";
+                } else if (cur_mode == "bad_digits") {
+                    resp = "HTTP/1.1 2000 OK\r\n\r\n";
+                } else if (cur_mode == "exact_12") {
+                    resp = "HTTP/1.1 204\r\n\r\n";
+                }
+                (void)SSL_write(ssl, resp.data(), static_cast<int>(resp.size()));
+                SSL_shutdown(ssl);
+            }
+            SSL_free(ssl);
+        }
+    });
+
+    const std::string target = std::format("127.0.0.1:{}", port);
+
+    // 1. Sends Host: 127.0.0.1:<port> (not hardcoded localhost) and exits 0 on 200 OK.
+    {
+        const int st = run_probe_status(
+            {"--healthcheck-https", target, "/ok", "--ca", pki.ca1.cert_path});
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 0);
+        std::scoped_lock lk(mu);
+        EXPECT_NE(last_req.find(std::format("Host: {}\r\n", target)), std::string::npos);
+    }
+
+    // 2. Truncated status line without CRLF -> exit 1.
+    {
+        {
+            std::scoped_lock lk(mu);
+            mode = "no_crlf";
+        }
+        const int st = run_probe_status(
+            {"--healthcheck-https", target, "/ok", "--ca", pki.ca1.cert_path});
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 1);
+    }
+
+    // 3. Invalid 4-digit status ("HTTP/1.1 2000 OK") -> exit 1.
+    {
+        {
+            std::scoped_lock lk(mu);
+            mode = "bad_digits";
+        }
+        const int st = run_probe_status(
+            {"--healthcheck-https", target, "/ok", "--ca", pki.ca1.cert_path});
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 1);
+    }
+
+    // 4. Valid minimal status line without reason phrase ("HTTP/1.1 204\r\n") -> exit 0.
+    {
+        {
+            std::scoped_lock lk(mu);
+            mode = "exact_12";
+        }
+        const int st = run_probe_status(
+            {"--healthcheck-https", target, "/ok", "--ca", pki.ca1.cert_path});
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 0);
+    }
+
+    // 5. Immediate RST & post-handshake RST must NOT kill probe with SIGPIPE (must exit 1 cleanly).
+    for (const char* rst_mode : {"rst_immediate", "rst_after_hs"}) {
+        {
+            std::scoped_lock lk(mu);
+            mode = rst_mode;
+        }
+        const int st = run_probe_status(
+            {"--healthcheck-https", target, "/ok", "--ca", pki.ca1.cert_path});
+        ASSERT_FALSE(WIFSIGNALED(st));
+        ASSERT_TRUE(WIFEXITED(st));
+        EXPECT_EQ(WEXITSTATUS(st), 1);
+    }
+
+    // 6. Dual-stack multi-IP failover: if [::1]:port can be bound alongside 127.0.0.1:port,
+    //    RST on ::1 must NOT abort via SIGPIPE and MUST fail over cleanly to 127.0.0.1 -> exit 0!
+    {
+        {
+            std::scoped_lock lk(mu);
+            mode = "ok";
+        }
+        UniqueFd v6_fd(::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        int one = 1;
+        bool v6_bound = false;
+        if (v6_fd.valid() &&
+            ::setsockopt(v6_fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0 &&
+            ::setsockopt(v6_fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0) {
+            sockaddr_in6 sin6{};
+            sin6.sin6_family = AF_INET6;
+            sin6.sin6_addr = in6addr_loopback;
+            sin6.sin6_port = htons(port);
+            if (::bind(v6_fd.get(), reinterpret_cast<const sockaddr*>(&sin6), sizeof(sin6)) == 0 &&
+                ::listen(v6_fd.get(), 16) == 0) {
+                v6_bound = true;
+            }
+        }
+        if (v6_bound) {
+            std::atomic<bool> stop_v6{false};
+            std::thread v6_thr([&]() {
+                while (!stop_v6.load(std::memory_order_acquire)) {
+                    struct pollfd pfd{.fd = v6_fd.get(), .events = POLLIN, .revents = 0};
+                    if (::poll(&pfd, 1, 20) <= 0) continue;
+                    const int cfd = ::accept4(v6_fd.get(), nullptr, nullptr, SOCK_CLOEXEC);
+                    if (cfd < 0) continue;
+                    struct linger lg{.l_onoff = 1, .l_linger = 0};
+                    (void)::setsockopt(cfd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+                    ::close(cfd);
+                }
+            });
+            const std::string lh_target = std::format("localhost:{}", port);
+            const int st = run_probe_status(
+                {"--healthcheck-https", lh_target, "/ok", "--ca", pki.ca1.cert_path});
+            stop_v6.store(true, std::memory_order_release);
+            v6_thr.join();
+            ASSERT_FALSE(WIFSIGNALED(st));
+            ASSERT_TRUE(WIFEXITED(st));
+            EXPECT_EQ(WEXITSTATUS(st), 0);
+        }
+    }
+
+    stop.store(true, std::memory_order_release);
+    srv_thr.join();
+}

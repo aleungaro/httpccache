@@ -253,9 +253,16 @@ public:
     [[nodiscard]] uint64_t current_bulk_purge_gen() const noexcept {
         return bulk_purge_gen_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t current_completed_bulk_purge_gen() const noexcept {
+        return l1_completed_bulk_purge_gen_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint64_t bump_bulk_purge_gen() noexcept {
         return bulk_purge_gen_.fetch_add(1, std::memory_order_seq_cst) + 1;
     }
+    // Track active bulk purges with a min-active watermark so surviving L1 entries advance their
+    // demote_bulk_gen past completed bulk purges without ever bypassing an in-flight purge.
+    [[nodiscard]] uint64_t begin_bulk_purge();
+    void finish_bulk_purge(uint64_t gen) noexcept;
 
 private:
     enum class QueueTag : uint8_t { None = 0, Small, Main };
@@ -481,6 +488,10 @@ private:
     // false-shares with read-mostly lookup fields (inval_epochs_, shard_mask_, shards_).
     alignas(64) std::atomic<uint64_t> inflight_demotes_{0};
     alignas(64) std::atomic<uint64_t> bulk_purge_gen_{0};
+    alignas(64) std::atomic<uint64_t> l1_completed_bulk_purge_gen_{0};
+    std::mutex bulk_purge_mu_;
+    std::vector<uint64_t> active_bulk_purges_;
+    uint64_t last_tracked_bulk_purge_gen_{0};
 };
 
 } // namespace httpccache::cache

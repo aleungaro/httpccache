@@ -51,9 +51,11 @@ bool ClientConn::try_handle_passthrough_client_conditionals() {
             1000.0;
         worker_.balancer().on_request_done(
             up_->backend_id, up_->backend_endpoint_key, /*failure=*/false, rtt_us,
-            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation, up_->is_half_open_probe);
+            snap.clusters[cluster_idx_].cfg, now_ns, snap.generation, up_->is_half_open_probe,
+            up_->backend_shared_health);
         up_->upstream_started_in_balancer = false;
         up_->is_half_open_probe = false;
+        up_->backend_shared_health = nullptr;
     }
     free_cache_body_buf();
     if (up_->reserved_inflight_bytes > 0) {
@@ -370,9 +372,11 @@ void ClientConn::handle_upstream_headers() {
                 1000.0;
             worker_.balancer().on_request_done(
                 up.backend_id, up.backend_endpoint_key, /*failure=*/false, rtt_us,
-                snap.clusters[cluster_idx_].cfg, now_mono, snap.generation, up.is_half_open_probe);
+                snap.clusters[cluster_idx_].cfg, now_mono, snap.generation, up.is_half_open_probe,
+                up.backend_shared_health);
             up.upstream_started_in_balancer = false;
             up.is_half_open_probe = false;
+            up.backend_shared_health = nullptr;
         }
 
         auto& hdrs = up.passthrough_hdr_scratch;
@@ -561,9 +565,11 @@ void ClientConn::handle_upstream_headers() {
                 1000.0;
             worker_.balancer().on_request_done(
                 up.backend_id, up.backend_endpoint_key, /*failure=*/false, rtt_us,
-                snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation, up.is_half_open_probe);
+                snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation, up.is_half_open_probe,
+                up.backend_shared_health);
             up.upstream_started_in_balancer = false;
             up.is_half_open_probe = false;
+            up.backend_shared_health = nullptr;
         }
         const bool recycle = resp.keep_alive && up.upstream_req_body_done &&
                              !up.upstream_no_recycle && up.upstream_write_buf.empty() &&
@@ -605,9 +611,10 @@ void ClientConn::handle_upstream_headers() {
                     1000.0;
                 worker_.balancer().on_request_done(
                     up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us, ucfg,
-                    now_retry, snap.generation, up.is_half_open_probe);
+                    now_retry, snap.generation, up.is_half_open_probe, up.backend_shared_health);
                 up.upstream_started_in_balancer = false;
                 up.is_half_open_probe = false;
+                up.backend_shared_health = nullptr;
             }
             teardown_upstream(/*recycle_to_pool=*/false);
             if (debug_log_enabled()) [[unlikely]] {
@@ -641,9 +648,10 @@ void ClientConn::handle_upstream_headers() {
                 worker_.balancer().on_request_done(
                     up.backend_id, up.backend_endpoint_key, /*failure=*/true, rtt_us,
                     snap.clusters[cluster_idx_].cfg, now_mono, snap.generation,
-                    up.is_half_open_probe);
+                    up.is_half_open_probe, up.backend_shared_health);
                 up.upstream_started_in_balancer = false;
                 up.is_half_open_probe = false;
+                up.backend_shared_health = nullptr;
             }
             const bool body_done = (up.resp_parser.state() == http::HttpParser::State::Complete);
             const bool recycle = body_done && resp.keep_alive &&
@@ -751,9 +759,10 @@ void ClientConn::handle_upstream_headers() {
                 worker_.balancer().on_request_done(
                     up.backend_id, up.backend_endpoint_key, is_5xx, rtt_us,
                     snap.clusters[cluster_idx_].cfg, now_mono, snap.generation,
-                    up.is_half_open_probe);
+                    up.is_half_open_probe, up.backend_shared_health);
                 up.upstream_started_in_balancer = false;
                 up.is_half_open_probe = false;
+                up.backend_shared_health = nullptr;
             }
             const bool recycle = resp_already_complete && resp.keep_alive &&
                                  !up.upstream_no_recycle &&
@@ -970,9 +979,11 @@ void ClientConn::finish_upstream_response() {
             1000.0;
         worker_.balancer().on_request_done(
             up.backend_id, up.backend_endpoint_key, is_5xx, rtt_us,
-            snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation, up.is_half_open_probe);
+            snap.clusters[cluster_idx_].cfg, resp_mono, snap.generation, up.is_half_open_probe,
+            up.backend_shared_health);
         up.upstream_started_in_balancer = false;
         up.is_half_open_probe = false;
+        up.backend_shared_health = nullptr;
     }
     teardown_upstream(recycle);
 

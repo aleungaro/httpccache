@@ -1,17 +1,17 @@
 # Multi-stage hardened production build for httpccache (C++23)
 #
 # Default zero-dependency HTTP/1.1 build (zero OpenSSL / nghttp2 linkage):
-#   docker build -t httpccache:3.0.1 .
+#   docker build -t httpccache:3.0.2 .
 #
 # Opt-in native TLS 1.3 ingress + upstream HTTPS/mTLS:
-#   docker build --build-arg ENABLE_TLS=ON -t httpccache:3.0.1-tls .
+#   docker build --build-arg ENABLE_TLS=ON -t httpccache:3.0.2-tls .
 #
 # Opt-in TLS 1.3 + HTTP/2 ingress & upstream multiplexing (ENABLE_H2=ON automatically enables TLS):
-#   docker build --build-arg ENABLE_H2=ON -t httpccache:3.0.1-h2 .
+#   docker build --build-arg ENABLE_H2=ON -t httpccache:3.0.2-h2 .
 #
 # Minimal distroless runtime image (zero /bin/sh, zero apt/dpkg, unprivileged nonroot):
-#   docker build --target runtime-distroless -t httpccache:3.0.1-distroless .
-#   docker build --target runtime-distroless --build-arg ENABLE_H2=ON -t httpccache:3.0.1-h2-distroless .
+#   docker build --target runtime-distroless -t httpccache:3.0.2-distroless .
+#   docker build --target runtime-distroless --build-arg ENABLE_H2=ON -t httpccache:3.0.2-h2-distroless .
 #
 # Benchmark/loadgen tools image:
 #   docker build --target tools -t httpccache:tools .
@@ -131,8 +131,9 @@ RUN set -eu; \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
         -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc -Wl,--disable-new-dtags -Wl,-rpath,/usr/local/lib" \
     && cmake --build /build -j"$(nproc)" --target httpccache \
-    && mkdir -p /distroless-libs /distroless-cache \
-    && chmod 0700 /distroless-cache \
+    && mkdir -p /distroless-libs /distroless-root/var/cache/httpccache \
+    && chown 65532:65532 /distroless-root/var/cache/httpccache \
+    && chmod 0700 /distroless-root/var/cache/httpccache \
     && if [ "${effective_tls}" = "ON" ]; then \
         ldd /build/httpccache | awk '/lib(ssl|crypto|nghttp2)\.so/ { print $3 }' | while read -r lib_path; do \
             if [ -n "${lib_path}" ] && [ -f "${lib_path}" ]; then \
@@ -149,12 +150,16 @@ FROM ${DISTROLESS_IMAGE} AS runtime-distroless
 
 LABEL org.opencontainers.image.title="httpccache" \
       org.opencontainers.image.description="C++23 HTTP/1.1 & opt-in TLS 1.3/HTTP/2 caching reverse proxy for Linux (distroless)" \
-      org.opencontainers.image.version="3.0.1" \
+      org.opencontainers.image.version="3.0.2" \
       org.opencontainers.image.licenses="Apache-2.0"
+
+# Distroless ships only /etc/ssl/certs/ca-certificates.crt (no /usr/lib/ssl/cert.pem);
+# point OpenSSL's SSL_CTX_set_default_verify_paths() directly at the system CA bundle.
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 COPY --from=builder-distroless /build/httpccache /usr/local/bin/httpccache
 COPY --from=builder-distroless /distroless-libs/ /usr/local/lib/
-COPY --from=builder-distroless --chown=65532:65532 /distroless-cache /var/cache/httpccache
+COPY --from=builder-distroless /distroless-root/var/cache /var/cache
 COPY config/httpccache.example.toml /etc/httpccache/httpccache.toml
 
 USER 65532:65532
@@ -181,7 +186,7 @@ ARG ENABLE_H2=OFF
 
 LABEL org.opencontainers.image.title="httpccache" \
       org.opencontainers.image.description="C++23 HTTP/1.1 & opt-in TLS 1.3/HTTP/2 caching reverse proxy for Linux" \
-      org.opencontainers.image.version="3.0.1" \
+      org.opencontainers.image.version="3.0.2" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN set -eu; \

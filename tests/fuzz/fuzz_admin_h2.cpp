@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -110,13 +111,37 @@ constexpr size_t kAdminMaxPurgeTags = admin::AdminServer::kMaxPurgeTagsPerReques
 bool fuzz_admin_request_one(std::span<const uint8_t> data) {
     if (data.empty()) return true;
 
-    // 1. Directly fuzz the production AdminServer RFC 8259 JSON batch purge parser.
+    // 1. Directly fuzz the production AdminServer RFC 8259 JSON batch purge parser,
+    //    Content-Type classifier, PerIpRateLimiter, and constant-time bearer auth verifier.
     {
         const std::string_view raw_sv(reinterpret_cast<const char*>(data.data()), data.size());
         admin::BatchPurgeRequest batch;
         const auto json_res = admin::parse_batch_purge_json(raw_sv, batch);
         if (json_res.ok && !validate_batch_invariants(batch)) {
             return false;
+        }
+        (void)admin::classify_json_content_type(raw_sv.substr(0, std::min<size_t>(raw_sv.size(), 256)));
+        const std::array<std::string_view, 1> single_auth{
+            raw_sv.substr(0, std::min<size_t>(raw_sv.size(), 128))};
+        (void)admin::verify_bearer_auth_headers(single_auth, "fuzz-secret-token-302");
+
+        // Exercise PerIpRateLimiter bounded LRU eviction, IPv4/IPv6/mapped normalization, and refill.
+        admin::PerIpRateLimiter rl(/*max_ips=*/4);
+        auto t = std::chrono::steady_clock::time_point{std::chrono::seconds(1000)};
+        size_t off = 0;
+        for (size_t step = 0; step < 12 && off < data.size(); ++step) {
+            const uint8_t ctrl = data[off++];
+            const size_t ip_len = std::min<size_t>(ctrl & 0x3Fu, data.size() - off);
+            const std::string_view ip_sv(reinterpret_cast<const char*>(data.data() + off), ip_len);
+            off += ip_len;
+            const uint32_t rate = (ctrl & 0x40u) ? 0u : static_cast<uint32_t>((ctrl & 0x07u) + 1u);
+            if ((ctrl & 0x80u) != 0u) {
+                t += std::chrono::milliseconds(250);
+            }
+            (void)rl.try_consume(ip_sv, rate, t);
+            if (rl.size() > rl.capacity()) {
+                return false;
+            }
         }
     }
 
@@ -228,11 +253,32 @@ bool fuzz_admin_request_one(std::span<const uint8_t> data) {
         } else if (ascii_iequals(name, "Surrogate-Key") || ascii_iequals(name, "X-Purge-Tag")) {
             (void)split_purge_tags(val, tags, seen_tags);
             if (tags.size() > kAdminMaxPurgeTags) return false;
+        } else if (ascii_iequals(name, "Content-Type")) {
+            (void)admin::classify_json_content_type(val);
         } else if (ascii_iequals(name, "Authorization")) {
             const std::string_view trimmed = trim_ows(val);
             if (trimmed.size() >= 7 && ascii_iequals(trimmed.substr(0, 7), "Bearer ")) {
                 const std::string_view tok = trim_ows(trimmed.substr(7));
                 (void)tok;
+            }
+        }
+    }
+
+    // Exercise production constant-time bearer auth verifier on parsed Authorization header list.
+    {
+        const auto auth_headers = head.all_headers(base, "Authorization");
+        const bool ok_fixed =
+            admin::verify_bearer_auth_headers(auth_headers, "fuzz-secret-token-302");
+        if (ok_fixed && auth_headers.size() != 1) {
+            return false;
+        }
+        if (auth_headers.size() == 1) {
+            const std::string_view trimmed = trim_ows(auth_headers[0]);
+            if (trimmed.size() > 7 && ascii_istarts_with(trimmed, "Bearer ")) {
+                const std::string_view exact_tok = trimmed.substr(7);
+                if (!admin::verify_bearer_auth_headers(auth_headers, exact_tok)) {
+                    return false;
+                }
             }
         }
     }
@@ -742,7 +788,7 @@ bool run_h2_session_once(std::span<const uint8_t> wire,
 
     WorkerStats stats{};
     proxy::Worker worker(0, rt.cache_mgr, stats, rt.snapshot);
-    if (!worker.reactor().init()) {
+    if (!worker.init_reactor_inline()) {
         return false;
     }
 
@@ -916,7 +962,28 @@ bool fuzz_h2_frames_one(std::span<const uint8_t> data) {
 
 } // namespace httpccache::fuzz
 
-#ifdef HTTPCCACHE_LIBFUZZER
+#if defined(HTTPCCACHE_LIBFUZZER_ADMIN)
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+    const std::span<const uint8_t> input{data, size};
+    if (!httpccache::fuzz::fuzz_admin_request_one(input)) {
+        __builtin_trap();
+    }
+    return 0;
+}
+#elif defined(HTTPCCACHE_LIBFUZZER_H2)
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+#ifdef HTTPCCACHE_ENABLE_H2
+    const std::span<const uint8_t> input{data, size};
+    if (!httpccache::fuzz::fuzz_h2_frames_one(input)) {
+        __builtin_trap();
+    }
+#else
+    (void)data;
+    (void)size;
+#endif
+    return 0;
+}
+#elif defined(HTTPCCACHE_LIBFUZZER)
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     const std::span<const uint8_t> input{data, size};
     if (!httpccache::fuzz::fuzz_admin_request_one(input)) {
